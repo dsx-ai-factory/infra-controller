@@ -520,10 +520,10 @@ message InterconnectAttachmentCreationRequest {
 }
 ```
 
-- RPCs: `CreateInterconnectAttachment`, `FindInterconnectAttachmentIds`, `FindInterconnectAttachmentsByIds` and `DeleteInterconnectAttachment`. There is no update RPC. Each has an `internal_rbac_rules.rs` entry for `ForgeAdminCLI` and `SiteAgent`. `MarkDpuFenced` has one for `ForgeAdminCLI` only.
+- RPCs: `CreateInterconnectAttachment`, `FindInterconnectAttachmentIds`, `FindInterconnectAttachmentsByIds` and `DeleteInterconnectAttachment`. There is no update RPC. Each has an `internal_rbac_rules.rs` entry for `ForgeAdminCLI` and `SiteAgent`. `MarkDpuFenced` comes with milestone 5 of `vpc-public-ip.md`.
 - `FindInterconnectAttachmentIds` filters by `vpc_id` and `state`. A deleted attachment is listed until its row is removed, and it matches the `DELETING` state filter.
 - `DeleteInterconnectAttachment` returns the attachment as it reads after the delete: `DELETING`, with its slots.
-- admin-cli: `interconnect-attachment create`, `show` and `delete`, and `dpu fenced`.
+- admin-cli: `interconnect-attachment create`, `show` and `delete`. `dpu fenced` comes with milestone 5 of `vpc-public-ip.md`.
 - Site configuration: `interconnect_slots` and `group` under `[[edge_dpus]]` (section 3.1), `edge_max_vpcs_per_dpu` (section 3.1.1), `edge_report_stale_after`, and the optional `[edge_route_target]` with `asn` and `export` (section 3.3).
 - Network config: `EdgeVpc` carries `edge_route_target` and `edge_route_target_export` (section 3.4).
 
@@ -546,7 +546,7 @@ Each step is one or more pull requests. Each pull request touches at most two of
 3. Core: the create, find and delete RPCs, vetting against stored address space, RBAC and admin-cli.
 4. Core: interconnect slots, their assignment, and slots in the status. Edge groups with `group` and `edge_max_vpcs_per_dpu`, group placement, joining and leaving a group, `EdgeVpc` and the edge config version come from milestone 4 of `vpc-public-ip.md` ([#10321](https://github.com/dsx-ai-factory/infra-controller/pull/10321)).
 5. Core and agent: `EdgeInterconnect` in the edge config, and the slot interface, neighbor and filters in the FNN template.
-6. Agent and Core: the BGP state report, the attachment on the shared edge lifecycle, and `dpu fenced`.
+6. Agent and Core: the BGP state report and the attachment on the shared edge lifecycle. The lifecycle and `dpu fenced` come from milestone 5 of `vpc-public-ip.md`.
 7. Core and agent: `[edge_route_target]`, its startup checks and the reserved `asn`, the two `EdgeVpc` fields, and the extra import on the VPC's other DPUs.
 
 ## 4. Technical Considerations
