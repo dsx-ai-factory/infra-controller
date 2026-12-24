@@ -20,11 +20,11 @@ control with `BatchGetPowerState` and `BatchSetPowerState`, firmware with
 NVLink switch operating system (NVOS) images with `ApplySwitchSystemImage` and
 `GetSwitchSystemImageJobStatus`, and the switch lifecycle with
 `UpdateSwitchSystemPassword` and `BatchResetSwitchFactoryDefault`.
-It also serves the legacy `GetFirmwareJobStatus` RPC.
 
 Power is read from and applied to the simulated BMC under the same rules as a
 Redfish request, so a device the BMC refuses is a per-node failure. `RESET` is
-a power cycle, and a device mid-cycle reads `OFF`. Nothing is installed on a
+a power cycle, and a device mid-cycle reads `OFF`. `AUX_POWER_CYCLE` is not
+supported and is a per-node failure. Nothing is installed on a
 simulated device: firmware and images are accepted and tracked as jobs.
 Password rotation updates the simulated NVOS account. Factory reset restores
 its factory credentials and clears the switch's fabric role once, when the
@@ -84,9 +84,9 @@ MAT saves the device's current NVOS credentials at graceful shutdown and
 restores them on resume. Its startup snapshot does not protect subsequent
 credential changes from an unclean process exit; job records are never saved.
 `GetJobStatus` returns `NOT_FOUND` for missing records, including evicted IDs
-and IDs from earlier processes. `GetConfigureSwitchCertificateJobStatus`,
-`GetFirmwareJobStatus` and `GetSwitchSystemImageJobStatus` answer
-`RETURN_CODE_FAILURE` with `job <id> not found`, without a completed state.
+and IDs from earlier processes. `GetConfigureSwitchCertificateJobStatus` and
+`GetSwitchSystemImageJobStatus` answer `RETURN_CODE_FAILURE` with
+`job <id> not found`, without a completed state.
 A missing record never proves an operation succeeded.
 
 A job for a matched node completes unless the host names its node in

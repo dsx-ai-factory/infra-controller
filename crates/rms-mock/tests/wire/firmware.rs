@@ -41,38 +41,38 @@ fn apply_request(nodes: Vec<rms::NodeInfo>, config_json: &str) -> rms::ApplyFirm
     }
 }
 
-fn state_of(response: &rms::GetFirmwareJobStatusResponse) -> rms::FirmwareJobState {
-    rms::FirmwareJobState::try_from(response.job_state)
+fn state_of(status: &rms::JobStatus) -> rms::JobExecutionState {
+    rms::JobExecutionState::try_from(status.execution_state)
         .expect("a state outside the enum is read as an unknown outcome")
 }
 
 /// Poll a firmware job until it is terminal, returning every state seen and
-/// the final response. Every poll must report a real state: an unspecified
+/// the final status. Every poll must report a real state: an unspecified
 /// one is read as an unknown outcome.
 async fn poll_firmware_job(
     client: &mut Client,
     job_id: &str,
-) -> (
-    Vec<rms::FirmwareJobState>,
-    rms::GetFirmwareJobStatusResponse,
-) {
+) -> (Vec<rms::JobExecutionState>, rms::JobStatus) {
     let mut seen = Vec::new();
     for _ in 0..5 {
-        let status = client
-            .get_firmware_job_status(rms::GetFirmwareJobStatusRequest {
+        let states = client
+            .get_job_status(rms::GetJobStatusRequest {
                 job_id: job_id.to_string(),
+                include_child_job_states: false,
             })
             .await
             .unwrap()
-            .into_inner();
-        assert_eq!(status.status, rms::ReturnCode::Success as i32);
+            .into_inner()
+            .job_states;
+        assert_eq!(states.len(), 1, "{states:?}");
+        let status = states.into_iter().next().unwrap();
         assert_eq!(status.job_id, job_id, "the caller correlates by echoed id");
         let state = state_of(&status);
-        assert_ne!(state, rms::FirmwareJobState::Unspecified);
+        assert_ne!(state, rms::JobExecutionState::Unspecified);
         seen.push(state);
         if matches!(
             state,
-            rms::FirmwareJobState::Completed | rms::FirmwareJobState::Failed
+            rms::JobExecutionState::Completed | rms::JobExecutionState::Failed
         ) {
             return (seen, status);
         }
@@ -193,19 +193,18 @@ async fn apply_issues_a_parent_and_per_node_children_that_complete() {
     assert_eq!(
         seen,
         [
-            rms::FirmwareJobState::Running,
-            rms::FirmwareJobState::Completed
+            rms::JobExecutionState::Running,
+            rms::JobExecutionState::Completed
         ]
     );
     assert_eq!(
-        (last.node_id.as_str(), last.rack_id.as_str()),
-        ("switch-7", "rack-001")
+        (last.node_id.as_deref(), last.rack_id.as_deref()),
+        (Some("switch-7"), Some("rack-001"))
     );
     assert!(last.error_message.is_empty());
     assert!(!last.state_description.is_empty());
 
-    // The same batch is visible through the generic job-status RPC, the
-    // completed child included.
+    // The parent lists both children, the completed one included.
     let generic = client
         .get_job_status(rms::GetJobStatusRequest {
             job_id: parent.clone(),
@@ -221,13 +220,13 @@ async fn apply_issues_a_parent_and_per_node_children_that_complete() {
     // Polling only the parent drives the remaining child to completion; the
     // parent reports no node of its own.
     let (_, parent_status) = poll_firmware_job(&mut client, &parent).await;
-    assert_eq!(state_of(&parent_status), rms::FirmwareJobState::Completed);
+    assert_eq!(state_of(&parent_status), rms::JobExecutionState::Completed);
     assert_eq!(
         (
-            parent_status.node_id.as_str(),
-            parent_status.rack_id.as_str()
+            parent_status.node_id.as_deref(),
+            parent_status.rack_id.as_deref()
         ),
-        ("", "rack-001")
+        (None, Some("rack-001"))
     );
 }
 
@@ -270,8 +269,8 @@ async fn a_faulted_firmware_child_runs_then_fails_and_fails_its_parent() {
     assert_eq!(
         seen,
         [
-            rms::FirmwareJobState::Running,
-            rms::FirmwareJobState::Failed
+            rms::JobExecutionState::Running,
+            rms::JobExecutionState::Failed
         ]
     );
     assert!(
@@ -279,18 +278,15 @@ async fn a_faulted_firmware_child_runs_then_fails_and_fails_its_parent() {
         "the failure names the node: {:?}",
         failed.error_message
     );
-    assert_eq!(
-        failed.error_code,
-        rms::FirmwareUpdateError::TaskFailed as i32
-    );
-    assert_eq!(failed.node_id, "tray-12");
+    assert_eq!(failed.error_code, rms::JobError::Other as i32);
+    assert_eq!(failed.node_id.as_deref(), Some("tray-12"));
 
     let (_, parent) = poll_firmware_job(&mut client, &batch.job_id).await;
-    assert_eq!(state_of(&parent), rms::FirmwareJobState::Failed);
+    assert_eq!(state_of(&parent), rms::JobExecutionState::Failed);
     assert!(parent.error_message.contains("tray-12"));
 
     let (_, healthy) = poll_firmware_job(&mut client, &job_of("switch-7")).await;
-    assert_eq!(state_of(&healthy), rms::FirmwareJobState::Completed);
+    assert_eq!(state_of(&healthy), rms::JobExecutionState::Completed);
     assert!(healthy.error_message.is_empty());
 }
 
@@ -343,7 +339,7 @@ async fn an_unmatched_node_is_a_per_node_failure_without_a_child_job() {
     // A failed batch still carries the accepted work's handle.
     assert!(!batch.job_id.is_empty());
     let (_, parent) = poll_firmware_job(&mut client, &batch.job_id).await;
-    assert_eq!(state_of(&parent), rms::FirmwareJobState::Completed);
+    assert_eq!(state_of(&parent), rms::JobExecutionState::Completed);
 }
 
 /// A document that is not a JSON object is `INVALID_ARGUMENT`, which the

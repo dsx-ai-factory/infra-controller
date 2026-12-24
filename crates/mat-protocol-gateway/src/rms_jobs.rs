@@ -36,8 +36,6 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use librms::protos::rack_manager as rms;
-
 use crate::ownership::SourceId;
 
 /// A job as one machine-a-tron instance names it.
@@ -247,9 +245,8 @@ impl JobMap {
 
 /// Where a job has got to, independent of how the RPC spells it.
 ///
-/// `GetJobStatus` reports a `JobExecutionState` value, the firmware job status a
-/// `FirmwareJobState` value and the certificate and switch image job statuses a lowercase name,
-/// so one phase covers every encoding.
+/// `GetJobStatus` reports a `JobExecutionState` value and the certificate and switch image job
+/// statuses a lowercase name, so one phase covers every encoding.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum JobPhase {
     Queued,
@@ -269,17 +266,6 @@ impl JobPhase {
             3 => Self::Completed,
             4 => Self::Failed,
             _ => Self::Unknown,
-        }
-    }
-
-    /// From a `FirmwareJobState` value.
-    pub(crate) fn from_firmware_job_state(state: i32) -> Self {
-        match rms::FirmwareJobState::try_from(state) {
-            Ok(rms::FirmwareJobState::Queued) => Self::Queued,
-            Ok(rms::FirmwareJobState::Running) => Self::Running,
-            Ok(rms::FirmwareJobState::Completed) => Self::Completed,
-            Ok(rms::FirmwareJobState::Failed) => Self::Failed,
-            Ok(rms::FirmwareJobState::Unspecified) | Err(_) => Self::Unknown,
         }
     }
 

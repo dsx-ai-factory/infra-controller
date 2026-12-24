@@ -423,6 +423,7 @@ async fn lifecycle_callback_failures_retain_failure_without_replaying_or_clearin
         config: Some(rms_v2::ScaleUpFabricConfig {
             topology_type: "nvl72".to_string(),
             extra_static_configs: Vec::new(),
+            ha_config: None,
         }),
     })
     .await
@@ -785,6 +786,7 @@ async fn factory_reset_clears_the_switch_fabric_role_once_the_job_completes() {
         config: Some(rms_v2::ScaleUpFabricConfig {
             topology_type: "nvl72".to_string(),
             extra_static_configs: Vec::new(),
+            ha_config: None,
         }),
     })
     .await

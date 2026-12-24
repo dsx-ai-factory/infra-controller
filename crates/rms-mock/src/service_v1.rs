@@ -17,7 +17,7 @@
 
 //! `RackManager` (V1) service implementation.
 //!
-//! The generated trait has 50 required methods and tonic emits no default
+//! The generated trait has 43 required methods and tonic emits no default
 //! bodies, so every method must exist here even when it is out of scope. The
 //! out-of-scope ones are generated rather than written out, so that a `librms`
 //! bump which adds an RPC fails to compile in one obvious place instead of
@@ -434,7 +434,6 @@ rack_manager_impl! {
     delegated {
         list_firmware_objects(ListFirmwareObjectsRequest) -> ListFirmwareObjectsResponse => crate::firmware::list_firmware_objects,
         apply_firmware_object(ApplyFirmwareObjectRequest) -> ApplyFirmwareObjectResponse => crate::firmware::apply_firmware_object,
-        get_firmware_job_status(GetFirmwareJobStatusRequest) -> GetFirmwareJobStatusResponse => crate::firmware::get_firmware_job_status,
         apply_switch_system_image(ApplySwitchSystemImageRequest) -> ApplySwitchSystemImageResponse => crate::nvos::apply_switch_system_image,
         get_switch_system_image_job_status(GetSwitchSystemImageJobStatusRequest) -> GetSwitchSystemImageJobStatusResponse => crate::nvos::get_switch_system_image_job_status,
         update_switch_system_password(UpdateSwitchSystemPasswordRequest) -> UpdateSwitchSystemPasswordResponse => crate::lifecycle::update_switch_system_password,
@@ -445,23 +444,11 @@ rack_manager_impl! {
         execute_cold_reboot(ExecuteColdRebootRequest) -> ExecuteColdRebootResponse,
         batch_get_firmware_inventory(BatchGetFirmwareInventoryRequest) -> BatchGetFirmwareInventoryResponse,
         compare_firmware_object(CompareFirmwareObjectRequest) -> CompareFirmwareObjectResponse,
+        compare_firmware_object_by_pldm(CompareFirmwareObjectByPldmRequest) -> CompareFirmwareObjectByPldmResponse,
         inspect_scale_up_fabrics(InspectScaleUpFabricsRequest) -> InspectScaleUpFabricsResponse,
         batch_collect_switch_spdm_attestation_evidence(BatchCollectSwitchSpdmAttestationEvidenceRequest) -> BatchCollectSwitchSpdmAttestationEvidenceResponse,
-        set_power_state(SetPowerStateRequest) -> SetPowerStateResponse,
-        get_power_state(GetPowerStateRequest) -> GetPowerStateResponse,
-        list_node_inventory(ListNodeInventoryRequest) -> ListNodeInventoryResponse,
-        create_nodes(CreateNodesRequest) -> CreateNodesResponse,
-        update_node(UpdateNodeRequest) -> UpdateNodeResponse,
-        delete_node(DeleteNodeRequest) -> DeleteNodeResponse,
-        list_racks(ListRacksRequest) -> ListRacksResponse,
-        get_node_device_info(GetNodeDeviceInfoRequest) -> GetNodeDeviceInfoResponse,
-        list_node_device_info_by_node_type(ListNodeDeviceInfoByNodeTypeRequest) -> ListNodeDeviceInfoByNodeTypeResponse,
-        get_node_firmware_inventory(GetNodeFirmwareInventoryRequest) -> GetNodeFirmwareInventoryResponse,
-        update_firmware(UpdateFirmwareRequest) -> UpdateFirmwareResponse,
-        batch_update_firmware_by_node_type(BatchUpdateFirmwareByNodeTypeRequest) -> BatchUpdateFirmwareByNodeTypeResponse,
         batch_update_firmware(BatchUpdateFirmwareRequest) -> BatchUpdateFirmwareResponse,
         update_switch_system_image(UpdateSwitchSystemImageRequest) -> UpdateSwitchSystemImageResponse,
-        get_rack_firmware_inventory(GetRackFirmwareInventoryRequest) -> GetRackFirmwareInventoryResponse,
         add_firmware_object(AddFirmwareObjectRequest) -> AddFirmwareObjectResponse,
         get_firmware_object(GetFirmwareObjectRequest) -> GetFirmwareObjectResponse,
         delete_firmware_object(DeleteFirmwareObjectRequest) -> DeleteFirmwareObjectResponse,
@@ -475,7 +462,11 @@ rack_manager_impl! {
         batch_reset_switch_sdn_factory_default(BatchResetSwitchSdnFactoryDefaultRequest) -> BatchResetSwitchSdnFactoryDefaultResponse,
         get_scale_up_fabric_state(GetScaleUpFabricStateRequest) -> GetScaleUpFabricStateResponse,
         batch_set_scale_up_fabric_state(BatchSetScaleUpFabricStateRequest) -> BatchSetScaleUpFabricStateResponse,
+        batch_set_scale_up_fabric_link_config(BatchSetScaleUpFabricLinkConfigRequest) -> BatchSetScaleUpFabricLinkConfigResponse,
+        batch_get_scale_up_fabric_link_config(BatchGetScaleUpFabricLinkConfigRequest) -> BatchGetScaleUpFabricLinkConfigResponse,
         set_scale_up_fabric_telemetry_interface_state(SetScaleUpFabricTelemetryInterfaceStateRequest) -> SetScaleUpFabricTelemetryInterfaceStateResponse,
         list_switch_system_images(ListSwitchSystemImagesRequest) -> ListSwitchSystemImagesResponse,
+        list_active_jobs(ListJobsRequest) -> ListJobsResponse,
+        list_job_history(ListJobsRequest) -> ListJobsResponse,
     }
 }
