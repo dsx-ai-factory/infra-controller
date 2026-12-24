@@ -454,6 +454,34 @@ impl Forge for Api {
         crate::handlers::site_prefix::find_state_histories(self, request).await
     }
 
+    async fn create_public_ip(
+        &self,
+        request: Request<rpc::PublicIpCreationRequest>,
+    ) -> Result<Response<rpc::PublicIp>, Status> {
+        crate::handlers::public_ip::create(self, request).await
+    }
+
+    async fn find_public_ip_ids(
+        &self,
+        request: Request<rpc::PublicIpSearchFilter>,
+    ) -> Result<Response<rpc::PublicIpIdList>, Status> {
+        crate::handlers::public_ip::find_ids(self, request).await
+    }
+
+    async fn find_public_ips_by_ids(
+        &self,
+        request: Request<rpc::PublicIpsByIdsRequest>,
+    ) -> Result<Response<rpc::PublicIpList>, Status> {
+        crate::handlers::public_ip::find_by_ids(self, request).await
+    }
+
+    async fn delete_public_ip(
+        &self,
+        request: Request<rpc::PublicIpDeletionRequest>,
+    ) -> Result<Response<rpc::PublicIpDeletionResult>, Status> {
+        crate::handlers::public_ip::delete(self, request).await
+    }
+
     async fn create_vpc_prefix(
         &self,
         request: Request<rpc::VpcPrefixCreationRequest>,

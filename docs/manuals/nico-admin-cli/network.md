@@ -14,6 +14,7 @@ For build and connection setup, refer to the [NICo Admin CLI guide](../nico-admi
 | [`network-security-group`](./commands/network-security-group/network-security-group.md) | Network security group management. |
 | [`network-segment`](./commands/network-segment/network-segment.md) | Network Segment related handling. |
 | [`nvl-domain`](./commands/nvl-domain/nvl-domain.md) | NVLink domain related handling. |
+| [`public-ip`](./commands/public-ip/public-ip.md) | PublicIp management. |
 | [`resource-pool`](./commands/resource-pool/resource-pool.md) | Resource pool handling. |
 | [`route-server`](./commands/route-server/route-server.md) | Route server handling. |
 | [`routing-profile`](./commands/routing-profile/routing-profile.md) | Inspect site-configured named routing profiles. |
