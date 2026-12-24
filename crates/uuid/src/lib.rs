@@ -38,6 +38,7 @@ pub mod network_security_group;
 pub mod nvlink;
 pub mod operating_system;
 pub mod power_shelf;
+pub mod public_ip;
 pub mod rack;
 pub mod secret;
 pub mod site_prefix;

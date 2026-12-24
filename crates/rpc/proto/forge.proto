@@ -133,6 +133,12 @@ service Forge {
   rpc FindSitePrefixIds(SitePrefixSearchFilter) returns (SitePrefixIdList);
   rpc FindSitePrefixesByIds(SitePrefixesByIdsRequest) returns (SitePrefixList);
 
+  // PublicIps
+  rpc CreatePublicIp(PublicIpCreationRequest) returns (PublicIp);
+  rpc FindPublicIpIds(PublicIpSearchFilter) returns (PublicIpIdList);
+  rpc FindPublicIpsByIds(PublicIpsByIdsRequest) returns (PublicIpList);
+  rpc DeletePublicIp(PublicIpDeletionRequest) returns (PublicIpDeletionResult);
+
   // VPC peering
   rpc CreateVpcPeering(VpcPeeringCreationRequest) returns (VpcPeering);
   rpc FindVpcPeeringIds(VpcPeeringSearchFilter) returns (VpcPeeringIdList);
@@ -6501,6 +6507,76 @@ message ManagedHostNetworkConfigResponse {
   // Fingerprint of the last LLDP snapshot committed by Core. Agents send
   // UNCHANGED only when this matches their current snapshot.
   optional bytes accepted_lldp_snapshot_fingerprint = 123;
+
+  // Internet links of the receiving DPU: one per VPC in which its instance
+  // has a public IP. Empty on a site without tray internet links. An agent
+  // that does not know the field ignores it.
+  repeated TrayInternetLink tray_internet_links = 124;
+
+  // The VPCs the receiving GW DPU carries, which are VPCs of its GW group
+  // only. Empty on a DPU that is not a GW DPU.
+  repeated GwVpc gw_vpcs = 125;
+
+  // Identifies the gw_vpcs or tray_internet_links sent. It rises whenever
+  // they change and never repeats. Unset on a site without GW DPUs or tray
+  // internet links.
+  optional uint64 gw_config_version = 126;
+}
+
+// One VPC on a GW DPU: its routing instance, its internet slot and the
+// public IPs translated there.
+message GwVpc {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  string vpc_id = 1;
+  // The VPC's L3 VNI, which names the routing instance.
+  uint32 vni = 2;
+  // Field 3 carries the VPC's prefixes, which interconnect attachments send.
+  // The VPC's internet slot on this GW DPU.
+  GwSlotConfig internet_slot = 4;
+  // One-to-one translations, ordered by public address.
+  repeated PublicIpMapping public_ips = 5;
+}
+
+// A VLAN sub-interface of a DPU uplink toward the leaf, in the VRF of one VPC.
+// The DPU peers with the leaf over eBGP on it and translates the listed public
+// IPs there. Nothing on the link is meant to reach EVPN.
+message TrayInternetLink {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  string vpc_id = 1;
+  // The VPC's L3 VNI, which names the VRF the sub-interface goes into.
+  uint32 vni = 2;
+  GwSlotConfig slot = 3;
+  // ASN of the leaf on the link.
+  uint32 peer_asn = 4;
+  // One-to-one translations, ordered by public address.
+  repeated PublicIpMapping public_ips = 5;
+}
+
+// A VLAN sub-interface of a DPU uplink and its addresses.
+message GwSlotConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // HBN uplink the sub-interface is built on, for example "p0_if".
+  string uplink = 1;
+  uint32 vlan_id = 2;
+  // The DPU's address on the sub-interface, in CIDR notation.
+  string address = 3;
+  // The far end of the sub-interface, which is also the eBGP peer.
+  string gateway = 4;
+  // On an internet slot: the destinations routed through the slot.
+  repeated string routes = 5;
+  // On an internet slot: the border's AS. When set, the DPU peers with the
+  // border and takes exactly `routes` from it.
+  optional uint32 border_asn = 6;
+}
+
+// One public IP translated one-to-one to a private address of the instance
+// behind the receiving DPU.
+message PublicIpMapping {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  common.PublicIpId id = 1;
+  // Both addresses are single hosts without a prefix length.
+  string public_address = 2;
+  string private_address = 3;
 }
 
 // Resolved network state for one service interface on the receiving DPU.
@@ -13487,6 +13563,83 @@ enum SitePrefixLifecycleState {
   SITE_PREFIX_LIFECYCLE_STATE_READY = 2;
   SITE_PREFIX_LIFECYCLE_STATE_DELETING = 3;
   SITE_PREFIX_LIFECYCLE_STATE_ERROR = 4;
+}
+
+enum PublicIpState {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
+  PUBLIC_IP_STATE_UNSPECIFIED = 0;
+  PUBLIC_IP_STATE_PENDING = 1;
+  PUBLIC_IP_STATE_READY = 2;
+  PUBLIC_IP_STATE_ERROR = 3;
+  PUBLIC_IP_STATE_DELETING = 4;
+}
+
+message PublicIpConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  common.VpcId vpc_id = 1;
+  // A host address, /32 or /128.
+  string address = 2;
+  // The address translates 1:1 to this instance's address in the VPC.
+  optional common.InstanceId target_instance_id = 3;
+  // The public IP is deleted with its target instance.
+  bool release_with_instance = 4;
+}
+
+message PublicIpStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  PublicIpState state = 1;
+  // Why the public IP is not ready, or what it waits for.
+  string message = 2;
+}
+
+message PublicIp {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  common.PublicIpId id = 1;
+  PublicIpConfig config = 2;
+  PublicIpStatus status = 3;
+  Metadata metadata = 4;
+  string version = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+
+message PublicIpCreationRequest {
+  optional common.PublicIpId id = 1;
+  common.VpcId vpc_id = 2;
+  // A host address, or empty to take the lowest free address of the site's `public_ip_pool`.
+  string address = 3;
+  optional common.InstanceId target_instance_id = 4;
+  Metadata metadata = 5;
+  // Delete the public IP when its target instance is deleted. Needs a target.
+  bool release_with_instance = 6;
+  // The organization that owns the VPC and the target instance.
+  string tenant_organization_id = 7;
+}
+
+message PublicIpSearchFilter {
+  optional common.VpcId vpc_id = 1;
+  optional common.InstanceId target_instance_id = 2;
+  optional PublicIpState state = 3;
+}
+
+message PublicIpIdList {
+  repeated common.PublicIpId public_ip_ids = 1;
+}
+
+message PublicIpsByIdsRequest {
+  repeated common.PublicIpId public_ip_ids = 1;
+}
+
+message PublicIpList {
+  repeated PublicIp public_ips = 1;
+}
+
+message PublicIpDeletionRequest {
+  common.PublicIpId id = 1;
+}
+
+message PublicIpDeletionResult {
+  PublicIp public_ip = 1;
 }
 
 // A site-level prefix that may contain VPC address space.

@@ -61,6 +61,10 @@ const (
 	Forge_DeleteSitePrefix_FullMethodName                                   = "/forge.Forge/DeleteSitePrefix"
 	Forge_FindSitePrefixIds_FullMethodName                                  = "/forge.Forge/FindSitePrefixIds"
 	Forge_FindSitePrefixesByIds_FullMethodName                              = "/forge.Forge/FindSitePrefixesByIds"
+	Forge_CreatePublicIp_FullMethodName                                     = "/forge.Forge/CreatePublicIp"
+	Forge_FindPublicIpIds_FullMethodName                                    = "/forge.Forge/FindPublicIpIds"
+	Forge_FindPublicIpsByIds_FullMethodName                                 = "/forge.Forge/FindPublicIpsByIds"
+	Forge_DeletePublicIp_FullMethodName                                     = "/forge.Forge/DeletePublicIp"
 	Forge_CreateVpcPeering_FullMethodName                                   = "/forge.Forge/CreateVpcPeering"
 	Forge_FindVpcPeeringIds_FullMethodName                                  = "/forge.Forge/FindVpcPeeringIds"
 	Forge_FindVpcPeeringsByIds_FullMethodName                               = "/forge.Forge/FindVpcPeeringsByIds"
@@ -692,6 +696,11 @@ type ForgeClient interface {
 	DeleteSitePrefix(ctx context.Context, in *SitePrefixDeletionRequest, opts ...grpc.CallOption) (*SitePrefixDeletionResult, error)
 	FindSitePrefixIds(ctx context.Context, in *SitePrefixSearchFilter, opts ...grpc.CallOption) (*SitePrefixIdList, error)
 	FindSitePrefixesByIds(ctx context.Context, in *SitePrefixesByIdsRequest, opts ...grpc.CallOption) (*SitePrefixList, error)
+	// PublicIps
+	CreatePublicIp(ctx context.Context, in *PublicIpCreationRequest, opts ...grpc.CallOption) (*PublicIp, error)
+	FindPublicIpIds(ctx context.Context, in *PublicIpSearchFilter, opts ...grpc.CallOption) (*PublicIpIdList, error)
+	FindPublicIpsByIds(ctx context.Context, in *PublicIpsByIdsRequest, opts ...grpc.CallOption) (*PublicIpList, error)
+	DeletePublicIp(ctx context.Context, in *PublicIpDeletionRequest, opts ...grpc.CallOption) (*PublicIpDeletionResult, error)
 	// VPC peering
 	CreateVpcPeering(ctx context.Context, in *VpcPeeringCreationRequest, opts ...grpc.CallOption) (*VpcPeering, error)
 	FindVpcPeeringIds(ctx context.Context, in *VpcPeeringSearchFilter, opts ...grpc.CallOption) (*VpcPeeringIdList, error)
@@ -2353,6 +2362,46 @@ func (c *forgeClient) FindSitePrefixesByIds(ctx context.Context, in *SitePrefixe
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SitePrefixList)
 	err := c.cc.Invoke(ctx, Forge_FindSitePrefixesByIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) CreatePublicIp(ctx context.Context, in *PublicIpCreationRequest, opts ...grpc.CallOption) (*PublicIp, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PublicIp)
+	err := c.cc.Invoke(ctx, Forge_CreatePublicIp_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindPublicIpIds(ctx context.Context, in *PublicIpSearchFilter, opts ...grpc.CallOption) (*PublicIpIdList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PublicIpIdList)
+	err := c.cc.Invoke(ctx, Forge_FindPublicIpIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) FindPublicIpsByIds(ctx context.Context, in *PublicIpsByIdsRequest, opts ...grpc.CallOption) (*PublicIpList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PublicIpList)
+	err := c.cc.Invoke(ctx, Forge_FindPublicIpsByIds_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) DeletePublicIp(ctx context.Context, in *PublicIpDeletionRequest, opts ...grpc.CallOption) (*PublicIpDeletionResult, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PublicIpDeletionResult)
+	err := c.cc.Invoke(ctx, Forge_DeletePublicIp_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -7854,6 +7903,11 @@ type ForgeServer interface {
 	DeleteSitePrefix(context.Context, *SitePrefixDeletionRequest) (*SitePrefixDeletionResult, error)
 	FindSitePrefixIds(context.Context, *SitePrefixSearchFilter) (*SitePrefixIdList, error)
 	FindSitePrefixesByIds(context.Context, *SitePrefixesByIdsRequest) (*SitePrefixList, error)
+	// PublicIps
+	CreatePublicIp(context.Context, *PublicIpCreationRequest) (*PublicIp, error)
+	FindPublicIpIds(context.Context, *PublicIpSearchFilter) (*PublicIpIdList, error)
+	FindPublicIpsByIds(context.Context, *PublicIpsByIdsRequest) (*PublicIpList, error)
+	DeletePublicIp(context.Context, *PublicIpDeletionRequest) (*PublicIpDeletionResult, error)
 	// VPC peering
 	CreateVpcPeering(context.Context, *VpcPeeringCreationRequest) (*VpcPeering, error)
 	FindVpcPeeringIds(context.Context, *VpcPeeringSearchFilter) (*VpcPeeringIdList, error)
@@ -9239,6 +9293,18 @@ func (UnimplementedForgeServer) FindSitePrefixIds(context.Context, *SitePrefixSe
 }
 func (UnimplementedForgeServer) FindSitePrefixesByIds(context.Context, *SitePrefixesByIdsRequest) (*SitePrefixList, error) {
 	return nil, status.Error(codes.Unimplemented, "method FindSitePrefixesByIds not implemented")
+}
+func (UnimplementedForgeServer) CreatePublicIp(context.Context, *PublicIpCreationRequest) (*PublicIp, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreatePublicIp not implemented")
+}
+func (UnimplementedForgeServer) FindPublicIpIds(context.Context, *PublicIpSearchFilter) (*PublicIpIdList, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindPublicIpIds not implemented")
+}
+func (UnimplementedForgeServer) FindPublicIpsByIds(context.Context, *PublicIpsByIdsRequest) (*PublicIpList, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindPublicIpsByIds not implemented")
+}
+func (UnimplementedForgeServer) DeletePublicIp(context.Context, *PublicIpDeletionRequest) (*PublicIpDeletionResult, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeletePublicIp not implemented")
 }
 func (UnimplementedForgeServer) CreateVpcPeering(context.Context, *VpcPeeringCreationRequest) (*VpcPeering, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateVpcPeering not implemented")
@@ -11553,6 +11619,78 @@ func _Forge_FindSitePrefixesByIds_Handler(srv interface{}, ctx context.Context, 
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).FindSitePrefixesByIds(ctx, req.(*SitePrefixesByIdsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_CreatePublicIp_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PublicIpCreationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).CreatePublicIp(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_CreatePublicIp_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).CreatePublicIp(ctx, req.(*PublicIpCreationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindPublicIpIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PublicIpSearchFilter)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindPublicIpIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindPublicIpIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindPublicIpIds(ctx, req.(*PublicIpSearchFilter))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_FindPublicIpsByIds_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PublicIpsByIdsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).FindPublicIpsByIds(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_FindPublicIpsByIds_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).FindPublicIpsByIds(ctx, req.(*PublicIpsByIdsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_DeletePublicIp_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PublicIpDeletionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).DeletePublicIp(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_DeletePublicIp_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).DeletePublicIp(ctx, req.(*PublicIpDeletionRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -21420,6 +21558,22 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "FindSitePrefixesByIds",
 			Handler:    _Forge_FindSitePrefixesByIds_Handler,
+		},
+		{
+			MethodName: "CreatePublicIp",
+			Handler:    _Forge_CreatePublicIp_Handler,
+		},
+		{
+			MethodName: "FindPublicIpIds",
+			Handler:    _Forge_FindPublicIpIds_Handler,
+		},
+		{
+			MethodName: "FindPublicIpsByIds",
+			Handler:    _Forge_FindPublicIpsByIds_Handler,
+		},
+		{
+			MethodName: "DeletePublicIp",
+			Handler:    _Forge_DeletePublicIp_Handler,
 		},
 		{
 			MethodName: "CreateVpcPeering",

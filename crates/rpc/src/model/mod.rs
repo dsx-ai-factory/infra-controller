@@ -60,6 +60,7 @@ pub mod operating_system_definition;
 pub mod os;
 pub mod power_manager;
 pub mod power_shelf;
+pub mod public_ip;
 pub mod rack;
 pub mod rack_type;
 pub mod redfish;

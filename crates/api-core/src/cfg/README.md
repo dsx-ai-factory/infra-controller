@@ -59,6 +59,12 @@ compatibility parsing does not restore their former behavior.
 | `max_site_prefixes_per_tenant` | `u32` | `8` | `networking` | Maximum tenant-managed SitePrefixes retained for one tenant at this site. Prefixes awaiting removal still count against this limit and keep their CIDR reserved. |
 | `max_site_prefix_isolation_rules` | `u32` | `64` | `networking` | Maximum compacted legacy DPU site-prefix input for new tenant-root admission under mutual isolation; accepts `0` through `64`. Open isolation does not enforce this limit. This is not an FNN route-capacity limit. Refer to [SitePrefix isolation rules](#siteprefix-isolation-rules). |
 | `anycast_site_prefixes` | `Vec<Ipv4Network>` | `[]` | `networking` | Aggregate IPv4 prefixes containing tenant-announced prefixes (e.g., BYOIP). **Deprecated.** Use [`routing_profiles.allowed_anycast_prefixes`](#fnnroutingprofileconfig) instead. |
+| `public_ip_pool` | `Option<Ipv4Network>` | — | `networking` | IPv4 prefix that a public IP created without an address takes its address from: the lowest free one, never the prefix's first or last address when it is shorter than `/31`. If unset, every public IP request must name its address. A request may still name any address, inside or outside the pool. |
+| `public_ip_placement` | `PublicIpPlacement` | `gw` | `networking` | Which DPU translates a public IP: `gw`, every GW DPU of the VPC's group on the VPC's internet slot, or `tray`, the DPU of the target instance on its internet link for the VPC. `tray` needs `tray_internet`. |
+| `tray_internet` | `Option<TrayInternetConfig>` | — | `networking` | Links between each DPU and its leaf on which the DPU translates its instance's public IPs (see [TrayInternetConfig](#trayinternetconfig)). |
+| `internet_routing_profiles` | `Vec<String>` | `[]` | `networking` | Routing profiles whose VPCs can have public IPs. A public IP in a VPC with another profile, or one that overrides its route-target imports, is refused. Required when `public_ip_pool`, `tray_internet` or a GW DPU with internet slots is set. |
+| `gw_dpus` | `Vec<GwDpuConfig>` | `[]` | `networking` | DPUs that translate public IPs in GW placement (see [GwDpuConfig](#gwdpuconfig)). Needs `site_global_vpc_vni` unset. |
+| `gw_max_vpcs_per_dpu` | `u32` | `20` | `networking` | The most VPCs one GW DPU carries, 1 to 1000. When every GW group has a GW DPU at this number, a public IP in a VPC that holds no internet slot yet is refused until a GW group is added. |
 | `common_tenant_host_asn` | `Option<u32>` | — | `networking` | ASN that tenants use to peer with the DPU. If unset, any ASN is accepted. |
 | `vpc_isolation_behavior` | `VpcIsolationBehaviorType` | `MutualIsolation` | `networking` | VPC isolation policy: `mutual_isolation` or `open`. Set at installation; changing it on an existing site is not supported. |
 | `host_naming_strategy` | `HostNamingStrategyKind` | `IpAddress` | `machines` | How new machine hostnames are derived: `ip_address` (IP-derived, e.g. `10-1-2-3`; the default and backwards-compatible), `fun` (stable adjective-noun handles like `wholesale-walrus`), `serial_number` (a machine's hardware serial -- the primary interface gets the bare serial, secondary interfaces get `serial-<mac>`, BMC interfaces stay IP-named), or `mac_address` (each interface's own MAC, e.g. `0a-1b-2c-3d-4e-5f`). Only `fun` leaves existing hostnames unchanged -- it keeps any real name, whether IP-, serial-, or MAC-derived, so after a switch fun names appear only on newly named interfaces; the others re-derive, so switching to one progressively renames interfaces as they reconcile. Junk placeholder serials (e.g. `To Be Filled By O.E.M.`) fall back to the IP name, and `serial_number` errors on duplicate serials rather than assigning a substitute name. |
@@ -1401,6 +1407,30 @@ client-certificate authentication is not used.
 | `max_network_security_group_size` | `u32` | `200` | Max expanded rules per NSG. |
 | `stateful_acls_enabled` | `bool` | `true` | Allow stateful NSG creation and stateless-to-stateful updates, and enable supporting NVUE configuration on DPUs. When disabled, existing stateful NSGs remain editable but behave statelessly. |
 | `policy_overrides` | `Vec<NetworkSecurityGroupRule>` | `[]` | Stateless site rules applied before tenant NSGs; add explicit return rules for bidirectional flows. See the [network security group manual](../../../../docs/manuals/networking/network_security_groups.md). |
+
+### `TrayInternetConfig`
+
+A public IP with a target instance is translated on that instance's own DPU. The DPU reaches the leaf over a VLAN sub-interface of its uplink, one per VPC in which its instance has a public IP, and peers with the leaf over eBGP on it. The leaf side is configured once per DPU-facing port with the same VLANs.
+
+| Field | Type | Default | Description |
+| ------- | ------ | --------- | ------------- |
+| `vlans` | `Vec<u16>` | required | VLANs every DPU-facing leaf port carries for these links, each between 1 and 4094. A DPU takes the lowest free one per VPC, so the length of the list caps how many VPCs with a public IP one DPU can serve. |
+| `link_pool` | `Ipv4Network` | required | IPv4 space for the links, handed out as /31s. The leaf has the even address and the DPU the odd one. Must not overlap `site_fabric_prefixes`, `public_ip_pool`, a VPC prefix or a network segment prefix. |
+| `peer_asn` | `u32` | required | ASN of the leaf on every link. |
+| `uplink` | `String` | `p0_if` | HBN uplink the sub-interfaces are built on. |
+| `egress_pool` | `Option<Ipv4Network>` | — | Egress addresses for distributed egress. Must not overlap `link_pool`, `site_fabric_prefixes` or `public_ip_pool`. |
+
+### `GwDpuConfig`
+
+A GW DPU translates the public IPs of the VPCs placed on its group, each on the VPC's internet slot. A VPC with a public IP holds one internet slot on every GW DPU of its group. Core places a VPC on the group with the fewest VPCs among those where every GW DPU has room and a free slot, the first by name among equals, and the VPC stays there until its last public IP is deleted. At startup a GW DPU added to a group takes a slot for each VPC of the group, and Core refuses to start when it lacks the slots or when a GW DPU holding slots is configured under another group.
+
+| Field | Type | Default | Description |
+| ------- | ------ | --------- | ------------- |
+| `dpu_machine_id` | `MachineId` | required | The GW DPU. |
+| `group` | `String` | `default` | GW group, 1 to 32 letters, digits, `-` or `_`. GW DPUs of one group back each other up. |
+| `internet_routes` | `Vec<Ipv4Network>` | `[]` | Destinations reached through an internet slot, for example `0.0.0.0/0`. |
+| `border_asn` | `Option<u32>` | — | AS of the border, required with internet slots. The GW DPU peers with the border on each one and announces the VPC's public addresses to it. Must not be 0. |
+| `internet_slots` | `Vec<GwSlotConfig>` | `[]` | Sub-interfaces toward the border, each with `uplink`, `vlan_id` (1 to 4094, once per uplink), `address` (the DPU's address with the slot's prefix length) and `gateway` (the border's address inside the slot). |
 
 ### `FnnConfig`
 
