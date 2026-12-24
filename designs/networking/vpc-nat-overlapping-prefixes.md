@@ -9,7 +9,7 @@ Requirement: follows from [#10319](https://github.com/dsx-ai-factory/infra-contr
 ## Summary
 
 - HBN's translation rules are not VRF-aware, and every VRF on a DPU shares one connection-tracking zone. Port translation is the only edge function that keeps state there, so it is the only one that breaks when two VPCs on one DPU use the same private addresses. One-to-one public IPs and load-balancer listeners are stateless and bound to a per-VPC sub-interface, so they keep working (check N1).
-- Port translation is the `NatGateway`. It has two forms. With an `address`, every edge DPU of the site translates the whole VPC to that address. Without one, each tray DPU translates its own instance to an address of its own.
+- Port translation is the `NatGateway`. It has two forms. With an `address`, the edge DPUs (gateway DPUs) of the VPC's group translate the whole VPC to that address. Without one, each tray DPU translates its own instance to an address of its own.
 - On a tray DPU the unsafe case cannot be built today. Core already refuses an instance whose VPCs overlap, with or without the tenant prefix overlap gate. This design makes port translation depend on that rule explicitly and repeats the test where a gateway is created.
 - The edge DPUs have no instance, so no existing check covers them. A VPC that shares address space with another VPC gets no slot on the edge DPUs, which means no gateway with an address, no public IP placed on the edge and no interconnect attachment. A VPC that holds a slot cannot come to share address space.
 - Core repeats the overlap test every time it builds a DPU's network config. When it fails, Core leaves the port translation of the affected VPCs out of the config and the gateway reads `error` with the reason. Stateless rules of the same VPC stay.
@@ -33,10 +33,10 @@ NICo also lets VPCs reuse a prefix. With `tenant_prefix_overlap_enabled`, two FN
 ### 1.2 Definitions
 
 - **Overlap.** Two VPCs overlap when any retained prefix of one contains, or is contained by, any retained prefix of the other, in the same address family. This is the test `prefixes_overlap_across_vpcs` applies in `crates/api-core/src/handlers/tenant_prefix_overlap.rs`. Retained prefixes include ones being deleted.
-- **Edge DPU.** A DPU listed in the site's `edge_dpus`. It hosts no instance. Each has operator-provisioned internet slots and interconnect slots. A VPC with a public IP placed on the edge or a `NatGateway` with an `address` holds one internet slot on every edge DPU.
+- **Edge DPU (gateway DPU).** A DPU listed in the site's `edge_dpus`, in a server that runs no instance. Edge DPUs come in groups, and a VPC lives on one group. Each has operator-provisioned internet slots and interconnect slots. A VPC with a public IP placed on the edge or a `NatGateway` with an `address` holds one internet slot on every edge DPU of its group.
 - **Tray DPU.** The DPU in front of a tenant host. With `public_ip_placement = "tray"` it carries an internet link for each VPC of its instance that needs one.
 - **VPCs on a DPU.** On a tray DPU: the VPCs of the instance's interfaces in its current network configuration and in both sides of a pending network update. On an edge DPU: every VPC that holds a slot there.
-- **Port translation.** Source translation with ports, which is what a `NatGateway` renders. A gateway with an `address` is rendered on every edge DPU and translates the VPC's private prefixes to that address. A gateway without an `address` is distributed egress: each tray DPU translates its own instance to an egress address the site picks for that DPU and VPC from `tray_internet.egress_pool`. Port translation is the only stateful translation in these designs.
+- **Port translation.** Source translation with ports, which is what a `NatGateway` renders. A gateway with an `address` is rendered on the edge DPUs of its VPC's group and translates the VPC's private prefixes to that address. A gateway without an `address` is distributed egress: each tray DPU translates its own instance to an egress address the site picks for that DPU and VPC from `tray_internet.egress_pool`. Port translation is the only stateful translation in these designs.
 - **Stateless translation.** One-to-one public IPs, load-balancer listener rules with their reply rules, and the rules of the service endpoint design.
 - **Zone.** An OVS connection-tracking zone. Entries in different zones never match each other.
 
@@ -119,7 +119,7 @@ Two VPCs on one DPU overlap. Which function still works:
 | One-to-one public IP | None | Safe | Each VPC has its own sub-interface toward the leaf or the border, and the rule is bound to it. Check N1 confirms that one-to-one flows take no connection-tracking entry while port translation is active on the same DPU. |
 | Load-balancer listener and reply rules | None | Safe | The rules match the VIP and L4 ports on the VPC's own sub-interface. Health checks run inside the VPC's VRF and are not affected. |
 | Distributed egress: a `NatGateway` without an `address`, on each tray DPU | One entry per flow | Unsafe | Two VPCs with the same instance address produce the same 5-tuple. Cannot arise from instance interfaces today (section 3.2). |
-| A `NatGateway` with an `address`, on every edge DPU | One entry per flow, for every such gateway at the site | Unsafe | The edge DPUs serve many VPCs. Each VPC having its own internet slot and its own address does not help, because the shared zone holds one entry for a 5-tuple whichever VRF the packet is in. |
+| A `NatGateway` with an `address`, on the edge DPUs of its group | One entry per flow, for every such gateway on the group | Unsafe | The edge DPUs serve many VPCs. Each VPC having its own internet slot and its own address does not help, because the shared zone holds one entry for a 5-tuple whichever VRF the packet is in. |
 | Service-endpoint rules: a one-to-one pair on the consumer's DPU, listener and reply rules on the backend's DPU | None | Safe | Each VPC's rules sit on its own service link sub-interface. The service endpoint design uses no port translation (section 3.7). |
 | Port translation for endpoints on a DPU that serves several consumer VPCs. Not used by the service endpoint design. | One entry per flow | Unsafe | Consumers of one service routinely overlap, so this case cannot be handled by refusing it (section 3.7). |
 
@@ -161,7 +161,7 @@ The checks G2 to G5 use the overlap test of section 1.2 on retained prefixes, lo
 
 **G2. Distributed egress on a tray DPU.** `CreateNatGateway` without an `address` is refused when any instance of the VPC also has an interface in a VPC that overlaps it. The test looks at every instance of the VPC, at its current network configuration and at both sides of a pending network update. The same refusal applies when the other VPC of the instance asks for distributed egress. G1 already keeps such an instance from being created, so G2 matters for stored state that predates G1.
 
-**G3. A gateway on the edge DPUs.** `CreateNatGateway` with an `address` is refused when the VPC overlaps any other VPC that has a gateway with an `address`. Every edge DPU renders all of those gateways, so the test covers the whole site. The gateway also needs an internet slot on every edge DPU, and the edge-slot rule of section 3.3 refuses the slot for a VPC that shares address space with any other VPC. That rule is the wider one, so for prefixes that entered through the API it decides first, and G3 matters for stored state that predates it.
+**G3. A gateway on the edge DPUs.** `CreateNatGateway` with an `address` is refused when the VPC overlaps any other VPC that has a gateway with an `address`. An edge DPU renders only the gateways of its own group, so the test is wider than the collision. A narrower test per group is later work (section 7). The gateway also needs an internet slot on every edge DPU, and the edge-slot rule of section 3.3 refuses the slot for a VPC that shares address space with any other VPC. That rule is the wider one, so for prefixes that entered through the API it decides first, and G3 matters for stored state that predates it.
 
 **G4. A new prefix.** `CreateVpcPrefix` is refused when the VPC has a gateway with an `address` and the new prefix overlaps another VPC that has one too. The check runs in the `CreateVpcPrefix` handler in `crates/api-core/src/handlers/vpc_prefix.rs`, after `validate_vpc_prefix_overlaps` and under the lock that handler already holds. A tray DPU needs no check here: a prefix that overlaps another VPC of an instance is already refused. Attaching a network segment with a direct prefix needs none either, because that path already refuses a direct prefix that overlaps a VPC prefix.
 
@@ -327,7 +327,7 @@ Per gateway: `status.state` and `status.message`, which name the DPU that has no
 
 ### 4.3 Scale
 
-- **Edge DPUs in v1.** Every VPC with an edge object holds a slot on every edge DPU, and none of them shares address space with another VPC. With prefix reuse common, most VPCs of such a site cannot use the edge DPUs for egress, which is the argument for the fix and against treating the edge-slot rule as permanent.
+- **Edge DPUs in v1.** Every VPC with an edge object holds a slot on every edge DPU of its group, and none of them shares address space with another VPC. With prefix reuse common, most VPCs of such a site cannot use the edge DPUs for egress, which is the argument for the fix and against treating the edge-slot rule as permanent.
 - **Zones.** With the fix, one per VRF with translation on a DPU. OVS zone numbers are 16 bits wide, which is far above the number of VRFs on a DPU. Open question 1 asks which part of that range NICo may use.
 - **Core.** The overlap test runs over the VPCs of one instance, or over the VPCs with a gateway on the edge DPUs, which the number of internet slots bounds. It runs under a lock the same writers already take.
 
@@ -376,7 +376,7 @@ Per gateway: `status.state` and `status.message`, which name the DPU that has no
 
 - **VPC public IPs and internet egress.** Sections 1.3.1 and 2.2 here and G1, G2 and G5 expand that design's overlap constraint. N1 to N5 here extend its validation list.
 - **VPC load balancing and NAT gateway.** G3, G4, G5 and the edge-slot rule of section 3.3 expand the overlap rules there. Listener rules stay stateless.
-- **VPC interconnect.** An attachment takes an interconnect slot on every edge DPU, so the edge-slot rule of section 3.3 applies to it.
+- **VPC interconnect.** An attachment takes an interconnect slot on every edge DPU of its VPC's group, so the edge-slot rule of section 3.3 applies to it.
 - **Tenant prefix overlap checks.** Used as they are. This design adds callers of the same lock and the same overlap test, adds the edge-slot check to the startup validation, and asks one question about internet links (open question 4).
 - **VPC service endpoints.** Uses stateless rules only, on service links, so no guard rail here applies to it (section 3.7).
 
@@ -392,6 +392,7 @@ Not part of v1:
 - The DPU's table use and limit in the agent's report, per-DPU metrics, and an alarm when an edge DPU's table passes a configured share.
 - Metrics for refusals and for gateways in `error`, by check.
 - Counting a deleted gateway against G3 until the edge DPUs dropped it.
+- G3 and the edge-slot rule per edge group. Two VPCs only collide on an edge DPU that carries both, so the test could cover the VPC's group, with group placement keeping overlapping VPCs on different groups.
 
 ## 8. Open Questions
 
