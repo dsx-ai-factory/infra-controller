@@ -6507,6 +6507,76 @@ message ManagedHostNetworkConfigResponse {
   // Fingerprint of the last LLDP snapshot committed by Core. Agents send
   // UNCHANGED only when this matches their current snapshot.
   optional bytes accepted_lldp_snapshot_fingerprint = 123;
+
+  // Internet links of the receiving DPU: one per VPC in which its instance
+  // has a public IP. Empty on a site without tray internet links. An agent
+  // that does not know the field ignores it.
+  repeated TrayInternetLink tray_internet_links = 124;
+
+  // The VPCs the receiving GW DPU carries, which are VPCs of its GW group
+  // only. Empty on a DPU that is not a GW DPU.
+  repeated GwVpc gw_vpcs = 125;
+
+  // Identifies the gw_vpcs or tray_internet_links sent. It rises whenever
+  // they change and never repeats. Unset on a site without GW DPUs or tray
+  // internet links.
+  optional uint64 gw_config_version = 126;
+}
+
+// One VPC on a GW DPU: its routing instance, its internet slot and the
+// public IPs translated there.
+message GwVpc {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  string vpc_id = 1;
+  // The VPC's L3 VNI, which names the routing instance.
+  uint32 vni = 2;
+  // Field 3 carries the VPC's prefixes, which interconnect attachments send.
+  // The VPC's internet slot on this GW DPU.
+  GwSlotConfig internet_slot = 4;
+  // One-to-one translations, ordered by public address.
+  repeated PublicIpMapping public_ips = 5;
+}
+
+// A VLAN sub-interface of a DPU uplink toward the leaf, in the VRF of one VPC.
+// The DPU peers with the leaf over eBGP on it and translates the listed public
+// IPs there. Nothing on the link is meant to reach EVPN.
+message TrayInternetLink {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  string vpc_id = 1;
+  // The VPC's L3 VNI, which names the VRF the sub-interface goes into.
+  uint32 vni = 2;
+  GwSlotConfig slot = 3;
+  // ASN of the leaf on the link.
+  uint32 peer_asn = 4;
+  // One-to-one translations, ordered by public address.
+  repeated PublicIpMapping public_ips = 5;
+}
+
+// A VLAN sub-interface of a DPU uplink and its addresses.
+message GwSlotConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // HBN uplink the sub-interface is built on, for example "p0_if".
+  string uplink = 1;
+  uint32 vlan_id = 2;
+  // The DPU's address on the sub-interface, in CIDR notation.
+  string address = 3;
+  // The far end of the sub-interface, which is also the eBGP peer.
+  string gateway = 4;
+  // On an internet slot: the destinations routed through the slot.
+  repeated string routes = 5;
+  // On an internet slot: the border's AS. When set, the DPU peers with the
+  // border and takes exactly `routes` from it.
+  optional uint32 border_asn = 6;
+}
+
+// One public IP translated one-to-one to a private address of the instance
+// behind the receiving DPU.
+message PublicIpMapping {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  common.PublicIpId id = 1;
+  // Both addresses are single hosts without a prefix length.
+  string public_address = 2;
+  string private_address = 3;
 }
 
 // Resolved network state for one service interface on the receiving DPU.

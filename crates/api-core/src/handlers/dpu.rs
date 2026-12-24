@@ -59,6 +59,7 @@ use model::machine_update_module::{HOST_UPDATE_HEALTH_PROBE_ID, HOST_UPDATE_HEAL
 use model::network_segment::{NetworkSegmentControllerState, NetworkSegmentSearchConfig};
 use model::os::OperatingSystemVariant;
 use model::rack_type::select_dpu_nvconfig_profile;
+use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use tonic::{Request, Response, Status};
 
@@ -66,7 +67,7 @@ use crate::api::{Api, log_machine_id, log_request_data};
 use crate::cfg::file::VpcIsolationBehaviorType;
 use crate::handlers::astra::{get_astra_config, process_astra_config_status};
 use crate::handlers::utils::{StateHandlerWakeupFailed, WakeupTrigger, convert_and_log_machine_id};
-use crate::handlers::{extension_service, lldp};
+use crate::handlers::{extension_service, gw_slot, lldp, tray_internet};
 use crate::vpc_dpu_loopback::{LoopbackInterface, RenderLoopbacks};
 use crate::{CarbideError, cfg, ethernet_virtualization};
 
@@ -505,6 +506,18 @@ async fn service_interfaces_for_dpu(
     Ok(service_interfaces)
 }
 
+/// Identifies the GW rows sent to a DPU. It only has to change when the rows
+/// do. Debug output is stable within one Core build, and a build whose output
+/// differs costs each DPU one extra version.
+fn gw_config_digest(
+    gw_vpcs: &[rpc::GwVpc],
+    tray_internet_links: &[rpc::TrayInternetLink],
+) -> String {
+    hex::encode(Sha256::digest(format!(
+        "{gw_vpcs:?}{tray_internet_links:?}"
+    )))
+}
+
 /// Return a complete response, or commit this pass and request another render.
 /// An incomplete pass can select provider work, attach a prepared pair, or reload for deletion.
 async fn render_network_config(
@@ -918,6 +931,40 @@ async fn render_network_config(
     )
     .await?;
 
+    let gw_dpu = gw_slot::find_gw_dpu(&api.runtime_config, &dpu_machine_id);
+    // Locked before the GW rows are read, so a change that commits after this point is in a
+    // later version.
+    let gw_config_lock = if gw_dpu.is_some() || api.runtime_config.tray_internet.is_some() {
+        Some(db::dpu_gw_config::lock(&mut txn, &dpu_machine_id).await?)
+    } else {
+        None
+    };
+    let gw_vpcs = match gw_dpu {
+        Some(gw_dpu) => gw_slot::gw_vpcs_for_dpu(&mut txn, gw_dpu, &dpu_machine_id).await?,
+        None => Vec::new(),
+    };
+    // Internet links carry the public IPs of the instance this DPU serves, so a DPU on the admin
+    // network gets none. HBN translates on a link only when it sits in a routed VRF.
+    let tray_internet_links = match &api.runtime_config.tray_internet {
+        Some(tray)
+            if snapshot.instance.is_some()
+                && !use_admin_network
+                && network_virtualization_type == VpcVirtualizationType::Fnn =>
+        {
+            tray_internet::links_for_dpu(&mut txn, tray, &dpu_machine_id).await?
+        }
+        _ => Vec::new(),
+    };
+    let gw_config_version = match &gw_config_lock {
+        Some(locked) => {
+            let digest = gw_config_digest(&gw_vpcs, &tray_internet_links);
+            let version =
+                db::dpu_gw_config::settle(&mut txn, &dpu_machine_id, locked, &digest).await?;
+            u64::try_from(version).ok()
+        }
+        None => None,
+    };
+
     // Service-only DPUs need FNN response settings even while their host-facing mode remains Admin.
     if tenant_interfaces.is_empty() && !service_interfaces.is_empty() {
         network_virtualization_type = VpcVirtualizationType::Fnn;
@@ -1286,6 +1333,9 @@ async fn render_network_config(
         },
         astra_config,
         use_admin_network_changed,
+        tray_internet_links,
+        gw_vpcs,
+        gw_config_version,
     };
 
     // If this all worked, we shouldn't emit a log line

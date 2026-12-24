@@ -24,11 +24,14 @@ use db::vpc::VpcRowLock;
 use ipnetwork::{IpNetwork, Ipv4Network};
 use model::public_ip::{NewPublicIp, PublicIpSearchFilter, PublicIpState, PublicIpStatus};
 use model::tenant::{InvalidTenantOrg, TenantOrganizationId};
+use model::vpc::Vpc;
 use sqlx::PgConnection;
 use tonic::{Request, Response, Status};
 
 use crate::CarbideError;
 use crate::api::{Api, log_request_data, log_tenant_organization_id};
+use crate::cfg::file::{CarbideConfig, PublicIpPlacement};
+use crate::handlers::{gw_slot, tray_internet};
 
 pub(crate) async fn create(
     api: &Api,
@@ -61,7 +64,30 @@ pub(crate) async fn create(
     let mut new_public_ip = NewPublicIp::try_from(request)?;
     let vpc_id = new_public_ip.config.vpc_id;
 
+    let config = &api.runtime_config;
+    if let IpNetwork::V4(address) = new_public_ip.config.address
+        && let Some(tray) = &config.tray_internet
+    {
+        for (name, link_space) in [
+            ("link_pool", Some(tray.link_pool)),
+            ("egress_pool", tray.egress_pool),
+        ] {
+            if link_space.is_some_and(|link_space| link_space.contains(address.ip())) {
+                return Err(CarbideError::InvalidArgument(format!(
+                    "address {address} is in tray_internet.{name}"
+                ))
+                .into());
+            }
+        }
+    }
+    let target_instance_id = new_public_ip.config.target_instance_id;
+
     let mut txn = api.txn_begin().await?;
+    if config.public_ip_placement == PublicIpPlacement::Gw {
+        // Taken before the VPC lock, like every prefix writer: the VPC must not
+        // come to share address space before its slots commit.
+        db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
+    }
     // The row lock serializes with a VPC delete, which is refused while public IPs exist.
     let vpc = db::vpc::find_by_with_lock(
         &mut txn,
@@ -80,7 +106,13 @@ pub(crate) async fn create(
         ))
         .into());
     }
-    if let Some(instance_id) = new_public_ip.config.target_instance_id {
+    check_internet_routing(config, &vpc)?;
+    if let Some(instance_id) = target_instance_id {
+        if config.public_ip_placement == PublicIpPlacement::Tray {
+            // An instance delete releases the instance's links under the same lock, so it either
+            // sees the link allocated below or this check sees the instance gone.
+            db::tray_internet_link::lock(&mut txn).await?;
+        }
         check_target(&mut txn, instance_id, vpc_id, &tenant_organization_id).await?;
     }
     if let Some(pool) = pool {
@@ -97,6 +129,18 @@ pub(crate) async fn create(
     let public_ip = db::public_ip::create(new_public_ip, &mut txn)
         .await
         .map_err(CarbideError::from)?;
+    match (config.public_ip_placement, &config.tray_internet) {
+        (PublicIpPlacement::Gw, _) => {
+            gw_slot::assign_internet_slots(&mut txn, config, &vpc).await?;
+        }
+        // A public IP reserved without a target needs no link yet.
+        (PublicIpPlacement::Tray, Some(tray)) => {
+            if let Some(instance_id) = target_instance_id {
+                tray_internet::allocate_link(&mut txn, tray, instance_id, vpc_id).await?;
+            }
+        }
+        (PublicIpPlacement::Tray, None) => {}
+    }
     txn.commit().await?;
 
     Ok(Response::new(rpc::PublicIp::from(public_ip)))
@@ -162,6 +206,13 @@ pub(crate) async fn delete(
     // The row goes at once and the reply says deleting: no DPU renders a public IP before the
     // lifecycle step, so nothing has to drop it first.
     db::public_ip::delete(&mut txn, id).await?;
+    // Both run in either placement, so links and slots from before a placement
+    // change still go with their last public IP.
+    if let Some(instance_id) = current.config.target_instance_id {
+        db::tray_internet_link::release_if_unused(&mut txn, current.config.vpc_id, instance_id)
+            .await?;
+    }
+    gw_slot::release_internet_slots_if_unused(&mut txn, current.config.vpc_id).await?;
     txn.commit().await?;
 
     let mut public_ip = current;
@@ -172,6 +223,38 @@ pub(crate) async fn delete(
     Ok(Response::new(rpc::PublicIpDeletionResult {
         public_ip: Some(rpc::PublicIp::from(public_ip)),
     }))
+}
+
+/// Refuses a VPC whose routing may already carry a default route from a
+/// gateway the site built, which the internet path would replace: its routing
+/// profile is not in `internet_routing_profiles`, or it overrides its
+/// route-target imports.
+fn check_internet_routing(config: &CarbideConfig, vpc: &Vpc) -> Result<(), CarbideError> {
+    let profile = vpc.config.routing_profile_type.as_deref();
+    if !profile.is_some_and(|profile| {
+        config
+            .internet_routing_profiles
+            .iter()
+            .any(|listed| listed == profile)
+    }) {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "VPC {} has routing profile {}, which is not in the site's internet_routing_profiles",
+            vpc.id,
+            profile.unwrap_or("none")
+        )));
+    }
+    if vpc
+        .config
+        .routing_profile_overrides
+        .as_ref()
+        .is_some_and(|overrides| overrides.route_target_imports.is_some())
+    {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "VPC {} overrides its route-target imports and cannot have public IPs",
+            vpc.id
+        )));
+    }
+    Ok(())
 }
 
 /// Rejects a target instance that does not exist, belongs to another tenant or has no interface

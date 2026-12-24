@@ -35,6 +35,7 @@ use db::resource_pool::{ResourcePoolAllocationNotOwned, ResourcePoolDatabaseErro
 use db::vpc::{self};
 use db::{self, ConditionalWrite, ObjectColumnFilter, network_security_group};
 use model::dns::DnsZone;
+use model::public_ip::PublicIpSearchFilter;
 use model::resource_pool;
 use model::tenant::{InvalidTenantOrg, Tenant};
 use model::vpc::{
@@ -526,6 +527,20 @@ pub(crate) async fn update(
         check_version(&current_vpc)?;
         policy = VpcPolicyUpdate::from_request(api, &current_vpc, &vpc_update)?;
     }
+    // An imported route target can carry a default that would pull public IP replies off the
+    // internet link, where they are translated.
+    if vpc_update
+        .routing_profile_overrides
+        .as_ref()
+        .is_some_and(|overrides| overrides.route_target_imports.is_some())
+        && has_public_ips(&mut txn, current_vpc.id).await?
+    {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "VPC `{}` has public IPs and cannot override its route-target imports",
+            current_vpc.id
+        ))
+        .into());
+    }
     if policy.needs_overlap_check() && tenant_prefix_overlap::checks_required(api, &mut txn).await?
     {
         tenant_prefix_overlap::validate_vpc_policy(api, &mut txn, &policy.candidate).await?;
@@ -1002,6 +1017,19 @@ async fn routing_change_admission<'a>(
     }
     ensure_vni_cleanup_finished(api, txn, vpc.id).await?;
     validate_routing_change_attachments(txn, &vpc).await?;
+    // Only the listed profiles are known to import no default that would pull public IP replies
+    // off the internet link.
+    if !api
+        .runtime_config
+        .internet_routing_profiles
+        .contains(&change.routing_profile_type)
+        && has_public_ips(txn, vpc.id).await?
+    {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "VPC `{}` has public IPs, and routing profile `{}` is not in the site's internet_routing_profiles",
+            vpc.id, change.routing_profile_type,
+        )));
+    }
     if needs_overlap_check
         && let Some(candidate) = candidate.as_ref()
         && tenant_prefix_overlap::checks_required(api, txn).await?
@@ -1081,6 +1109,18 @@ async fn routing_change_admission<'a>(
         destination_pool,
         allocations,
     })
+}
+
+async fn has_public_ips(txn: &mut PgConnection, vpc_id: VpcId) -> Result<bool, CarbideError> {
+    let public_ip_ids = db::public_ip::find_ids(
+        txn,
+        PublicIpSearchFilter {
+            vpc_id: Some(vpc_id),
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(!public_ip_ids.is_empty())
 }
 
 fn validate_transition_vni(vni: i32) -> Result<(), CarbideError> {

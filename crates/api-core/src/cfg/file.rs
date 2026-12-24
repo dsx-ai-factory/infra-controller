@@ -47,6 +47,7 @@ use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_state_controller_common::config::StateControllerConfig;
 use carbide_utils::config::{as_duration, as_option_duration, as_std_duration};
 use carbide_utils::none_if_empty::NoneIfEmpty;
+use carbide_uuid::machine::{DpuMachineId, MachineId};
 use chrono::Duration;
 use db::host_naming::HostNamingStrategyKind;
 use duration_str::{deserialize_duration, deserialize_duration_chrono};
@@ -357,6 +358,30 @@ pub struct CarbideConfig {
     /// needs an address in the request.
     #[serde(default)]
     pub public_ip_pool: Option<Ipv4Network>,
+
+    /// Where public IPs are translated: on the GW DPUs of the VPC's group
+    /// (`gw`, the default) or on the DPU of the instance each one targets
+    /// (`tray`, which needs `[tray_internet]`).
+    #[serde(default)]
+    pub public_ip_placement: PublicIpPlacement,
+
+    /// Internet links between each DPU and its leaf, used by tray placement.
+    #[serde(default)]
+    pub tray_internet: Option<TrayInternetConfig>,
+
+    /// Routing profiles whose VPCs can have an internet path. A VPC whose
+    /// profile imports a default route from elsewhere would lose it to the
+    /// internet path, so only the listed profiles get public IPs.
+    #[serde(default)]
+    pub internet_routing_profiles: Vec<String>,
+
+    /// DPUs that translate public IPs for the VPCs of their GW group.
+    #[serde(default)]
+    pub gw_dpus: Vec<GwDpuConfig>,
+
+    /// The most VPCs one GW DPU carries, 1 to 1000.
+    #[serde(default = "default_gw_max_vpcs_per_dpu")]
+    pub gw_max_vpcs_per_dpu: u32,
 
     /// An ASN allocated for tenants to use
     /// when they peer with the DPU.
@@ -3431,6 +3456,209 @@ pub struct SpdmConfig {
     pub nras_config: Option<nras::Config>,
 }
 
+/// Which DPU translates a public IP.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicIpPlacement {
+    /// Every GW DPU of the VPC's group, on the VPC's internet slot.
+    #[default]
+    Gw,
+    /// The DPU of the target instance, on its internet link for the VPC.
+    Tray,
+}
+
+/// The group of a GW DPU that names none.
+pub const DEFAULT_GW_GROUP: &str = "default";
+const GW_GROUP_NAME_MAX_LENGTH: usize = 32;
+/// The number of routing instances the DPU software is validated for.
+const DEFAULT_GW_MAX_VPCS_PER_DPU: u32 = 20;
+const GW_MAX_VPCS_PER_DPU_LIMIT: u32 = 1000;
+
+fn default_gw_group() -> String {
+    DEFAULT_GW_GROUP.to_string()
+}
+
+fn default_gw_max_vpcs_per_dpu() -> u32 {
+    DEFAULT_GW_MAX_VPCS_PER_DPU
+}
+
+/// A sub-interface of a GW DPU uplink that the operator provisions once,
+/// with a matching sub-interface on the border. Core assigns each internet
+/// slot to one VPC and the DPU puts it in that VPC's routing instance.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GwSlotConfig {
+    /// DPU uplink the sub-interface is built on, for example `p0_if`.
+    pub uplink: String,
+    pub vlan_id: u16,
+    /// The DPU's address on the slot, with the slot's prefix length.
+    pub address: Ipv4Network,
+    /// The border's address on the slot.
+    pub gateway: Ipv4Addr,
+}
+
+/// A DPU that translates the public IPs of the VPCs placed on its group.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GwDpuConfig {
+    pub dpu_machine_id: MachineId,
+    /// GW DPUs with the same group back each other up. A VPC is placed on
+    /// one group and only that group's GW DPUs render it.
+    #[serde(default = "default_gw_group")]
+    pub group: String,
+    /// Destinations reached through an internet slot, for example `0.0.0.0/0`.
+    #[serde(default)]
+    pub internet_routes: Vec<Ipv4Network>,
+    /// AS of the border, required with internet slots. The DPU peers with the
+    /// border on each one, takes `internet_routes` from it and announces the
+    /// VPC's public addresses to it.
+    #[serde(default)]
+    pub border_asn: Option<u32>,
+    /// One is assigned to each VPC of the group that has a public IP.
+    #[serde(default)]
+    pub internet_slots: Vec<GwSlotConfig>,
+}
+
+impl GwDpuConfig {
+    /// Rejects a slot the DPU could not render: an empty uplink, a VLAN
+    /// outside 1 to 4094 or used twice on one uplink, a gateway outside the
+    /// slot's subnet or equal to the slot's address, or no border AS to peer
+    /// with.
+    pub fn validate(&self) -> Result<(), String> {
+        if DpuMachineId::try_from(self.dpu_machine_id).is_err() {
+            return Err(format!("{} is not a DPU", self.dpu_machine_id));
+        }
+        let group = &self.group;
+        if group.is_empty()
+            || group.len() > GW_GROUP_NAME_MAX_LENGTH
+            || !group
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(format!(
+                "{}: group {group:?} must be 1 to {GW_GROUP_NAME_MAX_LENGTH} letters, digits, '-' or '_'",
+                self.dpu_machine_id
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for slot in &self.internet_slots {
+            let name = format!(
+                "{} internet slot {}.{}",
+                self.dpu_machine_id, slot.uplink, slot.vlan_id
+            );
+            if slot.uplink.is_empty() {
+                return Err(format!("{name}: empty uplink"));
+            }
+            if !(1..=4094).contains(&slot.vlan_id) {
+                return Err(format!("{name}: VLAN must be between 1 and 4094"));
+            }
+            if !slot.address.contains(slot.gateway) || slot.address.ip() == slot.gateway {
+                return Err(format!(
+                    "{name}: gateway {} must be in {} and differ from the slot's address",
+                    slot.gateway, slot.address
+                ));
+            }
+            if !seen.insert((slot.uplink.as_str(), slot.vlan_id)) {
+                return Err(format!("{name}: VLAN used twice on this uplink"));
+            }
+        }
+        // Each VPC has its own slot, so the border learns which slot holds a
+        // public address only from the DPU's announcement.
+        if !self.internet_slots.is_empty() && self.border_asn.is_none() {
+            return Err(format!(
+                "{}: internet slots need border_asn",
+                self.dpu_machine_id
+            ));
+        }
+        if self.border_asn == Some(0) {
+            return Err(format!("{}: border_asn must not be 0", self.dpu_machine_id));
+        }
+        Ok(())
+    }
+}
+
+fn default_tray_internet_uplink() -> String {
+    "p0_if".to_string()
+}
+
+/// Tray internet links: one VLAN sub-interface of a DPU uplink per VPC in which
+/// the DPU's instance has a public IP, toward a VRF on the leaf that carries the
+/// same VLANs on every DPU-facing port. The DPU peers with the leaf over eBGP
+/// on the link and translates its instance's public IPs there.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TrayInternetConfig {
+    /// VLANs every DPU-facing leaf port carries for these links. A DPU takes
+    /// the lowest free one for each VPC, so the length of this list caps how
+    /// many VPCs with a public IP one DPU can serve.
+    pub vlans: Vec<u16>,
+    /// IPv4 space for the links, handed out as /31s. The leaf has the even
+    /// address of a /31 and the DPU the odd one. It must not overlap any
+    /// address space tenants can use, because the link sits in the tenant's
+    /// VRF.
+    pub link_pool: Ipv4Network,
+    /// ASN of the leaf on every link.
+    pub peer_asn: u32,
+    /// HBN uplink the sub-interfaces are built on.
+    #[serde(default = "default_tray_internet_uplink")]
+    pub uplink: String,
+    /// Egress addresses for distributed egress, one per DPU and VPC.
+    #[serde(default)]
+    pub egress_pool: Option<Ipv4Network>,
+}
+
+impl TrayInternetConfig {
+    /// Rejects a section that could never allocate a link or that the DPU
+    /// could not render.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.vlans.is_empty() {
+            return Err("vlans must not be empty".to_string());
+        }
+        let mut seen = BTreeSet::new();
+        for vlan in &self.vlans {
+            if !(1..=4094).contains(vlan) {
+                return Err(format!("VLAN {vlan} must be between 1 and 4094"));
+            }
+            if !seen.insert(*vlan) {
+                return Err(format!("VLAN {vlan} is listed twice"));
+            }
+        }
+        if self.link_pool.prefix() > 31 {
+            return Err(format!("link_pool {} holds no /31", self.link_pool));
+        }
+        if self.link_pool.ip() != self.link_pool.network() {
+            return Err(format!(
+                "link_pool {} is not in canonical form",
+                self.link_pool
+            ));
+        }
+        if self.peer_asn == 0 {
+            return Err("peer_asn must not be 0".to_string());
+        }
+        if let Some(egress_pool) = self.egress_pool
+            && egress_pool.overlaps(self.link_pool)
+        {
+            return Err(format!(
+                "egress_pool {egress_pool} overlaps link_pool {}",
+                self.link_pool
+            ));
+        }
+        // The name becomes part of an interface name on the DPU.
+        if self.uplink.is_empty()
+            || !self
+                .uplink
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!(
+                "uplink {:?} must be a nonempty interface name of letters, digits and underscores",
+                self.uplink
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Fabric Nearest Neighbor (FNN) configuration for L3 VNI-based overlay networking.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -4022,6 +4250,93 @@ impl CarbideConfig {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// Refuses public IP settings that no DPU could render or that would put
+    /// site addresses into a VPC.
+    pub(crate) fn validate_public_ip_config(&self) -> eyre::Result<()> {
+        eyre::ensure!(
+            self.public_ip_placement == PublicIpPlacement::Gw || self.tray_internet.is_some(),
+            "public_ip_placement = \"tray\" needs a [tray_internet] section"
+        );
+        if let Some(tray_internet) = &self.tray_internet {
+            tray_internet
+                .validate()
+                .map_err(|message| eyre::eyre!("tray_internet: {message}"))?;
+            let pools = [
+                ("link_pool", Some(tray_internet.link_pool)),
+                ("egress_pool", tray_internet.egress_pool),
+            ];
+            for (name, pool) in pools {
+                let Some(pool) = pool else {
+                    continue;
+                };
+                // A link sits in the tenant's VRF, so its addresses must be ones no
+                // tenant can be given.
+                for prefix in &self.site_fabric_prefixes {
+                    if let IpNetwork::V4(prefix) = prefix {
+                        eyre::ensure!(
+                            !prefix.overlaps(pool),
+                            "tray_internet: {name} {pool} overlaps site_fabric_prefixes entry {prefix}"
+                        );
+                    }
+                }
+                if let Some(public) = self.public_ip_pool {
+                    eyre::ensure!(
+                        !public.overlaps(pool),
+                        "tray_internet: {name} {pool} overlaps public_ip_pool {public}"
+                    );
+                }
+            }
+        }
+        eyre::ensure!(
+            (1..=GW_MAX_VPCS_PER_DPU_LIMIT).contains(&self.gw_max_vpcs_per_dpu),
+            "gw_max_vpcs_per_dpu must be between 1 and {GW_MAX_VPCS_PER_DPU_LIMIT}, got {}",
+            self.gw_max_vpcs_per_dpu
+        );
+        // A GW DPU keeps the VPCs it carries apart by VNI.
+        eyre::ensure!(
+            self.gw_dpus.is_empty() || self.site_global_vpc_vni.is_none(),
+            "[[gw_dpus]] needs site_global_vpc_vni to be unset"
+        );
+        let mut gw_dpu_ids = BTreeSet::new();
+        for gw_dpu in &self.gw_dpus {
+            gw_dpu
+                .validate()
+                .map_err(|message| eyre::eyre!("GW DPU {message}"))?;
+            eyre::ensure!(
+                gw_dpu_ids.insert(gw_dpu.dpu_machine_id),
+                "GW DPU {} is listed twice",
+                gw_dpu.dpu_machine_id
+            );
+        }
+        let has_internet = self.public_ip_pool.is_some()
+            || self.tray_internet.is_some()
+            || self
+                .gw_dpus
+                .iter()
+                .any(|gw_dpu| !gw_dpu.internet_slots.is_empty());
+        eyre::ensure!(
+            !has_internet || !self.internet_routing_profiles.is_empty(),
+            "a public IP pool, [tray_internet] or a GW DPU with internet slots needs internet_routing_profiles"
+        );
+        Ok(())
+    }
+
+    /// The site's public IP pool, link pool and egress pool. They are site
+    /// address space and stay out of every VPC.
+    pub(crate) fn public_ip_site_pools(&self) -> Vec<(&'static str, Ipv4Network)> {
+        let mut pools = Vec::new();
+        if let Some(pool) = self.public_ip_pool {
+            pools.push(("public_ip_pool", pool));
+        }
+        if let Some(tray_internet) = &self.tray_internet {
+            pools.push(("tray_internet.link_pool", tray_internet.link_pool));
+            if let Some(pool) = tray_internet.egress_pool {
+                pools.push(("tray_internet.egress_pool", pool));
+            }
+        }
+        pools
     }
 
     pub(crate) fn validate_service_vpc_slots(&self) -> eyre::Result<()> {
@@ -6664,6 +6979,234 @@ path = "credentials.yaml"
             config.anycast_site_prefixes,
             vec!["198.51.100.0/24".parse::<Ipv4Network>().unwrap()]
         );
+    }
+
+    #[test]
+    fn tray_internet_is_off_unless_configured() {
+        let base = r#"
+            database_url = "postgres://test"
+            listen = "[::]:1081"
+            asn = 1
+            internet_routing_profiles = ["EXTERNAL"]
+        "#;
+        let absent: CarbideConfig = Figment::new()
+            .merge(Toml::string(base))
+            .extract()
+            .expect("a config without the section must parse");
+        assert_eq!(absent.tray_internet, None);
+        assert!(absent.validate_public_ip_config().is_ok());
+
+        let section = r#"
+            [tray_internet]
+            vlans = [2994, 2995]
+            link_pool = "198.51.100.0/24"
+            peer_asn = 65200
+        "#;
+        let present: CarbideConfig = Figment::new()
+            .merge(Toml::string(&format!("{base}{section}")))
+            .extract()
+            .expect("the section must parse");
+        assert!(present.validate_public_ip_config().is_ok());
+        assert_eq!(
+            present.tray_internet,
+            Some(TrayInternetConfig {
+                vlans: vec![2994, 2995],
+                link_pool: "198.51.100.0/24".parse().unwrap(),
+                peer_asn: 65200,
+                uplink: "p0_if".to_string(),
+                egress_pool: None,
+            })
+        );
+
+        let unknown_key = Figment::new()
+            .merge(Toml::string(&format!("{base}{section}slot = 1\n")))
+            .extract::<CarbideConfig>();
+        assert!(unknown_key.is_err(), "unknown keys must be refused");
+
+        let mut in_public_pool = present.clone();
+        in_public_pool.public_ip_pool = Some("198.51.100.0/25".parse().unwrap());
+        let error = in_public_pool
+            .validate_public_ip_config()
+            .expect_err("a link pool inside the public pool must be refused");
+        assert!(error.to_string().contains("public_ip_pool"), "{error}");
+
+        let mut in_tenant_space = present;
+        in_tenant_space.site_fabric_prefixes = vec!["198.51.100.128/25".parse().unwrap()];
+        let error = in_tenant_space
+            .validate_public_ip_config()
+            .expect_err("a link pool inside tenant space must be refused");
+        assert!(error.to_string().contains("overlaps"), "{error}");
+    }
+
+    #[test]
+    fn public_ip_settings_no_dpu_could_serve_stop_startup() {
+        let base = r#"
+            database_url = "postgres://test"
+            listen = "[::]:1081"
+            asn = 1
+            internet_routing_profiles = ["EXTERNAL"]
+            public_ip_pool = "203.0.113.0/25"
+
+            [[gw_dpus]]
+            dpu_machine_id = "fm100dskla0ihp0pn4tv7v1js2k2mo37sl0jjr8141okqg8pjpdpfihaa80"
+            group = "a"
+            internet_routes = ["0.0.0.0/0"]
+            border_asn = 65001
+
+            [[gw_dpus.internet_slots]]
+            uplink = "p0_if"
+            vlan_id = 3001
+            address = "198.51.100.1/31"
+            gateway = "198.51.100.0"
+        "#;
+        let valid: CarbideConfig = Figment::new()
+            .merge(Toml::string(base))
+            .extract()
+            .expect("the GW DPU must parse");
+        assert!(valid.validate_public_ip_config().is_ok());
+        assert_eq!(valid.public_ip_placement, PublicIpPlacement::Gw);
+        assert_eq!(valid.gw_max_vpcs_per_dpu, 20);
+        assert_eq!(valid.gw_dpus[0].group, "a");
+
+        type Case = (&'static str, fn(&mut CarbideConfig), &'static str);
+        let cases: [Case; 13] = [
+            (
+                "tray placement without its section",
+                |c| c.public_ip_placement = PublicIpPlacement::Tray,
+                "[tray_internet]",
+            ),
+            (
+                "no internet routing profiles",
+                |c| c.internet_routing_profiles.clear(),
+                "internet_routing_profiles",
+            ),
+            (
+                "cap of 0",
+                |c| c.gw_max_vpcs_per_dpu = 0,
+                "between 1 and 1000",
+            ),
+            (
+                "cap over 1000",
+                |c| c.gw_max_vpcs_per_dpu = 1001,
+                "between 1 and 1000",
+            ),
+            (
+                "one VNI for every VPC",
+                |c| c.site_global_vpc_vni = Some(5000),
+                "site_global_vpc_vni",
+            ),
+            ("empty group", |c| c.gw_dpus[0].group.clear(), "group"),
+            (
+                "group with a space",
+                |c| c.gw_dpus[0].group = "group a".to_string(),
+                "group",
+            ),
+            (
+                "slot VLAN 0",
+                |c| c.gw_dpus[0].internet_slots[0].vlan_id = 0,
+                "between 1 and 4094",
+            ),
+            (
+                "gateway outside the slot",
+                |c| c.gw_dpus[0].internet_slots[0].gateway = "198.51.100.8".parse().unwrap(),
+                "gateway",
+            ),
+            (
+                "VLAN twice on one uplink",
+                |c| {
+                    let slot = c.gw_dpus[0].internet_slots[0].clone();
+                    c.gw_dpus[0].internet_slots.push(slot);
+                },
+                "twice",
+            ),
+            (
+                "internet slots without a border AS",
+                |c| c.gw_dpus[0].border_asn = None,
+                "need border_asn",
+            ),
+            (
+                "border AS 0",
+                |c| c.gw_dpus[0].border_asn = Some(0),
+                "must not be 0",
+            ),
+            (
+                "GW DPU listed twice",
+                |c| {
+                    let gw_dpu = c.gw_dpus[0].clone();
+                    c.gw_dpus.push(gw_dpu);
+                },
+                "listed twice",
+            ),
+        ];
+        for (scenario, change, expected) in cases {
+            let mut config = valid.clone();
+            change(&mut config);
+            let error = config.validate_public_ip_config().expect_err(scenario);
+            assert!(error.to_string().contains(expected), "{scenario}: {error}");
+        }
+
+        let mut host = valid;
+        host.gw_dpus[0].dpu_machine_id =
+            "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30"
+                .parse()
+                .unwrap();
+        let error = host
+            .validate_public_ip_config()
+            .expect_err("a host is not a GW DPU");
+        assert!(error.to_string().contains("is not a DPU"), "{error}");
+    }
+
+    #[test]
+    fn tray_internet_validation_rejects_what_cannot_be_allocated_or_rendered() {
+        let valid = TrayInternetConfig {
+            vlans: vec![2994],
+            link_pool: "198.51.100.0/24".parse().unwrap(),
+            peer_asn: 65200,
+            uplink: "p0_if".to_string(),
+            egress_pool: Some("192.0.2.0/24".parse().unwrap()),
+        };
+        assert_eq!(valid.validate(), Ok(()));
+
+        type Case = (&'static str, fn(&mut TrayInternetConfig), &'static str);
+        let cases: [Case; 9] = [
+            ("no VLANs", |c| c.vlans = vec![], "vlans"),
+            (
+                "egress pool over the link pool",
+                |c| c.egress_pool = Some("198.51.100.128/25".parse().unwrap()),
+                "overlaps link_pool",
+            ),
+            ("VLAN 0", |c| c.vlans = vec![0], "between 1 and 4094"),
+            ("VLAN 4095", |c| c.vlans = vec![4095], "between 1 and 4094"),
+            ("VLAN twice", |c| c.vlans = vec![2994, 2994], "twice"),
+            (
+                "pool without a /31",
+                |c| c.link_pool = "198.51.100.1/32".parse().unwrap(),
+                "no /31",
+            ),
+            (
+                "pool with host bits",
+                |c| c.link_pool = "198.51.100.1/24".parse().unwrap(),
+                "canonical",
+            ),
+            ("ASN 0", |c| c.peer_asn = 0, "peer_asn"),
+            (
+                "uplink with a space",
+                |c| c.uplink = "p0 if".into(),
+                "uplink",
+            ),
+        ];
+        for (scenario, change, expected) in cases {
+            let mut config = valid.clone();
+            change(&mut config);
+            let error = config.validate().expect_err(scenario);
+            assert!(error.contains(expected), "{scenario}: {error}");
+        }
+
+        let empty_uplink = TrayInternetConfig {
+            uplink: String::new(),
+            ..valid
+        };
+        assert!(empty_uplink.validate().is_err());
     }
 
     #[test]

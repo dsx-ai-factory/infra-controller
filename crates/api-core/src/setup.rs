@@ -2232,6 +2232,7 @@ async fn initialize_and_start_controllers<'a>(
     } else {
         crate::handlers::tenant_prefix_overlap::validate_retained_state(&api_service).await?;
     }
+    crate::handlers::gw_slot::apply_site_config(&api_service).await?;
     // Update SVI IP to segments which have VPC attached and type is FNN.
     db_init::update_network_segments_svi_ip(db_pool).await?;
 

@@ -16,19 +16,20 @@
  */
 
 use carbide_uuid::instance::InstanceId;
+use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::vpc::VpcId;
 use rpc::forge::forge_server::Forge;
 use rpc::forge::{
     Metadata, PublicIpCreationRequest, PublicIpDeletionRequest, PublicIpState,
-    PublicIpsByIdsRequest,
+    PublicIpsByIdsRequest, VpcVirtualizationType,
 };
 use tonic::{Code, Request};
 
+use crate::cfg::file::{PublicIpPlacement, TrayInternetConfig};
 use crate::test_support::network_segment::FIXTURE_TENANT_ORG_ID;
 use crate::tests::common::api_fixtures::tenant::create_fixture_tenant;
 use crate::tests::common::api_fixtures::{
-    TestEnv, TestEnvOverrides, create_managed_host, create_test_env,
-    create_test_env_with_overrides, get_config,
+    TestEnv, TestEnvOverrides, create_managed_host, create_test_env_with_overrides, get_config,
 };
 use crate::tests::common::rpc_builder::{VpcCreationRequest, VpcDeletionRequest};
 
@@ -52,11 +53,56 @@ fn public_ip_request(
     })
 }
 
+/// A site that translates public IPs on the target's DPU, which needs no GW DPUs.
+async fn public_ip_env(pool: sqlx::PgPool, public_ip_pool: Option<&str>) -> TestEnv {
+    let mut config = get_config();
+    config.public_ip_pool = public_ip_pool.map(|pool| pool.parse().unwrap());
+    config.public_ip_placement = PublicIpPlacement::Tray;
+    config.internet_routing_profiles = vec!["EXTERNAL".to_string()];
+    config.tray_internet = Some(TrayInternetConfig {
+        vlans: vec![2994, 2995],
+        link_pool: "198.51.100.0/28".parse().unwrap(),
+        peer_asn: 65200,
+        uplink: "p0_if".to_string(),
+        egress_pool: None,
+    });
+    let env = create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides::with_config(config).with_fnn_config(None),
+    )
+    .await;
+    create_fixture_tenant(&env, FIXTURE_TENANT_ORG_ID)
+        .await
+        .unwrap();
+    env
+}
+
+async fn fnn_segment(env: &TestEnv) -> (VpcId, NetworkSegmentId) {
+    let segment_id = env
+        .create_vpc_and_tenant_segment_with_vpc_details(
+            VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID)
+                .network_virtualization_type(VpcVirtualizationType::Fnn as i32)
+                .metadata(Metadata {
+                    name: "public ip vpc".to_string(),
+                    ..Default::default()
+                })
+                .rpc(),
+        )
+        .await;
+    let vpc_id = db::vpc::find_by_segment(&env.pool, segment_id)
+        .await
+        .unwrap()
+        .expect("segment must belong to a VPC")
+        .id;
+    (vpc_id, segment_id)
+}
+
 async fn create_vpc(env: &TestEnv, name: &str) -> Result<VpcId, tonic::Status> {
     Ok(env
         .api
         .create_vpc(
             VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID)
+                .network_virtualization_type(VpcVirtualizationType::Fnn as i32)
                 .metadata(Metadata {
                     name: name.to_string(),
                     ..Default::default()
@@ -73,12 +119,8 @@ async fn create_vpc(env: &TestEnv, name: &str) -> Result<VpcId, tonic::Status> {
 async fn public_ip_attaches_only_to_an_instance_in_its_vpc(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let vpc_id = db::vpc::find_by_segment(&env.pool, segment_id)
-        .await?
-        .expect("segment must belong to a VPC")
-        .id;
+    let env = public_ip_env(pool, None).await;
+    let (vpc_id, segment_id) = fnn_segment(&env).await;
     let other_vpc_id = create_vpc(&env, "other vpc").await?;
     let host = create_managed_host(&env).await;
     let instance = host
@@ -136,13 +178,9 @@ async fn a_public_ip_needs_its_vpc_and_target_owned_by_the_caller(
 ) -> Result<(), Box<dyn std::error::Error>> {
     const OTHER_TENANT: &str = "public-ip-other-tenant";
 
-    let env = create_test_env(pool).await;
+    let env = public_ip_env(pool, None).await;
     create_fixture_tenant(&env, OTHER_TENANT).await?;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let vpc_id = db::vpc::find_by_segment(&env.pool, segment_id)
-        .await?
-        .expect("segment must belong to a VPC")
-        .id;
+    let (vpc_id, segment_id) = fnn_segment(&env).await;
     let host = create_managed_host(&env).await;
     let other_tenants_instance = host
         .instance_builer(&env)
@@ -186,14 +224,8 @@ async fn a_public_ip_needs_its_vpc_and_target_owned_by_the_caller(
 async fn a_public_ip_without_an_address_comes_from_the_pool_and_can_go_with_its_instance(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut config = get_config();
-    config.public_ip_pool = Some("203.0.113.16/30".parse()?);
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let vpc_id = db::vpc::find_by_segment(&env.pool, segment_id)
-        .await?
-        .expect("segment must belong to a VPC")
-        .id;
+    let env = public_ip_env(pool, Some("203.0.113.16/30")).await;
+    let (vpc_id, segment_id) = fnn_segment(&env).await;
     let host = create_managed_host(&env).await;
     let instance = host
         .instance_builer(&env)
@@ -253,7 +285,7 @@ async fn a_public_ip_without_an_address_comes_from_the_pool_and_can_go_with_its_
 async fn public_ip_requests_that_cannot_be_served_are_refused(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = create_test_env(pool).await;
+    let env = public_ip_env(pool, None).await;
     let vpc_id = create_vpc(&env, "no pool").await?;
 
     for (scenario, request) in [
@@ -298,7 +330,7 @@ async fn public_ip_requests_that_cannot_be_served_are_refused(
 async fn a_vpc_is_not_deleted_while_it_has_public_ips(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = create_test_env(pool).await;
+    let env = public_ip_env(pool, None).await;
     let vpc_id = create_vpc(&env, "vpc with a public IP").await?;
     let public_ip = env
         .api

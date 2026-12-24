@@ -8312,6 +8312,9 @@ esac
             astra_config: None,
             use_admin_network_changed: None,
             accepted_lldp_snapshot_fingerprint: None,
+            tray_internet_links: vec![],
+            gw_vpcs: vec![],
+            gw_config_version: None,
         }
     }
 
@@ -9149,6 +9152,9 @@ esac
             astra_config: None,
             use_admin_network_changed: None,
             accepted_lldp_snapshot_fingerprint: None,
+            tray_internet_links: vec![],
+            gw_vpcs: vec![],
+            gw_config_version: None,
         };
 
         // Include sibling backup files in the fixture's cleanup on every exit.
@@ -9396,6 +9402,9 @@ esac
             astra_config: None,
             use_admin_network_changed: None,
             accepted_lldp_snapshot_fingerprint: None,
+            tray_internet_links: vec![],
+            gw_vpcs: vec![],
+            gw_config_version: None,
         };
 
         let directory = tempfile::tempdir()?;
