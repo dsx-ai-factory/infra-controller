@@ -90,22 +90,57 @@ fn count_consecutive_timeouts(
     previous: Option<&EndpointExplorationError>,
 ) {
     if let EndpointExplorationError::ConnectionTimeout {
-        consecutive_count, ..
+        consecutive_count,
+        firmware_inventory_only,
+        ..
     } = error
     {
         *consecutive_count = match previous {
             Some(EndpointExplorationError::ConnectionTimeout {
-                consecutive_count, ..
-            }) => consecutive_count.saturating_add(1),
+                consecutive_count: previous_count,
+                firmware_inventory_only: previous_firmware_inventory_only,
+                ..
+            }) if previous_firmware_inventory_only == firmware_inventory_only => {
+                previous_count.saturating_add(1)
+            }
             _ => 1,
         };
     }
+}
+
+/// Turns a report whose only failure is the firmware list into an error.
+/// The returned report keeps the last firmware list, if an earlier report has one.
+fn split_firmware_inventory_failure(
+    result: Result<EndpointExplorationReport, EndpointExplorationError>,
+    last_report: Option<&EndpointExplorationReport>,
+) -> (
+    Result<EndpointExplorationReport, EndpointExplorationError>,
+    Option<EndpointExplorationReport>,
+) {
+    let mut report_with_last_firmware = None;
+    let result = result.and_then(|mut report| {
+        let Some(error) = report
+            .last_exploration_error
+            .take_if(|error| error.is_firmware_inventory_only())
+        else {
+            return Ok(report);
+        };
+        report_with_last_firmware = last_report
+            .filter(|last| last.endpoint_type != EndpointType::Unknown)
+            .map(|last| EndpointExplorationReport {
+                service: last.service.clone(),
+                ..report
+            });
+        Err(error)
+    });
+    (result, report_with_last_firmware)
 }
 
 #[derive(Debug)]
 pub(super) struct EndpointProbeFailure {
     pub(super) error: EndpointExplorationError,
     pub(super) latency: Duration,
+    pub(super) report_with_last_firmware: Option<EndpointExplorationReport>,
 }
 
 impl From<EndpointProbeFailure> for EndpointExplorationReport {
@@ -119,10 +154,20 @@ impl From<EndpointProbeFailure> for EndpointExplorationReport {
 
 pub(super) struct EndpointExplorationTaskResult<'a> {
     pub(super) endpoint: Endpoint<'a>,
-    /// A failed first probe creates a report. Later failures preserve the last known inventory.
+    /// A failed first probe creates a report. Later failures preserve the last known inventory,
+    /// or only its firmware list if that is all the BMC couldn't return.
     pub(super) result: Result<EndpointExplorationReport, EndpointProbeFailure>,
     pub(super) redfish_explore: Duration,
     pub(super) failure_context_load: Option<Duration>,
+}
+
+impl EndpointExplorationTaskResult<'_> {
+    pub(super) fn fresh_report_mut(&mut self) -> Option<&mut EndpointExplorationReport> {
+        match &mut self.result {
+            Ok(report) => Some(report),
+            Err(failure) => failure.report_with_last_firmware.as_mut(),
+        }
+    }
 }
 
 /// Coordinates endpoint report generation across periodic and explicit refresh callers.
@@ -220,13 +265,14 @@ impl EndpointExplorationService {
     pub(super) async fn finish_periodic_attempt<'a>(
         &self,
         endpoint: Endpoint<'a>,
-        mut result: Result<EndpointExplorationReport, EndpointExplorationError>,
+        result: Result<EndpointExplorationReport, EndpointExplorationError>,
         start: Instant,
         redfish_explore: Duration,
     ) -> EndpointExplorationTaskResult<'a> {
-        let previous = endpoint
-            .last_explored
-            .and_then(|e| e.report.last_exploration_error.as_ref());
+        let last_report = endpoint.last_explored.map(|e| &e.report);
+        let previous = last_report.and_then(|report| report.last_exploration_error.as_ref());
+        let (mut result, report_with_last_firmware) =
+            split_firmware_inventory_failure(result, last_report);
         if let Err(error) = &mut result {
             count_consecutive_timeouts(error, previous);
         }
@@ -268,9 +314,16 @@ impl EndpointExplorationService {
                         "Failed to explore endpoint"
                     );
                 }
+                let latency = start.elapsed();
+                let report_with_last_firmware = report_with_last_firmware.map(|mut report| {
+                    report.last_exploration_error = Some(error.clone());
+                    report.last_exploration_latency = Some(latency);
+                    report
+                });
                 Err(EndpointProbeFailure {
                     error,
-                    latency: start.elapsed(),
+                    latency,
+                    report_with_last_firmware,
                 })
             }
         };
@@ -455,20 +508,29 @@ impl EndpointExplorationService {
                 .await;
             let latency = probe_start.elapsed();
 
-            let mut report = match result {
-                Ok(mut report) => {
+            let result = match result {
+                Ok(report) => Ok(report),
+                Err(EndpointExplorationServiceError::Probe(error)) => Err(error),
+                Err(error) => return Err(error),
+            };
+            let (result, report_with_last_firmware) =
+                split_firmware_inventory_failure(result, Some(&existing_report));
+            let (fresh_report, error) = match result {
+                Ok(report) => (Some(report), None),
+                Err(mut error) => {
+                    count_consecutive_timeouts(&mut error, previous);
+                    (report_with_last_firmware, Some(error))
+                }
+            };
+            let mut report = match fresh_report {
+                Some(mut report) => {
                     let firmware_config = service.firmware_config_snapshot().await?;
                     enrich_endpoint_exploration_report(&mut report, &firmware_config);
                     report
                 }
-                Err(EndpointExplorationServiceError::Probe(mut error)) => {
-                    count_consecutive_timeouts(&mut error, previous);
-                    let mut report = existing_report;
-                    report.last_exploration_error = Some(error);
-                    report
-                }
-                Err(error) => return Err(error),
+                None => existing_report,
             };
+            report.last_exploration_error = error;
             report.last_exploration_latency = Some(latency);
 
             let mut txn = service.database_connection.txn_begin().await?;

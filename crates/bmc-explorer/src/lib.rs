@@ -67,13 +67,14 @@ use computer_system::ExploredComputerSystem;
 pub use computer_system::model_power_state;
 use drives::ExploredDrives;
 pub use error::Error;
+use error::FIRMWARE_INVENTORIES;
 use inventories::ExploredInventories;
 use itertools::Itertools;
 use mac_address::MacAddress;
 use manager::ExploredManager;
 use model::site_explorer::{
     ComputerSystem, EndpointExplorationReport, EndpointType, InternalLockdownStatus,
-    LockdownStatus, MachineSetupDiff, MachineSetupStatus, ServiceRoot as ModelServiceRoot,
+    LockdownStatus, MachineSetupDiff, MachineSetupStatus, Service, ServiceRoot as ModelServiceRoot,
     derive_hardware_class,
 };
 use nv_redfish::computer_system::BootOption;
@@ -300,7 +301,7 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
     let mut explored_chassis =
         ExploredChassisCollection::explore(&root, &chassis_explore_config, config.error_classifier)
             .await?;
-    let explored_inventories = ExploredInventories::explore(&root).await?;
+    let explored_inventories = ExploredInventories::explore(&root).await;
     let explored_component_integrities = ExploredComponentIntegrity::explore(&root).await;
 
     // Keep the temporary ComputerSystem compatibility for power shelves.
@@ -560,11 +561,12 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let manager = explored_manager.to_model()?;
-    let service = explored_inventories.to_model(hw_type, explored_drives.as_ref());
+    let service = explored_inventories
+        .map(|inventories| inventories.to_model(hw_type, explored_drives.as_ref()));
     let hardware_class = hardware_class(&root, &systems[0]);
     let chassis = explored_chassis.to_model();
     let component_integrities = explored_component_integrities.to_model();
-    Ok(EndpointExplorationReport {
+    let report = EndpointExplorationReport {
         endpoint_type: EndpointType::Bmc,
         last_exploration_error: None,
         last_exploration_latency: None,
@@ -572,7 +574,6 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
         managers: vec![manager],
         systems,
         chassis,
-        service,
         component_integrities: component_integrities.entries,
         component_integrity_unavailable: component_integrities.unavailable,
         vendor: hw_type.and_then(|hw_type| hw_type.bmc_vendor()),
@@ -586,7 +587,8 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
         secure_boot_status,
         lockdown_status,
         ..Default::default()
-    })
+    };
+    with_firmware_inventory(report, service)
 }
 
 /// `should_use_network_adapter_port_fallback` limits supplemental host MAC
@@ -621,7 +623,7 @@ async fn build_powershelf_report<B: Bmc>(
     hw_type: hw::HwType,
     config: &Config<'_, B>,
     explored_chassis: ExploredChassisCollection<B>,
-    explored_inventories: ExploredInventories<B>,
+    explored_inventories: Result<ExploredInventories<B>, Error<B>>,
     explored_component_integrities: ExploredComponentIntegrity<B>,
 ) -> Result<EndpointExplorationReport, Error<B>> {
     let manager = root
@@ -641,7 +643,7 @@ async fn build_powershelf_report<B: Bmc>(
     let hardware_class = hardware_class(root, &system);
     let component_integrities = explored_component_integrities.to_model();
 
-    Ok(EndpointExplorationReport {
+    let report = EndpointExplorationReport {
         endpoint_type: EndpointType::Bmc,
         last_exploration_error: None,
         last_exploration_latency: None,
@@ -649,7 +651,6 @@ async fn build_powershelf_report<B: Bmc>(
         managers: vec![explored_manager.to_model()?],
         systems: vec![system],
         chassis: explored_chassis.to_model(),
-        service: explored_inventories.to_model(Some(hw_type), None),
         component_integrities: component_integrities.entries,
         component_integrity_unavailable: component_integrities.unavailable,
         vendor: hw_type.bmc_vendor(),
@@ -663,7 +664,27 @@ async fn build_powershelf_report<B: Bmc>(
         secure_boot_status: None,
         lockdown_status: None,
         ..Default::default()
-    })
+    };
+    let service = explored_inventories.map(|inventories| inventories.to_model(Some(hw_type), None));
+    with_firmware_inventory(report, service)
+}
+
+fn with_firmware_inventory<B: Bmc>(
+    report: EndpointExplorationReport,
+    service: Result<Vec<Service>, Error<B>>,
+) -> Result<EndpointExplorationReport, Error<B>> {
+    match service {
+        Ok(service) => Ok(EndpointExplorationReport { service, ..report }),
+        Err(Error::NvRedfish {
+            context: FIRMWARE_INVENTORIES,
+            err,
+        }) => Err(Error::FirmwareInventory {
+            context: FIRMWARE_INVENTORIES,
+            err,
+            report: Box::new(report),
+        }),
+        Err(err) => Err(err),
+    }
 }
 
 /// The class recorded for an endpoint: the host system's reported identity,

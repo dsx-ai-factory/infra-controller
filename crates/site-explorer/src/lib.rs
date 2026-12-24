@@ -905,7 +905,8 @@ impl SiteExplorer {
                 // endpoint information available. There might even be an ingested
                 // Machine that corresponds to that endpoint.
 
-                let transient_timeout = match e {
+                let allocatable = match e {
+                    _ if e.is_firmware_inventory_only() => true,
                     EndpointExplorationError::ConnectionTimeout {
                         consecutive_count, ..
                     } => {
@@ -924,7 +925,7 @@ impl SiteExplorer {
                         in_alert_since: None,
                         message: format!("Endpoint exploration failed: {e}"),
                         tenant_message: None,
-                        classifications: if transient_timeout {
+                        classifications: if allocatable {
                             vec![]
                         } else {
                             vec![health_report::HealthAlertClassification::prevent_allocations()]
@@ -2063,15 +2064,16 @@ impl SiteExplorer {
             }
         }
 
-        if exploration_results.iter().any(|probe| probe.result.is_ok()) {
+        let fresh_reports: Vec<_> = exploration_results
+            .iter_mut()
+            .filter_map(|probe| probe.fresh_report_mut())
+            .collect();
+        if !fresh_reports.is_empty() {
             let firmware = self
                 .endpoint_exploration_service
                 .firmware_config_snapshot()
                 .await?;
-            for report in exploration_results
-                .iter_mut()
-                .filter_map(|probe| probe.result.as_mut().ok())
-            {
+            for report in fresh_reports {
                 enrich_endpoint_exploration_report(report, &firmware);
             }
         }
@@ -2190,17 +2192,40 @@ impl SiteExplorer {
                         Err(failure) => {
                             // If an endpoint can not be explored we don't delete the known information, since it's
                             // still helpful. The failure might just be intermittent.
-                            let error_write =
-                                db::explored_endpoints::try_update_last_exploration_error(
-                                    address,
-                                    old_version,
-                                    &failure.error,
-                                    failure.latency,
-                                    &mut txn,
-                                )
-                                .await?;
+                            let error_write = match &failure.report_with_last_firmware {
+                                Some(report) => {
+                                    db::explored_endpoints::try_update(
+                                        address,
+                                        old_version,
+                                        report,
+                                        true,
+                                        &mut txn,
+                                    )
+                                    .await?
+                                }
+                                None => {
+                                    db::explored_endpoints::try_update_last_exploration_error(
+                                        address,
+                                        old_version,
+                                        &failure.error,
+                                        failure.latency,
+                                        &mut txn,
+                                    )
+                                    .await?
+                                }
+                            };
                             match error_write {
-                                ConditionalWrite::Applied(()) => {}
+                                ConditionalWrite::Applied(()) => {
+                                    if let Some(report) = &failure.report_with_last_firmware {
+                                        attester_inventory::record(
+                                            report,
+                                            &mut txn,
+                                            &self.instrumentation,
+                                        )
+                                        .await?;
+                                        refreshed_endpoints.insert(address);
+                                    }
+                                }
                                 ConditionalWrite::NotApplied(EndpointReportNotCurrent) => {
                                     // The endpoint disappeared or its report changed
                                     // while we were probing. Don't remediate an error
