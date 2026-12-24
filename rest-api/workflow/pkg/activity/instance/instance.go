@@ -1336,9 +1336,20 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					continue
 				}
 
-				// Double check if config/status is in sync
 				if nvLinkGpuConfig.LogicalPartitionId.GetValue() != nvLinkGpuStatus.LogicalPartitionId.GetValue() {
 					logger.Warn().Int("Index", idx).Msgf("NVLink Logical Partition ID mismatch. Config: %s, Status: %s", nvLinkGpuConfig.LogicalPartitionId.GetValue(), nvLinkGpuStatus.LogicalPartitionId.GetValue())
+					// Core sends an aligned status with no partition when this GPU is missing.
+					// Keep the binding and its last known GPU identity while it resyncs.
+					if nvlifc.Status == cdbm.NVLinkInterfaceStatusReady {
+						_, updateErr := nvlifcDAO.Update(ctx, nil, cdbm.NVLinkInterfaceUpdateInput{
+							NVLinkInterfaceID: nvlifc.ID,
+							Status:            cwutil.GetPtr(cdbm.NVLinkInterfaceStatusProvisioning),
+							ExpectedStatus:    cwutil.GetPtr(cdbm.NVLinkInterfaceStatusReady),
+						})
+						if updateErr != nil && updateErr != cdb.ErrDoesNotExist {
+							slogger.Error().Err(updateErr).Str("NVLink Interface ID", nvlifc.ID.String()).Msg("Failed to update NVLink Interface status")
+						}
+					}
 					continue
 				}
 
