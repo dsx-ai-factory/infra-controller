@@ -92,6 +92,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"identity-token-delegation": 3,
 		"identity-reencrypt":        1,
 		"firmware-config":           2,
+		"firmware":                  1,
 	}
 
 	totalRouteCount := 0
@@ -404,6 +405,8 @@ func TestNewAPIRoutes(t *testing.T) {
 			assertRouteExists(t, got, http.MethodPost, runPath+"/:id/resume")
 			assertRouteExists(t, got, http.MethodPost, runPath+"/:id/advance")
 			assertRouteExists(t, got, http.MethodPost, runPath+"/:id/cancel")
+
+			assertRouteExists(t, got, http.MethodPut, "/org/:orgName/"+cfg.GetAPIName()+"/firmware/baseline")
 		})
 	}
 }
