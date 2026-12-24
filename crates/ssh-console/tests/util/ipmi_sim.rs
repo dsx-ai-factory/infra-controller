@@ -126,7 +126,13 @@ pub(crate) async fn activate_sol(port: u16) -> eyre::Result<ActiveSolSession> {
         .context("failed to start conflicting SOL session")?;
     drop(command);
     drop(pty.slave);
-    let pty_master = AsyncFd::new(pty.master).context("failed to register ipmitool pty")?;
+    let pty_master = unsafe {
+        // SAFETY: AsyncFd::register requires that the file descriptor inside
+        // `pty.master` that we give it with is open and valid for the lifetime
+        // of the `AsyncFd` it returns. In other words, we pinky swear that
+        // haven't done any shenanigans on the inner fd.
+        AsyncFd::register(pty.master).context("failed to register ipmitool pty")
+    }?;
 
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut output = Vec::new();

@@ -724,7 +724,7 @@ mod tests {
     use carbide_test_support::Outcome::Yields;
     use carbide_test_support::{Case, check_cases_async};
     use http_body_util::BodyExt;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -1272,6 +1272,18 @@ mod tests {
             response = Some(runtime.block_on(async {
                 let server = tokio::spawn(async move {
                     let (mut socket, _) = listener.accept().await.unwrap();
+                    // We need to wait for the client to send its request before
+                    // we respond and drop the socket, otherwise the client
+                    // could see the close event too early.
+                    let mut request_bytes = Vec::new();
+                    while !request_bytes.ends_with(b"\r\n\r\n") {
+                        request_bytes.push(
+                            socket
+                                .read_u8()
+                                .await
+                                .expect("request headers should be received completely"),
+                        );
+                    }
                     socket
                         .write_all(
                             format!(
