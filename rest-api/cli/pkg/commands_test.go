@@ -1745,6 +1745,15 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		path                  []string
 		wantInventoryOverride bool
 	}{
+		{name: "attestation profile create", path: []string{"attestation", "profile", "create"}},
+		{name: "attestation profile get", path: []string{"attestation", "profile", "get"}},
+		{name: "attestation profile update", path: []string{"attestation", "profile", "update"}},
+		{name: "attestation profile delete", path: []string{"attestation", "profile", "delete"}},
+		{name: "attestation coverage get", path: []string{"attestation", "coverage", "get"}},
+		{name: "attestation job get", path: []string{"attestation", "job", "get"}},
+		{name: "attestation job action", path: []string{"attestation", "job", "action"}},
+		{name: "machine attestation status", path: []string{"machine", "attestation", "status"}},
+		{name: "machine attestation trigger", path: []string{"machine", "attestation", "trigger"}},
 		{name: "tray factory reset", path: []string{"tray", "factory-reset"}},
 		{name: "domain factory reset", path: []string{"domain", "nvlink", "factory-reset"}},
 		{name: "site routing profile definition detail", path: []string{"site", "routing-profile-definition", "get"}},
@@ -2546,6 +2555,7 @@ func TestNewApp(t *testing.T) {
 		{name: "tray credential object flags", run: testNewAppTrayCredentialObjectFlags},
 		{name: "tray power credential data file", run: testNewAppTrayPowerCredentialDataFile},
 		{name: "firmware commands", run: testNewAppFirmwareCommands},
+		{name: "attestation list pagination flags", run: testNewAppAttestationListPaginationFlags},
 		{
 			name: "array enum values in help",
 			run:  testNewAppArrayEnumHelp,
@@ -2677,6 +2687,48 @@ func sortStrings(s []string) {
 		for j := i; j > 0 && s[j-1] > s[j]; j-- {
 			s[j-1], s[j] = s[j], s[j-1]
 		}
+	}
+}
+
+func testNewAppAttestationListPaginationFlags(t *testing.T) {
+	tests := []struct {
+		name          string
+		path          []string
+		wantAll       bool
+		wantPageToken bool
+	}{
+		{name: "profile list is numbered", path: []string{"attestation", "profile", "list"}, wantAll: true, wantPageToken: false},
+		{name: "job list is cursor paged", path: []string{"attestation", "job", "list"}, wantAll: false, wantPageToken: true},
+		{name: "status list is cursor paged", path: []string{"attestation", "status", "list"}, wantAll: false, wantPageToken: true},
+	}
+
+	app, err := NewApp(openapi.Spec)
+	require.NoError(t, err)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			children := app.Commands
+			var command *cli.Command
+			for _, segment := range tc.path {
+				command = nil
+				for _, candidate := range children {
+					if candidate.HasName(segment) {
+						command = candidate
+						break
+					}
+				}
+				require.NotNilf(t, command, "missing command segment %q in %v", segment, tc.path)
+				children = command.Subcommands
+			}
+			require.NotNil(t, command.Action, "leaf command must be executable")
+
+			flags := make(map[string]bool, len(command.Flags))
+			for _, f := range command.Flags {
+				flags[f.Names()[0]] = true
+			}
+			assert.Equal(t, tc.wantAll, flags["all"])
+			assert.Equal(t, tc.wantPageToken, flags["page-token"])
+		})
 	}
 }
 

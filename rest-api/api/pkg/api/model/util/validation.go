@@ -22,6 +22,12 @@ import (
 )
 
 const (
+	// ValidationErrorNotEmpty is the message for a present string that is empty.
+	ValidationErrorNotEmpty = "must not be empty"
+
+	// ValidationErrorNoNUL is the message for a string containing U+0000.
+	ValidationErrorNoNUL = "must not contain U+0000"
+
 	// MaxUserDataBytes caps `userData` on Instance and Operating System
 	// create/update requests. A Site publishes Instance inventory in pages of
 	// InventoryCloudPageSize (25), each budgeted at maxPublishPayloadBytes
@@ -273,6 +279,41 @@ func ValidateSitePowerManagement(siteConfig *cdbm.SiteConfig, value *string) *cu
 		return cutil.NewAPIError(http.StatusPreconditionFailed, "Site does not have DPS power management enabled", nil)
 	}
 	return nil
+}
+
+// OneOfStrings returns an In rule whose message lists the accepted values.
+func OneOfStrings[T ~string](values ...T) validation.InRule {
+	in := make([]interface{}, len(values))
+	names := make([]string, len(values))
+	for i, v := range values {
+		in[i], names[i] = v, string(v)
+	}
+	return validation.In(in...).Error("must be one of " + strings.Join(names, ", "))
+}
+
+// ValidateNoNUL rejects strings containing U+0000. Core cannot store that
+// character in JSONB, and the audit log cannot distinguish it from a literal
+// "\u0000".
+func ValidateNoNUL(value interface{}) error {
+	v, _ := validation.Indirect(value)
+	s, _ := v.(string)
+	if strings.ContainsRune(s, 0) {
+		return errors.New(ValidationErrorNoNUL)
+	}
+	return nil
+}
+
+// Uint32PtrRange bounds a present value inclusively. ozzo's Min skips zero as
+// empty, so an explicit zero needs this rule to be rejected.
+func Uint32PtrRange(lo, hi uint32) validation.RuleFunc {
+	return func(value interface{}) error {
+		v, _ := validation.Indirect(value)
+		n, ok := v.(uint32)
+		if ok && (n < lo || n > hi) {
+			return fmt.Errorf("must be between %d and %d", lo, hi)
+		}
+		return nil
+	}
 }
 
 // ValidateStrTime is a utility function to validate a string as a time.Time
