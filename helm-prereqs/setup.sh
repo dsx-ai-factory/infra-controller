@@ -1410,9 +1410,8 @@ fi
 
 # ---------------------------------------------------------------------------
 # 2. cert-manager + Prometheus CRDs + site CA / Vault TLS bootstrap
-#    cert-manager must be up before we can issue certs. The site-root CA and
-#    the site-issuer ClusterIssuer (templates/site-issuer.yaml) are created on
-#    every install. With Vault they sign Vault's own TLS secrets
+#    cert-manager must be up before we can issue certs. With Vault, the
+#    site-root CA and the site-issuer ClusterIssuer sign Vault's own TLS secrets
 #    (nicoca-vault-client, vault-raft-tls), which must exist BEFORE vault
 #    starts. Without Vault (--skip-vault) site-issuer signs every NICo
 #    service certificate in place of vault-nico-issuer.
@@ -1428,9 +1427,7 @@ helmfile sync -l name=cert-manager
 kubectl apply --server-side -f operators/crds/ \
     --field-manager=helmfile --force-conflicts
 
-_SITE_CA_RENDER_ARGS=(
-    --show-only templates/site-root-certificate.yaml
-)
+_SITE_CA_RENDER_ARGS=()
 # Render in the same mode phase 5 installs, so the chart's toggles are read as
 # that sync reads them.
 _SITE_CA_MODE_ARGS=()
@@ -1439,10 +1436,48 @@ if "${INSTALL_VAULT}"; then
 else
     _SITE_CA_MODE_ARGS+=(--set vault.enabled=false)
 fi
-# templates/site-issuer.yaml renders nothing while certManager.siteIssuer.create
+# templates/site-root-certificate.yaml renders nothing while
+# certManager.siteRoot.create is false (a site that provides the site-root CA
+# Secret itself), and `helm template --show-only` fails on a template that
+# rendered nothing, so it is selected only when it renders.
+_SITE_ROOT_RENDERED=true
+if _site_root_probe="$(helm template nico-prereqs . --namespace nico-system \
+        ${_SITE_CA_MODE_ARGS[@]+"${_SITE_CA_MODE_ARGS[@]}"} \
+        --show-only templates/site-root-certificate.yaml 2>&1)"; then
+    _SITE_CA_RENDER_ARGS+=(--show-only templates/site-root-certificate.yaml)
+elif grep -q 'could not find template' <<<"${_site_root_probe}"; then
+    _SITE_ROOT_RENDERED=false
+    echo "templates/site-root-certificate.yaml renders nothing (certManager.siteRoot.create false): Secret ${CERT_MANAGER_NS}/site-root must hold the site's CA"
+    # A Certificate left by an earlier generated site-root would reissue the
+    # supplied Secret.
+    _site_root_cert="$(kubectl get certificate site-root -n "${CERT_MANAGER_NS}" --ignore-not-found -o name)"
+    if [[ -n "${_site_root_cert}" ]]; then
+        echo "ERROR: certificate/site-root in ${CERT_MANAGER_NS} still manages Secret site-root; delete the Certificate before supplying the CA" >&2
+        exit 1
+    fi
+    # health-check.sh and clean.sh tell a supplied Secret by the missing annotation.
+    _site_root_cert="$(kubectl get secret site-root -n "${CERT_MANAGER_NS}" \
+        -o jsonpath='{.metadata.annotations.cert-manager\.io/certificate-name}')"
+    if [[ -n "${_site_root_cert}" ]]; then
+        echo "ERROR: Secret ${CERT_MANAGER_NS}/site-root was issued by cert-manager for Certificate ${_site_root_cert}; to supply it, delete that Certificate and remove the Secret's cert-manager.io/certificate-name annotation" >&2
+        exit 1
+    fi
+    # Key names only: the values (the CA key) stay out of --debug traces.
+    _site_root_keys="$(kubectl get secret site-root -n "${CERT_MANAGER_NS}" \
+        -o go-template='{{range $k, $v := .data}}{{if $v}}{{$k}} {{end}}{{end}}')"
+    for _key in tls.crt tls.key ca.crt; do
+        if [[ " ${_site_root_keys} " != *" ${_key} "* ]]; then
+            echo "ERROR: Secret ${CERT_MANAGER_NS}/site-root has no ${_key}" >&2
+            exit 1
+        fi
+    done
+else
+    printf '%s\n' "${_site_root_probe}" >&2
+    exit 1
+fi
+# Likewise templates/site-issuer.yaml renders nothing while certManager.siteIssuer.create
 # is false, or vault.tls.create is false on a Vault site (a site that provides
-# ClusterIssuer/site-issuer itself), and `helm template --show-only` fails on a
-# template that rendered nothing, so it is selected only when it renders.
+# ClusterIssuer/site-issuer itself).
 _SITE_ISSUER_RENDERED=true
 if _site_issuer_probe="$(helm template nico-prereqs . --namespace nico-system \
         ${_SITE_CA_MODE_ARGS[@]+"${_SITE_CA_MODE_ARGS[@]}"} \
@@ -1458,14 +1493,18 @@ fi
 if "${INSTALL_VAULT}"; then
     _SITE_CA_RENDER_ARGS+=(--show-only templates/vault-tls-certs.yaml)
 fi
-helm template nico-prereqs . \
-    --namespace nico-system \
-    --set imagePullSecrets.ngcNicoPull="${REGISTRY_PULL_SECRET:-}" \
-    "${_SITE_CA_RENDER_ARGS[@]}" ${_SITE_CA_MODE_ARGS[@]+"${_SITE_CA_MODE_ARGS[@]}"} \
-    | kubectl apply --server-side --field-manager=helm -f -
+if [[ ${#_SITE_CA_RENDER_ARGS[@]} -gt 0 ]]; then
+    helm template nico-prereqs . \
+        --namespace nico-system \
+        --set imagePullSecrets.ngcNicoPull="${REGISTRY_PULL_SECRET:-}" \
+        "${_SITE_CA_RENDER_ARGS[@]}" ${_SITE_CA_MODE_ARGS[@]+"${_SITE_CA_MODE_ARGS[@]}"} \
+        | kubectl apply --server-side --field-manager=helm -f -
+fi
 
-kubectl wait --for=condition=Ready certificate/site-root \
-    -n "${CERT_MANAGER_NS}" --timeout=120s
+if "${_SITE_ROOT_RENDERED}"; then
+    kubectl wait --for=condition=Ready certificate/site-root \
+        -n "${CERT_MANAGER_NS}" --timeout=120s
+fi
 if "${INSTALL_VAULT}"; then
     kubectl wait --for=condition=Ready certificate/nicoca-vault-client \
         -n "${VAULT_NS}" --timeout=120s
