@@ -20,22 +20,15 @@ use std::net::SocketAddr;
 use bmc_platform::{IpAddressFamily, LockdownDesiredState, PowerState, ResetType};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_secrets::credentials::Credentials;
-use mac_address::MacAddress;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
 use model::site_explorer::{
     BlueFieldOperatingMode, EndpointExplorationError, EndpointExplorationReport, LockdownStatus,
 };
 
-/// Read-only endpoint inventory probes and their per-BMC credential lookup.
+/// Read-only endpoint inventory probes with pre-resolved credentials.
 #[async_trait::async_trait]
 pub trait EndpointExplorer: Send + Sync + 'static {
-    /// Loads a BMC's existing per-device root credential for inventory exploration.
-    async fn load_bmc_root_credentials(
-        &self,
-        mac_address: MacAddress,
-    ) -> Result<Credentials, EndpointExplorationError>;
-
     /// Queries an endpoint using the interface learned from DHCP, or one
     /// synthesized from the supplied MAC for an ad hoc probe. The previous
     /// exploration error informs credential retries to avoid account lockout.

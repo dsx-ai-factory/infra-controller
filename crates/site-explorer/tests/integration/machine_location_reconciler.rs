@@ -18,7 +18,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use carbide_site_explorer::test_support::{MockEndpointExplorer, TestSiteExplorer};
+use carbide_site_explorer::test_support::{
+    MockBmcRootReader, MockEndpointExplorer, TestSiteExplorer,
+};
 use carbide_site_explorer::{EndpointExplorationService, MachineLocationReconciler, SiteExplorer};
 use carbide_test_harness::prelude::*;
 use carbide_test_harness::test_support::fixture_config::{
@@ -289,6 +291,7 @@ async fn test_site_explorer_retries_machine_location_after_request_deadline(
             Arc::new(EndpointExplorationService::new(
                 env.pool.clone(),
                 endpoint_explorer.clone(),
+                MockBmcRootReader::initialized(),
                 Arc::new(env.api().runtime_config.get_firmware_config()),
             )),
             env.api().test_bmc_credential_reconciler(),

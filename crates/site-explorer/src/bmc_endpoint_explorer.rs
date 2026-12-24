@@ -306,13 +306,6 @@ pub(crate) fn record_machine_identity(
 
 #[async_trait::async_trait]
 impl EndpointExplorer for BmcEndpointExplorer {
-    async fn load_bmc_root_credentials(
-        &self,
-        mac_address: MacAddress,
-    ) -> Result<Credentials, EndpointExplorationError> {
-        self.bmc_client.get_bmc_root_credentials(mac_address).await
-    }
-
     fn forget_cached_bmc(&self, address: SocketAddr) {
         self.bmc_client.redfish_client.forget_service_roots(address);
     }
@@ -1088,18 +1081,22 @@ mod tests {
     use sqlx::PgPool;
 
     use super::*;
+    use crate::credentials::read_bmc_root_credentials;
     use crate::{
         BmcCredentialReconciler, Endpoint, EndpointExplorationService, SiteWideBmcPassword,
     };
 
-    fn explorer_with_redfish_sim(sim: Arc<RedfishSim>) -> BmcEndpointExplorer {
+    fn explorer_with_redfish_sim(
+        sim: Arc<RedfishSim>,
+        store: Arc<TestCredentialManager>,
+    ) -> BmcEndpointExplorer {
         let proxy_address = Arc::new(ArcSwap::new(Arc::new(None)));
         let bmc_client = Arc::new(AuthenticatedBmcClient::new(
             sim.into(),
             Arc::new(NvRedfishClientPool::new(proxy_address)),
             None,
             carbide_ipmi::test_support(),
-            Arc::new(TestCredentialManager::default()),
+            store,
         ));
         BmcEndpointExplorer::new(bmc_client)
     }
@@ -1111,17 +1108,23 @@ mod tests {
         let test_meter = TestMeter::default();
         let sim = Arc::new(RedfishSim::default());
         sim.set_enforce_auth(true);
-        let explorer = explorer_with_redfish_sim(sim.clone());
-        let bmc_client = explorer.bmc_client.clone();
+        let store = Arc::new(TestCredentialManager::default());
+        let explorer = explorer_with_redfish_sim(sim.clone(), store.clone());
         let reconciler = BmcCredentialReconciler::new(
-            bmc_client.clone(),
+            explorer.bmc_client.clone(),
             Some(pool.clone()),
             carbide_instrument::Instrumentation::new(test_meter.meter()),
             false,
         );
+        let service = EndpointExplorationService::new(
+            pool.clone(),
+            Arc::new(explorer),
+            store.clone(),
+            Arc::default(),
+        );
         let mac = "02:00:00:00:00:01".parse().unwrap();
         assert!(matches!(
-            explorer.load_bmc_root_credentials(mac).await,
+            service.load_bmc_root_credentials(mac).await,
             Err(EndpointExplorationError::MissingCredentials { .. })
         ));
         assert!(
@@ -1151,7 +1154,6 @@ mod tests {
         .unwrap();
         txn.commit().await.unwrap();
         let interface = MachineInterfaceSnapshot::mock_with_mac(mac);
-        let service = EndpointExplorationService::new(pool, Arc::new(explorer), Arc::default());
         let limiter = tokio::sync::Semaphore::new(1);
         let sitewide = SiteWideBmcPassword {
             version: 0,
@@ -1194,9 +1196,7 @@ mod tests {
         assert!(sim.create_client_calls().is_empty());
         assert!(sim.auth_attempts().is_empty());
         assert!(
-            bmc_client
-                .credential_client
-                .manager()
+            store
                 .get_credentials(&get_bmc_root_credential_key(mac))
                 .await
                 .unwrap()
@@ -1219,7 +1219,7 @@ mod tests {
             let sim = Arc::new(RedfishSim::default());
             sim.set_enforce_auth(true);
             sim.seed_user("root", "sitewide-password");
-            let explorer = explorer_with_redfish_sim(sim);
+            let explorer = explorer_with_redfish_sim(sim, Arc::default());
             let reconciler = BmcCredentialReconciler::new(
                 explorer.bmc_client.clone(),
                 Some(pool.clone()),
@@ -1288,7 +1288,7 @@ mod tests {
         );
         let sim = Arc::new(RedfishSim::default());
         sim.set_service_root_vendor(Some("Unrecognized Vendor".to_string()));
-        let explorer = explorer_with_redfish_sim(sim);
+        let explorer = explorer_with_redfish_sim(sim, Arc::default());
         let bmc_ip_address = server.address;
         let (result, logs) = capture_logs_async(explorer.bmc_client.resolve_redfish_vendor(
             bmc_ip_address,
@@ -1307,7 +1307,7 @@ mod tests {
     async fn terminal_service_root_failure_is_logged_once() {
         let sim = Arc::new(RedfishSim::default());
         sim.set_service_root_vendor(Some("Unrecognized Vendor".to_string()));
-        let explorer = explorer_with_redfish_sim(sim);
+        let explorer = explorer_with_redfish_sim(sim, Arc::default());
         let bmc_ip_address: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let (result, logs) = capture_logs_async(
             explorer
@@ -1344,7 +1344,7 @@ mod tests {
             bmc_mock::tls::server_config(None::<&str>).unwrap(),
         );
 
-        let explorer = explorer_with_redfish_sim(Arc::new(RedfishSim::default()));
+        let explorer = explorer_with_redfish_sim(Arc::new(RedfishSim::default()), Arc::default());
         let interface =
             MachineInterfaceSnapshot::mock_with_mac("02:00:00:00:00:01".parse().unwrap());
         explorer
@@ -1404,7 +1404,8 @@ mod tests {
             "planned-root-credentials",
             nvidia_gh200_swapped_managers_router(),
         );
-        let explorer = explorer_with_redfish_sim(Arc::new(RedfishSim::default()));
+        let store = Arc::new(TestCredentialManager::default());
+        let explorer = explorer_with_redfish_sim(Arc::new(RedfishSim::default()), store.clone());
         let reconciler = BmcCredentialReconciler::new(
             explorer.bmc_client.clone(),
             None,
@@ -1448,7 +1449,7 @@ mod tests {
             vault_error,
         );
 
-        let lookup = explorer.load_bmc_root_credentials(mac).await;
+        let lookup = read_bmc_root_credentials(store.as_ref(), mac).await;
         assert!(matches!(
             lookup,
             Err(EndpointExplorationError::MissingCredentials { .. })
@@ -1462,7 +1463,7 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(&error, lookup.as_ref().unwrap_err());
-        assert_eq!(explorer.load_bmc_root_credentials(mac).await, lookup);
+        assert_eq!(read_bmc_root_credentials(store.as_ref(), mac).await, lookup);
 
         reconciler
             .reconcile_bmc(
@@ -1478,7 +1479,9 @@ mod tests {
             .await
             .unwrap();
         // A later iteration preloads the persisted credential for all selected addresses.
-        let planned_root = explorer.load_bmc_root_credentials(mac).await.unwrap();
+        let planned_root = read_bmc_root_credentials(store.as_ref(), mac)
+            .await
+            .unwrap();
         assert_eq!(planned_root, Credentials::new("root", "retained-password"));
         let report = explore(Ok(&planned_root), Some(&expected), IpAddressFamily::Ipv6)
             .await
@@ -1493,10 +1496,7 @@ mod tests {
 
         // A later probe reuses the successful write without rediscovering
         // credentials from Vault or requiring another expected device record.
-        explorer
-            .bmc_client
-            .credential_client
-            .manager()
+        store
             .delete_credentials(&get_bmc_root_credential_key(mac))
             .await
             .unwrap();

@@ -68,7 +68,7 @@ use carbide_secrets::test_support::credentials::TestCredentialManager;
 use carbide_secrets::{ChainedCredentialReader, CredentialSnapshot, UsernamePassword};
 use carbide_site_explorer::SiteExplorer;
 use carbide_site_explorer::config::SiteExplorerConfig;
-use carbide_site_explorer::test_support::MockEndpointExplorer;
+use carbide_site_explorer::test_support::{MockBmcRootReader, MockEndpointExplorer};
 use carbide_spdm_controller::context::SpdmStateHandlerServices;
 use carbide_spdm_controller::handler::SpdmAttestationStateHandler;
 use carbide_spdm_controller::io::SpdmStateControllerIO;
@@ -341,6 +341,7 @@ pub(crate) struct TestEnv {
     /// True when the test env uses [`NmxcSimClient::simulator_for_nvlink_config`] (gRPC proxy to a local simulator).
     pub(in crate::tests) nmxc_grpc_simulator: bool,
     pub(in crate::tests) endpoint_explorer: MockEndpointExplorer,
+    pub(in crate::tests) bmc_root_reader: Arc<MockBmcRootReader>,
     pub(in crate::tests) admin_segments: Vec<NetworkSegmentId>,
     pub(in crate::tests) underlay_segment: Option<NetworkSegmentId>,
     pub(in crate::tests) domain: uuid::Uuid,
@@ -1601,6 +1602,7 @@ async fn create_test_env_with_overrides_inner(
 
     let test_component_manager = Some(Arc::new(test_component_manager));
     let fake_endpoint_explorer = MockEndpointExplorer::default();
+    let bmc_root_reader = MockBmcRootReader::initialized();
 
     let mut api_builder = TestApiBuilder::new(
         db_pool.clone(),
@@ -1617,7 +1619,8 @@ async fn create_test_env_with_overrides_inner(
     .with_redfish_pool(redfish_sim.clone())
     .with_ib_fabric_manager(ib_fabric_manager.clone())
     .with_firmware_object_fetcher(firmware_object_fetcher.clone())
-    .with_endpoint_explorer(fake_endpoint_explorer.clone());
+    .with_endpoint_explorer(fake_endpoint_explorer.clone())
+    .with_credential_reader(bmc_root_reader.clone());
 
     if let Some(rms_client) = rms_sim.as_rms_client() {
         api_builder = api_builder.with_rms_client(rms_client);
@@ -2145,6 +2148,7 @@ async fn create_test_env_with_overrides_inner(
         nmxc_sim_client,
         nmxc_grpc_simulator,
         endpoint_explorer: fake_endpoint_explorer,
+        bmc_root_reader,
         admin_segments,
         underlay_segment,
         domain: domain.into(),

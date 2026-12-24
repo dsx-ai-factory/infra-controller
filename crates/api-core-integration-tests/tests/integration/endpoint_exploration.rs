@@ -250,9 +250,16 @@ async fn test_manual_exploration_preserves_endpoint_results_when_sitewide_passwo
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
     let admin_segment = network_controller.create_admin_segment(&domain).await;
     let site_explorer = env.default_test_site_explorer();
+    let host = ManagedHostConfig::default();
+    let root = bmc_root_key(host.bmc_mac_address);
+    reader
+        .store
+        .set_credentials(&root, &Credentials::new("root", "stored-password"))
+        .await
+        .expect("store the host's BMC credential");
     let (mut mh, build_data) = env
         .managed_host_builder(&site_explorer, underlay_segment)
-        .with_config(ManagedHostConfig::default())
+        .with_config(host)
         .with_dpu_primary_interfaces(admin_segment)
         .with_dpu_network_status_reported()
         .build()
@@ -261,7 +268,6 @@ async fn test_manual_exploration_preserves_endpoint_results_when_sitewide_passwo
     mh.advance_to_converged_ready().await;
     let bmc_ip = build_data.host_bmc_ip();
     let initial = explored_endpoint(&env, bmc_ip).await?;
-    // Manual probes can still use the per-device credentials supplied by the mock.
     let sitewide = CredentialKey::BmcCredentials {
         credential_type: BmcCredentialType::SiteWideRoot,
     };
@@ -279,6 +285,12 @@ async fn test_manual_exploration_preserves_endpoint_results_when_sitewide_passwo
     ));
 
     let loads_before = reader.read_count();
+    let refresh = || {
+        env.api()
+            .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+                ip_address: bmc_ip.to_string(),
+            }))
+    };
     let probe_error = EndpointExplorationError::Unreachable {
         details: Some("test transport failure".to_string()),
     };
@@ -291,13 +303,7 @@ async fn test_manual_exploration_preserves_endpoint_results_when_sitewide_passwo
         endpoint_explorer.insert_endpoint_result(bmc_ip, endpoint_result);
         let baseline = explored_endpoint(&env, bmc_ip).await?;
         let calls_before = endpoint_explorer.explore_endpoint_call_count();
-        let response = env
-            .api()
-            .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
-                ip_address: bmc_ip.to_string(),
-            }))
-            .await?
-            .into_inner();
+        let response = refresh().await?.into_inner();
         let refreshed = explored_endpoint(&env, bmc_ip).await?;
         assert!(
             refreshed.report_version.version_nr() > baseline.report_version.version_nr(),
@@ -350,6 +356,15 @@ async fn test_manual_exploration_preserves_endpoint_results_when_sitewide_passwo
             "{scenario}: ad-hoc exploration must preserve the stored report"
         );
     }
+
+    reader.store.delete_credentials(&root).await.unwrap();
+    let before = explored_endpoint(&env, bmc_ip).await?;
+    let calls = endpoint_explorer.explore_endpoint_call_count();
+    let error = refresh().await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(endpoint_explorer.explore_endpoint_call_count(), calls);
+    assert_eq!(explored_endpoint(&env, bmc_ip).await?, before);
+    assert_eq!(reader.read_count(), loads_before);
 
     Ok(())
 }
