@@ -4,16 +4,10 @@
 package handler
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"net/http"
 
-	mapset "github.com/deckarep/golang-set/v2"
-	"github.com/google/uuid"
 	temporalClient "go.temporal.io/sdk/client"
-
-	"github.com/rs/zerolog"
 
 	"github.com/labstack/echo/v4"
 
@@ -25,9 +19,9 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
+	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/middleware"
 	auth "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
-	"github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/queue"
 )
 
 // ~~~~~ Create Handler ~~~~~ //
@@ -111,7 +105,7 @@ func NewGetCurrentTenantHandler(dbSession *cdb.Session, scp *sc.ClientPool, tc t
 
 // Handle godoc
 // @Summary Retrieve the Tenant associated with the org
-// @Description Retrieve the Tenant associated with the org. If it does not exist, it will be created.
+// @Description Retrieve the Tenant associated with the org. The org's first request to any endpoint from a Tenant Admin creates it.
 // @Tags tenant
 // @Accept json
 // @Produce json
@@ -138,7 +132,6 @@ func (gcth GetCurrentTenantHandler) Handle(c echo.Context) error {
 		}
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, fmt.Sprintf("Failed to validate membership for org: %s", org), nil)
 	}
-	userOrgDetails, _ := dbUser.OrgData.GetOrgByName(org)
 
 	//Validate role, only Tenant Admins are allowed to interact with Tenant endpoints
 	ok = auth.ValidateUserRoles(dbUser, org, nil, auth.TenantAdminRole)
@@ -147,68 +140,14 @@ func (gcth GetCurrentTenantHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "User does not have Tenant Admin role with org", nil)
 	}
 
-	// Get Tenant for this org
-	tnDAO := cdbm.NewTenantDAO(gcth.dbSession)
-
-	tn, err := cdb.WithTxResult(ctx, gcth.dbSession, func(tx *cdb.Tx) (*cdbm.Tenant, error) {
-		// Acquire an advisory lock on the org to serialize concurrent
-		// get-or-create attempts against the same Tenant.
-		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(org), nil)
-		if derr != nil {
-			logger.Error().Err(derr).Msg("unable to acquire advisory lock for Tenant get-or-create")
-			return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve current Tenant, unable to acquire lock", nil)
-		}
-
-		// Re-read inside the tx so the existence check and any create/update
-		// happen against the same locked snapshot.
-		tns, _, derr := tnDAO.GetAll(ctx, tx, cdbm.TenantFilterInput{Orgs: []string{org}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
-		if derr != nil {
-			logger.Error().Err(derr).Msg("error retrieving Tenant for this org")
-			return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve current Tenant", nil)
-		}
-
-		if len(tns) == 0 {
-			// Create Tenant
-			created, derr := tnDAO.Create(ctx, tx, cdbm.TenantCreateInput{
-				Name:           userOrgDetails.Name,
-				DisplayName:    &userOrgDetails.DisplayName,
-				Org:            org,
-				OrgDisplayName: cutil.GetPtr(org),
-				CreatedBy:      dbUser.ID,
-			})
-			if derr != nil {
-				logger.Error().Err(derr).Msg("error creating Tenant DB entity")
-				return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Tenant", nil)
-			}
-
-			// Update Tenant Accounts if needed
-			derr = updateTenantAccounts(ctx, gcth.dbSession, tx, logger, created)
-			if derr != nil {
-				logger.Error().Err(derr).Msg("error updating Tenant Accounts")
-				return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Tenant, could not update Tenant Accounts", nil)
-			}
-			return created, nil
-		}
-
-		// Update Tenant if needed
-		existing := &tns[0]
-		if existing.OrgDisplayName == nil || *existing.OrgDisplayName != userOrgDetails.DisplayName {
-			updated, derr := tnDAO.Update(ctx, tx, cdbm.TenantUpdateInput{
-				TenantID:       existing.ID,
-				OrgDisplayName: cutil.GetPtr(userOrgDetails.DisplayName),
-			})
-			if derr != nil {
-				logger.Error().Err(derr).Msg("error updating Tenant DB entity")
-				return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Tenant", nil)
-			}
-			return updated, nil
-		}
-		return existing, nil
-	})
-	if err != nil {
-		return common.HandleTxError(c, logger, err, "Failed to retrieve current Tenant, DB transaction error")
+	oe := middleware.GetOrgEntity(ctx)
+	if oe == nil || oe.Tenant == nil {
+		logger.Error().Msg("Tenant for this org was not resolved by org entity middleware")
+		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current Tenant", nil)
 	}
-	err = ensurePrivilegedTenantSites(ctx, gcth.dbSession, gcth.scp, logger, tn, dbUser.ID)
+	tn := oe.Tenant
+
+	err = middleware.EnsurePrivilegedTenantSites(ctx, gcth.dbSession, gcth.scp, logger, tn, dbUser.ID)
 	if err != nil {
 		logger.Warn().Err(err).Msg("failed to ensure privileged Tenant/Site associations")
 	}
@@ -224,92 +163,6 @@ func (gcth GetCurrentTenantHandler) Handle(c echo.Context) error {
 	logger.Info().Msg("finishing API handler")
 
 	return c.JSON(http.StatusOK, apiInstance)
-}
-
-// ensurePrivilegedTenantSites creates missing site associations without changing existing site settings.
-// When onlySiteIDs are given, only those Sites are provisioned and Tenant creation on them is awaited.
-func ensurePrivilegedTenantSites(ctx context.Context, dbSession *cdb.Session, scp *sc.ClientPool, logger zerolog.Logger, tenant *cdbm.Tenant, createdBy uuid.UUID, onlySiteIDs ...uuid.UUID) error {
-	siteIDs, err := common.GetPrivilegedAccessSiteIDsForTenant(ctx, nil, dbSession, tenant)
-	if err == nil && len(onlySiteIDs) > 0 {
-		siteIDs = mapset.NewSet(siteIDs...).Intersect(mapset.NewSet(onlySiteIDs...)).ToSlice()
-	}
-	if err != nil || len(siteIDs) == 0 {
-		return err
-	}
-	tsDAO := cdbm.NewTenantSiteDAO(dbSession)
-	tenantSites, _, err := tsDAO.GetAll(ctx, nil, cdbm.TenantSiteFilterInput{
-		TenantIDs: []uuid.UUID{tenant.ID}, SiteIDs: siteIDs,
-	}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
-	if err != nil {
-		return err
-	}
-	missingSiteIDs := mapset.NewSet(siteIDs...)
-	for _, ts := range tenantSites {
-		missingSiteIDs.Remove(ts.SiteID)
-	}
-	sites, _, err := cdbm.NewSiteDAO(dbSession).GetAll(ctx, nil, cdbm.SiteFilterInput{
-		SiteIDs: missingSiteIDs.ToSlice(), Statuses: []string{cdbm.SiteStatusRegistered},
-	}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, site := range sites {
-		created, err := cdb.WithTxResult(ctx, dbSession, func(tx *cdb.Tx) (*cdbm.TenantSite, error) {
-			// Serialize missing associations with capability updates before taking the allocation lock.
-			for _, lockID := range []string{
-				fmt.Sprintf("tenant-account-capabilities-%s-%s", tenant.ID, site.InfrastructureProviderID),
-				fmt.Sprintf("%s-%s-%s", site.InfrastructureProviderID, site.ID, tenant.ID),
-			} {
-				derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(lockID), nil)
-				if derr != nil {
-					return nil, derr
-				}
-			}
-			_, derr := tsDAO.GetByTenantIDAndSiteID(ctx, tx, tenant.ID, site.ID, nil)
-			if derr != cdb.ErrDoesNotExist {
-				return nil, derr
-			}
-			// Recheck privilege after locking; a provider may have revoked it since discovery.
-			enabled, derr := common.TenantHasTargetedInstanceCreation(ctx, tx, dbSession, tenant, &common.TenantPrivilegeScope{SiteID: &site.ID})
-			if derr != nil || !enabled {
-				return nil, derr
-			}
-			return tsDAO.Create(ctx, tx, cdbm.TenantSiteCreateInput{
-				TenantID: tenant.ID, TenantOrg: tenant.Org, SiteID: site.ID, CreatedBy: createdBy,
-			})
-		})
-		if err != nil {
-			errs = append(errs, fmt.Errorf("site %s: %w", site.ID, err))
-			continue
-		}
-		if created == nil {
-			continue
-		}
-		we := startTenantCreate(ctx, scp, logger, tenant, site.ID)
-		if we != nil && len(onlySiteIDs) > 0 {
-			wctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
-			// Core reports a Tenant that is still missing; waiting only avoids racing its creation.
-			_ = we.Get(wctx, nil)
-			cancel()
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// startTenantCreate triggers Tenant creation on the Site; inventory reconciliation retries failures.
-func startTenantCreate(ctx context.Context, scp *sc.ClientPool, logger zerolog.Logger, tenant *cdbm.Tenant, siteID uuid.UUID) temporalClient.WorkflowRun {
-	var we temporalClient.WorkflowRun
-	stc, err := scp.GetClientByID(siteID)
-	if err == nil {
-		we, err = stc.ExecuteWorkflow(ctx, temporalClient.StartWorkflowOptions{
-			ID: "site-tenant-create-" + tenant.Org, TaskQueue: queue.SiteTaskQueue,
-		}, "CreateTenant", tenant.ToCreateRequestProto())
-	}
-	if err != nil {
-		logger.Error().Err(err).Str("Site ID", siteID.String()).Str("Tenant ID", tenant.ID.String()).Msg("failed to trigger Tenant creation; inventory reconciliation will retry")
-	}
-	return we
 }
 
 // ~~~~~ Get Current Stats Handler ~~~~~ //
@@ -476,30 +329,4 @@ func (ucth UpdateCurrentTenantHandler) Handle(c echo.Context) error {
 	}
 
 	return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, model.ErrMsgTenantUpdateEndpointDeprecated, nil)
-}
-
-// Utility functions
-func updateTenantAccounts(ctx context.Context, dbSession *cdb.Session, tx *cdb.Tx, logger zerolog.Logger, tenant *cdbm.Tenant) error {
-	// Get all TenantAccounts for this Tenant
-	taDAO := cdbm.NewTenantAccountDAO(dbSession)
-
-	tenantAccounts, _, err := taDAO.GetAll(ctx, tx, cdbm.TenantAccountFilterInput{TenantOrgs: []string{tenant.Org}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
-	if err != nil {
-		logger.Error().Err(err).Msg("error retrieving TenantAccounts for Tenant")
-		return err
-	}
-
-	// Update Tenant Accounts with new Tenant ID
-	for _, ta := range tenantAccounts {
-		_, err := taDAO.Update(ctx, tx, cdbm.TenantAccountUpdateInput{
-			TenantAccountID: ta.ID,
-			TenantID:        &tenant.ID,
-		})
-		if err != nil {
-			logger.Error().Err(err).Str("Tenant Account ID", ta.ID.String()).Msg("error updating Tenant Account with Tenant ID")
-			return err
-		}
-	}
-
-	return nil
 }
