@@ -21,6 +21,43 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestAPIExpectedMachineChassisSerialNumber(t *testing.T) {
+	const invalidSerial = "chassisSerialNumber: Chassis serial number must be 4-32 ASCII letters, digits, hyphens, or underscores."
+	tests := []struct {
+		name   string
+		serial string
+		valid  bool
+	}{
+		{"too short", "ABC", false},
+		{"minimum length", "Ab12", true},
+		{"hyphen and underscore", "ABC-123_456", true},
+		{"non-ASCII at maximum length", "0123456789ab" + strings.Repeat("é", 20), false},
+		{"non-ASCII over maximum length", strings.Repeat("é", 33), false},
+		{"period", "ABC.123", false},
+		{"space", "ABC 123", false},
+		{"only spaces", "    ", false},
+		{"trailing carriage return", "ABC123\r", false},
+		{"trailing newline", "ABC123\n", false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			create := APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: tc.serial,
+			}
+			update := APIExpectedMachineUpdateRequest{ChassisSerialNumber: &tc.serial}
+			if tc.valid {
+				assert.NoError(t, create.Validate())
+				assert.NoError(t, update.Validate())
+				return
+			}
+			assert.EqualError(t, create.Validate(), invalidSerial)
+			assert.EqualError(t, update.Validate(), invalidSerial)
+		})
+	}
+}
+
 func TestAPIExpectedMachineCreateRequest_Validate(t *testing.T) {
 	emptyString := ""
 	validChassisSerial := "CHASSIS123"
@@ -83,22 +120,6 @@ func TestAPIExpectedMachineCreateRequest_Validate(t *testing.T) {
 			},
 			expectErr:     true,
 			expectedError: "defaultBmcPassword: BMC password must be 255 characters or less.",
-		},
-		{
-			desc: "ChassisSerialNumber with 32 multibyte characters",
-			obj: APIExpectedMachineCreateRequest{
-				BmcMacAddress:       "00:11:22:33:44:55",
-				ChassisSerialNumber: strings.Repeat("é", 32),
-			},
-		},
-		{
-			desc: "ChassisSerialNumber with 33 multibyte characters",
-			obj: APIExpectedMachineCreateRequest{
-				BmcMacAddress:       "00:11:22:33:44:55",
-				ChassisSerialNumber: strings.Repeat("é", 33),
-			},
-			expectErr:     true,
-			expectedError: "chassisSerialNumber: Chassis serial number must be 32 characters or less.",
 		},
 		{
 			desc: "loopback replacement requires interfaces",
@@ -1221,20 +1242,6 @@ func TestAPIExpectedMachineUpdateRequest_Validate(t *testing.T) {
 			},
 			expectErr:     true,
 			expectedError: "defaultBmcPassword: BMC Password must be 1-255 characters.",
-		},
-		{
-			desc: "ChassisSerialNumber with 32 multibyte characters",
-			obj: APIExpectedMachineUpdateRequest{
-				ChassisSerialNumber: cutil.GetPtr(strings.Repeat("é", 32)),
-			},
-		},
-		{
-			desc: "ChassisSerialNumber with 33 multibyte characters",
-			obj: APIExpectedMachineUpdateRequest{
-				ChassisSerialNumber: cutil.GetPtr(strings.Repeat("é", 33)),
-			},
-			expectErr:     true,
-			expectedError: "chassisSerialNumber: Chassis Serial Number must be 1-32 characters.",
 		},
 		{
 			desc:      "loopback replacement requires interfaces",
