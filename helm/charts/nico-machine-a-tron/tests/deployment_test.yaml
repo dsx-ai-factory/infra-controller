@@ -116,6 +116,27 @@ tests:
             protocol: TCP
         template: deployment.yaml
 
+  - it: should pass env and extraEnv to the container
+    set:
+      env:
+        RUST_LOG: debug
+      extraEnv:
+        - name: EXTRA
+          value: "1"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: RUST_LOG
+            value: debug
+        template: deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: EXTRA
+            value: "1"
+        template: deployment.yaml
+
   - it: should mount persisted machine state when persistence is enabled
     set:
       persistence:
