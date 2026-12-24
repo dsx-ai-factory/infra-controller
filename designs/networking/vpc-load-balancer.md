@@ -12,7 +12,7 @@ Requirement: [#10319](https://github.com/dsx-ai-factory/infra-controller/issues/
 - Each backend's own DPU translates the VIP to its backend, sends the replies back from the VIP, checks the backend, and announces the VIP to the leaf only while the check passes. The leaf spreads clients across the DPUs that announce the VIP. No device is shared between backends.
 - A load balancer is `ready` while at least one backend's DPU has the rules staged and announces the VIP. With no healthy backend it reads `pending`, with the reason in its status message.
 - Internal VIPs stay with host BGP anycast, which NICo already supports.
-- A `NatGateway` gives a VPC outbound port translation. A VPC can have several, each for its own source prefixes. With an `address` the edge DPUs of the VPC's edge group translate the gateway's prefixes to that one address. Without an `address` each tray DPU translates its own instance to an egress address of its own.
+- A `NatGateway` gives a VPC outbound port translation. A VPC can have several, each for its own source prefixes. With an `address` the edge DPUs (gateway DPUs) of the VPC's edge group translate the gateway's prefixes to that one address. Without an `address` each tray DPU translates its own instance to an egress address of its own.
 - Every edge DPU of the group renders a gateway with an address, and one of them is preferred for the VPC. The others are standby and take over when the preferred one is gone. A failover resets the VPC's open connections through the gateway, and new connections work once the routes have moved.
 
 ## 1. Introduction
@@ -38,7 +38,7 @@ On [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988) the m
 - **Backend.** An instance in `backend_instance_ids`. Its DPU translates for it, checks it and announces the VIP for it.
 - **Health check.** A TCP connect or an HTTP GET that the backend's DPU sends to its own backend on an interval, with a healthy and an unhealthy threshold.
 - **Internet link.** A tray DPU's uplink sub-interface toward the leaf's internet VRF for one VPC, with an eBGP session to the leaf. The document `vpc-public-ip.md` defines it.
-- **Edge DPU.** A gateway node: the DPU of a server that runs no tenant instance, listed in `[[edge_dpus]]`. NICo configures it through DPF and HBN like any other DPU. It carries each VPC of its group in the VPC's own routing instance and runs the services that need a fixed address or a session with something outside the site: public IPs in edge placement, NAT gateways with an address, and interconnects.
+- **Edge DPU (gateway DPU).** The DPU of a server that runs no tenant instance, listed in `[[edge_dpus]]`. NICo configures it through DPF and HBN like any other DPU. It carries each VPC of its group in the VPC's own routing instance and runs the services that need a fixed address or a session with something outside the site: public IPs in edge placement, NAT gateways with an address, and interconnects.
 - **Edge group.** The edge DPUs that share a `group` name in `[[edge_dpus]]`, typically two. They back each other up. A VPC with an edge service lives on one group: a NAT gateway with an address holds the VPC's internet slot on every edge DPU of its VPC's group, and only they render it.
 - **Tray DPU.** A DPU in front of a tenant host. It carries the VPCs of its host's instance.
 - **Preferred edge DPU.** The edge DPU of the group that carries a VPC's traffic through its gateways. Core picks it per VPC (section 3.11).
@@ -66,7 +66,7 @@ Out of scope: internal VIPs (host BGP anycast), SCTP listeners, TLS termination 
 
 ### 2.1 Where Each Edge Service Lives
 
-Two kinds of DPU do the work. A tray DPU is the DPU in front of a tenant host, and what it renders serves only its own host. An edge DPU is a gateway node: the DPU of a server that runs no tenant instance, whose uplinks carry operator-provisioned VLAN slots to the border and to customer routers. It holds a copy of each VPC of its group, so to the VPC's tray DPUs it is one more VTEP of the VPC, and the services that need one fixed address or a session with something outside the site run there. Edge DPUs come in groups, typically two, so one carries on when the other fails.
+Two kinds of DPU do the work. A tray DPU is the DPU in front of a tenant host, and what it renders serves only its own host. An edge DPU, or gateway DPU, is the DPU of a server that runs no tenant instance, whose uplinks carry operator-provisioned VLAN slots to the border and to customer routers. It holds a copy of each VPC of its group, so to the VPC's tray DPUs it is one more VTEP of the VPC, and the services that need one fixed address or a session with something outside the site run there. Edge DPUs come in groups, typically two, so one carries on when the other fails.
 
 The focused boxes carry the load-balancer listeners and distributed egress on each host's own DPU, and the NAT gateway with an address on the edge DPUs.
 
