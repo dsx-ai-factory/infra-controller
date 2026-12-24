@@ -991,8 +991,12 @@ paths:
                         crossTenantInterfaceCreation: false
                     created: '2019-08-24T14:15:22Z'
                     updated: '2019-08-24T14:15:22Z'
+        '400':
+          $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
       operationId: get-tenant-account
       description: |-
         Retrieve a Tenant Account by ID.
@@ -1071,6 +1075,8 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
       tags:
         - Tenant Account
       description: |-
@@ -9708,8 +9714,14 @@ paths:
                 example-1:
                   value:
                     message: Deletion request was accepted
+        '400':
+          $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          $ref: '#/components/responses/GenericHttpError'
       description: |-
         Delete a Machine's association with an Instance Type.
 
@@ -13589,6 +13601,8 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
       tags:
         - Machine
       description: |
@@ -21125,8 +21139,12 @@ paths:
                 example-1:
                   value:
                     message: Deletion request was accepted
+        '400':
+          $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
       description: |-
         Delete an SSH key for the current Tenant by ID.
 
@@ -21159,6 +21177,10 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
       description: |-
         Update an SSH Key for the current Tenant by ID.
 
