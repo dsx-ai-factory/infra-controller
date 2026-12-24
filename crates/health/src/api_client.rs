@@ -1030,6 +1030,7 @@ impl ApiEndpointSource {
             metadata,
             rack_id,
             labels: Default::default(),
+            periodic_logs: false,
             bmc: cached.client,
         }))
     }

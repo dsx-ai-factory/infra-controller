@@ -78,6 +78,9 @@ pub struct BmcEndpoint {
     pub metadata: Option<EndpointMetadata>,
     pub rack_id: Option<RackId>,
     pub labels: BTreeMap<String, String>,
+    /// Opt-in to periodic Redfish log collection for an endpoint without
+    /// metadata. Set only by the static source; ignored when `metadata` is set.
+    pub periodic_logs: bool,
     pub bmc: Arc<BmcClient>,
 }
 
@@ -195,7 +198,9 @@ impl BmcEndpoint {
             // and `Message` but a null `MessageId`; see `message_identity` in
             // `collectors/logs/redfish.rs` for how identity is recovered.
             Some(EndpointMetadata::PowerShelf(_)) => true,
-            None => false,
+            // An endpoint without metadata opts in only through a static
+            // endpoint's `periodic_logs`; every other source leaves it false.
+            None => self.periodic_logs,
         }
     }
 
@@ -553,7 +558,7 @@ mod tests {
                     expect: true,
                 },
                 Check {
-                    scenario: "endpoint without metadata is not eligible",
+                    scenario: "endpoint without metadata is not eligible by default",
                     input: None,
                     expect: false,
                 },
@@ -561,6 +566,44 @@ mod tests {
             |metadata| {
                 let mut endpoint = test_endpoint(mac("00:11:22:33:44:55"));
                 endpoint.metadata = metadata;
+
+                endpoint.supports_periodic_logs()
+            },
+        );
+    }
+
+    #[test]
+    fn periodic_logs_opt_in_applies_only_without_metadata() {
+        let switch_host = EndpointMetadata::Switch(SwitchData {
+            log_checkpoint_identity: None,
+            id: None,
+            serial: None,
+            slot_number: None,
+            tray_index: None,
+            nvlink_domain_uuid: None,
+            endpoint_role: SwitchEndpointRole::Host,
+            is_primary: false,
+            nmxc_enabled: false,
+            nmxt_enabled: false,
+        });
+
+        check_values(
+            [
+                Check {
+                    scenario: "endpoint without metadata that opts in is eligible",
+                    input: None,
+                    expect: true,
+                },
+                Check {
+                    scenario: "opt-in does not make a switch host eligible",
+                    input: Some(switch_host),
+                    expect: false,
+                },
+            ],
+            |metadata| {
+                let mut endpoint = test_endpoint(mac("00:11:22:33:44:55"));
+                endpoint.metadata = metadata;
+                endpoint.periodic_logs = true;
 
                 endpoint.supports_periodic_logs()
             },

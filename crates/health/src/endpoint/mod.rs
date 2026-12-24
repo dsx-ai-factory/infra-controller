@@ -75,6 +75,7 @@ pub(crate) mod test_support {
             metadata,
             rack_id,
             labels: Default::default(),
+            periodic_logs: false,
             bmc,
         }
     }

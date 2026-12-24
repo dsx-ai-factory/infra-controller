@@ -391,6 +391,15 @@ match `[a-zA-Z_][a-zA-Z0-9_]*`. Names owned by the health service, such as
 Custom labels are exported as Prometheus labels and OTLP resource attributes,
 as a `labels` object in JSONL logs, and as a structured map in tracing events.
 
+Periodic BMC log collection, and the `auto` mode fallback to it, reads the
+LogServices of machine, switch BMC, and power-shelf endpoints. A static endpoint
+without a `machine`, `power_shelf`, or `switch` table is collected only when it
+sets `periodic_logs = true`. Setting `periodic_logs = true` on an entry that has
+one of those tables fails validation. `periodic_logs = false` is the default and
+does not turn collection off: eligibility of machine, switch BMC, and
+power-shelf endpoints follows their metadata. Endpoints from the cluster source
+are not collected.
+
 Collector defaults from the example config:
 
 | Area | Parameter | Example value | Meaning |
