@@ -197,7 +197,7 @@ gw_report_stale_after = "3m"
 gw_max_vpcs_per_dpu = 20
 
 [tray_internet]
-vlans = [3901, 3902, 3903, 3904]
+vlans = [2994, 2995, 2996, 2997]
 link_pool = "100.127.0.0/24"
 peer_asn = 65100
 uplink = "p0_if"
@@ -206,7 +206,7 @@ egress_pool = "203.0.113.128/25"
 
 `public_ip_pool` is optional. With it, a public IP created without an address gets the lowest free address of the pool. Core leaves out the pool's first and last address, every address a public IP, NAT gateway or load balancer holds, and every address on hold after a release. An empty pool returns `RESOURCE_EXHAUSTED`. Without the pool, every create has to supply the address.
 
-`public_ip_placement` is `gw` or `tray`, and `gw` is the default. `tray` needs the `[tray_internet]` section. Core refuses to start with tray placement and no section, with an empty or repeated VLAN, a VLAN outside 1 to 4094, a `link_pool` that holds no /31, `peer_asn = 0`, an empty `uplink`, an `egress_pool` that overlaps `link_pool`, or a `link_pool` or `egress_pool` that overlaps `public_ip_pool`.
+`public_ip_placement` is `gw` or `tray`, and `gw` is the default. `tray` needs the `[tray_internet]` section. Core refuses to start with tray placement and no section, with an empty or repeated VLAN, a VLAN outside 1 to 4094, a `link_pool` that holds no /31, `peer_asn = 0`, an empty `uplink`, an `egress_pool` that overlaps `link_pool`, or a `link_pool` or `egress_pool` that overlaps `public_ip_pool`. The list has to leave out the VLANs the leaves reserve, which Core can't see. Cumulus Linux reserves 3725 to 4064 by default.
 
 The three pools are site address space and stay out of every VPC. Core refuses to start when one of them overlaps a stored VPC prefix or network segment prefix, and `CreateVpcPrefix` refuses a prefix that overlaps one. A link's sub-interface is in the VPC's VRF, so with `link_pool = "10.20.1.0/24"` in a VPC that uses `10.20.1.0/24` the DPU could take an instance's address.
 
@@ -329,12 +329,12 @@ A distributed gateway reads:
 
 In tray placement, for each VPC of its instance with a public IP, an egress address or a load-balancer backend, the DPU gets one sub-interface on the configured uplink, in the VPC's VRF, with a /31 and an eBGP session to the leaf.
 
-Core allocates the link: the DPU's lowest free VLAN of `vlans` and the lowest free /31 of `link_pool` at the site. bastion-1's DPU gets VLAN 3901 and `100.127.0.0/31`, with the leaf on `100.127.0.0` and the DPU on `100.127.0.1`. db-1's DPU gets VLAN 3901 and `100.127.0.2/31`.
+Core allocates the link: the DPU's lowest free VLAN of `vlans` and the lowest free /31 of `link_pool` at the site. bastion-1's DPU gets VLAN 2994 and `100.127.0.0/31`, with the leaf on `100.127.0.0` and the DPU on `100.127.0.1`. db-1's DPU gets VLAN 2994 and `100.127.0.2/31`.
 
 NICo does not configure the leaf. For each link, the tray port's sub-interface for the VLAN is in the internet VRF with the even address of the link's /31, and the leaf peers with the odd address. An example of the leaf side of bastion-1's link:
 
 ```text
-interface swp12.3901
+interface swp12.2994
  vrf internet
  ip address 100.127.0.0/31
 !
@@ -355,10 +355,10 @@ On bastion-1's DPU, the agent renders the sub-interface and its rules through NV
 
 ```yaml
 interface:
-  p0_if.3901:
+  p0_if.2994:
     type: sub
     base-interface: p0_if
-    vlan: 3901
+    vlan: 2994
     ip:
       address:
         100.127.0.1/31: {}
@@ -432,7 +432,7 @@ If these leaked, every other DPU in `prod`, and every DPU of a peered VPC, would
 Inbound to bastion-1, tray placement:
 
 1. A client at `198.51.100.7` sends to `203.0.113.25:22`. The border and the leaf route it to `100.127.0.1`, bastion-1's DPU, which announced the /32.
-2. On `p0_if.3901`, rule 1 of `pubip_dnat_2024501` rewrites the destination to `10.20.1.5`.
+2. On `p0_if.2994`, rule 1 of `pubip_dnat_2024501` rewrites the destination to `10.20.1.5`.
 3. The VRF routes it to bastion-1's physical interface.
 4. The reply from `10.20.1.5` matches rule 1 of `pubip_snat_2024501`, leaves as `203.0.113.25` and follows the leaf default out.
 
