@@ -2169,6 +2169,8 @@ Every active DPF deployment must use distinct `deployment_name`, `flavor_name`, 
 
 BF4 generic/Astra selection uses the current Expected Machine interface declaration. Changing an existing DPF-ingested BF4 host between generic BF4 and Astra is [unsupported until a complete transition is qualified](../../../../docs/provisioning/expected-machine-interfaces.md#change-bf4-deployment-class). Preserve exact, case-sensitive `nic_type == "CX9"` presence, including with empty service-VPC family lists. Managed-host reset and ordinary DPU reprovisioning are insufficient.
 
+Before changing a deployment's node selector, add the new labels to every existing DPUNode that should remain selected and verify the match. Applying a selector that excludes an existing node can cause DPF to remove its DPU from the DPUSet and trigger reprovisioning.
+
 Install and verify the family runtime and NAD before admitting an authorized canary. Qualify its complete traffic path before admitting other workloads. A written deployment block must include its required identity fields and provisioning source:
 
 ```toml
