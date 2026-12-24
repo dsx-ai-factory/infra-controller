@@ -1941,6 +1941,14 @@ impl SetupCommand {
     pub(crate) fn installs_dpf(&self) -> bool {
         self.last_of("--skip-dpf", "--install-dpf", self.env_skip_dpf)
     }
+    /// DPF runs the DPU cluster on Kamaji unless `setup.sh` is given an existing cluster.
+    pub(crate) fn installs_dpf_on_kamaji(&self, setup: &Setup) -> bool {
+        self.installs_dpf()
+            && matches!(
+                self.variable("NICO_DPF_EXISTING_CLUSTER_KUBECONFIG", setup),
+                Resolved::Absent | Resolved::Plain("")
+            )
+    }
     pub(crate) fn installs_rms(&self) -> bool {
         self.last_of("--skip-rms", "--install-rms", self.env_skip_rms)
     }
@@ -3554,6 +3562,7 @@ pub(crate) const SETUP_SH_VARIABLES: &[&str] = &[
     "NICO_DPF_DPU_AGENT_CHART_VERSION",
     "NICO_DPF_DPU_CLUSTER_VIP",
     "NICO_DPF_DPU_INTERFACE",
+    "NICO_DPF_EXISTING_CLUSTER_KUBECONFIG",
     "NICO_DPF_FMDS_CHART_VERSION",
     "NICO_DPF_HELM_REPO_CARBIDE",
     "NICO_DPF_HELM_REPO_HTTPS",
