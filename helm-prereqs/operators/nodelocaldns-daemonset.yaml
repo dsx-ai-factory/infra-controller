@@ -1,7 +1,8 @@
 # NodeLocal DNSCache DaemonSet — Kubespray clusters ONLY
 #
 # This manifest is applied by setup.sh only when the Kubespray-created
-# ConfigMap "nodelocaldns" exists in kube-system. It references a ServiceAccount
+# ConfigMap "nodelocaldns" exists in kube-system and the DaemonSet does not;
+# an existing DaemonSet is left as it is. It references a ServiceAccount
 # and ConfigMap that Kubespray creates as part of cluster provisioning.
 #
 # DO NOT apply this on kubeadm or other non-Kubespray clusters — the
