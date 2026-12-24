@@ -1775,6 +1775,8 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		{name: "machine validation results", path: []string{"machine", "validation", "results", "list"}},
 		{name: "machine validation runs", path: []string{"machine", "validation", "runs", "list"}},
 		{name: "machine validation start", path: []string{"machine", "validation", "start"}},
+		{name: "machine power state get", path: []string{"machine", "power-state", "get"}},
+		{name: "machine state history get", path: []string{"machine", "state-history", "get"}},
 		{name: "rack health report delete", path: []string{"rack", "health-report", "delete"}},
 		{name: "rack health report list", path: []string{"rack", "health-report", "list"}},
 		{name: "rack health report update", path: []string{"rack", "health-report", "update"}},
@@ -2615,6 +2617,14 @@ func testNewAppPowerCommands(t *testing.T) {
 			method:   http.MethodPatch,
 			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","action":"ForceRestart"}`,
 			wantPath: "/v2/org/test-org/nico/dpu/dpu-01/power",
+		},
+		{
+			// The Machine getter takes no site selector and must not collide with the PATCH alias.
+			name:     "read machine power state",
+			command:  []string{"machine", "power-state", "get"},
+			args:     []string{"machine-1"},
+			method:   http.MethodGet,
+			wantPath: "/v2/org/test-org/nico/machine/machine-1/power",
 		},
 	}
 

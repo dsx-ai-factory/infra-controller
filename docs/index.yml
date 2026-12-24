@@ -536,10 +536,14 @@ navigation:
                   path: automation/ansible/modules/machine_label_key_value_info.md
                 - page: machine_power
                   path: automation/ansible/modules/machine_power.md
+                - page: machine_power_info
+                  path: automation/ansible/modules/machine_power_info.md
                 - page: machine_spectrumx_multiplane
                   path: automation/ansible/modules/machine_spectrumx_multiplane.md
                 - page: machine_spectrumx_multiplane_info
                   path: automation/ansible/modules/machine_spectrumx_multiplane_info.md
+                - page: machine_state_history_info
+                  path: automation/ansible/modules/machine_state_history_info.md
                 - page: machine_validation_result_info
                   path: automation/ansible/modules/machine_validation_result_info.md
                 - page: machine_validation_run
