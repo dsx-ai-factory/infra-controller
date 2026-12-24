@@ -1134,7 +1134,10 @@ pub fn build_deployment(
             service: None,
         }];
 
-        for (service_name, chain_ifname) in chained_svc_if {
+        let (hbn, others): (Vec<_>, Vec<_>) = chained_svc_if
+            .iter()
+            .partition(|(service_name, _)| service_name == DOCA_HBN_SERVICE_NAME);
+        for (service_name, chain_ifname) in others.into_iter().chain(hbn) {
             ports.push(DpuDeploymentServiceChainsSwitchesPorts {
                 service_interface: None,
                 service: Some(DpuDeploymentServiceChainsSwitchesPortsService {
@@ -5766,6 +5769,51 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["p0", "p1", "c2pf3", "c2pf3vf4"]
         );
+    }
+
+    #[test]
+    fn build_deployment_puts_hbn_last_on_shared_ports() {
+        let interfaces = with_dhcp_on_all_static_vfs(build_deployment_dpu_interfaces(
+            DpuDeploymentType::Bf3,
+            crate::DEFAULT_DPU_NUM_OF_VFS,
+            None,
+        ));
+        let deployment = build_deployment(
+            &[],
+            "deployment",
+            &DpuProvisioningSource::Bfb("bfb".to_string()),
+            "flavor",
+            TEST_NAMESPACE,
+            &interfaces,
+            BTreeMap::new(),
+            DpuDeploymentType::Bf3,
+        );
+
+        let shared_ports = deployment
+            .spec
+            .service_chains
+            .unwrap()
+            .switches
+            .into_iter()
+            .map(|switch| {
+                switch
+                    .ports
+                    .into_iter()
+                    .filter_map(|port| port.service)
+                    .map(|service| service.name)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|services| services.len() > 1)
+            .collect::<Vec<_>>();
+
+        assert_eq!(shared_ports.len(), 15);
+        for services in shared_ports {
+            assert_eq!(
+                services.last().map(String::as_str),
+                Some(DOCA_HBN_SERVICE_NAME),
+                "{services:?}"
+            );
+        }
     }
 
     /// Verifies configured inventories add their exact service endpoint population to the reserved
