@@ -211,6 +211,9 @@ struct RedfishSimState {
         tokio::sync::oneshot::Receiver<()>,
     )>,
     service_root_delay: Duration,
+    /// When set, `get_service_root` fails with this HTTP status, as a BMC that
+    /// rejects the unauthenticated service-root read.
+    service_root_status: Option<http::StatusCode>,
     component_integrities_delay: Duration,
     /// Observe and pause one UEFI password change while a test changes the
     /// site target.
@@ -830,6 +833,11 @@ impl RedfishSim {
         } else {
             None
         };
+    }
+
+    /// Make `get_service_root` fail with `status` (or succeed again with `None`).
+    pub fn set_service_root_status(&self, status: Option<http::StatusCode>) {
+        self.state.lock().unwrap().service_root_status = status;
     }
 
     /// Enable opt-in authentication enforcement (see [`RedfishSimState::enforce_auth`]):
@@ -2300,6 +2308,13 @@ impl Redfish for RedfishSimClient {
                 tokio::time::sleep(delay).await;
             }
             let state = self.state.lock().unwrap();
+            if let Some(status) = state.service_root_status {
+                return Err(sim_http_error(
+                    status,
+                    "/redfish/v1",
+                    "sim: service root rejected",
+                ));
+            }
             let vendor = state
                 .service_root_vendor
                 .clone()

@@ -355,10 +355,28 @@ impl EndpointExplorer for BmcEndpointExplorer {
             }),
             _ => None,
         };
+        // The service-root read carries no credential, so a 401 or 403 there
+        // spends no login attempt, and it gets the same retry allowance as a
+        // credentialed rejection rather than latching AvoidLockout at once. A
+        // power shelf is the exception: after a rejected service root, its
+        // vendor is read from the chassis with credentials, so a rejection there
+        // still latches on the first failure, as it did before.
+        let vendor_probe_uses_credentials = power_shelf_credentials.is_some();
         let (vendor, _) = self
             .bmc_client
             .resolve_redfish_vendor(bmc_ip_address, power_shelf_credentials)
-            .await?;
+            .await
+            .map_err(|error| {
+                if vendor_probe_uses_credentials {
+                    return error;
+                }
+                retry_unauthorized(
+                    error,
+                    last_exploration_error,
+                    bmc_ip_address,
+                    bmc_mac_address,
+                )
+            })?;
 
         tracing::debug!(
             target: "carbide_diagnostics::bmc_redfish_supported",
@@ -367,65 +385,82 @@ impl EndpointExplorer for BmcEndpointExplorer {
             "BMC supports Redfish"
         );
 
-        match self
-            .generate_exploration_report(
-                bmc_ip_address,
-                BmcAccess::Established(EstablishedBmc {
-                    bmc_mac_address,
-                    credentials: credentials?.clone(),
-                }),
-                boot_interface,
-                boot_address_family,
-            )
-            .await
-        {
-            Ok(report) => Ok(report),
+        self.generate_exploration_report(
+            bmc_ip_address,
+            BmcAccess::Established(EstablishedBmc {
+                bmc_mac_address,
+                credentials: credentials?.clone(),
+            }),
+            boot_interface,
+            boot_address_family,
+        )
+        .await
+        .map_err(|error| {
             // BMCs can return intermittent 401 errors even with valid
             // credentials.
-            // Allow up to MAX_AUTH_RETRIES before escalating to regular Unauthorized.
-            Err(EndpointExplorationError::Unauthorized {
-                details,
-                response_body,
-                response_code,
-            }) => {
-                const MAX_AUTH_RETRIES: u32 = 5;
+            retry_unauthorized(
+                error,
+                last_exploration_error,
+                bmc_ip_address,
+                bmc_mac_address,
+            )
+        })
+    }
+}
 
-                let previous_count = last_exploration_error
-                    .and_then(|e| e.intermittent_unauthorized_count())
-                    .unwrap_or(0);
-                let consecutive_count = previous_count + 1;
+/// Consecutive explorations that may end in a 401 or 403 before the endpoint is
+/// treated as `Unauthorized`.
+const MAX_AUTH_RETRIES: u32 = 5;
 
-                if consecutive_count > MAX_AUTH_RETRIES {
-                    tracing::warn!(
-                        %bmc_ip_address,
-                        %bmc_mac_address,
-                        reason = %details,
-                        consecutive_unauthorized_count = consecutive_count,
-                        "BMC unauthorized error persisted - escalating to Unauthorized"
-                    );
-                    return Err(EndpointExplorationError::Unauthorized {
-                        details,
-                        response_body,
-                        response_code,
-                    });
-                }
-
-                tracing::warn!(
-                    %bmc_ip_address,
-                    %bmc_mac_address,
-                    reason = %details,
-                    consecutive_unauthorized_count = consecutive_count,
-                    "BMC unauthorized error - treating as intermittent"
-                );
-                return Err(EndpointExplorationError::IntermittentUnauthorized {
-                    details,
-                    response_body,
-                    response_code,
-                    consecutive_count,
-                });
-            }
-            Err(e) => Err(e),
-        }
+/// BMCs can answer 401 or 403 intermittently, even with valid credentials, so an
+/// `Unauthorized` error is reported as `IntermittentUnauthorized` and retried
+/// until it has persisted for more than [`MAX_AUTH_RETRIES`] consecutive
+/// explorations. Only then is it returned as `Unauthorized`, which the next
+/// exploration turns into `AvoidLockout`. Any other error is returned unchanged.
+fn retry_unauthorized(
+    error: EndpointExplorationError,
+    last_exploration_error: Option<&EndpointExplorationError>,
+    bmc_ip_address: SocketAddr,
+    bmc_mac_address: MacAddress,
+) -> EndpointExplorationError {
+    let EndpointExplorationError::Unauthorized {
+        details,
+        response_body,
+        response_code,
+    } = error
+    else {
+        return error;
+    };
+    let consecutive_count = last_exploration_error
+        .and_then(|e| e.intermittent_unauthorized_count())
+        .unwrap_or(0)
+        + 1;
+    if consecutive_count > MAX_AUTH_RETRIES {
+        tracing::warn!(
+            %bmc_ip_address,
+            %bmc_mac_address,
+            reason = %details,
+            consecutive_unauthorized_count = consecutive_count,
+            "BMC unauthorized error persisted - escalating to Unauthorized"
+        );
+        return EndpointExplorationError::Unauthorized {
+            details,
+            response_body,
+            response_code,
+        };
+    }
+    tracing::warn!(
+        %bmc_ip_address,
+        %bmc_mac_address,
+        reason = %details,
+        consecutive_unauthorized_count = consecutive_count,
+        "BMC unauthorized error - treating as intermittent"
+    );
+    EndpointExplorationError::IntermittentUnauthorized {
+        details,
+        response_body,
+        response_code,
+        consecutive_count,
     }
 }
 
@@ -1328,6 +1363,104 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].level, tracing::Level::ERROR);
+    }
+
+    /// A 401 or 403 on the unauthenticated service-root read spends no login
+    /// attempt, so it is retried like a credentialed rejection instead of
+    /// latching `AvoidLockout` after one failure.
+    #[tokio::test]
+    async fn service_root_rejection_is_retried_before_it_latches() {
+        for status in [http::StatusCode::UNAUTHORIZED, http::StatusCode::FORBIDDEN] {
+            let sim = Arc::new(RedfishSim::default());
+            sim.set_service_root_status(Some(status));
+            let explorer = explorer_with_redfish_sim(sim);
+            let interface =
+                MachineInterfaceSnapshot::mock_with_mac("02:00:00:00:00:01".parse().unwrap());
+            let credentials_unavailable = EndpointExplorationError::SecretsEngineError {
+                cause: "credentials must not be read".to_string(),
+            };
+            let explore = async |last: Option<&EndpointExplorationError>| {
+                explorer
+                    .explore_endpoint(
+                        "127.0.0.1:443".parse().unwrap(),
+                        &interface,
+                        None,
+                        last,
+                        None,
+                        IpAddressFamily::Ipv4,
+                        Err(credentials_unavailable.clone()),
+                    )
+                    .await
+                    .unwrap_err()
+            };
+
+            let mut last = None;
+            for expected_count in 1..=MAX_AUTH_RETRIES {
+                let error = explore(last.as_ref()).await;
+                assert_eq!(
+                    error.intermittent_unauthorized_count(),
+                    Some(expected_count),
+                    "{status}: {error:?}"
+                );
+                assert!(!error.is_unauthorized(), "{status}");
+                last = Some(error);
+            }
+            let error = explore(last.as_ref()).await;
+            assert!(
+                matches!(&error, EndpointExplorationError::Unauthorized { .. }),
+                "{status}: {error:?}"
+            );
+            assert_eq!(
+                explore(Some(&error)).await,
+                EndpointExplorationError::AvoidLockout,
+                "{status}"
+            );
+        }
+    }
+
+    /// A power shelf whose service root rejects the anonymous read has its
+    /// vendor read from the chassis with credentials. A rejection there must not
+    /// earn retries that would repeat those credentialed requests, so it is
+    /// `Unauthorized` at once and the next exploration avoids the BMC.
+    #[tokio::test]
+    async fn power_shelf_service_root_rejection_latches_at_once() {
+        let sim = Arc::new(RedfishSim::default());
+        sim.set_service_root_status(Some(http::StatusCode::UNAUTHORIZED));
+        let explorer = explorer_with_redfish_sim(sim);
+        let bmc_mac_address = "02:00:00:00:00:01".parse().unwrap();
+        let interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);
+        let bmc_ip_address: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let expected = ExpectedEntity::PowerShelf(ExpectedPowerShelf {
+            bmc_mac_address,
+            bmc_username: "root".to_string(),
+            bmc_password: "factory_password".to_string(),
+            ..Default::default()
+        });
+        let credentials = Credentials::new("root", "rejected");
+        let explore = async |last: Option<&EndpointExplorationError>| {
+            explorer
+                .explore_endpoint(
+                    bmc_ip_address,
+                    &interface,
+                    Some(&expected),
+                    last,
+                    None,
+                    IpAddressFamily::Ipv4,
+                    Ok(&credentials),
+                )
+                .await
+                .unwrap_err()
+        };
+
+        let error = explore(None).await;
+        assert!(
+            matches!(&error, EndpointExplorationError::Unauthorized { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            explore(Some(&error)).await,
+            EndpointExplorationError::AvoidLockout
+        );
     }
 
     async fn explore_router_in_default_mode(
