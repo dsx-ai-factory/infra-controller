@@ -41,7 +41,7 @@ use crate::collectors::{
     Collector, GnmiRetainedCache, LogDowngradeRegistry, NmxcSchemaOverride, SharedInventory,
 };
 use crate::config::{
-    AttributesConfig, Config, Configurable, DiscoveryConfig,
+    AttributesConfig, Config, Configurable, DiscoveryConfig, DriveHealthConfig,
     FirmwareCollectorConfig as FirmwareCollectorOptions, GpuInventoryConfig,
     LeakDetectorCollectorConfig as LeakDetectorCollectorOptions,
     LogsCollectorConfig as LogsCollectorOptions, ManagerCollectorConfig as ManagerCollectorOptions,
@@ -71,12 +71,13 @@ pub(super) enum CollectorKind {
     NvueRest,
     NvueGnmi,
     GpuInventory,
+    DriveHealth,
     Manager,
     Reachability,
 }
 
 impl CollectorKind {
-    pub(super) const ALL: [CollectorKind; 13] = [
+    pub(super) const ALL: [CollectorKind; 14] = [
         CollectorKind::Discovery,
         CollectorKind::Sensor,
         CollectorKind::Metrics,
@@ -89,6 +90,7 @@ impl CollectorKind {
         CollectorKind::NvueRest,
         CollectorKind::NvueGnmi,
         CollectorKind::GpuInventory,
+        CollectorKind::DriveHealth,
         CollectorKind::Manager,
     ];
 }
@@ -137,6 +139,7 @@ pub(super) struct CollectorState {
     nvue_gnmi: HashMap<Cow<'static, str>, Collector>,
     gnmi_caches: HashMap<Cow<'static, str>, GnmiRetainedCache>,
     gpu_inventory: HashMap<Cow<'static, str>, Collector>,
+    drive_health: HashMap<Cow<'static, str>, Collector>,
     manager: HashMap<Cow<'static, str>, Collector>,
     reachability: HashMap<Cow<'static, str>, Collector>,
     inventories: HashMap<Cow<'static, str>, SharedInventory<BmcClient>>,
@@ -183,6 +186,7 @@ impl CollectorState {
             nvue_gnmi: HashMap::new(),
             gnmi_caches: HashMap::new(),
             gpu_inventory: HashMap::new(),
+            drive_health: HashMap::new(),
             manager: HashMap::new(),
             reachability: HashMap::new(),
             inventories: HashMap::new(),
@@ -223,6 +227,7 @@ impl CollectorState {
             CollectorKind::NvueRest => &self.nvue_rest,
             CollectorKind::NvueGnmi => &self.nvue_gnmi,
             CollectorKind::GpuInventory => &self.gpu_inventory,
+            CollectorKind::DriveHealth => &self.drive_health,
             CollectorKind::Manager => &self.manager,
             CollectorKind::Reachability => &self.reachability,
         }
@@ -245,6 +250,7 @@ impl CollectorState {
             CollectorKind::NvueRest => &mut self.nvue_rest,
             CollectorKind::NvueGnmi => &mut self.nvue_gnmi,
             CollectorKind::GpuInventory => &mut self.gpu_inventory,
+            CollectorKind::DriveHealth => &mut self.drive_health,
             CollectorKind::Manager => &mut self.manager,
             CollectorKind::Reachability => &mut self.reachability,
         }
@@ -418,6 +424,7 @@ impl CollectorState {
             .chain(self.nvue_gnmi.keys())
             .chain(self.gnmi_caches.keys())
             .chain(self.gpu_inventory.keys())
+            .chain(self.drive_health.keys())
             .chain(self.manager.keys())
             .filter(|key| !active_keys.contains(*key))
             .cloned()
@@ -481,6 +488,7 @@ pub struct DiscoveryLoopContext {
     /// can consume its observations.
     pub(super) reachability_config: Option<ReachabilityCollectorConfig>,
     pub(crate) gpu_inventory_config: Configurable<GpuInventoryConfig>,
+    pub(super) drive_health_config: Configurable<DriveHealthConfig>,
     pub(crate) api_client: Option<Arc<ApiClientWrapper>>,
     pub(crate) log_downgrade_registry: Arc<LogDowngradeRegistry>,
 
@@ -595,6 +603,7 @@ impl DiscoveryLoopContext {
                 .is_enabled(),
             reachability_config,
             gpu_inventory_config: config.collectors.gpu_inventory.clone(),
+            drive_health_config: config.collectors.drive_health.clone(),
             api_client: match &config.endpoint_sources.carbide_api {
                 Configurable::Enabled(source_cfg) => Some(Arc::new(ApiClientWrapper::new(
                     source_cfg.root_ca.clone(),

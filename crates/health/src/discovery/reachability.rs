@@ -309,6 +309,7 @@ mod tests {
         config.collectors.firmware = Configurable::Disabled;
         config.collectors.leak_detector = Configurable::Disabled;
         config.collectors.gpu_inventory = Configurable::Disabled;
+        config.collectors.drive_health = Configurable::Disabled;
         config.collectors.nvue = Configurable::Disabled;
         config.collectors.nmxt = Configurable::Disabled;
         config.collectors.nmxc = Configurable::Disabled;

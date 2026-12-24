@@ -16,6 +16,7 @@
  */
 
 mod discovery;
+mod drive_health;
 mod entity_metrics;
 mod firmware;
 mod gpu_inventory;
@@ -35,6 +36,7 @@ mod sensors;
 mod telemetry;
 
 pub use discovery::{EntityDiscoveryCollector, EntityDiscoveryCollectorConfig};
+pub(crate) use drive_health::{DriveHealthCollector, DriveHealthCollectorConfig};
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use entity_metrics::catalogue_samples;
 pub use entity_metrics::{MetricsCollector, MetricsCollectorConfig};
