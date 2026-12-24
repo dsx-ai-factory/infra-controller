@@ -1,0 +1,16 @@
+---
+tags: ["unreleased", "machine-controller", "bios"]
+---
+
+## BIOS setup waits for the host to boot — unreleased
+
+When the settle check applies, `PollingBiosSetup` now completes once the host's Redfish `BootProgress` shows `OSBootStarted` or `OSRunning` after this BIOS attempt, judged against when NICo applied the settings and any reboot NICo requested after that. A boot from before the attempt does not count, even when the reboot record is older or missing. The compatibility fallbacks below and the settle timeout can also advance the step. Previously it could complete while the BMC was still applying the settings with extra power cycles, and the DPU-wait state then restarted the DPU in the middle of its boot.
+
+The compatibility fallbacks skip the wait on a successful read where `BootProgress` is missing, has no `LastState`, or is `OEM`, or shows `OSBootStarted` or `OSRunning` without a valid `LastStateTime`. A `LastState` of `None` waits, and a failed `BootProgress` read keeps polling until the settle timeout.
+
+### New and changed configuration
+
+| Setting | Change |
+| --- | --- |
+| `machine_state_controller.bios_apply_settle_timeout` | New. Maximum wait for boot progress after the current BIOS attempt, subject to the compatibility fallbacks above. The boot reference is the BIOS apply time or any later NICo reboot request. Older saved steps use polling entry in place of a missing apply time. The timeout starts at the later of the boot reference and entry into `PollingBiosSetup`. On expiry, the step continues with a warning. The default is `20m`. Set a value greater than `0s` and at most `60m`. |
+| `machine_state_controller.dpu_first_restart_delay` | New. Minimum time from entering a DPU-wait state to the first restart of a DPU that has not reported. If the `failure_retry_time` of an earlier restart has not passed, the first restart also waits for it. Later restarts use `failure_retry_time`, and the 15 retry periods start after this delay. Unset keeps the existing schedule, including the 5-minute fallback. When set, must be greater than `0s` and at most `30m`. |
