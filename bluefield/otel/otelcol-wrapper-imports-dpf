@@ -6,7 +6,9 @@ MAX_INTERVAL=30
 MAX_INTERVAL_REPEATED_COUNT=5
 
 CONFIG_FRAGMENTS_DIR=/etc/otelcol-contrib/config-fragments
-ADDITIONAL_CONFIGS=$(ls ${CONFIG_FRAGMENTS_DIR}/*.yaml 2>/dev/null | awk 'FNR==1 {printf " --config="$1} FNR>1 {printf " --config="$1}')
+# Fragments rendered by the nico-otelcol chart (dpfCollector.enabled); absent otherwise.
+CHART_FRAGMENTS_DIR=/etc/otelcol-contrib/chart-fragments
+ADDITIONAL_CONFIGS=$(ls ${CONFIG_FRAGMENTS_DIR}/*.yaml ${CHART_FRAGMENTS_DIR}/*.yaml 2>/dev/null | awk 'FNR==1 {printf " --config="$1} FNR>1 {printf " --config="$1}')
 
 interval=1
 interval_repeated_count=0

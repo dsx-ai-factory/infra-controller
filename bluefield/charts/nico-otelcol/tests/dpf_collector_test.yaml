@@ -1,0 +1,62 @@
+# dpfCollector makes nico-otelcol also do what the DPF opentelemetry-collector does.
+suite: DPF collector merge
+templates: [daemonset.yaml, dpf-collector.yaml]
+tests:
+  - it: renders nothing extra by default
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: dpf-collector.yaml
+      - notExists:
+          path: spec.template.spec.serviceAccountName
+        template: daemonset.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: K8S_NODE_IP
+            valueFrom:
+              fieldRef:
+                fieldPath: status.hostIP
+        template: daemonset.yaml
+
+  - it: renders the fragment, RBAC and the OTLP Service when enabled
+    release:
+      name: dpu-nico-otelcol
+    set:
+      dpfCollector.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 5
+        template: dpf-collector.yaml
+      - matchRegex:
+          path: data["dpf-collector.yaml"]
+          pattern: 'kubeletstats/dpf:'
+        documentIndex: 0
+        template: dpf-collector.yaml
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: dpu-nico-otelcol
+        template: daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: dpf-collector
+            mountPath: /etc/otelcol-contrib/chart-fragments
+            readOnly: true
+        template: daemonset.yaml
+
+  - it: names the OTLP Service after dpfCollector.serviceName
+    set:
+      dpfCollector.enabled: true
+      dpfCollector.serviceName: otel-test
+    asserts:
+      - equal:
+          path: metadata.name
+          value: otel-test
+        documentIndex: 4
+        template: dpf-collector.yaml
+      - equal:
+          path: spec.internalTrafficPolicy
+          value: Local
+        documentIndex: 4
+        template: dpf-collector.yaml
