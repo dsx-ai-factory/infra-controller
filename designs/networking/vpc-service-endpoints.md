@@ -720,7 +720,7 @@ Per endpoint: state, message, `dpus_expected` and `dpus_applied`, and the DPU th
 
 The three placements of the datapath, side by side:
 
-| | Leak a /32 between VRFs | Translate on each side's own DPU (chosen) | Translate on the edge DPUs |
+| | Leak a /32 between VRFs | Translate on each side's own DPU (chosen) | Translate on the edge DPUs (gateway DPUs) |
 |---|---|---|---|
 | Mechanism | The provider exports the service /32 under a service route target that consumers import. The provider imports the consumers' routes for the return path. Filters limit the rest. | Source rule on the consumer's DPU, listener rule on the backend's DPU, routed through the leaf's `services` VRF. | Each consumer VPC gets a gateway VRF on the edge, joined over EVPN. The edge translates source and destination. |
 | Overlapping prefixes | Fail. The provider's VRF needs a route back to every consumer, so no two consumers can overlap and none can overlap the provider. | Work between consumer and provider and between consumers. | Work between a consumer and the provider. Port translation shares one connection-tracking zone, so the VPCs on the edge DPUs cannot overlap each other. |
