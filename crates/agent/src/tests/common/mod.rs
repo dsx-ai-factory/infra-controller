@@ -139,6 +139,7 @@ pub(super) fn setup_agent_run_options(
             hbn_config_mode: crate::command_line::HbnConfigMode::ContainerExec,
             agent_platform_type: crate::command_line::AgentPlatformType::DpuOs,
             dhcp_server_interface_prepend: None,
+            disable_lldp_collection: false,
         }))),
     };
 
