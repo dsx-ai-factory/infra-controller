@@ -82191,9 +82191,13 @@ type GetComponentFirmwareDetailsRequest struct {
 	//	*GetComponentFirmwareDetailsRequest_MachineIds
 	//	*GetComponentFirmwareDetailsRequest_SwitchIds
 	//	*GetComponentFirmwareDetailsRequest_PowerShelfIds
-	Target        isGetComponentFirmwareDetailsRequest_Target `protobuf_oneof:"target"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Target isGetComponentFirmwareDetailsRequest_Target `protobuf_oneof:"target"`
+	// Request verified links between installed and expected entries for each device.
+	// Defaults to false. Servers that implement this RPC but predate the option
+	// return the independent sections and omit the links.
+	IncludeExpectedEntryIndices bool `protobuf:"varint,4,opt,name=include_expected_entry_indices,json=includeExpectedEntryIndices,proto3" json:"include_expected_entry_indices,omitempty"`
+	unknownFields               protoimpl.UnknownFields
+	sizeCache                   protoimpl.SizeCache
 }
 
 func (x *GetComponentFirmwareDetailsRequest) Reset() {
@@ -82258,6 +82262,13 @@ func (x *GetComponentFirmwareDetailsRequest) GetPowerShelfIds() *PowerShelfIdLis
 		}
 	}
 	return nil
+}
+
+func (x *GetComponentFirmwareDetailsRequest) GetIncludeExpectedEntryIndices() bool {
+	if x != nil {
+		return x.IncludeExpectedEntryIndices
+	}
+	return false
 }
 
 type isGetComponentFirmwareDetailsRequest_Target interface {
@@ -82632,9 +82643,16 @@ type ComponentFirmwareInventoryEntry struct {
 	//
 	//	*ComponentFirmwareInventoryEntry_Component
 	//	*ComponentFirmwareInventoryEntry_Error
-	Result        isComponentFirmwareInventoryEntry_Result `protobuf_oneof:"result"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Result isComponentFirmwareInventoryEntry_Result `protobuf_oneof:"result"`
+	// Zero-based index into this device's desired.host.entries or
+	// desired.comparisons.entries, according to the selected desired result.
+	// Present only when requested and the two reads identify one installed member
+	// and one expected row unambiguously. A version mismatch can still have a
+	// link. Missing or competing evidence leaves the entries available separately.
+	// Older producers omit this field.
+	ExpectedEntryIndex *uint32 `protobuf:"varint,4,opt,name=expected_entry_index,json=expectedEntryIndex,proto3,oneof" json:"expected_entry_index,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *ComponentFirmwareInventoryEntry) Reset() {
@@ -82697,6 +82715,13 @@ func (x *ComponentFirmwareInventoryEntry) GetError() *ComponentFirmwareError {
 		}
 	}
 	return nil
+}
+
+func (x *ComponentFirmwareInventoryEntry) GetExpectedEntryIndex() uint32 {
+	if x != nil && x.ExpectedEntryIndex != nil {
+		return *x.ExpectedEntryIndex
+	}
+	return 0
 }
 
 type isComponentFirmwareInventoryEntry_Result interface {
@@ -82890,7 +82915,8 @@ type ComponentFirmwareExpected_Host struct {
 }
 
 type ComponentFirmwareExpected_Comparisons struct {
-	// RMS comparisons, not an attribution to each physical inventory instance.
+	// RMS logical comparisons. An installed member can refer to one of these
+	// rows through expected_entry_index when Core verifies the association.
 	Comparisons *ComponentFirmwareComparisons `protobuf:"bytes,4,opt,name=comparisons,proto3,oneof"`
 }
 
@@ -83039,7 +83065,9 @@ func (x *ComponentHostFirmwareExpectation) GetComponentRef() *HostFirmwareCompon
 // Logical comparison rows in backend order, including duplicates and empty lists.
 type ComponentFirmwareComparisons struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// No row proves physical-instance matching or complete manifest compliance.
+	// A comparison alone identifies a logical manifest target. Consult the
+	// installed entries for verified associations within this device response.
+	// These rows alone do not establish compliance with the whole manifest.
 	Entries       []*ComponentFirmwareComparison `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -93965,13 +93993,14 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\bmachines\x18\x01 \x03(\v2\x1a.forge.MachineStateSummaryR\bmachines\"y\n" +
 	" PowerShelfRackReprovisioningSkip\x12=\n" +
 	"\frequested_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\vrequestedAt\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"\xe1\x01\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\"\xa6\x02\n" +
 	"\"GetComponentFirmwareDetailsRequest\x128\n" +
 	"\vmachine_ids\x18\x01 \x01(\v2\x15.common.MachineIdListH\x00R\n" +
 	"machineIds\x124\n" +
 	"\n" +
 	"switch_ids\x18\x02 \x01(\v2\x13.forge.SwitchIdListH\x00R\tswitchIds\x12A\n" +
-	"\x0fpower_shelf_ids\x18\x03 \x01(\v2\x17.forge.PowerShelfIdListH\x00R\rpowerShelfIdsB\b\n" +
+	"\x0fpower_shelf_ids\x18\x03 \x01(\v2\x17.forge.PowerShelfIdListH\x00R\rpowerShelfIds\x12C\n" +
+	"\x1einclude_expected_entry_indices\x18\x04 \x01(\bR\x1bincludeExpectedEntryIndicesB\b\n" +
 	"\x06target\"`\n" +
 	"#GetComponentFirmwareDetailsResponse\x129\n" +
 	"\aentries\x18\x01 \x03(\v2\x1f.forge.ComponentFirmwareDetailsR\aentries\"\xef\x01\n" +
@@ -93992,13 +94021,15 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x06resultB\t\n" +
 	"\a_source\"^\n" +
 	"\x1aComponentFirmwareInventory\x12@\n" +
-	"\aentries\x18\x01 \x03(\v2&.forge.ComponentFirmwareInventoryEntryR\aentries\"\xe7\x01\n" +
+	"\aentries\x18\x01 \x03(\v2&.forge.ComponentFirmwareInventoryEntryR\aentries\"\xb7\x02\n" +
 	"\x1fComponentFirmwareInventoryEntry\x12&\n" +
 	"\finventory_id\x18\x01 \x01(\tH\x01R\vinventoryId\x88\x01\x01\x12J\n" +
 	"\tcomponent\x18\x02 \x01(\v2*.forge.ComponentFirmwareInstalledComponentH\x00R\tcomponent\x125\n" +
-	"\x05error\x18\x03 \x01(\v2\x1d.forge.ComponentFirmwareErrorH\x00R\x05errorB\b\n" +
+	"\x05error\x18\x03 \x01(\v2\x1d.forge.ComponentFirmwareErrorH\x00R\x05error\x125\n" +
+	"\x14expected_entry_index\x18\x04 \x01(\rH\x02R\x12expectedEntryIndex\x88\x01\x01B\b\n" +
 	"\x06resultB\x0f\n" +
-	"\r_inventory_id\"\x8e\x01\n" +
+	"\r_inventory_idB\x17\n" +
+	"\x15_expected_entry_index\"\x8e\x01\n" +
 	"#ComponentFirmwareInstalledComponent\x12\x13\n" +
 	"\x02id\x18\x01 \x01(\tH\x00R\x02id\x88\x01\x01\x12\x17\n" +
 	"\x04name\x18\x02 \x01(\tH\x01R\x04name\x88\x01\x01\x12\x1d\n" +

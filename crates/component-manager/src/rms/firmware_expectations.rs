@@ -20,8 +20,8 @@ use tokio::time::{Instant, timeout_at};
 use super::RmsRackFirmwareUpdateManager;
 use crate::error::ComponentManagerError;
 use crate::{
-    DeviceFirmwareExpectations, FirmwareExpectation, FirmwareExpectationError,
-    FirmwareExpectationStatus, RackFirmwareExpectationsRequest,
+    DeviceFirmwareExpectations, FirmwareComparisonInventory, FirmwareExpectation,
+    FirmwareExpectationError, FirmwareExpectationStatus, RackFirmwareExpectationsRequest,
 };
 
 // Keep one comparison RPC active per call and cap the entire diagnostic read
@@ -57,7 +57,10 @@ impl RmsRackFirmwareUpdateManager {
         &self,
         request: RackFirmwareExpectationsRequest<'_>,
     ) -> Result<Vec<DeviceFirmwareExpectations>, ComponentManagerError> {
-        let deadline = Instant::now() + READ_TIMEOUT;
+        let local_deadline = Instant::now() + READ_TIMEOUT;
+        let deadline = request
+            .inventory_associations_deadline
+            .map_or(local_deadline, |caller| caller.min(local_deadline));
         validate_request(&request)?;
         let roles = [
             (
@@ -219,17 +222,32 @@ impl RmsRackFirmwareUpdateManager {
                     attempt,
                 )
                 .await;
+                // Project every on-time manifest in this reply before scanning
+                // optional names. One node's name scan must not cost another
+                // node its already available manifest.
+                let mut manifests = Vec::with_capacity(batch.len());
                 for (read, node) in batch {
                     if Instant::now() >= deadline {
-                        return Ok(results);
+                        break;
                     }
-                    let expectations = match &response {
-                        Ok(response) => expectations_for_node(response, &node.node_id),
+                    let manifest = match &response {
+                        Ok(response) => manifest_for_node(response, &node.node_id),
                         Err(error) => Err(*error),
                     };
                     if Instant::now() >= deadline {
-                        return Ok(results);
+                        break;
                     }
+                    manifests.push((read, manifest));
+                }
+                let include_associations = request.inventory_associations_deadline.is_some();
+                if include_associations && !manifests.is_empty() && Instant::now() < deadline {
+                    // Let the caller collect its other ready readers before
+                    // spending the rest of its budget on installed names.
+                    tokio::task::yield_now().await;
+                }
+                for (read, manifest) in manifests {
+                    let expectations = manifest
+                        .map(|manifest| manifest.into_expectations(include_associations, deadline));
                     for slot in &read.slots {
                         results[*slot].expectations = expectations.clone();
                     }
@@ -344,12 +362,20 @@ fn validate_request(
     Ok(())
 }
 
+/// Rows validated for one node plus the RMS fields needed only when a caller
+/// requests evidence about which installed version was compared.
+struct NodeManifest<'a> {
+    expectations: Vec<FirmwareExpectation>,
+    comparisons: &'a [rms::FirmwareManifestComponentComparison],
+    remaining_bytes: usize,
+}
+
 /// Requires unique `nodes` evidence and successful `node_results` evidence.
 /// An aggregate failure can describe another node and cannot erase this one.
-fn expectations_for_node(
-    response: &rms::CompareFirmwareObjectResponse,
+fn manifest_for_node<'a>(
+    response: &'a rms::CompareFirmwareObjectResponse,
     node_id: &str,
-) -> Result<Vec<FirmwareExpectation>, FirmwareExpectationError> {
+) -> Result<NodeManifest<'a>, FirmwareExpectationError> {
     use FirmwareExpectationError::{LimitExceeded, ReadFailed};
 
     let reject = |reason: &'static str| {
@@ -403,10 +429,8 @@ fn expectations_for_node(
     let mut retained_bytes = 0;
     let mut rows = Vec::with_capacity(node.components.len());
     for row in &node.components {
-        // Only these protocol metadata fields enter the result. In particular,
-        // `reason`, `installed_component` and `installed_version` can contain
-        // diagnostics or grouped physical instances; they do not identify an
-        // expected image.
+        // The comparison reason is RMS diagnostic text. Only manifest metadata
+        // and, when the comparison identifies it, the installed pair are retained.
         let fields = [
             &row.component,
             &row.proposed_version,
@@ -440,9 +464,124 @@ fn expectations_for_node(
                 }
                 Err(_) => FirmwareExpectationStatus::Unknown(row.status),
             },
+            installed: None,
         });
     }
-    Ok(rows)
+    Ok(NodeManifest {
+        expectations: rows,
+        comparisons: &node.components,
+        remaining_bytes: MAX_METADATA_BYTES - retained_bytes,
+    })
+}
+
+impl NodeManifest<'_> {
+    /// Inspect every name before linking any row, so a partial scan cannot
+    /// establish uniqueness. Ordinary reads return the manifest immediately.
+    fn into_expectations(
+        mut self,
+        include_inventory_associations: bool,
+        deadline: Instant,
+    ) -> Vec<FirmwareExpectation> {
+        if !include_inventory_associations || Instant::now() >= deadline {
+            return self.expectations;
+        }
+        let Some(name_counts) =
+            comparison_name_counts(self.comparisons, &mut self.remaining_bytes, deadline)
+        else {
+            return self.expectations;
+        };
+        for (expectation, row) in self.expectations.iter_mut().zip(self.comparisons) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if name_counts.get(row.installed_component.trim()) != Some(&1) {
+                continue;
+            }
+            if let Some(installed) =
+                installed_comparison(row, expectation.status, self.remaining_bytes)
+            {
+                self.remaining_bytes -= installed.version.len();
+                expectation.installed = Some(installed);
+            }
+        }
+        self.expectations
+    }
+}
+
+/// Count individual names across every row, including those in comma-delimited
+/// lists. RMS has emitted both per-instance rows and lists of distinct inventory
+/// names joined with ", ". Ignore padding when checking for conflicting claims.
+fn comparison_name_counts<'a>(
+    comparisons: &'a [rms::FirmwareManifestComponentComparison],
+    remaining_bytes: &mut usize,
+    deadline: Instant,
+) -> Option<BTreeMap<&'a str, usize>> {
+    let mut counts = BTreeMap::new();
+    for row in comparisons {
+        let name = &row.installed_component;
+        if Instant::now() >= deadline || name.len() > MAX_FIELD_BYTES {
+            return None;
+        }
+        if name.split(',').all(|part| part.trim().is_empty()) {
+            // A live comparison with a version but no name could refer to
+            // any of the other installed components on this device.
+            if matches!(
+                rms::FirmwareComparisonStatus::try_from(row.status),
+                Ok(rms::FirmwareComparisonStatus::Matched
+                    | rms::FirmwareComparisonStatus::Mismatched)
+            ) && (row.installed_version.len() > MAX_FIELD_BYTES
+                || !row.installed_version.trim().is_empty())
+            {
+                return None;
+            }
+            continue;
+        }
+        *remaining_bytes = remaining_bytes.checked_sub(name.len())?;
+        // Only names reported individually can receive an association. This
+        // bounds the map to one key per row even for lists of many short names.
+        if !name.contains(',') {
+            counts.insert(name.trim(), 0);
+        }
+    }
+    for row in comparisons {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        for name in row.installed_component.split(',') {
+            if let Some(count) = counts.get_mut(name.trim()) {
+                *count += 1;
+            }
+        }
+    }
+    Some(counts)
+}
+
+/// The installed name is unique by this point. An unreadable or grouped
+/// version affects only this row, so leave room for other installed versions.
+fn installed_comparison(
+    row: &rms::FirmwareManifestComponentComparison,
+    status: FirmwareExpectationStatus,
+    remaining_bytes: usize,
+) -> Option<FirmwareComparisonInventory> {
+    let version = &row.installed_version;
+    if version.len() > remaining_bytes.min(MAX_FIELD_BYTES)
+        || !matches!(
+            status,
+            FirmwareExpectationStatus::Matched | FirmwareExpectationStatus::Mismatched
+        )
+        || row.component.trim().is_empty()
+        || row.proposed_version.trim().is_empty()
+        || version.trim().is_empty()
+        || version.contains(',')
+    {
+        return None;
+    }
+    // Preserve both strings so Core can check their exact spelling against
+    // the independent inventory read.
+    Some(FirmwareComparisonInventory {
+        name: row.installed_component.clone(),
+        version: version.clone(),
+    })
 }
 
 #[cfg(test)]

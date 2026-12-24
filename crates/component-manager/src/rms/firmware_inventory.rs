@@ -21,6 +21,7 @@ use crate::compute_tray_manager::ComputeTrayEndpoint;
 use crate::error::ComponentManagerError;
 use crate::firmware_inventory::{
     ComponentFirmwareInventoryResult, FirmwareComponent, FirmwareInventoryEntry, FirmwareReadError,
+    RmsFirmwareInventoryTarget,
 };
 use crate::nv_switch_manager::SwitchEndpoint;
 use crate::power_shelf_manager::PowerShelfEndpoint;
@@ -252,6 +253,7 @@ async fn query(
         .iter()
         .map(|mac| ComponentFirmwareInventoryResult {
             mac_address: *mac,
+            rms_target: None,
             inventory: Err(FirmwareReadError::DeadlineExceeded),
         })
         .collect();
@@ -404,6 +406,11 @@ async fn query(
                     Err(error) => Err(*error),
                 };
                 for slot in &read.slots {
+                    results[*slot].rms_target =
+                        inventory.is_ok().then(|| RmsFirmwareInventoryTarget {
+                            rack_id: read.node.rack_id.as_str().into(),
+                            node_id: read.node.node_id.clone(),
+                        });
                     results[*slot].inventory = inventory.clone();
                 }
             }

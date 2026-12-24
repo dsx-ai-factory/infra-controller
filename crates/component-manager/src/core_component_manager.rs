@@ -505,6 +505,7 @@ impl crate::compute_tray_manager::ComputeTrayManager for CoreComponentManager {
             .iter()
             .map(|endpoint| ComponentFirmwareInventoryResult {
                 mac_address: endpoint.bmc_mac,
+                rms_target: None,
                 inventory: Err(FirmwareReadError::DeadlineExceeded),
             })
             .collect();

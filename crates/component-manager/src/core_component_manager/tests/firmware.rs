@@ -429,6 +429,7 @@ async fn firmware_inventory_rejects_incomplete_or_malformed_raw_collections() {
             results,
             vec![ComponentFirmwareInventoryResult {
                 mac_address: endpoints[0].bmc_mac,
+                rms_target: None,
                 inventory: Err(FirmwareReadError::ReadFailed),
             }],
             "{name}"
