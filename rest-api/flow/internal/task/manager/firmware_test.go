@@ -104,18 +104,22 @@ func testNVOSRestartSubmission(t *testing.T) {
 			ids, err := m.SubmitTask(context.Background(), req)
 			if tc.unlinked && !tc.noFirmwareRule {
 				require.ErrorContains(t, err, computeID.String())
+				require.Equal(t, codes.FailedPrecondition, status.Code(err))
+				var unlinked *unlinkedTargetsError
+				require.ErrorAs(t, err, &unlinked)
+				require.Empty(t, ids)
+				require.Zero(t, store.createTaskCalls)
+				require.Zero(t, exec.executeCalls)
+				return
+			}
+			if tc.conflict {
+				require.ErrorIs(t, err, ErrRackConflict)
 				require.Empty(t, ids)
 				require.Zero(t, store.createTaskCalls)
 				require.Zero(t, exec.executeCalls)
 				return
 			}
 			require.NoError(t, err)
-			if tc.conflict {
-				require.Empty(t, ids)
-				require.Zero(t, store.createTaskCalls)
-				require.Zero(t, exec.executeCalls)
-				return
-			}
 			require.Len(t, ids, 1)
 			require.Equal(t, []taskdef.WorkflowComponent{{Type: devicetypes.ComponentTypeNVSwitch, ComponentID: "switch-1"}}, exec.lastRequest.Info.Components)
 			saved := *store.updatedScheduledTask
