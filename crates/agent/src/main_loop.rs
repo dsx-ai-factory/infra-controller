@@ -166,8 +166,9 @@ pub(super) async fn setup_and_run(
 
     // Containerized (DPF) mode starts not-ready: the pod should only become
     // Ready once the first GetManagedHostNetworkConfig iteration has actually
-    // applied HBN, DHCP, and FMDS config in the same service iteration. DpuOs
-    // mode has no such probe wired up, so it stays ready by default.
+    // applied HBN, DHCP, and FMDS config in the same service iteration and
+    // verified any required Astra attachments. DpuOs mode has no such probe
+    // wired up, so it stays ready by default.
     let health_controller = metrics_endpoint::HealthController::new();
     if options.agent_platform_type.is_containerized() {
         health_controller.set_ready(false);
@@ -510,6 +511,7 @@ pub(super) async fn setup_and_run(
         client_cert_renewer,
         hbn_device_names,
         is_hbn_up: false,
+        initial_hbn_dhcp_fmds_apply_ok: false,
         hbn_file_configs: hbn::HBNContainerFileConfigs::default(),
         has_logged_stable: false,
         version_check_time: std::time::Instant::now(),
@@ -592,6 +594,9 @@ struct LinuxAgentPlatform<'a> {
     client_cert_renewer: ClientCertRenewer,
     hbn_device_names: HBNDeviceNames,
     is_hbn_up: bool,
+    /// Tracks if HBN, DHCP, and FMDS have been successfully applied together
+    /// at least once. Sticky, stays true for the agent process once set.
+    initial_hbn_dhcp_fmds_apply_ok: bool,
     hbn_file_configs: hbn::HBNContainerFileConfigs,
     has_logged_stable: bool,
     started_at: std::time::Instant,
@@ -609,9 +614,11 @@ struct LinuxAgentPlatform<'a> {
     extension_service_manager: extension_services::ExtensionServiceManager,
     nvue_context: Option<NvueClientContext>,
     dhcp_interface_translation_mode: Option<InterfaceTranslationMode>,
-    /// Backs the metrics endpoint's `/ready`. Sticky: only ever flips to ready
-    /// (never back to not-ready) once the first HBN+DHCP+FMDS apply succeeds
-    /// in containerized (DPF) mode; unused in DpuOs mode.
+    /// Backs the metrics endpoint's `/ready` in containerized (DPF) mode.
+    /// Requires initial_hbn_dhcp_fmds_apply_ok to be set and convergence of
+    /// Astra attachments. While initial_hbn_dhcp_fmds_apply_ok is sticky once
+    /// set, astra convergence can cause the readiness state to change;
+    /// unused in DpuOs mode.
     health_controller: metrics_endpoint::HealthController,
     fmds_instance_config_version: FmdsInstanceConfigVersion,
     last_ovs_restart_version: Option<String>,
@@ -1219,15 +1226,28 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
             .update(instance_data.clone(), Some(conf.clone()))
             .await;
 
-        // Mark the pod Ready once HBN, DHCP, and FMDS have all been
-        // applied successfully in the same iteration. Sticky: never
-        // reset back to not-ready by a later failure. No-op in DpuOs
-        // mode, which has no readiness probe wired up.
-        if self.options.agent_platform_type.is_containerized()
-            && update.applied
-            && fmds_update.is_ok()
-        {
-            self.health_controller.set_ready(true);
+        let astra_required = conf
+            .astra_config
+            .as_ref()
+            .is_some_and(|config| config.is_attachment_config_present.unwrap_or(true));
+
+        // Set the /ready state based on initial_hbn_dhcp_fmds_apply_ok and
+        // astra convergence state. The initial_hbn_dhcp_fmds_apply_ok is sticky
+        // once set, /ready can change based on astra convergence state.
+        if self.options.agent_platform_type.is_containerized() {
+            self.initial_hbn_dhcp_fmds_apply_ok |= update.applied && fmds_update.is_ok();
+            let ready = self.initial_hbn_dhcp_fmds_apply_ok
+                && (!astra_required || matches!(update.astra_result.as_ref(), Some(Ok(()))));
+            if ready != self.health_controller.is_ready() {
+                tracing::info!(
+                    %self.machine_id,
+                    ready,
+                    astra_required,
+                    initial_hbn_dhcp_fmds_apply_succeeded = self.initial_hbn_dhcp_fmds_apply_ok,
+                    "DPU agent pod readiness changed"
+                );
+                self.health_controller.set_ready(ready);
+            }
         }
 
         // Acknowledge only the instance config FMDS accepted. Core derives
@@ -1247,7 +1267,7 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
 
         let tenant_peers = ethernet_virtualization::tenant_peers(conf);
         let min_healthy_links = conf.min_dpu_functioning_links.unwrap_or(2) as usize;
-        let health_report = match self.nvue_context.as_ref() {
+        let mut health_report = match self.nvue_context.as_ref() {
             None => {
                 // In `ContainerExec` mode, the DHCP flag represents a real local
                 // reload, so keep the existing wait while that service restarts.
@@ -1279,10 +1299,21 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
                 .await
             }
         };
-        let is_healthy = !health_report.successes.is_empty() && health_report.alerts.is_empty();
+
+        // Include Astra failures in the DPU health report.
+        // The health::is_up() check below saves HBN availability for the next
+        // iteration. If that check found HBN unavailable in the previous
+        // iteration, reconcile_network() is skipped in this iteration and
+        // astra_result will be None.
+        if astra_required {
+            health::record_astra_update(&mut health_report, update.astra_result.as_ref());
+        }
+
+        // Check if HBN is up, this determines whether the next iteration can
+        // reconcile network configuration.
         self.is_hbn_up = health::is_up(&health_report);
-        // subset of is_healthy
-        tracing::trace!(%self.machine_id, ?health_report, "HBN health");
+        let is_healthy = !health_report.successes.is_empty() && health_report.alerts.is_empty();
+        tracing::info!(%self.machine_id, ?health_report, "DPU health");
         status_out.dpu_health = Some(health_report.into());
 
         // Process extension services if configuration is available
@@ -1704,7 +1735,7 @@ impl AgentPlatform for LinuxAgentPlatform<'_> {
     async fn apply_astra_attachments(
         &mut self,
         config: &rpc::AstraConfig,
-    ) -> Option<eyre::Result<rpc::AstraConfigStatus>> {
+    ) -> Option<Result<rpc::AstraConfigStatus, astra_weave::AstraReconcileError>> {
         Some(astra_weave::build_notify_weave_ew_vpc_astra_config(Some(config)).await)
     }
 
@@ -1793,21 +1824,32 @@ pub(super) fn effective_virtualization_type(
     Ok(virtualization_type)
 }
 
-/// `set_astra_config_status` reports attempted Astra reconciliation independently
-/// of HBN/DHCP acknowledgements. Absent configuration leaves the report unchanged.
-/// Failure records an error unless the caller has already recorded one.
+/// `set_astra_config_status` sends the result of attempted Astra
+/// reconciliation independently of HBN/DHCP acknowledgements to the core.
+/// Error and ok cases are converted to AstraConfigStatus which is reported to core.
+/// If there is no Astra config, then the report is unchanged. For ok case,
+/// attachment status is filled in. If an error is encountered, there are two
+/// cases, one where the failure includes attachment status (error is set to
+/// NotConverged) and the other where error is encountered but no status could
+/// be filled in. Both error cases are converted to AstraConfigStatus. We
+/// return an optional result for health reporting without carrying another
+/// copy of the attachment status. None means attachment configuration is absent
+/// or intentionally omitted.
 pub(super) fn set_astra_config_status(
     config: Option<&rpc::AstraConfig>,
-    result: eyre::Result<rpc::AstraConfigStatus>,
+    result: Result<rpc::AstraConfigStatus, astra_weave::AstraReconcileError>,
     status_out: &mut rpc::DpuNetworkStatus,
-) {
-    if config.is_none() {
-        return;
+) -> Option<eyre::Result<()>> {
+    if !config.is_some_and(|config| config.is_attachment_config_present.unwrap_or(true)) {
+        return None;
     }
 
-    status_out.astra_config_status = Some(match result {
-        Ok(status) => status,
-        Err(err) => {
+    let (status, outcome) = match result {
+        Ok(status) => (status, Ok(())),
+        Err(astra_weave::AstraReconcileError::NotConverged { status, cause }) => {
+            (status, Err(cause))
+        }
+        Err(astra_weave::AstraReconcileError::Failed(err)) => {
             tracing::error!(
                 error = format!("{err:#}"),
                 "Notifying Weave EW VPC Astra config"
@@ -1818,13 +1860,18 @@ pub(super) fn set_astra_config_status(
             }
             // An empty report retracts Core's previous Astra readiness. Omitting
             // the report would leave that observation unchanged after failure.
-            rpc::AstraConfigStatus {
-                is_attachment_status_present: Some(true),
-                is_maintenance_status_present: Some(false),
-                ..Default::default()
-            }
+            (
+                rpc::AstraConfigStatus {
+                    is_attachment_status_present: Some(true),
+                    is_maintenance_status_present: Some(false),
+                    ..Default::default()
+                },
+                Err(err),
+            )
         }
-    });
+    };
+    status_out.astra_config_status = Some(status);
+    Some(outcome)
 }
 
 /// Reports network versions and service NSG metadata alongside the existing instance acknowledgement.

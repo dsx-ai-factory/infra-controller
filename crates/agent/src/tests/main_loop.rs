@@ -29,7 +29,7 @@ fn astra_status_reporting_maps_results_and_preserves_network_errors() {
     #[derive(Debug)]
     struct Row {
         configured: bool,
-        result: eyre::Result<rpc::AstraConfigStatus>,
+        result: Result<rpc::AstraConfigStatus, astra_weave::AstraReconcileError>,
         previous_error: Option<&'static str>,
     }
 
@@ -48,6 +48,13 @@ fn astra_status_reporting_maps_results_and_preserves_network_errors() {
         ..Default::default()
     };
 
+    let mut error_status = ready_status.clone();
+    error_status.astra_attachments_status[0].status = Some(rpc::AstraStatus {
+        phase: rpc::AstraPhase::PhaseError.into(),
+        reason: "injected attachment diagnostic".to_string(),
+        message: "preserve this diagnostic in the report to Core".to_string(),
+    });
+
     value_scenarios!(run = |row: Row| {
         // HBN/DHCP can record an error before Astra reconciliation runs.
         let mut status_out = rpc::DpuNetworkStatus {
@@ -55,40 +62,55 @@ fn astra_status_reporting_maps_results_and_preserves_network_errors() {
             ..Default::default()
         };
 
-        set_astra_config_status(
+        let convergence = set_astra_config_status(
             row.configured.then_some(&config),
             row.result,
             &mut status_out,
         );
-        (status_out.astra_config_status, status_out.network_config_error)
+        (status_out.astra_config_status, status_out.network_config_error,
+            convergence.map(|result| result.map_err(|error| error.to_string())))
     };
         "absent configuration leaves Astra status absent" {
             Row {
                 configured: false,
                 result: Ok(rpc::AstraConfigStatus::default()),
                 previous_error: None,
-            } => (None, None),
+            } => (None, None, None),
         }
         "successful reconciliation preserves its observations" {
             Row {
                 configured: true,
                 result: Ok(ready_status.clone()),
                 previous_error: None,
-            } => (Some(ready_status.clone()), None),
+            } => (Some(ready_status.clone()), None, Some(Ok(()))),
         }
         "successful reconciliation keeps an earlier network error" {
             Row {
                 configured: true,
                 result: Ok(ready_status.clone()),
                 previous_error: Some("HBN update failed"),
-            } => (Some(ready_status), Some("HBN update failed".to_string())),
+            } => (Some(ready_status), Some("HBN update failed".to_string()), Some(Ok(()))),
+        }
+        "attachment errors preserve their status and an earlier network error" {
+            Row {
+                configured: true,
+                result: Err(astra_weave::AstraReconcileError::NotConverged {
+                    status: error_status.clone(),
+                    cause: eyre::eyre!("attachment is not ready"),
+                }),
+                previous_error: Some("HBN update failed"),
+            } => (
+                Some(error_status.clone()),
+                Some("HBN update failed".to_string()),
+                Some(Err("attachment is not ready".to_string())),
+            ),
         }
         // Core retracts old readiness for an explicit empty report; an omitted
         // report would leave those observations unchanged after failure.
         "failed reconciliation reports no ready attachments" {
             Row {
                 configured: true,
-                result: Err(eyre::eyre!("astra list failed")),
+                result: Err(eyre::eyre!("astra list failed").into()),
                 previous_error: None,
             } => (
                 Some(rpc::AstraConfigStatus {
@@ -97,12 +119,13 @@ fn astra_status_reporting_maps_results_and_preserves_network_errors() {
                     ..Default::default()
                 }),
                 Some("astra list failed".to_string()),
+                Some(Err("astra list failed".to_string())),
             ),
         }
         "an earlier network error keeps its diagnostic" {
             Row {
                 configured: true,
-                result: Err(eyre::eyre!("astra list failed")),
+                result: Err(eyre::eyre!("astra list failed").into()),
                 previous_error: Some("HBN update failed"),
             } => (
                 Some(rpc::AstraConfigStatus {
@@ -111,6 +134,7 @@ fn astra_status_reporting_maps_results_and_preserves_network_errors() {
                     ..Default::default()
                 }),
                 Some("HBN update failed".to_string()),
+                Some(Err("astra list failed".to_string())),
             ),
         }
     );
