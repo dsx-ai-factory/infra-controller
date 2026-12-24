@@ -2,8 +2,6 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the DPU observation carries its own version, routing overrides and force-delete are covered, FNN VPCs only, and fixes from review. 0.3 (2026-12-20), the public IP carries its target instance, two placements, internet egress as a NAT gateway, one lifecycle shared with the other edge objects, and the link on one uplink with addresses from a site pool. 0.4 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU. 0.5 (2026-12-22), after review: a supplied address is checked against every address owner and the operator pools, one public IP per instance in a VPC, internet links and same-VPC reuse wait for the old DPU, a DPU leaves a hold only by reporting or being fenced, config versions never repeat, the pools are kept out of VPC address space, and `internet_routing_profiles` decides which VPCs can have an internet path. 0.6 (2026-12-22), a VPC can have several NAT gateways with separate source prefixes, one edge DPU of a group is preferred for each VPC's internet slot, an edge DPU with a border session learns its internet routes from the border, and the NAT anchor address is reserved. 0.7 (2026-12-23), a NAT gateway's address no longer enters EVPN, an edge DPU reports whether it announces a gateway address, and milestone 4 owns edge groups and placement for all three edge designs.
-
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
 Requirement: [#10319](https://github.com/dsx-ai-factory/infra-controller/issues/10319), split out of [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).
@@ -43,7 +41,7 @@ Everything is additive. A site with no edge DPUs and no `[tray_internet]` sectio
 - **Public IP.** One public address reserved in one VPC. It outlives its target instance unless it was created with `release_with_instance`.
 - **Target instance.** The instance a public IP translates to. The private side is the IPv4 address of the instance's interface in the VPC, the physical interface first when the instance has several there.
 - **Placement.** Which DPU translates public IPs: `edge` or `tray`.
-- **Edge DPU.** A DPU listed in `[[edge_dpus]]`. It hosts no tenant and carries each VPC of its group in that VPC's own routing instance.
+- **Edge DPU.** A gateway node: the DPU of a server that runs no tenant instance, listed in `[[edge_dpus]]`. NICo configures it through DPF and HBN like any other DPU. It carries each VPC of its group in the VPC's own routing instance and runs the services that need a fixed address or a session with something outside the site: public IPs in edge placement, NAT gateways with an address, and interconnects.
 - **Edge group.** The edge DPUs that share a `group` name in `[[edge_dpus]]`, typically two. They back each other up. A VPC with an edge service lives on one group: all its slots are on that group's edge DPUs, and only they render it.
 - **Internet slot.** A VLAN sub-interface of an edge DPU's uplink toward the border, listed in site configuration and assigned to one VPC. A VPC with a public IP in edge placement or a NAT gateway with an address holds one on every edge DPU of its group.
 - **Internet link.** A VLAN sub-interface of a tray DPU's uplink, in the VPC's VRF, with an eBGP session to the leaf's internet VRF. A DPU has one for each VPC of its instance that needs one.
@@ -73,6 +71,8 @@ Out of scope: IPv6 translation (open question 6), tenant-owned public blocks (op
 ## 2. System Architecture
 
 ### 2.1 Where Each Edge Service Lives
+
+Two kinds of DPU do the work. A tray DPU is the DPU in front of a tenant host, and what it renders serves only its own host. An edge DPU is a gateway node: the DPU of a server that runs no tenant instance, whose uplinks carry operator-provisioned VLAN slots to the border and to customer routers. It holds a copy of each VPC of its group, so to the VPC's tray DPUs it is one more VTEP of the VPC, and the services that need one fixed address or a session with something outside the site run there. Edge DPUs come in groups, typically two, so one carries on when the other fails.
 
 The sibling designs for [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988) draw the same placement. The focused boxes carry public IPs in both placements and distributed egress.
 
