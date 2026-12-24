@@ -2,8 +2,6 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-17), first draft. 0.2 (2026-12-20), object model, DPU rules and lifecycle revised. 0.3 (2026-12-22), after review: an endpoint waits for every DPU of its VPC's instances, including one that got no consumer link, `max_endpoints_per_vpc` is capped so every rule fits the ACL, config versions never repeat, and a DPU that left the site is waited for until it reports or is fenced.
-
 Statements about current behavior describe `main` at commit `836080a9b77a04cf38c7f81323833c8dfce6a244`.
 
 Requirement: none filed yet. This design adds to the VPC edge services tracked in [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).
