@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mac_address::MacAddress;
@@ -364,6 +365,22 @@ impl DpuMachineInfo {
         };
         self.append_configured_firmware_inventory(&mut config);
         config
+    }
+
+    /// The `desired` versions by inventory ID, as a BFB install leaves them on a
+    /// BlueField-3. Empty for a BlueField-4.
+    pub fn bfb_firmware(&self, desired: &DpuFirmwareVersions) -> BTreeMap<String, String> {
+        let dpu_type = self.dpu_type();
+        if !matches!(dpu_type, DpuType::Bluefield3) {
+            return BTreeMap::new();
+        }
+        desired
+            .configured()
+            .filter_map(|(component, version)| {
+                let id = dpu_type.firmware_inventory_id(component)?;
+                Some((id.to_owned(), version.to_owned()))
+            })
+            .collect()
     }
 
     fn append_configured_firmware_inventory(&self, config: &mut UpdateServiceConfig) {

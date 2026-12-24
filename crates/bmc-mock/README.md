@@ -338,7 +338,9 @@ Start with fresh persisted state when upgrading from that format.
 
 ### DPU BFB recovery
 
-A BMC snapshot keeps the installed DPU image and retained BFB tasks together.
+A landed BFB install sets a BlueField-3's firmware inventory to the versions
+from `set_bfb_firmware`. A BMC snapshot keeps the installed DPU image, the
+active firmware versions and retained BFB tasks together.
 A restored unfinished task keeps its ID and resumes its restart. New tasks use a
 fresh random epoch after each restore, so stale snapshots do not rewind the
 current allocator. A non-DPU BMC rejects a `DPU_OS` update target with HTTP 404.

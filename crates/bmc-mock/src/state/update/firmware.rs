@@ -17,16 +17,30 @@
 
 //! Active firmware versions and the queue of upgrades awaiting activation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use indexmap::IndexMap;
 
 use super::tasks::{FirmwareComponent, FirmwareTask, TaskState, UpdateTasks};
 
+/// Set the versions of items the inventory has; other IDs are ignored.
+fn overwrite_versions(
+    active: &mut HashMap<String, Option<String>>,
+    versions: &BTreeMap<String, String>,
+) {
+    for (id, version) in versions {
+        if let Some(active) = active.get_mut(id) {
+            *active = Some(version.clone());
+        }
+    }
+}
+
 pub(crate) struct FirmwareState {
     active: HashMap<String, Option<String>>,
     pending: IndexMap<String, String>,
     staged: HashMap<String, String>,
+    /// Versions a landed BFB install activates.
+    bfb: BTreeMap<String, String>,
 }
 
 impl FirmwareState {
@@ -38,7 +52,30 @@ impl FirmwareState {
             active,
             pending,
             staged: HashMap::new(),
+            bfb: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn set_bfb(&mut self, versions: BTreeMap<String, String>) {
+        self.bfb = versions;
+    }
+
+    /// Activate the firmware that a landed BFB install carries.
+    pub(crate) fn activate_bfb(&mut self) {
+        overwrite_versions(&mut self.active, &self.bfb);
+    }
+
+    /// The active versions, for a snapshot.
+    pub(crate) fn active_versions(&self) -> BTreeMap<String, String> {
+        self.active
+            .iter()
+            .filter_map(|(id, version)| Some((id.clone(), version.clone()?)))
+            .collect()
+    }
+
+    /// Restore the active versions from a snapshot.
+    pub(crate) fn restore_active_versions(&mut self, saved: &BTreeMap<String, String>) {
+        overwrite_versions(&mut self.active, saved);
     }
 
     pub(crate) fn active_version(&self, id: &str) -> Option<&str> {
