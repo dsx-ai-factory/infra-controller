@@ -4,7 +4,7 @@
 
 Statements about current behavior describe `main` at commit `836080a9b77a04cf38c7f81323833c8dfce6a244`.
 
-Requirement: none filed yet. This design adds to the VPC edge services tracked in [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).
+Requirement: none filed yet. This design adds to the VPC services tracked in [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).
 
 ## Summary
 
@@ -92,7 +92,7 @@ A flow crosses two DPUs and the leaf. Each DPU holds only the rules of its own h
 
 ### 2.2 The Running Example
 
-The running example of the other edge-service designs has one tenant, `acme`. Service endpoints add the operator and a second tenant, and all three get the same prefix on purpose:
+The running example of the other VPC service designs has one tenant, `acme`. Service endpoints add the operator and a second tenant, and all three get the same prefix on purpose:
 
 - acme's VPC `prod`, prefix `10.20.0.0/16`, VNI 2024501. `bastion-1` has `10.20.1.5` and `db-1` has `10.20.1.20`.
 - The operator's organization `site-ops` has VPC `registry`, prefix `10.20.0.0/16`, VNI 2024610. `reg-1` (`10.20.1.11`) and `reg-2` (`10.20.1.12`) serve a container registry on TCP 8443.
@@ -148,8 +148,8 @@ Core refuses to start when:
 - `vlans` is empty, holds a VLAN outside 1 to 4094 or holds one twice, `link_pool` holds no /31, or `peer_asn` or `max_endpoints_per_vpc` is 0.
 - `max_endpoints_per_vpc` is above 481. Each ACL of a consumer link takes one rule per instance interface, endpoint and listener. A DPU carries at most 17 interfaces of one VPC, the physical function and 16 virtual functions, and a service has at most 8 listeners, so 481 endpoints is the most that fits the 65,535 rules of an ACL.
 - The three ranges overlap each other.
-- One of them overlaps the public IP pool, the internet link pool or egress pool, an edge slot's address, a site fabric prefix or one of the site's `anycast_site_prefixes`.
-- A service VLAN is also an internet link VLAN or an edge slot VLAN on the same uplink.
+- One of them overlaps the public IP pool, the internet link pool or egress pool, a GW slot's address, a site fabric prefix or one of the site's `anycast_site_prefixes`.
+- A service VLAN is also an internet link VLAN or a GW slot VLAN on the same uplink.
 
 Core refuses a new VPC prefix that overlaps one of the three ranges. It refuses a service or an endpoint in a VPC that already holds such a prefix, and names the range in the error. A service address has to mean the same thing in every VPC, and a source address must never be an address a tenant could hold.
 
@@ -460,7 +460,7 @@ A provider that needs to tell consumers apart at layer 3 cannot do it from the s
 
 ### 3.11 Network Config and Status
 
-Core adds the DPU's service links to its network config. `ManagedHostNetworkConfigResponse` gains `repeated ServiceLink service_links`, next to the `edge_config_version` string that identifies what the DPU is asked to render.
+Core adds the DPU's service links to its network config. `ManagedHostNetworkConfigResponse` gains `repeated ServiceLink service_links`, next to the `gw_config_version` string that identifies what the DPU is asked to render.
 
 ```protobuf
 enum ServiceLinkRole {
@@ -472,7 +472,7 @@ enum ServiceLinkRole {
 message ServiceLink {
   string vpc_id = 1;
   uint32 vni = 2;                         // the VPC's L3 VNI
-  EdgeSlotConfig slot = 3;                // uplink, vlan_id, address (DPU), gateway (leaf)
+  GwSlotConfig slot = 3;                // uplink, vlan_id, address (DPU), gateway (leaf)
   uint32 peer_asn = 4;                    // ASN of the leaf's services VRF
   ServiceLinkRole role = 5;
   ServiceConsumerRender consumer = 6;
@@ -491,21 +491,21 @@ message ServiceProviderRender {
 }
 ```
 
-Exactly one of `consumer` and `provider` is set. A consumer link is sent only while its VPC has an accepted endpoint, and a provider link only while its instance is a backend of a service. The service links are part of what `edge_config_version` covers on a tray DPU, so any change to a link raises the version. As in the public IP design, the version is a number that never repeats, even when the links return to an earlier state.
+Exactly one of `consumer` and `provider` is set. A consumer link is sent only while its VPC has an accepted endpoint, and a provider link only while its instance is a backend of a service. The service links are part of what `gw_config_version` covers on a tray DPU, so any change to a link raises the version. As in the public IP design, the version is a number that never repeats, even when the links return to an earlier state.
 
-The agent reports through the fields the sibling designs add to `DpuNetworkStatus`: `applied_edge_config_version` and one `EdgeObjectStatus` per object in `edge_objects`. This design adds two kinds:
+The agent reports through the fields the sibling designs add to `DpuNetworkStatus`: `applied_gw_config_version` and one `GwObjectStatus` per object in `gw_objects`. This design adds two kinds:
 
 ```protobuf
-enum EdgeObjectKind {
+enum GwObjectKind {
   // ...existing kinds...
-  EDGE_OBJECT_KIND_VPC_ENDPOINT_SERVICE = 5;  // a ServiceBackendRender on a provider link
-  EDGE_OBJECT_KIND_VPC_ENDPOINT = 6;          // a ServiceEndpointRender on a consumer link
+  GW_OBJECT_KIND_VPC_ENDPOINT_SERVICE = 5;  // a ServiceBackendRender on a provider link
+  GW_OBJECT_KIND_VPC_ENDPOINT = 6;          // a ServiceEndpointRender on a consumer link
 }
 
-message EdgeObjectStatus {
-  EdgeObjectKind kind = 1;
+message GwObjectStatus {
+  GwObjectKind kind = 1;
   string id = 2;
-  EdgeObjectState state = 3;             // PENDING, READY or ERROR
+  GwObjectState state = 3;             // PENDING, READY or ERROR
   string message = 4;
   optional bool backend_healthy = 5;     // load balancers and services
 }
@@ -517,7 +517,7 @@ A report against the DPU's current links also tells Core what the DPU dropped: a
 
 ### 3.12 Lifecycle
 
-Services and endpoints follow the lifecycle of the other VPC edge objects. One controller pattern serves six kinds: public IP, NAT gateway, load balancer, interconnect attachment, endpoint service and endpoint. Every status carries a state and a message with the reason.
+Services and endpoints follow the lifecycle of the other VPC GW objects. One controller pattern serves six kinds: public IP, NAT gateway, load balancer, interconnect attachment, endpoint service and endpoint. Every status carries a state and a message with the reason.
 
 Both kinds have the states `pending`, `ready`, `error` and `deleting`. An endpoint also has `pending-acceptance` and `rejected`. Those two are decisions of the provider, and the controller leaves an endpoint in either of them alone.
 
@@ -535,7 +535,7 @@ What a tenant reads on an endpoint in each situation:
 
 **Late.** An object that is `pending` for more than 5 minutes, or `deleting` for more than 10 minutes, keeps its state and its message gains a suffix: `DPU <id> has not reported it yet, for longer than expected`. An endpoint in `pending-acceptance` or `rejected` is never late, and neither is a service without backends. An accepted endpoint whose VPC has no instance yet does count as late after 5 minutes.
 
-**A DPU goes quiet.** A report older than `edge_report_stale_after`, 3 minutes by default, does not change an object's state. A `ready` endpoint stays `ready` and its message reads `not confirmed since 2026-12-20T10:42:07Z: DPU <id> stopped reporting`. For a service, one current `ready` report keeps it `ready` with no message, and it reads as not confirmed only when every DPU that last reported it `ready` went quiet. The health of a backend on a quiet DPU reads `UNKNOWN`, with `its DPU stopped reporting; healthy at <time>`.
+**A DPU goes quiet.** A report older than `gw_report_stale_after`, 3 minutes by default, does not change an object's state. A `ready` endpoint stays `ready` and its message reads `not confirmed since 2026-12-20T10:42:07Z: DPU <id> stopped reporting`. For a service, one current `ready` report keeps it `ready` with no message, and it reads as not confirmed only when every DPU that last reported it `ready` went quiet. The health of a backend on a quiet DPU reads `UNKNOWN`, with `its DPU stopped reporting; healthy at <time>`.
 
 **Reject and revoke.** `RejectVpcEndpoint` moves the endpoint to `rejected` in the same transaction, whatever the DPUs have applied. Core stops sending it to the DPUs. The consumer VPC's links and source addresses stay allocated until every DPU that was sent an endpoint of the VPC applied a config without it. When the VPC has no accepted endpoint left and no DPU is awaited, Core frees the VPC's consumer links and source addresses. A source address is therefore not handed to another interface while a DPU may still announce it.
 
@@ -555,7 +555,7 @@ What a tenant reads on an endpoint in each situation:
 | The leaf session of a consumer's DPU drops | The leaf withdraws the host's source /32s and the DPU loses its route to every service. That host cannot reach any service until the session returns. Other hosts are unaffected. |
 | A backend joins or leaves | Some flows move to another backend and reset, as in the load-balancer design. The leaf's resilient hashing limits which. |
 | Provider revokes an endpoint | The endpoint is `rejected` at once. Each consumer DPU removes the route and the rules when it applies its next config. |
-| Agent stops on a DPU | HBN keeps the last configuration. After `edge_report_stale_after` the objects on that DPU keep their state and read as not confirmed. |
+| Agent stops on a DPU | HBN keeps the last configuration. After `gw_report_stale_after` the objects on that DPU keep their state and read as not confirmed. |
 | Core unavailable | No change to any datapath. New endpoints, acceptances and revocations wait. |
 | A pool or a DPU's VLAN list is used up | Creating a service or accepting an endpoint is refused with `RESOURCE_EXHAUSTED`. |
 
@@ -720,18 +720,18 @@ Per endpoint: state, message, `dpus_expected` and `dpus_applied`, and the DPU th
 
 The three placements of the datapath, side by side:
 
-| | Leak a /32 between VRFs | Translate on each side's own DPU (chosen) | Translate on the edge DPUs (gateway DPUs) |
+| | Leak a /32 between VRFs | Translate on each side's own DPU (chosen) | Translate on the GW DPUs (gateway DPUs) |
 |---|---|---|---|
-| Mechanism | The provider exports the service /32 under a service route target that consumers import. The provider imports the consumers' routes for the return path. Filters limit the rest. | Source rule on the consumer's DPU, listener rule on the backend's DPU, routed through the leaf's `services` VRF. | Each consumer VPC gets a gateway VRF on the edge, joined over EVPN. The edge translates source and destination. |
-| Overlapping prefixes | Fail. The provider's VRF needs a route back to every consumer, so no two consumers can overlap and none can overlap the provider. | Work between consumer and provider and between consumers. | Work between a consumer and the provider. Port translation shares one connection-tracking zone, so the VPCs on the edge DPUs cannot overlap each other. |
+| Mechanism | The provider exports the service /32 under a service route target that consumers import. The provider imports the consumers' routes for the return path. Filters limit the rest. | Source rule on the consumer's DPU, listener rule on the backend's DPU, routed through the leaf's `services` VRF. | Each consumer VPC gets a gateway VRF on the GW DPUs, joined over EVPN. The GW DPU translates source and destination. |
+| Overlapping prefixes | Fail. The provider's VRF needs a route back to every consumer, so no two consumers can overlap and none can overlap the provider. | Work between consumer and provider and between consumers. | Work between a consumer and the provider. Port translation shares one connection-tracking zone, so the VPCs on the GW DPUs cannot overlap each other. |
 | What the other side can route to | The provider holds routes to every instance of every consumer. Isolation rests on filters. | One /32 on the consumer side, the source pool on the provider side. | One /32 on the consumer side. |
-| State and failure | None. | Static rules. A failure touches one host. | Per flow, on the edge DPU that holds it. Flows reset when it fails. |
+| State and failure | None. | Static rules. A failure touches one host. | Per flow, on the GW DPU that holds it. Flows reset when it fails. |
 | Path and capacity | Direct over EVPN, in hardware. | Through the leaf, in hardware. Grows with the hosts. | Every flow detours through one DPU. |
-| Cost | Nothing new on the leaf. No pools. | A second VLAN list on tray ports, three operator ranges, one source address per interface. | Edge hosts, and a VLAN on the edge per consumer VPC. |
+| Cost | Nothing new on the leaf. No pools. | A second VLAN list on tray ports, three operator ranges, one source address per interface. | GW hosts, and a VLAN on the GW DPUs per consumer VPC. |
 
 **Route leaking.** It is the cheapest path and it exists today in two forms, peering and the shared-service route target. It cannot serve overlapping consumers: the provider's routing table must hold every consumer's addresses. It stays the right tool for services whose consumers never overlap and where the operator accepts isolation by filter.
 
-**The edge DPUs doing both translations.** It is the load-balancer design's NAT gateway turned inward. It is the only one of the three that could serve a consumer with no DPU of its own, if that VPC's routes can reach the edge. It brings back what the sibling designs avoid: a shared device sized for the sum of every consumer's traffic, per-flow state that resets when an edge DPU fails, and the overlap limit of port translation.
+**The GW DPUs doing both translations.** It is the load-balancer design's NAT gateway turned inward. It is the only one of the three that could serve a consumer with no DPU of its own, if that VPC's routes can reach the GW DPUs. It brings back what the sibling designs avoid: a shared device sized for the sum of every consumer's traffic, per-flow state that resets when a GW DPU fails, and the overlap limit of port translation.
 
 **Port translation to one source address per DPU.** One address per DPU and VPC, like a NAT gateway's egress address in the public IP design, would save source addresses. It keeps state, and its connection-tracking zone is shared across VRFs, so overlapping VPCs on one DPU would collide. Source addresses are private space, and one per interface is cheap.
 
@@ -743,7 +743,7 @@ The three placements of the datapath, side by side:
 
 ## 6. Relationship to Other Work
 
-- **[#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).** The tracking issue for VPC edge services. Service endpoints are one more of them.
+- **[#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).** The tracking issue for VPC services. Service endpoints are one more of them.
 - **VPC public IPs and internet egress.** Supplies the link construction, the one-to-one rule pair, the EVPN exclusion and the report of what a DPU applied. A `PublicIp` is not used: service and source addresses come from their own pools and are announced to another leaf VRF.
 - **VPC load balancing.** Supplies listeners, health checks and conditional announcement. The NAT gateway is unrelated: a service /32 is more specific than any default, so a VPC can have both.
 - **VPC interconnect.** Independent. An endpoint is not reachable from an attachment in v1.
@@ -774,6 +774,6 @@ The three placements of the datapath, side by side:
 4. **Security group requirement.** Should Core refuse an endpoint in a VPC whose instances have no effective security group?
 5. **Endpoints for part of a VPC.** An endpoint covers every instance of its VPC. Is a selector for some instances worth its cost, given that security groups already narrow who can use it?
 6. **Source address aggregation.** Source addresses are /32s in the `services` VRF. Should Core allocate them in blocks per leaf so the fabric carries aggregates?
-7. **Consumers without a DPU.** Flat and External VPCs cannot hold an endpoint in v1. Should the [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) contract gain a capability for it, or are the edge DPUs the place?
+7. **Consumers without a DPU.** Flat and External VPCs cannot hold an endpoint in v1. Should the [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) contract gain a capability for it, or are the GW DPUs the place?
 8. **ICMP.** The rules match TCP and UDP ports, so ICMP errors addressed to a service address or to a source address are not translated. Is that acceptable for v1 when both links carry the same MTU?
 9. **The leaf's side of a link.** Core picks a link's /31 from a site-wide pool when the link is created, and the leaf has to hold the even address on the matching tray port and VLAN. Should Core pick the /31 from a plan keyed by leaf port, so the leaf can be configured once, or should the leaf be driven from what Core allocated?
