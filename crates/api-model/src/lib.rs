@@ -62,6 +62,7 @@ pub mod expected_switch;
 pub mod extension_service;
 pub mod firmware;
 pub mod firmware_baseline;
+pub mod gw_slot;
 pub mod hardware_dispatch;
 pub mod hardware_info;
 pub mod health;
@@ -113,6 +114,7 @@ pub mod switch;
 pub mod tenant;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub mod tray_internet_link;
 pub mod trim_table;
 pub mod vpc;
 pub mod vpc_prefix;

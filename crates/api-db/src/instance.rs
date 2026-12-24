@@ -2471,6 +2471,9 @@ async fn delete_instance_records(
     // Public IPs created to be released with the instance go with it. Others that target it
     // stay reserved.
     crate::public_ip::release_for_instance(&mut *txn, instance_id).await?;
+    // The links carry this instance's public IPs only, so the DPU must not keep them for the
+    // next instance.
+    crate::tray_internet_link::release_for_instance(&mut *txn, instance_id).await?;
 
     let query = "DELETE FROM instances where id=$1::uuid RETURNING id";
     sqlx::query_as::<_, InstanceId>(query)
