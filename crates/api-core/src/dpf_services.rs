@@ -520,9 +520,63 @@ pub(crate) fn doca_hbn_service(
 
 /// DTS (DOCA Telemetry Service) service definition.
 pub(crate) fn dts_service(cfg: &DpfServiceConfig) -> ServiceDefinition {
+    dts_service_with_defaults(cfg, None)
+}
+
+/// DTS service definition for Astra deployments, which export the Spectrum-X congestion control
+/// (ppcc_eth), ethtool and Amber counters in addition to the generic ones.
+pub(crate) fn astra_dts_service(cfg: &DpfServiceConfig) -> ServiceDefinition {
+    let astra_values = astra_dts_helm_values();
+    dts_service_with_defaults(cfg, astra_values.as_object())
+}
+
+/// Helm values that turn on the Astra DTS providers.
+///
+/// They make DTS produce `NUM_RTT_COUNTER`, `SUM_RATE_COUNTER`, `rx_prio3_*` and the other
+/// counters on its Prometheus endpoint. DTS exports nothing else: nico-otelcol scrapes that
+/// endpoint and its DTS allowlist (bluefield/charts/nico-otelcol/files/otel_config.yaml) decides
+/// what leaves the DPU, so no DTS counter or field sets are configured. Site
+/// `extra_helm_values` are applied after these defaults and can replace any of them.
+fn astra_dts_helm_values() -> serde_json::Value {
+    serde_json::json!({
+        "dtsConfigDir": "astra_spectrum_x",
+        // Amber and ppcc_eth read device and firmware interfaces that the default
+        // unprivileged DTS container cannot open.
+        "securityContext": { "privileged": true },
+        // The chart default of 512Mi is too small for the Amber and ppcc_eth providers.
+        "serviceDaemonSet": { "resources": { "limits": { "memory": "8Gi" } } },
+        "configMapData": {
+            "providers": "sysfs,ethtool,amber,ppcc_eth",
+            "general": {
+                // The sysfs provider fails with "Page manager init failed" when a counter
+                // buffer is allocated; 0 disables the buffers.
+                "counter-buffer-size": 0,
+                "event-buffer-size": 0,
+                "nofile-limit": 8192,
+                "diagnostic-data-yml-file": "/config/diagnostic_data_configs/all-single-port.yml",
+                "level-labels-file": "/data/level_labels.ini",
+                "prometheus-ignore-tags": "FI_metrics",
+                "add-pci-address-label": "true"
+            }
+        }
+    })
+}
+
+fn dts_service_with_defaults(
+    cfg: &DpfServiceConfig,
+    defaults: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> ServiceDefinition {
     let mut helm_values = serde_json::json!({
-        "exposedPorts": { "ports": { "httpserverport": true } }
+        "exposedPorts": { "ports": { "httpserverport": true } },
+        // Mount the host /dev/shm, where the OVS telemetry configured in
+        // crates/dpf/src/flavor.rs publishes the Weave and xplane flow metrics. Without it DTS
+        // reads /dev/shm/telemetry and never sees them. Requires chart 1.26.5 or newer.
+        "shareHostSharedMemory": true
     });
+    // Defaults go in before the site overrides that `apply_helm_values` merges last.
+    if let (Some(defaults), Some(values)) = (defaults, helm_values.as_object_mut()) {
+        merge_helm_values(values, defaults);
+    }
     // The public 1.25.5 chart supplies its image through `imageDTS`, whereas
     // newer charts accept the `image` map. Leave image selection to the chart
     // unless the site explicitly overrides its repository or tag.
@@ -1262,7 +1316,12 @@ pub(crate) fn mandatory_services(
         );
     }
     let mut hbn = doca_hbn_service(&resolved.base.doca_hbn, interfaces, service_vpc_slots);
-    let mut dts = dts_service(&resolved.base.dts);
+    // Astra deployments are the ones that run xplane, as for the DPU agent mounts above.
+    let mut dts = if resolved.extra.contains_key(&DpfExtraService::DocaXplane) {
+        astra_dts_service(&resolved.base.dts)
+    } else {
+        dts_service(&resolved.base.dts)
+    };
     let external_naming_values = serde_json::json!({
         "service": {
             "nameSource": if multi_cluster_support { "dpuService" } else { "release" }
@@ -2658,6 +2717,79 @@ mod tests {
         assert_eq!(
             dts_service(&dts_cfg).helm_values.unwrap()["imagePullSecrets"],
             expected
+        );
+    }
+
+    #[test]
+    fn dts_service_shares_host_shared_memory_unless_site_overrides() {
+        let helm_values = dts_service(&default_dts_service()).helm_values.unwrap();
+        assert_eq!(helm_values["shareHostSharedMemory"], true);
+
+        let mut config = default_dts_service();
+        config.extra_helm_values = serde_json::json!({ "shareHostSharedMemory": false })
+            .as_object()
+            .cloned();
+        let helm_values = dts_service(&config).helm_values.unwrap();
+        assert_eq!(helm_values["shareHostSharedMemory"], false);
+    }
+
+    #[test]
+    fn generic_dts_service_does_not_enable_astra_providers() {
+        let helm_values = dts_service(&default_dts_service()).helm_values.unwrap();
+        assert!(helm_values.get("dtsConfigDir").is_none());
+        assert!(helm_values.get("configMapData").is_none());
+    }
+
+    #[test]
+    fn astra_dts_service_enables_congestion_control_and_ethtool_providers() {
+        let helm_values = astra_dts_service(&default_dts_service())
+            .helm_values
+            .unwrap();
+        assert_eq!(helm_values["dtsConfigDir"], "astra_spectrum_x");
+        assert_eq!(helm_values["shareHostSharedMemory"], true);
+        assert_eq!(helm_values["securityContext"]["privileged"], true);
+        assert_eq!(
+            helm_values["configMapData"]["providers"],
+            "sysfs,ethtool,amber,ppcc_eth"
+        );
+        assert_eq!(
+            helm_values["serviceDaemonSet"]["resources"]["limits"]["memory"],
+            "8Gi"
+        );
+        assert_eq!(
+            helm_values["configMapData"]["general"]["counter-buffer-size"],
+            0
+        );
+        // nico-otelcol scrapes DTS and filters, so DTS gets no counter sets and no exporters.
+        assert!(helm_values["configMapData"].get("counterset").is_none());
+        let general = helm_values["configMapData"]["general"].as_object().unwrap();
+        assert!(general.keys().all(|key| !key.starts_with("open-telemetry")));
+        assert!(!general.contains_key("prometheus-cset-dir"));
+        assert!(!general.contains_key("prometheus-fset-dir"));
+    }
+
+    #[test]
+    fn astra_dts_service_lets_site_override_its_defaults() {
+        let mut config = default_dts_service();
+        config.extra_helm_values = serde_json::json!({
+            "dtsConfigDir": "default",
+            "securityContext": { "privileged": false },
+            "configMapData": { "providers": "sysfs,ethtool" }
+        })
+        .as_object()
+        .cloned();
+        let helm_values = astra_dts_service(&config).helm_values.unwrap();
+        assert_eq!(helm_values["dtsConfigDir"], "default");
+        assert_eq!(helm_values["securityContext"]["privileged"], false);
+        assert_eq!(helm_values["configMapData"]["providers"], "sysfs,ethtool");
+        // Sibling defaults that the site did not touch stay in place.
+        assert_eq!(
+            helm_values["configMapData"]["general"]["add-pci-address-label"],
+            "true"
+        );
+        assert_eq!(
+            helm_values["configMapData"]["general"]["level-labels-file"],
+            "/data/level_labels.ini"
         );
     }
 
