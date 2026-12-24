@@ -45,24 +45,20 @@ use crate::bmc_mock_wrapper::{BmcCommand, BmcDhcpRecovery, BmcMockWrapper, BmcMo
 use crate::config::{MachineATronContext, MachineConfig};
 use crate::dhcp_wrapper::{
     DhcpRelayError, DhcpRelayResult, DhcpRequestInfo, DhcpRequester, DhcpResponseInfo,
-    DpuDhcpRelay, vendor_class,
+    DpuDhcpRelay, DpuDhcpRelayHandle, vendor_class,
 };
 use crate::expected_inventory::pushback_delay;
 use crate::lifecycle_timings::{LifecycleTimings, PlatformTimingProfile};
 use crate::machine_fsm::{Action as FsmAction, DhcpType, Event, MachineFsm, Timer};
 use crate::machine_state_machine::MachineStateError::MissingMachineId;
 use crate::machine_utils::{
-    PxeBootTarget, PxeError, PxeResponse, forge_agent_control, get_validation_id,
-    send_pxe_boot_request,
+    PxeBootTarget, PxeError, PxeResponse, forge_agent_control, send_pxe_boot_request,
 };
+use crate::os_runtime::{BootExit, BootRuntime};
 use crate::run_jitter::{first_run_offset, jitter_interval};
 use crate::tenant_network::TenantNetworkConfig;
 use crate::tpm::{EkCertificate, TpmIdentity};
-use crate::{
-    BootTpm, Guid, InfinibandPortState, PersistedDevice, PersistedDpuMachine, scout_stream,
-};
-
-type DpuDhcpRelayHandle = oneshot::Sender<()>;
+use crate::{BootTpm, Guid, InfinibandPortState, PersistedDevice, PersistedDpuMachine};
 
 /// Abandon queued work for the current boot when the machine powers off or
 /// cycles. A retrying in-band action would otherwise block the power-change
@@ -86,11 +82,11 @@ fn abandon_machine_actions_on_power_change(
             | Timer::MachineOn
             | Timer::OsReady
             | Timer::PowerOffGraceful
-            | Timer::ScoutAgentControlPoll
             | Timer::DpuAgentControlPoll,
         )
         | FsmAction::Dhcp(DhcpType::Machine)
         | FsmAction::PxeBootRequest
+        | FsmAction::StartOs(_)
         | FsmAction::InitialDiscoveryRequest(_)
         | FsmAction::AgentControlRequest(_)
         | FsmAction::DpuAgentNetworkObservation
@@ -198,7 +194,7 @@ pub(super) struct MachineStateMachine {
     app_context: Arc<MachineATronContext>,
     dpu_dhcp_relay: Option<DpuDhcpRelay>,
     dpu_dhcp_relay_handle: Option<DpuDhcpRelayHandle>,
-    scout_stream: Option<scout_stream::Handle>,
+    boot_runtime: Option<BootRuntime>,
 }
 
 #[derive(Debug, Clone)]
@@ -509,7 +505,7 @@ impl MachineStateMachine {
             app_context,
             dpu_dhcp_relay,
             dpu_dhcp_relay_handle: None,
-            scout_stream: None,
+            boot_runtime: None,
             mat_host_id,
         }
     }
@@ -568,7 +564,7 @@ impl MachineStateMachine {
             app_context,
             dpu_dhcp_relay,
             dpu_dhcp_relay_handle: None,
-            scout_stream: None,
+            boot_runtime: None,
             mat_host_id,
         }
     }
@@ -721,13 +717,6 @@ impl MachineStateMachine {
                         Some(Instant::now() + self.resolved_timings.power_off_graceful);
                     self.actions.pop_front();
                 }
-                FsmAction::SetTimer(Timer::ScoutAgentControlPoll) => {
-                    self.agent_polling_deadline = Some((
-                        Instant::now() + jitter_interval(self.config.scout_run_interval),
-                        Timer::ScoutAgentControlPoll,
-                    ));
-                    self.actions.pop_front();
-                }
                 FsmAction::SetTimer(Timer::DpuAgentControlPoll) => {
                     self.agent_polling_deadline = Some((
                         Instant::now() + jitter_interval(self.config.network_status_run_interval),
@@ -848,8 +837,20 @@ impl MachineStateMachine {
                     self.adopt_bmc_dpu_os_install();
                     self.actions.pop_front();
                 }
+                FsmAction::StartOs(os) => match self.start_os() {
+                    Ok(runtime) => {
+                        let os = *os;
+                        self.boot_runtime = Some(runtime);
+                        self.set_installed_os(os);
+                        self.actions.pop_front();
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "OS startup pending");
+                        return Some(self.config.run_interval_working);
+                    }
+                },
                 FsmAction::InitialDiscoveryRequest(os_image) => {
-                    match self.initial_discovery_request(*os_image).await {
+                    match self.initial_discovery_request().await {
                         Ok(None) => {
                             self.actions.pop_front();
                             self.live_state.write().unwrap().tenant_network_config = None;
@@ -867,28 +868,15 @@ impl MachineStateMachine {
                 FsmAction::AgentControlRequest(os_image) => {
                     match self.agent_control_request(*os_image).await {
                         Ok(_) => {
-                            if *os_image == OsImage::Scout && self.scout_stream.is_none() {
-                                let machine_id = self
-                                    .machine_discovery_result
-                                    .as_ref()
-                                    .and_then(|result| result.machine_id)
-                                    .expect("successful Scout control requires a machine ID");
-                                self.scout_stream = Some(scout_stream::Handle::start(
-                                    machine_id,
-                                    self.app_context.app_config.carbide_api_url.clone(),
-                                    self.app_context.carbide_client_config.clone(),
-                                    self.app_context.app_config.scout_stream_reconnect_interval,
-                                ));
-                            }
                             self.actions.pop_front();
                             self.fsm_event(Event::AgentControlCompleted)
                         }
                         Err(MachineStateError::MachineNotFound(machine_id)) => {
                             tracing::warn!(%machine_id, "Machine not found during agent control, likely force deleted");
-                            self.scout_stream = None;
                             self.actions.pop_front();
                             self.live_state.write().unwrap().tenant_network_config = None;
-                            self.fsm_event(Event::MachineNotFound)
+                            self.fsm_event(Event::MachineNotFound);
+                            self.dpu_dhcp_relay_handle = None;
                         }
                         Err(_) => return Some(self.config.run_interval_working),
                     }
@@ -903,14 +891,13 @@ impl MachineStateMachine {
                     }
                     match self.dpu_agent_network_observation().await {
                         Ok(maybe_dhcp_relay_handle) => {
-                            if let Some(dhcp_relay_handle) = maybe_dhcp_relay_handle {
-                                self.dpu_dhcp_relay_handle = Some(dhcp_relay_handle);
-                            }
+                            self.dpu_dhcp_relay_handle = maybe_dhcp_relay_handle;
                             self.actions.pop_front();
                             self.fsm_event(Event::NetworkObservationCompleted)
                         }
                         Err(MachineStateError::MachineNotFound(machine_id)) => {
                             tracing::warn!(%machine_id, "Machine not found during network observation, likely force deleted");
+                            self.dpu_dhcp_relay_handle = None;
                             self.actions.pop_front();
                             self.live_state.write().unwrap().tenant_network_config = None;
                             self.fsm_event(Event::MachineNotFound)
@@ -933,14 +920,64 @@ impl MachineStateMachine {
                     self.actions.pop_front();
                     self.machine_interface_id = None;
                     self.machine_discovery_result = None;
-                    self.dpu_dhcp_relay_handle = None;
-                    self.live_state.write().unwrap().tenant_network_config = None;
-                    self.scout_stream = None;
+                    self.stop_os().await;
                 }
             }
         }
         self.update_live_state();
         None
+    }
+
+    fn start_os(&self) -> eyre::Result<BootRuntime> {
+        let interface_id = self
+            .machine_interface_id
+            .ok_or(MachineStateError::MissingInterfaceId)?;
+        BootRuntime::start(
+            &self.machine_info,
+            interface_id,
+            self.live_state.clone(),
+            &self.config,
+            &self.app_context,
+        )
+    }
+
+    pub(super) async fn wait_for_os_exit(&mut self) -> BootExit {
+        match &mut self.boot_runtime {
+            Some(runtime) => runtime.exited().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(super) async fn handle_os_exit(&mut self, exit: BootExit) {
+        tracing::warn!(?exit, "OS exited unexpectedly");
+        self.stop_os().await;
+        self.fsm_event(Event::OsExited);
+        self.update_live_state();
+    }
+
+    pub(super) async fn set_os_paused(&mut self, paused: bool) {
+        if let Some(runtime) = &mut self.boot_runtime {
+            runtime.set_paused(paused).await;
+        }
+    }
+
+    pub(super) async fn stop_os_if_powering_down(&mut self) {
+        if self.boot_runtime.is_some() && self.fsm.booted_os().is_none() {
+            self.stop_os().await;
+        }
+    }
+
+    /// Stop tasks owned by the current boot before powering off or dropping the actor.
+    pub(super) async fn stop_os(&mut self) {
+        if let Some(handle) = &mut self.dpu_dhcp_relay_handle {
+            handle.stop().await;
+            self.dpu_dhcp_relay_handle = None;
+        }
+        if let Some(runtime) = &mut self.boot_runtime {
+            runtime.stop().await;
+            self.boot_runtime = None;
+        }
+        self.live_state.write().unwrap().tenant_network_config = None;
     }
 
     /// Use a newly started BMC. A DPU's BMC learns the installed image and
@@ -1180,7 +1217,6 @@ impl MachineStateMachine {
 
     async fn initial_discovery_request(
         &self,
-        os_image: OsImage,
     ) -> Result<Option<MachineDiscoveryResult>, MachineStateError> {
         if self.machine_dhcp_info.is_none() {
             return Err(MachineStateError::NoMachineDhcpInfo);
@@ -1188,17 +1224,7 @@ impl MachineStateMachine {
         // No machine_discovery_result means we just booted. Run discovery now.
         tracing::trace!("Running initial discovery after boot");
         match self.run_machine_discovery().await {
-            Ok(result) => {
-                if os_image == OsImage::Scout {
-                    let machine_id = result.machine_id.as_ref().ok_or(MissingMachineId)?;
-                    // Inform the API that we have finished our reboot (ie. scout is now running)
-                    self.app_context
-                        .carbide_api_client
-                        .reboot_completed(*machine_id)
-                        .await?;
-                }
-                Ok(Some(result))
-            }
+            Ok(result) => Ok(Some(result)),
             Err(MachineStateError::ClientApi(ClientApiError::InvocationError(status))) => {
                 match status.code() {
                     tonic::Code::InvalidArgument => {
@@ -1269,33 +1295,6 @@ impl MachineStateMachine {
             Some(Action::Discovery(_) | Action::Rediscovery(_)) => {
                 self.send_discovery_complete(&machine_id).await?
             }
-            Some(Action::Measure(_))
-                if os_image == OsImage::Scout && self.app_context.app_config.tpm.is_some() =>
-            {
-                // Scout repeats enrollment for Measure. On failure the next control poll
-                // checks whether the API still requests it before starting a new exchange.
-                if let Err(error) = self.run_machine_discovery().await {
-                    tracing::warn!(%machine_id, %error, "Host measurement requested by Scout control failed");
-                }
-            }
-            Some(Action::MachineValidation(_)) if os_image == OsImage::Scout => {
-                if let Some(validation_id) = get_validation_id(control_response) {
-                    self.app_context
-                        .api_client()
-                        .machine_validation_complete(&machine_id, &validation_id)
-                        .await?;
-                }
-            }
-            Some(Action::Reset(_)) if os_image == OsImage::Scout => {
-                tracing::debug!("Got Reset action in scout image, sending cleanup_complete");
-                // Wait a bit before confirming the cleanup in order to mimic real
-                // cleanup and give the tests a higher chance to observe teh cleanup state
-                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                self.app_context
-                    .api_client()
-                    .cleanup_complete(&machine_id)
-                    .await?;
-            }
             Some(Action::Noop(_)) => {}
             _ => {
                 tracing::warn!(
@@ -1345,7 +1344,7 @@ impl MachineStateMachine {
         // self.dpu_dhcp_relay_handle, which drops the prior handle and
         // signals the old relay task to exit.
         if let Some(DpuDhcpRelay::DpuEnd(dhcp_relay)) = self.dpu_dhcp_relay.clone() {
-            Ok(Some(dhcp_relay.spawn(network_config.clone())))
+            Ok(dhcp_relay.spawn(network_config))
         } else {
             Ok(None)
         }
@@ -1889,7 +1888,6 @@ mod tests {
     use bmc_mock::mac_address_pool::{MacAddressPool, PoolConfig as MacAddressPoolConfig};
     use carbide_test_support::Outcome::*;
     use carbide_test_support::{Case, Check, check_cases, check_values};
-    use carbide_uuid::machine::{MachineIdSource, MachineType};
     use mac_address::MacAddress;
     use rpc::admission_retry::ADMISSION_RETRY_PUSHBACK_HEADER;
     use rpc::carbide_api_client::CarbideApiClient;
@@ -2471,62 +2469,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn scout_measure_action_attempts_enrollment_only_with_tpm_simulation() {
-        let ca = tpm_mock::LabCa::generate().unwrap();
-        let tpm = crate::TpmConfig {
-            ca_key_path: None,
-            measurement: "firmware1".into(),
-        };
-        let machine_id = MachineId::new(MachineIdSource::Tpm, [0; 32], MachineType::Host);
-        let response = ForgeAgentControlResponse::measure();
-
-        for (tpm, expected_attempts) in [(None, 0), (Some(tpm), 1)] {
-            let simulate_tpm = tpm.is_some();
-            let calls = Arc::new(AtomicUsize::new(0));
-            let mut app_context = MachineATronContext::for_test();
-            let context = Arc::get_mut(&mut app_context).unwrap();
-            context.app_config.tpm = tpm;
-            context.carbide_api_client = CarbideApiClient::build(
-                AdmissionRejectingApi(calls.clone()),
-                carbide_instrument::Instrumentation::noop(),
-            );
-            let config = context.app_config.machines["config"].clone();
-            let mac = MacAddress::new([2, 0, 0, 0, 0, 0]);
-            let pool_config = MacAddressPoolConfig::new(mac, 24).unwrap();
-            let mut mac_pool = MacAddressPool::new_pool(pool_config);
-            let host = HostMachineInfo::new(config.hw_type, Vec::new(), &mut mac_pool, pool_config);
-            let host_id = host.bmc_mac_address.to_string();
-            let (bmc_command_tx, _bmc_command_rx) = mpsc::unbounded_channel();
-            let mut machine = MachineStateMachine::new(
-                MachineInfo::Host(host),
-                config,
-                app_context,
-                bmc_command_tx,
-                Some(vec![1].into()),
-                None,
-                Uuid::new_v4(),
-            );
-            machine.machine_interface_id = Some(MachineInterfaceId::new());
-            if simulate_tpm {
-                machine
-                    .live_state
-                    .write()
-                    .unwrap()
-                    .tpm_identity
-                    .initialize(&ca, &host_id)
-                    .unwrap();
-            }
-
-            // Admission failure must return control to the poll loop after one attempt.
-            machine
-                .handle_agent_control_response(OsImage::Scout, machine_id, &response)
-                .await
-                .unwrap();
-            assert_eq!(calls.load(Ordering::SeqCst), expected_attempts);
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn rejected_network_observation_is_not_sent_again_before_its_wait_ends() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -2762,11 +2704,11 @@ mod tests {
                             FsmAction::SetTimer(Timer::MachineOn),
                             FsmAction::SetTimer(Timer::OsReady),
                             FsmAction::SetTimer(Timer::PowerOffGraceful),
-                            FsmAction::SetTimer(Timer::ScoutAgentControlPoll),
+                            FsmAction::StartOs(OsImage::Scout),
                             FsmAction::SetTimer(Timer::DpuAgentControlPoll),
                             FsmAction::PxeBootRequest,
-                            FsmAction::InitialDiscoveryRequest(OsImage::Scout),
-                            FsmAction::AgentControlRequest(OsImage::Scout),
+                            FsmAction::InitialDiscoveryRequest(OsImage::DpuAgent),
+                            FsmAction::AgentControlRequest(OsImage::DpuAgent),
                             FsmAction::DpuAgentNetworkObservation,
                             FsmAction::BmcEvent(BmcEvent::PowerOn),
                             FsmAction::BmcEvent(BmcEvent::BootCompleted),

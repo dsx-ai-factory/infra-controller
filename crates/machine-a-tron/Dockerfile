@@ -47,8 +47,12 @@ RUN set -eu; \
       arm64) triple=aarch64-unknown-linux-gnu; cross_pkgs="gcc-aarch64-linux-gnu libc6-dev-arm64-cross" ;; \
       *) echo "unsupported TARGETARCH '$TARGETARCH'" >&2; exit 1 ;; \
     esac; \
+    if [ "$(dpkg --print-architecture)" != "$TARGETARCH" ]; then \
+      dpkg --add-architecture "$TARGETARCH"; \
+    fi; \
     apt-get update; \
-    apt-get install -y --no-install-recommends git pkg-config protobuf-compiler libprotobuf-dev gcc libc6-dev; \
+    apt-get install -y --no-install-recommends git pkg-config protobuf-compiler libprotobuf-dev gcc libc6-dev \
+      "libtss2-dev:$TARGETARCH" "libudev-dev:$TARGETARCH"; \
     if [ "$(dpkg --print-architecture)" != "$TARGETARCH" ]; then \
       apt-get install -y --no-install-recommends $cross_pkgs; \
     fi; \
@@ -70,9 +74,12 @@ RUN --mount=type=cache,id=nico-mat-cross-cargo-home,target=/cargo-home,sharing=l
     set -eu; \
     triple=$(cat /target-triple); \
     if [ "$(dpkg --print-architecture)" != "$TARGETARCH" ]; then \
-      gcc="${triple%%-unknown-*}-linux-gnu-gcc"; \
+      multiarch="${triple%%-unknown-*}-linux-gnu"; \
+      gcc="$multiarch-gcc"; \
       export "CARGO_TARGET_$(echo "$triple" | tr 'a-z-' 'A-Z_')_LINKER=$gcc" \
-             "CC_$(echo "$triple" | tr '-' '_')=$gcc"; \
+             "CC_$(echo "$triple" | tr '-' '_')=$gcc" \
+             PKG_CONFIG_ALLOW_CROSS=1 \
+             "PKG_CONFIG_LIBDIR=/usr/lib/$multiarch/pkgconfig:/usr/share/pkgconfig"; \
     fi; \
     cargo build -p carbide-machine-a-tron --bin machine-a-tron --locked --release \
       --target "$triple"; \
@@ -96,6 +103,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     iproute2 \
     iputils-ping \
     libssl3 \
+    libtss2-esys-3.0.2-0 \
+    libtss2-mu0 \
+    libtss2-sys1 \
+    libtss2-tctildr0 \
     libudev1 \
     openipmi \
     && rm -rf /var/lib/apt/lists/*

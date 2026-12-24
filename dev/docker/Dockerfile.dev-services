@@ -220,6 +220,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   iproute2 \
   iputils-ping \
   libssl3 \
+  libtss2-esys-3.0.2-0 \
+  libtss2-mu0 \
+  libtss2-sys1 \
+  libtss2-tctildr0 \
   libudev1 \
   openipmi \
   && rm -rf /var/lib/apt/lists/*
