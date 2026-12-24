@@ -1777,9 +1777,9 @@ struct CheckPartitionsInput<'a> {
 struct PartitionCheckOutcome {
     /// NMX-C operations that completed.
     completed_operations: usize,
-    /// Whether GPU health was fetched from NMX-C and every host alert and
-    /// isolation status write required succeeded. Partition reconciliation
-    /// does not depend on it.
+    /// Whether GPU health was fetched from NMX-C and every host alert,
+    /// isolation status and idle-host observation write required succeeded.
+    /// Partition reconciliation does not depend on it.
     health_recorded: bool,
 }
 
@@ -3300,10 +3300,14 @@ impl NvlPartitionMonitor {
             &self.instrumentation,
         );
 
-        self.record_idle_host_nvlink_status_observations(std::mem::take(
-            &mut partition_processing_context.idle_host_observations,
-        ))
-        .await;
+        // A failed write keeps the group out of the skip cache so it is retried; NMX-C
+        // operations below still proceed.
+        let idle_observations_recorded = self
+            .record_idle_host_nvlink_status_observations(std::mem::take(
+                &mut partition_processing_context.idle_host_observations,
+            ))
+            .await;
+        let health_recorded = health_recorded && idle_observations_recorded;
 
         let nmx_c_operations = partition_processing_context.nmx_c_operations;
 
@@ -4312,13 +4316,14 @@ impl NvlPartitionMonitor {
 
     /// Records where NMX-C has the GPUs of hosts without an instance, so an observation left from
     /// a released instance stops reporting them in a tenant partition. Best effort: a host that
-    /// is gone or whose stored observation is newer must not block reconciliation.
+    /// is gone or whose stored observation is newer must not block reconciliation, and neither
+    /// needs a retry. Returns false after a database failure, so the caller retries the group.
     async fn record_idle_host_nvlink_status_observations(
         &self,
         observations: HashMap<HostMachineId, MachineNvLinkStatusObservation>,
-    ) {
+    ) -> bool {
         if observations.is_empty() {
-            return;
+            return true;
         }
         let result: NvLinkManagerResult<()> = async {
             let mut txn = self.db_pool.txn_begin().await?;
@@ -4338,8 +4343,12 @@ impl NvlPartitionMonitor {
             Ok(())
         }
         .await;
-        if let Err(error) = result {
-            tracing::warn!(%error, "Failed to record NVLink observations of hosts without an instance");
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "Failed to record NVLink observations of hosts without an instance");
+                false
+            }
         }
     }
 
@@ -6682,6 +6691,135 @@ mod machine_group_tests {
             !blocks_allocation(&after_clear),
             "machine is allocatable again"
         );
+
+        join_set.shutdown().await;
+        Ok(())
+    }
+
+    /// An idle host's observation that was not persisted is not a good check: cached as one,
+    /// the group would be skipped and the stale observation kept until its next full check.
+    /// NMX-C operations still run, and the next pass retries the write.
+    #[sqlx_test]
+    async fn failed_idle_observation_write_fails_the_check_and_is_retried_next_pass(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use model::hardware_info::NvLinkGpu;
+        use model::machine::ManagedHostState;
+
+        let gpu_guid: u64 = 0x1234_5678_9abc_def0;
+        let domain_uuid: NvLinkFabricId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
+        let id = machine_id(42);
+
+        async fn check_group(
+            monitor: &NvlPartitionMonitor,
+            snapshot: ManagedHostStateSnapshot,
+        ) -> GroupResult {
+            let machine_id = snapshot.host_snapshot.id;
+            let nvlink_info = snapshot.host_snapshot.status.nvlink_info.clone();
+            let all_snapshots = HashMap::from([(machine_id, snapshot)]);
+            let chassis_snapshots = vec![&all_snapshots[&machine_id]];
+            monitor
+                .process_nmx_c_partition_monitor_group(ProcessMachineGroupInput {
+                    group_id: "CHASSIS-A".to_string(),
+                    group_type: nmx_c_endpoint::ManagedHostGroupType::Chassis,
+                    snapshots: &chassis_snapshots,
+                    endpoint_url: Some("http://nmxc.example:9370"),
+                    rack_id: None,
+                    all_managed_host_snapshots: &all_snapshots,
+                    machine_nvlink_info: HashMap::from([(machine_id, nvlink_info)]),
+                    db_nvl_partitions: &[],
+                    db_nvl_logical_partitions: &[],
+                })
+                .await
+        }
+
+        let mut txn = pool.txn_begin().await?;
+        db::machine::create(txn.as_mut(), None, &id, ManagedHostState::Ready, None, 2).await?;
+        db::machine::update_nvlink_info(
+            txn.as_mut(),
+            &id,
+            MachineNvLinkInfo {
+                domain_uuid,
+                chassis_serial: "CHASSIS-A".to_string(),
+                gpus: vec![NvLinkGpu {
+                    tray_index: 0,
+                    slot_id: 0,
+                    device_id: 1,
+                    guid: gpu_guid,
+                }],
+            },
+        )
+        .await?;
+        // Rejects observation writes until dropped; other machine columns stay writable.
+        sqlx::query(
+            "CREATE FUNCTION reject_observation_write() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'observation write rejected'; END $$",
+        )
+        .execute(txn.as_mut())
+        .await?;
+        sqlx::query(
+            "CREATE TRIGGER reject_observation_write
+             BEFORE UPDATE OF nvlink_status_observation ON machines
+             FOR EACH ROW EXECUTE FUNCTION reject_observation_write()",
+        )
+        .execute(txn.as_mut())
+        .await?;
+        txn.commit().await?;
+
+        let mut join_set = JoinSet::new();
+        let work_lock_manager = db::work_lock_manager::start(
+            &mut join_set,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await?;
+        let test_meter = TestMeter::default();
+        let nmxc = Arc::new(NmxcSimClient::default());
+        let monitor = NvlPartitionMonitor::new(
+            pool.clone(),
+            nmxc.clone(),
+            test_meter.meter(),
+            NvLinkConfig::default(),
+            HostHealthConfig::default(),
+            work_lock_manager,
+            Instrumentation::new(test_meter.meter()),
+        );
+
+        // Pass 1: the write is rejected, yet the GPU is still parked in its tray partition.
+        let rejected = check_group(&monitor, load_snapshot(&pool, &id).await?).await;
+        assert!(
+            !rejected.check_ok,
+            "an unrecorded observation is not a good check"
+        );
+        assert_eq!(
+            nmxc.partitions(),
+            vec![("tray_partition_0".to_string(), vec![gpu_guid])],
+            "NMX-C operations proceed"
+        );
+        let after_rejected = load_snapshot(&pool, &id).await?;
+        assert!(
+            after_rejected
+                .host_snapshot
+                .status
+                .nvlink_status_observation
+                .is_none(),
+            "nothing persisted while the write is rejected"
+        );
+
+        // Pass 2: the write goes through.
+        sqlx::query("DROP TRIGGER reject_observation_write ON machines")
+            .execute(&pool)
+            .await?;
+        let retried = check_group(&monitor, after_rejected).await;
+        assert!(retried.check_ok, "the retried pass is a good check");
+        let observation = load_snapshot(&pool, &id)
+            .await?
+            .host_snapshot
+            .status
+            .nvlink_status_observation
+            .expect("retried write persisted the observation");
+        assert_eq!(observation.nvlink_gpus.len(), 1);
 
         join_set.shutdown().await;
         Ok(())
