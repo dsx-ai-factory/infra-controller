@@ -79,7 +79,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Push Git Tag
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/git-tag@7288c4d29726d296c97b50dab5ab1871cb4299b0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/git-tag@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3
         with:
           tag: ${{ needs.fetch-new-version.outputs.version }}
       - name: Release

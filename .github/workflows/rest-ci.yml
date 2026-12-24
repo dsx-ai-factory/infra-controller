@@ -168,7 +168,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/ci/resolve-secret-scan-range.sh >> "$GITHUB_OUTPUT"
       - name: Run TruffleHog Scan
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/trufflehog-scan@7288c4d29726d296c97b50dab5ab1871cb4299b0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/trufflehog-scan@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3
         with:
           base: ${{ steps.scan-range.outputs.base }}
           head: ${{ steps.scan-range.outputs.head }}

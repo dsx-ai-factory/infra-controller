@@ -223,7 +223,7 @@ jobs:
       - name: Grype vulnerability scan
         if: matrix.arch == 'amd64' && github.ref == 'refs/heads/main'
         continue-on-error: true
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/security-container-scan@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/security-container-scan@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3 # v1.36.1
         with:
           image: ${{ steps.docker-tags.outputs.arch_tag }}
           fail-on: critical
@@ -274,7 +274,7 @@ jobs:
 
       - name: Upload binary artifact with semantic version
         if: inputs.push_enabled == true && inputs.ngc_path != ''
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/resource-push-ngc@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/resource-push-ngc@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3 # v1.36.1
         with:
           name: ${{ inputs.service_name }}-binary-${{ matrix.arch }}
           display-name: ${{ inputs.service_name }}-binary-${{ matrix.arch }}
@@ -286,7 +286,7 @@ jobs:
 
       - name: Upload binary artifact with latest tag
         if: inputs.is_main_branch == 'true' && inputs.push_enabled == true && inputs.ngc_path != ''
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/resource-push-ngc@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/resource-push-ngc@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3 # v1.36.1
         with:
           name: ${{ inputs.service_name }}-binary-${{ matrix.arch }}
           display-name: ${{ inputs.service_name }}-binary-${{ matrix.arch }}
@@ -394,7 +394,7 @@ jobs:
 
       - name: Upload Docker image artifact with semantic version
         if: inputs.ngc_path != ''
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/resource-push-ngc@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/resource-push-ngc@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3 # v1.36.1
         with:
           name: ${{ inputs.service_name }}-image
           display-name: ${{ inputs.service_name }}-image
@@ -406,7 +406,7 @@ jobs:
 
       - name: Upload Docker image artifact with latest tag
         if: inputs.is_main_branch == 'true' && inputs.ngc_path != ''
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/resource-push-ngc@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/resource-push-ngc@9feb7daee2057038ba897cc38bf9b5e7bcdef1f3 # v1.36.1
         with:
           name: ${{ inputs.service_name }}-image
           display-name: ${{ inputs.service_name }}-image
