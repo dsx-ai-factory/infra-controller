@@ -78,7 +78,7 @@ func TestCreateOrUpdateHostFirmwareConfigHandler_Handle(t *testing.T) {
 		{name: "URLs stay out of Temporal payloads through the site proxy", check: func(t *testing.T) {
 			const scriptURL = "https://token:synthetic-secret@firmware.example.invalid/upgrade.sh"
 			const sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-			core := &hostFirmwareCore{response: hostFirmwareConfigProtoResponse(t, true)}
+			core := &stubHostFirmwareCore{response: hostFirmwareConfigProtoResponse(t, true)}
 			var recorded []byte
 			fixture := newHostFirmwareConfigHandlerFixture(t, hostFirmwareConfigHandlerFixtureOptions{
 				runOnSite: func(siteID string, req grpcproxy.Request) grpcproxy.Response {
@@ -112,19 +112,6 @@ func TestCreateOrUpdateHostFirmwareConfigHandler_Handle(t *testing.T) {
 			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
 			assert.Equal(t, hostFirmwareArtifactURL, resp.Components[0].Firmware[0].Artifacts[0].URL)
 			assert.Equal(t, scriptURL, resp.Components[0].Firmware[0].UpgradeScript.URL)
-		}},
-		{name: "undecryptable site response secrets are a server error", check: func(t *testing.T) {
-			fixture := newHostFirmwareConfigHandlerFixture(t, hostFirmwareConfigHandlerFixtureOptions{
-				runOnSite: func(string, grpcproxy.Request) grpcproxy.Response {
-					responseJSON, err := grpcproxy.AttachEncryptedSecrets([]byte(`{}`), []byte("not ciphertext from this site"))
-					require.NoError(t, err)
-					return grpcproxy.Response{ResponseJSON: responseJSON}
-				},
-			})
-
-			rec, _ := fixture.put(t, validHostFirmwareUpsertRequest(fixture.siteID))
-			assert.Equal(t, http.StatusInternalServerError, rec.Code)
-			assert.Contains(t, rec.Body.String(), "Failed to decode Core proxy response")
 		}},
 		{name: "update", check: func(t *testing.T) {
 			fixture := newHostFirmwareConfigHandlerFixture(t, hostFirmwareConfigHandlerFixtureOptions{
@@ -363,19 +350,19 @@ func (f hostFirmwareConfigHandlerFixture) doRequest(t *testing.T, method string,
 	return rec
 }
 
-// hostFirmwareCore stands in for NICo Core: it records the upsert it receives
+// stubHostFirmwareCore stands in for NICo Core: it records the upsert it receives
 // and echoes its firmware versions back, as Core does.
-type hostFirmwareCore struct {
+type stubHostFirmwareCore struct {
 	corev1.UnimplementedForgeServer
 	request  *corev1.UpsertHostFirmwareConfigRequest
 	response *corev1.HostFirmwareConfigResponse
 }
 
-func (c *hostFirmwareCore) Version(context.Context, *corev1.VersionRequest) (*corev1.BuildInfo, error) {
+func (c *stubHostFirmwareCore) Version(context.Context, *corev1.VersionRequest) (*corev1.BuildInfo, error) {
 	return &corev1.BuildInfo{}, nil
 }
 
-func (c *hostFirmwareCore) UpsertHostFirmwareConfig(_ context.Context, req *corev1.UpsertHostFirmwareConfigRequest) (*corev1.HostFirmwareConfigResponse, error) {
+func (c *stubHostFirmwareCore) UpsertHostFirmwareConfig(_ context.Context, req *corev1.UpsertHostFirmwareConfigRequest) (*corev1.HostFirmwareConfigResponse, error) {
 	c.request = req
 	c.response.Components[0].Firmware = req.GetComponents()[0].GetFirmware()
 	return c.response, nil

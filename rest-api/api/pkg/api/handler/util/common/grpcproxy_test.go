@@ -26,7 +26,9 @@ import (
 	tp "go.temporal.io/sdk/temporal"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/grpcproxy"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
@@ -351,6 +353,77 @@ func TestExecuteCoreGRPCWithConflictPolicy(t *testing.T) {
 			assert.Equal(t, temporalEnums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, started.options.WorkflowIDReusePolicy)
 			assert.False(t, started.options.WorkflowExecutionErrorWhenAlreadyStarted)
 			assertNoTermination(t, client)
+		})
+	}
+}
+
+func TestExecuteCoreGRPCWithResponseSecrets(t *testing.T) {
+	const siteID = "site-1"
+	const coreResponse = `{"vendor":"Nvidia","components":[{"url":"https://firmware.example.invalid/fw.bin?sig=synthetic-secret"}]}`
+
+	attach := func(redacted string, ciphertext []byte) string {
+		attached, err := grpcproxy.AttachEncryptedSecrets([]byte(redacted), ciphertext)
+		require.NoError(t, err)
+		return string(attached)
+	}
+
+	cases := []struct {
+		name         string
+		siteResponse string
+		wantCause    string
+	}{
+		{
+			name: "site ciphertext is decrypted and merged back",
+			siteResponse: attach(`{"vendor":"Nvidia","components":"[REDACTED]"}`,
+				cutil.EncryptData([]byte(`{"components":[{"url":"https://firmware.example.invalid/fw.bin?sig=synthetic-secret"}]}`), siteID)),
+		},
+		{
+			name:         "site agent that predates response redaction returns the fields itself",
+			siteResponse: coreResponse,
+		},
+		{
+			name:         "ciphertext from another key",
+			siteResponse: attach(`{}`, cutil.EncryptData([]byte(`{}`), "another-site")),
+			wantCause:    "decrypt response secrets",
+		},
+		{
+			name:         "ciphertext that is not base64",
+			siteResponse: `{"` + grpcproxy.EncryptedSecretsKey + `":"not base64!"}`,
+			wantCause:    "read response secrets",
+		},
+		{
+			name:         "decrypted secrets that are not a JSON object",
+			siteResponse: attach(`{}`, cutil.EncryptData([]byte(`null`), siteID)),
+			wantCause:    "merge response secrets",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			run := &tmocks.WorkflowRun{}
+			run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				out, ok := args.Get(1).(*grpcproxy.Response)
+				require.True(t, ok)
+				out.ResponseJSON = []byte(tc.siteResponse)
+			}).Return(nil)
+			temporalClient := &tmocks.Client{}
+			temporalClient.On("ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(run, nil)
+
+			var resp structpb.Struct
+			apiErr := ExecuteCoreGRPCWithResponseSecrets(context.Background(), temporalClient, "/forge.Forge/UpsertHostFirmwareConfig", &emptypb.Empty{}, &resp, siteID, nil, []string{"components"})
+
+			if tc.wantCause != "" {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, http.StatusInternalServerError, apiErr.Code)
+				assert.Equal(t, "Failed to decode Core proxy response", apiErr.Message)
+				require.NotNil(t, apiErr.Data)
+				assert.Contains(t, apiErr.Data.Error(), tc.wantCause)
+				return
+			}
+			require.Nil(t, apiErr)
+			got, err := protojson.Marshal(&resp)
+			require.NoError(t, err)
+			assert.JSONEq(t, coreResponse, string(got))
 		})
 	}
 }
