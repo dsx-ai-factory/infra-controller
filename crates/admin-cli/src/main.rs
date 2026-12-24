@@ -108,6 +108,7 @@ mod operating_system;
 mod os_image;
 mod ping;
 mod power_shelf;
+mod public_ip;
 mod rack;
 mod redfish;
 mod resource_pool;
@@ -412,6 +413,7 @@ async fn main() -> color_eyre::Result<()> {
         CliCommand::Set(cmd) => cmd.dispatch(ctx).await?,
         CliCommand::Ssh(cmd) => cmd.dispatch(ctx).await?,
         CliCommand::SiteExplorer(cmd) => cmd.dispatch(ctx).await?,
+        CliCommand::PublicIp(cmd) => cmd.dispatch(ctx).await?,
         CliCommand::SitePrefix(cmd) => cmd.dispatch(ctx).await?,
         CliCommand::Sku(cmd) => cmd.dispatch(ctx).await?,
         CliCommand::Switch(cmd) => cmd.dispatch(ctx).await?,

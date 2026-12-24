@@ -133,6 +133,12 @@ service Forge {
   rpc FindSitePrefixIds(SitePrefixSearchFilter) returns (SitePrefixIdList);
   rpc FindSitePrefixesByIds(SitePrefixesByIdsRequest) returns (SitePrefixList);
 
+  // PublicIps
+  rpc CreatePublicIp(PublicIpCreationRequest) returns (PublicIp);
+  rpc FindPublicIpIds(PublicIpSearchFilter) returns (PublicIpIdList);
+  rpc FindPublicIpsByIds(PublicIpsByIdsRequest) returns (PublicIpList);
+  rpc DeletePublicIp(PublicIpDeletionRequest) returns (PublicIpDeletionResult);
+
   // VPC peering
   rpc CreateVpcPeering(VpcPeeringCreationRequest) returns (VpcPeering);
   rpc FindVpcPeeringIds(VpcPeeringSearchFilter) returns (VpcPeeringIdList);
@@ -13487,6 +13493,83 @@ enum SitePrefixLifecycleState {
   SITE_PREFIX_LIFECYCLE_STATE_READY = 2;
   SITE_PREFIX_LIFECYCLE_STATE_DELETING = 3;
   SITE_PREFIX_LIFECYCLE_STATE_ERROR = 4;
+}
+
+enum PublicIpState {
+  option (carbide.codegen.v1.enum_derive) = "serde::Serialize";
+  PUBLIC_IP_STATE_UNSPECIFIED = 0;
+  PUBLIC_IP_STATE_PENDING = 1;
+  PUBLIC_IP_STATE_READY = 2;
+  PUBLIC_IP_STATE_ERROR = 3;
+  PUBLIC_IP_STATE_DELETING = 4;
+}
+
+message PublicIpConfig {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  common.VpcId vpc_id = 1;
+  // A host address, /32 or /128.
+  string address = 2;
+  // The address translates 1:1 to this instance's address in the VPC.
+  optional common.InstanceId target_instance_id = 3;
+  // The public IP is deleted with its target instance.
+  bool release_with_instance = 4;
+}
+
+message PublicIpStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  PublicIpState state = 1;
+  // Why the public IP is not ready, or what it waits for.
+  string message = 2;
+}
+
+message PublicIp {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  common.PublicIpId id = 1;
+  PublicIpConfig config = 2;
+  PublicIpStatus status = 3;
+  Metadata metadata = 4;
+  string version = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+
+message PublicIpCreationRequest {
+  optional common.PublicIpId id = 1;
+  common.VpcId vpc_id = 2;
+  // A host address, or empty to take the lowest free address of the site's `public_ip_pool`.
+  string address = 3;
+  optional common.InstanceId target_instance_id = 4;
+  Metadata metadata = 5;
+  // Delete the public IP when its target instance is deleted. Needs a target.
+  bool release_with_instance = 6;
+  // The organization that owns the VPC and the target instance.
+  string tenant_organization_id = 7;
+}
+
+message PublicIpSearchFilter {
+  optional common.VpcId vpc_id = 1;
+  optional common.InstanceId target_instance_id = 2;
+  optional PublicIpState state = 3;
+}
+
+message PublicIpIdList {
+  repeated common.PublicIpId public_ip_ids = 1;
+}
+
+message PublicIpsByIdsRequest {
+  repeated common.PublicIpId public_ip_ids = 1;
+}
+
+message PublicIpList {
+  repeated PublicIp public_ips = 1;
+}
+
+message PublicIpDeletionRequest {
+  common.PublicIpId id = 1;
+}
+
+message PublicIpDeletionResult {
+  PublicIp public_ip = 1;
 }
 
 // A site-level prefix that may contain VPC address space.

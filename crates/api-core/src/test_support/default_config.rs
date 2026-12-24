@@ -199,6 +199,7 @@ pub fn get() -> CarbideConfig {
         max_site_prefixes_per_tenant: default_max_site_prefixes_per_tenant(),
         max_site_prefix_isolation_rules: default_max_site_prefix_isolation_rules(),
         anycast_site_prefixes: vec![],
+        public_ip_pool: None,
         common_tenant_host_asn: None,
         vpc_isolation_behavior: <_ as Default>::default(),
         host_naming_strategy: <_ as Default>::default(),

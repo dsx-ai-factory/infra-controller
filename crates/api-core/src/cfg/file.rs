@@ -353,6 +353,11 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub anycast_site_prefixes: Vec<Ipv4Network>,
 
+    /// The pool a public IP created without an address is taken from. Without it every public IP
+    /// needs an address in the request.
+    #[serde(default)]
+    pub public_ip_pool: Option<Ipv4Network>,
+
     /// An ASN allocated for tenants to use
     /// when they peer with the DPU.
     /// If configured, the DPU will expect the host
