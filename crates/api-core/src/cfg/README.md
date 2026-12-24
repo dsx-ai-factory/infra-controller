@@ -818,6 +818,12 @@ verified against its own host, which for rack endpoints is the switch NVOS IP.
 `expiry_warning_window` remains accepted as a deprecated alias for
 `rotate_before_expiry`; its value now controls rotation rather than warning only.
 
+Upgrade note: `enabled` previously defaulted to `false`. A site that sets
+`nvlink_config.enabled = true` without this key starts the certificate monitor
+after upgrading, and the monitor can request `ConfigureNmxCluster` rack
+maintenance when a served certificate nears expiry. Set `enabled = false` here
+to keep the previous behavior.
+
 ### `SwitchReachabilityConfig`
 
 | Field | Type | Default | Description |
@@ -829,12 +835,6 @@ verified against its own host, which for rack endpoints is the switch NVOS IP.
 | `nvos_port` | `u16` | `443` | Port probed on every ready switch's NVOS management address for [`SwitchUnreachable`](../../../../docs/architecture/health/health_probe_ids.md#switchunreachable). |
 | `nmx_t_port` | `u16` | `9351` | TCP port probed on primary switches for [`NmxtUnreachable`](../../../../docs/architecture/health/health_probe_ids.md#nmxtunreachable). Defaults to the NMX-T management port. |
 | `max_concurrent_switches` | `NonZeroUsize` | `32` | Maximum number of switches probed at the same time in one pass. Each switch in flight holds at most one open connection attempt, so this bounds the pass's sockets and timeout waiters. 0 and values above the Tokio semaphore limit are rejected. |
-
-Upgrade note: `enabled` previously defaulted to `false`. A site that sets
-`nvlink_config.enabled = true` without this key starts the certificate monitor
-after upgrading, and the monitor can request `ConfigureNmxCluster` rack
-maintenance when a served certificate nears expiry. Set `enabled = false` here
-to keep the previous behavior.
 
 ### `SiteExplorerConfig`
 
