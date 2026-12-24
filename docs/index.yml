@@ -134,6 +134,8 @@ navigation:
           path: provisioning/dhcpv6-deployment.md
         - page: Upgrade Kea to 3.0 LTS
           path: provisioning/kea-lts-upgrade.md
+        - page: Pre-Ingestion Checklist
+          path: provisioning/pre-ingestion-checklist.md
         - page: Ingesting Hosts
           path: provisioning/ingesting-hosts.md
         - page: Ingesting Hosts (REST API)
