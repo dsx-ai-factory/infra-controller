@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 use ::rpc::forge as rpc;
@@ -26,7 +26,7 @@ use carbide_network::sanitized_mac;
 use carbide_network::virtualization::{RouteTargetContributions, VpcVirtualizationType};
 use eyre::WrapErr;
 use gtmpl_derive::Gtmpl;
-use ipnetwork::Ipv6Network;
+use ipnetwork::{Ipv4Network, Ipv6Network};
 use mac_address::MacAddress;
 use serde::Deserialize;
 use version_compare::{Part, Version};
@@ -659,6 +659,8 @@ pub fn build(conf: NvueConfig) -> eyre::Result<String> {
                 EvpnRouteTargetImports: Vec::new(),
                 EvpnRouteTargetExports: Vec::new(),
                 ImportRouteTargetsAutomatically: false,
+                HasTray: false,
+                Tray: TmplTrayInternet::default(),
             });
 
         port_configs.push(port);
@@ -868,9 +870,37 @@ pub fn build(conf: NvueConfig) -> eyre::Result<String> {
                 )
             });
 
+    // A link goes into the VPC's own VRF, so it renders only for a VNI this DPU has a tenant VRF
+    // for, and never on the admin network.
+    let mut tray_internet_links = Vec::new();
+    if !is_etv && !conf.use_admin_network {
+        let mut interfaces = HashSet::new();
+        for link in &conf.tray_internet_links {
+            let Some(vpc) = vpcs
+                .iter_mut()
+                .find(|vpc| vpc.L3VNI == link.vni && !vpc.HasTray)
+            else {
+                continue;
+            };
+            let Some(row) = tray_internet_row(link, &vpc.VrfName) else {
+                continue;
+            };
+            if !interfaces.insert(row.Interface.clone()) {
+                continue;
+            }
+            vpc.HasTray = true;
+            vpc.Tray = row.clone();
+            tray_internet_links.push(row);
+        }
+    }
+    let tray_evpn_drop_prefixes = tray_evpn_drop_prefixes(&tray_internet_links);
+
     let params = TmplNvue {
         HasBgpLeafSessionPassword: conf.bgp_leaf_session_password.is_some(),
         BgpLeafSessionPassword: conf.bgp_leaf_session_password.unwrap_or_default(),
+        HasTrayInternet: !tray_internet_links.is_empty(),
+        TrayInternetLinks: tray_internet_links,
+        TrayEvpnDropPrefixes: tray_evpn_drop_prefixes,
         UseAdminNetwork: conf.use_admin_network,
         LoopbackIP: conf.loopback_ip.to_string(),
         HasLoopbackIpv6: conf.loopback_ip_v6.is_some(),
@@ -1517,6 +1547,33 @@ pub struct NvueConfig {
     pub ct_port_configs: Vec<PortConfig>,
     pub ct_access_vlans: Vec<VlanConfig>,
     pub ct_routing_profile: Option<RoutingProfile>,
+
+    /// In tray placement, the DPU's links toward the leaf's internet VRF, one per VPC of its
+    /// instance with a public IP.
+    pub tray_internet_links: Vec<TrayInternetLink>,
+}
+
+/// A tray DPU's link toward the leaf's internet VRF for one VPC: a sub-interface of the uplink in
+/// the VPC's VRF, an eBGP session to the leaf that hears only a default and announces only the
+/// public /32s, and the 1:1 translation of the instance's public IPs on that sub-interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayInternetLink {
+    /// The VPC's L3 VNI.
+    pub vni: u32,
+    pub uplink: String,
+    pub vlan_id: u16,
+    /// The DPU's address on the /31.
+    pub address: Ipv4Network,
+    /// The leaf's address on the /31.
+    pub gateway: Ipv4Addr,
+    pub peer_asn: u32,
+    pub public_ips: Vec<PublicIpNat>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicIpNat {
+    pub public_address: Ipv4Addr,
+    pub private_address: Ipv4Addr,
 }
 
 impl RouteTargetConfig {
@@ -1859,6 +1916,10 @@ struct TmplNvue {
     /// A password to use for the BGP session with the
     /// leaf TOR.
     BgpLeafSessionPassword: String,
+
+    HasTrayInternet: bool,
+    TrayInternetLinks: Vec<TmplTrayInternet>,
+    TrayEvpnDropPrefixes: Vec<Prefix>,
 }
 
 #[allow(non_snake_case)]
@@ -2047,6 +2108,10 @@ struct TmplVpc {
     EvpnRouteTargetExports: Vec<TmplRouteTargetConfig>,
     /// Whether to include NVUE's automatic EVPN imports; FNN enables them.
     ImportRouteTargetsAutomatically: bool,
+
+    /// The VRF has a tray internet link.
+    HasTray: bool,
+    Tray: TmplTrayInternet,
 }
 
 #[allow(non_snake_case)]
@@ -2133,6 +2198,100 @@ struct TmplConfigPort {
     HasNetworkSecurityGroup: bool,
     NetworkSecurityGroupIndex: Option<u16>,
     HasFmdsGateway: bool,
+}
+
+/// The template row of one link, or `None` when it has no public IP to translate.
+fn tray_internet_row(link: &TrayInternetLink, vrf_name: &str) -> Option<TmplTrayInternet> {
+    let mut seen = HashSet::new();
+    let public_ips: Vec<&PublicIpNat> = link
+        .public_ips
+        .iter()
+        .filter(|nat| seen.insert(nat.public_address))
+        .collect();
+    if public_ips.is_empty() {
+        return None;
+    }
+    let index = |i: usize| (i + 1).to_string();
+    Some(TmplTrayInternet {
+        Vni: link.vni,
+        VrfName: vrf_name.to_string(),
+        Interface: format!("{}.{}", link.uplink, link.vlan_id),
+        Uplink: link.uplink.clone(),
+        Vlan: link.vlan_id.into(),
+        Address: link.address.to_string(),
+        LinkPrefix: format!("{}/{}", link.address.network(), link.address.prefix()),
+        Gateway: link.gateway.to_string(),
+        PeerAs: link.peer_asn,
+        PublicIps: public_ips
+            .iter()
+            .enumerate()
+            .map(|(i, nat)| TmplPublicIp {
+                Index: index(i),
+                PublicAddress: nat.public_address.to_string(),
+                PrivateAddress: nat.private_address.to_string(),
+            })
+            .collect(),
+        PublicPrefixes: public_ips
+            .iter()
+            .enumerate()
+            .map(|(i, nat)| Prefix {
+                Index: index(i),
+                Prefix: format!("{}/32", nat.public_address),
+            })
+            .collect(),
+    })
+}
+
+/// What the links add to `DPU_TO_EVPN_DROP_PREFIX_LIST`, all exact: each link's /31 and each
+/// public /32. What the leaf sends carries the leaf's AS and `dpu_to_evpn` drops it already.
+fn tray_evpn_drop_prefixes(links: &[TmplTrayInternet]) -> Vec<Prefix> {
+    let mut seen = HashSet::new();
+    links
+        .iter()
+        .flat_map(|link| {
+            std::iter::once(link.LinkPrefix.clone()).chain(
+                link.PublicPrefixes
+                    .iter()
+                    .map(|prefix| prefix.Prefix.clone()),
+            )
+        })
+        .filter(|prefix| seen.insert(prefix.clone()))
+        .enumerate()
+        .map(|(i, prefix)| Prefix {
+            Index: (i + 1).to_string(),
+            Prefix: prefix,
+        })
+        .collect()
+}
+
+/// One tray internet link. Object names carry the VNI, so two VPCs' links never collide.
+#[allow(non_snake_case)]
+#[derive(Clone, Gtmpl, Debug, Default)]
+struct TmplTrayInternet {
+    Vni: u32,
+    VrfName: String,
+    /// `<uplink>.<vlan>`
+    Interface: String,
+    Uplink: String,
+    Vlan: u32,
+    /// The DPU's address with the /31's length.
+    Address: String,
+    /// The /31 itself.
+    LinkPrefix: String,
+    /// The leaf, which is the eBGP neighbor.
+    Gateway: String,
+    PeerAs: u32,
+    PublicIps: Vec<TmplPublicIp>,
+    /// The public /32s, numbered for the prefix list the leaf hears.
+    PublicPrefixes: Vec<Prefix>,
+}
+
+#[allow(non_snake_case)]
+#[derive(Clone, Gtmpl, Debug)]
+struct TmplPublicIp {
+    Index: String,
+    PublicAddress: String,
+    PrivateAddress: String,
 }
 
 #[allow(non_snake_case)]
@@ -2331,6 +2490,7 @@ mod tests {
             ct_port_configs: vec![],
             ct_access_vlans: vec![],
             ct_routing_profile: None,
+            tray_internet_links: vec![],
         }
     }
 
@@ -4477,5 +4637,156 @@ type: ipv6
             "expected IPv6 VPC prefix-list in output:\n{output}"
         );
         assert!(output.contains("2001:db8::/32:"));
+    }
+
+    fn tray_link(
+        vni: u32,
+        vlan_id: u16,
+        address: &str,
+        public_ips: &[(&str, &str)],
+    ) -> TrayInternetLink {
+        let address: Ipv4Network = address.parse().unwrap();
+        TrayInternetLink {
+            vni,
+            uplink: "p0_if".into(),
+            vlan_id,
+            address,
+            gateway: address.network(),
+            peer_asn: 65100,
+            public_ips: public_ips
+                .iter()
+                .map(|(public, private)| PublicIpNat {
+                    public_address: public.parse().unwrap(),
+                    private_address: private.parse().unwrap(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The dual-stack FNN fixture with a second VPC, and a tray internet link with a public IP in
+    /// each VPC.
+    fn tray_internet_config() -> NvueConfig {
+        let mut conf = dual_stack_fnn_config();
+        conf.ct_port_configs.push(PortConfig {
+            interface_name: "pf0vf1_if".into(),
+            vlan: 101,
+            host_ip: "10.0.2.1".into(),
+            host_route: "10.0.2.0/31".into(),
+            host_ipv6: None,
+            host_ipv6_route: None,
+            vni: Some(2000),
+            l3_vni: Some(200),
+            gateway_cidrs: vec!["10.0.2.0/31".into()],
+            ipv6_port_config: None,
+            vpc_prefixes: vec!["10.0.2.0/24".into()],
+            vpc_peer_prefixes: vec![],
+            vpc_peer_vnis: vec![],
+            svi_ip: Some("10.0.2.254".into()),
+            tenant_vrf_loopback_ip: Some("10.0.0.3".into()),
+            is_l2_segment: false,
+            is_phy: false,
+            is_service: false,
+            network_security_group_id: None,
+            routing_profile: None,
+            interface_routing_profile: None,
+        });
+        conf.tray_internet_links = vec![
+            tray_link(100, 2994, "100.127.0.1/31", &[("203.0.113.25", "10.0.1.1")]),
+            tray_link(200, 2995, "100.127.0.3/31", &[("203.0.113.26", "10.0.2.1")]),
+        ];
+        conf
+    }
+
+    #[test]
+    fn test_build_fnn_tray_internet_links() {
+        assert_build_matches_golden(
+            tray_internet_config(),
+            include_str!("../templates/tests/nvue_build_fnn_tray_internet.yaml.expected"),
+        );
+    }
+
+    /// Each link translates in its own VRF, talks to the leaf there, and nothing on it reaches
+    /// EVPN.
+    #[test]
+    fn test_build_fnn_tray_internet_links_stay_in_their_vrf() {
+        let output = build(tray_internet_config()).expect("build should succeed");
+        let documents: serde_yaml::Value =
+            serde_yaml::from_str(&output).expect("output should have unique YAML keys");
+        assert!(!has_null_leaf(&documents), "{output}");
+        let set = &documents.as_sequence().expect("YAML documents")[1]["set"];
+
+        for (vni, interface, leaf, public) in [
+            (100, "p0_if.2994", "100.127.0.0", "203.0.113.25/32"),
+            (200, "p0_if.2995", "100.127.0.2", "203.0.113.26/32"),
+        ] {
+            let vrf = format!("vpc_{vni}");
+            assert_eq!(
+                set["interface"][interface]["ip"]["vrf"].as_str(),
+                Some(vrf.as_str())
+            );
+            let router = &set["vrf"][vrf.as_str()]["router"];
+            let neighbor = &router["bgp"]["neighbor"][leaf];
+            assert_eq!(neighbor["remote-as"].as_u64(), Some(65100));
+            assert_eq!(
+                neighbor["address-family"]["ipv4-unicast"]["policy"]["outbound"]["route-map"]
+                    .as_str(),
+                Some(format!("tray_internet_public_{vni}").as_str())
+            );
+            assert!(router["static"][public]["via"]["blackhole"].is_mapping());
+        }
+
+        let drop_list = &set["router"]["policy"]["prefix-list"]["DPU_TO_EVPN_DROP_PREFIX_LIST"];
+        let dropped: Vec<&str> = drop_list["rule"]
+            .as_mapping()
+            .expect("drop list rules")
+            .values()
+            .filter(|rule| rule["action"].as_str() == Some("permit"))
+            .flat_map(|rule| rule["match"].as_mapping().expect("match").keys())
+            .filter_map(|prefix| prefix.as_str())
+            .collect();
+        assert_eq!(
+            dropped,
+            [
+                "100.127.0.0/31",
+                "203.0.113.25/32",
+                "100.127.0.2/31",
+                "203.0.113.26/32"
+            ]
+        );
+    }
+
+    /// A link renders only in a tenant VRF this DPU has, off the admin network, with a public IP
+    /// to translate. Otherwise the render is the same as without it.
+    #[test]
+    fn test_build_fnn_tray_internet_link_that_cannot_render_changes_nothing() {
+        type Change = fn(&mut NvueConfig);
+        let cases: [(&str, Change); 3] = [
+            ("VNI without a tenant VRF", |conf| {
+                conf.tray_internet_links[0].vni = 300
+            }),
+            ("no public IP", |conf| {
+                conf.tray_internet_links[0].public_ips.clear()
+            }),
+            ("admin network", |conf| conf.use_admin_network = true),
+        ];
+        for (name, change) in cases {
+            let mut with_link = dual_stack_fnn_config();
+            with_link.tray_internet_links = vec![tray_link(
+                100,
+                2994,
+                "100.127.0.1/31",
+                &[("203.0.113.25", "10.0.1.1")],
+            )];
+            change(&mut with_link);
+            let mut without_link = dual_stack_fnn_config();
+            without_link.tray_internet_links = with_link.tray_internet_links.clone();
+            change(&mut without_link);
+            without_link.tray_internet_links.clear();
+            assert_eq!(
+                build(with_link).expect("build with the link"),
+                build(without_link).expect("build without the link"),
+                "{name}"
+            );
+        }
     }
 }

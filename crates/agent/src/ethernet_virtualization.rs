@@ -294,6 +294,38 @@ impl NvueClientContext {
     }
 }
 
+/// Converts a tray internet link from Core, or `None` with a warning when its slot cannot be
+/// rendered. A public IP whose addresses are not IPv4 is left out.
+fn tray_internet_link(link: &rpc::TrayInternetLink) -> Option<nvue::TrayInternetLink> {
+    let converted = link.slot.as_ref().and_then(|slot| {
+        Some(nvue::TrayInternetLink {
+            vni: link.vni,
+            uplink: slot.uplink.clone(),
+            vlan_id: u16::try_from(slot.vlan_id).ok()?,
+            address: slot.address.parse().ok()?,
+            gateway: slot.gateway.parse().ok()?,
+            peer_asn: link.peer_asn,
+            public_ips: link
+                .public_ips
+                .iter()
+                .filter_map(|mapping| {
+                    Some(nvue::PublicIpNat {
+                        public_address: mapping.public_address.parse().ok()?,
+                        private_address: mapping.private_address.parse().ok()?,
+                    })
+                })
+                .collect(),
+        })
+    });
+    if converted.is_none() {
+        tracing::warn!(
+            vpc_id = %link.vpc_id,
+            "tray internet link has an invalid slot; not rendering it"
+        );
+    }
+    converted
+}
+
 /// Converts one concrete RPC route target while preserving legacy absent-VNI zero behavior.
 fn route_target_from_rpc(
     target: &::rpc::common::RouteTarget,
@@ -925,6 +957,11 @@ pub(super) fn render_nvue(
             .map(nvue::RoutingProfile::try_from)
             .transpose()?,
         bgp_leaf_session_password: nc.bgp_leaf_session_password.clone(),
+        tray_internet_links: nc
+            .tray_internet_links
+            .iter()
+            .filter_map(tray_internet_link)
+            .collect(),
     };
 
     // next_contents is a YAML-serialized NVUE config.
@@ -6555,6 +6592,56 @@ esac
         Ok(())
     }
 
+    /// Core's tray internet link for the first tenant interface's VPC renders in that VPC's VRF.
+    #[tokio::test]
+    async fn test_with_tenant_fnn_tray_internet_link() -> Result<(), Box<dyn std::error::Error>> {
+        let virtualization_type = VpcVirtualizationType::Fnn;
+        let mut network_config = netconf(virtualization_type, 32, 24, false, None, false, false);
+        network_config.tray_internet_links = vec![rpc::TrayInternetLink {
+            vpc_id: "60cef902-9779-4666-8362-c9bb4b37184f".to_string(),
+            vni: 1025197,
+            slot: Some(rpc::GwSlotConfig {
+                uplink: "p0_if".to_string(),
+                vlan_id: 2994,
+                address: "100.127.0.1/31".to_string(),
+                gateway: "100.127.0.0".to_string(),
+                routes: vec![],
+                border_asn: None,
+            }),
+            peer_asn: 65100,
+            public_ips: vec![rpc::PublicIpMapping {
+                id: None,
+                public_address: "203.0.113.25".to_string(),
+                private_address: "10.217.5.170".to_string(),
+            }],
+        }];
+
+        let td = tempfile::tempdir()?;
+        let hbn_root = td.path();
+        fs::create_dir_all(hbn_root.join("var/support"))?;
+        fs::create_dir_all(hbn_root.join("etc/cumulus/acl/policy.d"))?;
+        let update_flavor = NvueUpdateFlavor::StartupFile {
+            hbn_root,
+            skip_post: true,
+        };
+        let has_changes = super::update_nvue(
+            virtualization_type,
+            update_flavor,
+            &network_config,
+            &test_service_addresses(),
+            HBNDeviceNames::hbn_23(),
+            None,
+            None,
+        )
+        .await?;
+        assert!(has_changes, "update_nvue should have written the file");
+
+        let expected =
+            include_str!("../templates/tests/nvue_startup_fnn_tray_internet.yaml.expected");
+        compare_diffed(hbn_root.join(nvue::PATH), expected)?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_with_tenant_fnn_with_leaks() -> Result<(), Box<dyn std::error::Error>> {
         let virtualization_type = VpcVirtualizationType::Fnn;
@@ -8555,6 +8642,7 @@ esac
             is_dpu_os: true,
             fmds_gateway_vlan: None,
             fmds_ipv6_gateway: None,
+            tray_internet_links: vec![],
         };
         let startup_yaml = nvue::build(conf)?;
 
