@@ -54,9 +54,6 @@ const ATTRIBUTES: &[BiosAttribute] = &[
     REDIR_AFTER_BOOT,
     EXT_SERIAL_CONNECTOR,
     BiosAttribute::string("SriovGlobalEnable", "Enabled").required(),
-    BiosAttribute::string("TpmSecurity", "On").required(),
-    BiosAttribute::string("Tpm2Hierarchy", "Enabled").required(),
-    BiosAttribute::string("Tpm2Algorithm", "SHA256").required(),
     BiosAttribute::string("HttpDev1EnDis", "Enabled").required(),
     BiosAttribute::string("HttpDev1TlsMode", "None").required(),
     BiosAttribute::string("PxeDev1EnDis", "Disabled").required(),
@@ -76,11 +73,31 @@ const HTTP_DEVICE_INTERFACE: &str = "HttpDev1Interface";
 const SET_BOOT_ORDER_ENABLED: &str = "SetBootOrderEn";
 const SET_BOOT_ORDER_DISABLED: &str = "SetBootOrderDis";
 
+const TPM_SECURITY: BiosAttribute = BiosAttribute::string("TpmSecurity", "On").required();
+const TPM2_HIERARCHY: BiosAttribute = BiosAttribute::string("Tpm2Hierarchy", "Enabled").required();
+
+/// Expected unless the BIOS has no TPM module ([`tpm_absent`]).
+const TPM_ATTRIBUTES: &[BiosAttribute] = &[
+    TPM_SECURITY,
+    TPM2_HIERARCHY,
+    BiosAttribute::string("Tpm2Algorithm", "SHA256").required(),
+];
+
+/// Whether the BIOS states it has no TPM module: `TpmInfo` reads "No TPM present" and none of
+/// [`TPM_ATTRIBUTES`] is reported. Only then are the TPM settings and the TPM clear skipped; a
+/// partial or contradictory report keeps them required.
+fn tpm_absent(current: &BiosSettings) -> bool {
+    TPM_ATTRIBUTES
+        .iter()
+        .all(|attribute| !current.attributes.contains_key(attribute.name))
+        && current.attributes.get("TpmInfo").and_then(Value::as_str) == Some("No TPM present")
+}
+
 /// The hierarchy reads back `Enabled` once the clear has run.
 fn tpm_clear() -> BiosSettings {
     settings([
-        ("TpmSecurity", json!("On")),
-        ("Tpm2Hierarchy", json!("Clear")),
+        (TPM_SECURITY.name, json!("On")),
+        (TPM2_HIERARCHY.name, json!("Clear")),
     ])
 }
 
@@ -105,8 +122,14 @@ fn expected_settings(
     profile: &BiosSettings,
     nic_slot: &str,
 ) -> BiosSettings {
+    let tpm = if tpm_absent(current) {
+        &[]
+    } else {
+        TPM_ATTRIBUTES
+    };
     let attributes: Vec<BiosAttribute> = ATTRIBUTES
         .iter()
+        .chain(tpm)
         .copied()
         .chain(serial_redirection(current))
         .collect();
@@ -181,7 +204,7 @@ where
 
 fn reserved() -> FixedBiosSettings {
     FixedBiosSettings::new(
-        exact(ATTRIBUTES).chain(
+        exact(ATTRIBUTES).chain(exact(TPM_ATTRIBUTES)).chain(
             [
                 OLDER_SERIAL_COMM.name,
                 OLDER_SERIAL_PORT_ADDRESS.name,
@@ -274,6 +297,9 @@ where
     }
 
     async fn clear_tpm(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
+        if tpm_absent(&cx.current_bios_settings().await?) {
+            return Ok(DriverOutcome::complete());
+        }
         dell::stage_bios_attributes(cx, &tpm_clear().attributes).await
     }
 
@@ -290,6 +316,7 @@ where
 mod tests {
     use std::collections::BTreeSet;
 
+    use axum::http::{Method, StatusCode};
     use carbide_test_support::value_scenarios;
 
     use super::*;
@@ -503,6 +530,85 @@ mod tests {
         };
         assert!(!writes(json!({})));
         assert!(writes(json!({"BootSeqRetry": "Disabled"})));
+    }
+
+    #[test]
+    fn tpm_settings_are_skipped_only_when_the_bios_says_no_tpm() {
+        // A profile cannot add them back: they stay reserved without a TPM.
+        let profile: BiosSettings =
+            serde_json::from_value(json!({"attributes": {"TpmSecurity": "On"}})).expect("profile");
+        let written = |current: serde_json::Value| {
+            let expected = expected_settings(
+                &serde_json::from_value(json!({"attributes": current})).expect("settings"),
+                &profile,
+                "NIC.Slot.7-1-1",
+            );
+            TPM_ATTRIBUTES
+                .iter()
+                .map(|attribute| expected.attributes.contains_key(attribute.name))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(written(json!({"TpmInfo": "No TPM present"})), [false; 3]);
+        assert_eq!(
+            written(
+                json!({"TpmSecurity": "Off", "Tpm2Hierarchy": "Disabled", "Tpm2Algorithm": "SHA1"})
+            ),
+            [true; 3]
+        );
+        // Partial, unknown or contradictory reports keep all three required.
+        assert_eq!(
+            written(json!({"TpmInfo": "Type: 2.0", "TpmSecurity": "On"})),
+            [true; 3]
+        );
+        assert_eq!(written(json!({})), [true; 3]);
+        assert_eq!(
+            written(json!({"TpmInfo": "No TPM present", "TpmSecurity": "Off"})),
+            [true; 3]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tpm_clear_writes_nothing_when_the_bios_says_no_tpm() {
+        let bmc = Fixture::new(
+            "Dell",
+            "Integrated Dell Remote Access Controller",
+            "System.Embedded.1",
+            "iDRAC.Embedded.1",
+        )
+        .bios(
+            "System.Embedded.1",
+            json!({"TpmInfo": "No TPM present"}),
+            json!({}),
+        )
+        .build()
+        .await;
+
+        IdracBios
+            .clear_tpm(&bmc.cx().await)
+            .await
+            .expect("there is nothing to clear");
+        assert!(bmc.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_bios_read_stops_the_tpm_clear_before_any_write() {
+        let bmc = dell::idrac_with_job_service("Disabled")
+            .bios("System.Embedded.1", json!({}), json!({}))
+            .respond(
+                Method::GET,
+                "/redfish/v1/Systems/System.Embedded.1/Bios",
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+            )
+            .build()
+            .await;
+
+        let error = IdracBios
+            .clear_tpm(&bmc.cx().await)
+            .await
+            .expect_err("the BIOS read failed");
+        assert!(matches!(error, PlatformError::Bmc { status: 503, .. }));
+        assert!(bmc.writes().is_empty());
     }
 
     #[test]
