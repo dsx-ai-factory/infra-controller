@@ -269,9 +269,9 @@ nico-admin-cli public-ip create --vpc-id 9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10 \
 }
 ```
 
-`PublicIpCreationRequest` carries `vpc_id`, `address`, an optional `target_instance_id`, `release_with_instance`, metadata and an optional `id`. Core refuses the create when:
+`PublicIpCreationRequest` carries `tenant_organization_id`, `vpc_id`, `address`, an optional `target_instance_id`, `release_with_instance`, metadata and an optional `id`. Core refuses the create when:
 
-1. The VPC does not exist.
+1. The VPC does not exist or belongs to an organization other than `tenant_organization_id`.
 2. The address is not a single host address in canonical form (/32, or /128 for IPv6).
 3. The address is empty and the site has no `public_ip_pool`, or the pool has no free address (`RESOURCE_EXHAUSTED`).
 4. The address is held by another public IP, a NAT gateway or a load balancer, or lies in `egress_pool` or `link_pool`. Two objects with one address would both be announced. The address `192.0.0.8` is refused too: the edge DPUs route NAT gateway addresses through it (section 3.11.2 of `vpc-load-balancer.md`).
@@ -292,7 +292,7 @@ The private side is not part of the request. Core takes the instance's interface
 
 Core refuses a target when:
 
-1. The instance does not exist, or has no interface in the public IP's VPC.
+1. The instance does not exist, belongs to another organization, or has no interface in the public IP's VPC.
 2. The instance is a backend of a load balancer in that VPC (section 1.3.1).
 3. In tray placement, the instance has no DPU for its physical interface, the DPU has no free VLAN, or `link_pool` has no free /31 (`FAILED_PRECONDITION`).
 4. Another public IP in the VPC already targets the instance. Both would translate the same private address, and only the first outbound rule would apply.
@@ -548,6 +548,8 @@ A VPC cannot be deleted while a public IP, NAT gateway or other edge object of i
 
 Deleting a public IP, or taking an egress address off a link, frees the address in Core at once, while a DPU can still translate and announce it. A hold keeps the address away from other VPCs. The hold records the DPUs that rendered the address: the target instance's DPU for the VPC in tray placement, and the edge DPUs with an internet slot of the VPC, which are those of its group. The hold records each of them with its edge config version at the release, and a DPU leaves the hold when it reports an applied version above that one. The hold ends when no DPU is left on it and `public_address_reuse_delay` (default 5 minutes) has passed since the release.
 
+Deletes and holds wait only for DPUs that have reported an applied edge config version at least once. An agent without the status fields renders no public IP, and waiting for it would keep every delete until the DPU is fenced. A new agent whose first report has not arrived yet drops the address with the next config it fetches, well inside `public_address_reuse_delay`.
+
 While the hold lasts:
 
 - A create by another VPC that supplies the address is refused with "address 203.0.113.25 was released a short while ago and cannot be taken yet".
@@ -611,6 +613,7 @@ message PublicIpCreationRequest {
   optional common.InstanceId target_instance_id = 4;
   Metadata metadata = 5;
   bool release_with_instance = 6;                       // needs a target
+  string tenant_organization_id = 7;                    // must own the VPC and the target instance
 }
 
 message PublicIpSearchFilter {
@@ -624,7 +627,8 @@ message PublicIpSearchFilter {
 - `DeletePublicIp` returns the public IP as it reads after the delete, in state `deleting`.
 - `FindPublicIpsByIds` takes at least one id and at most `max_find_by_ids`.
 - `NatGatewayCreationRequest` carries `vpc_id`, an optional `address`, `source_prefixes` and metadata. `NatGateway` has the same `config`, `status`, `metadata` and `version` shape as `PublicIp`.
-- admin-cli: `public-ip create|show|delete` and `nat-gateway` with the same verbs. `public-ip show` filters by VPC, target instance and state. `dpu fenced` comes with the interconnect design.
+- `MarkDpuFenced` records a DPU as fenced (section 3.7 of [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)) and has an entry for `ForgeAdminCLI` only.
+- admin-cli: `public-ip create|show|delete`, `nat-gateway` with the same verbs, and `dpu fenced`. `public-ip show` filters by VPC, target instance and state.
 
 ### 3.14 Validation on Hardware
 
@@ -653,7 +657,7 @@ Each step is one or more pull requests. Each pull request touches at most two of
 2. Schema: every table the later steps use, so they need no migration of their own: public IPs, internet links, slot assignments, address holds, and each DPU's edge config version and object reports.
 3. Core: `PublicIp`, pool allocation, RPCs, RBAC and admin-cli.
 4. Core: site configuration, placement, slot and link allocation, and the network config fields. This milestone also brings what the interconnect and load balancer designs share: edge groups with `group` and `edge_max_vpcs_per_dpu`, group placement, joining and leaving a group, `EdgeVpc` and the edge config version.
-5. Core: the shared lifecycle, storing what each DPU reports, address holds, `public_address_reuse_delay` and `edge_report_stale_after`. Checks V7, V9, V10. It comes before any DPU renders a public IP, so Core never hands out an address a DPU may still announce.
+5. Core: the shared lifecycle, storing what each DPU reports, address holds, `public_address_reuse_delay`, `edge_report_stale_after` and `dpu fenced`, which the interconnect and load balancer designs reuse. Checks V7, V9, V10. It comes before any DPU renders a public IP, so Core never hands out an address a DPU may still announce.
 6. Agent: on a tray DPU the link, its rules, session, announcements and EVPN exclusion; on an edge DPU the edge VPC, its internet slot, the same rules and the border session; on both the status report. Golden files go under `crates/agent/templates/tests` like the existing FNN renderings. Checks V1, V4, V5, V6, V8.
 7. Agent and Core: distributed egress on the tray link. It needs the `NatGateway` object and is the same step as milestone 4 of `vpc-load-balancer.md`. Checks V2, V3.
 
@@ -698,7 +702,8 @@ Per public IP and NAT gateway: the state and the message, which names the DPU an
 11. A public IP deleted and created again in the same VPC for another instance stays `pending` until the old DPU reports a config without it, and only the new instance answers on the address afterwards.
 12. A public IP or NAT gateway in a VPC whose routing profile is not in `internet_routing_profiles` is refused. Core refuses to start when a pool overlaps a VPC prefix. While the VPC has either, moving it to a profile that is not listed or overriding its route-target imports is refused.
 13. A DPU that stops reporting keeps its address and link holds after its machine is removed from the site, until `dpu fenced` is run for it.
-14. In edge placement with two edge DPUs in a group, a VPC's outside traffic goes to its preferred edge DPU, and to the other one while the preferred one is gone. A public IP stays reachable through either.
+14. A create that names a VPC or target instance of another organization is refused. A delete waits for no DPU that has never reported an applied edge config version.
+15. In edge placement with two edge DPUs in a group, a VPC's outside traffic goes to its preferred edge DPU, and to the other one while the preferred one is gone. A public IP stays reachable through either.
 
 ## 5. Alternatives Considered
 
