@@ -28,7 +28,7 @@ func DiscoverSiteConfigInventory(ctx workflow.Context) error {
 		MaximumAttempts:    2,
 	}
 	options := workflow.ActivityOptions{
-		StartToCloseTimeout: 2 * time.Minute,
+		StartToCloseTimeout: inventoryActivityStartToCloseTimeout,
 		RetryPolicy:         retrypolicy,
 	}
 

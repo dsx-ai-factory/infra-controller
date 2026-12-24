@@ -137,7 +137,7 @@ func DiscoverOsImageInventory(ctx workflow.Context) error {
 	}
 	options := workflow.ActivityOptions{
 		// Timeout options specify when to automatically timeout Activity functions.
-		StartToCloseTimeout: 2 * time.Minute,
+		StartToCloseTimeout: inventoryActivityStartToCloseTimeout,
 		// Optionally provide a customized RetryPolicy.
 		RetryPolicy: retrypolicy,
 	}
@@ -172,7 +172,7 @@ func DiscoverOperatingSystemInventory(ctx workflow.Context) error {
 		MaximumAttempts:    2,
 	}
 	options := workflow.ActivityOptions{
-		StartToCloseTimeout: 2 * time.Minute,
+		StartToCloseTimeout: inventoryActivityStartToCloseTimeout,
 		RetryPolicy:         retrypolicy,
 	}
 	ctx = workflow.WithActivityOptions(ctx, options)
