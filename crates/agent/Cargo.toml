@@ -154,6 +154,7 @@ carbide-instrument = { path = "../instrument", features = ["test-support"] }
 carbide-test-support = { path = "../test-support" }
 
 netlink-packet-route = { workspace = true }
+nvue-client = { path = "../nvue-client", features = ["validator"] }
 prost = { workspace = true }
 rcgen = { workspace = true }
 rustls-pki-types = { workspace = true }

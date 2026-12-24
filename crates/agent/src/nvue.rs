@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
+use std::str::FromStr;
 
 use ::rpc::forge as rpc;
 use carbide_network::ip::prefix::IpNet;
@@ -38,12 +39,46 @@ pub const PATH_ACL: &str = "etc/cumulus/acl/policy.d/70-forge_nvue.rules";
 const TMPL_ETV_WITH_NVUE: &str = include_str!("../templates/nvue_startup_etv.conf");
 const TMPL_FNN: &str = include_str!("../templates/nvue_startup_fnn.conf");
 
+const TMPL_ETV_WITH_NVUE_HBN4: &str = include_str!("../templates/hbn-4/nvue_startup_etv.conf");
+const TMPL_FNN_HBN4: &str = include_str!("../templates/hbn-4/nvue_startup_fnn.conf");
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NvueVersion {
+    Hbn2,
+    Hbn3,
+    Hbn4,
+}
+
+impl FromStr for NvueVersion {
+    type Err = eyre::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            v if v.starts_with("4.") => Ok(NvueVersion::Hbn4),
+            v if v.starts_with("3.") => Ok(NvueVersion::Hbn3),
+            v if v.starts_with("2.") => Ok(NvueVersion::Hbn2),
+            unknown => Err(eyre::eyre!("unknown NVUE version string: {unknown}")),
+        }
+    }
+}
+
 /// Returns the NVUE template for the given virtualization type.
-pub fn template_for(vtype: VpcVirtualizationType) -> eyre::Result<&'static str> {
+pub fn template_for(
+    vtype: VpcVirtualizationType,
+    nvue_version: NvueVersion,
+) -> eyre::Result<&'static str> {
+    use VpcVirtualizationType::*;
     match vtype {
-        VpcVirtualizationType::EthernetVirtualizer
-        | VpcVirtualizationType::EthernetVirtualizerWithNvue => Ok(TMPL_ETV_WITH_NVUE),
-        VpcVirtualizationType::Fnn => Ok(TMPL_FNN),
+        EthernetVirtualizer | EthernetVirtualizerWithNvue => match nvue_version {
+            NvueVersion::Hbn2 => Ok(TMPL_ETV_WITH_NVUE),
+            NvueVersion::Hbn3 => Ok(TMPL_ETV_WITH_NVUE),
+            NvueVersion::Hbn4 => Ok(TMPL_ETV_WITH_NVUE_HBN4),
+        },
+        Fnn => match nvue_version {
+            NvueVersion::Hbn2 => Ok(TMPL_FNN),
+            NvueVersion::Hbn3 => Ok(TMPL_FNN),
+            NvueVersion::Hbn4 => Ok(TMPL_FNN_HBN4),
+        },
         // Flat VPCs attach instances via a plain NIC (the host's
         // primary fabric interface is not a DPU), so there's no NVUE
         // template to render for them -- this function is the DPU
@@ -53,9 +88,7 @@ pub fn template_for(vtype: VpcVirtualizationType) -> eyre::Result<&'static str> 
         // (NICo today doesn't model mixed-mode hosts that have a NIC
         // primary plus secondary DPUs used for VFs; if that ever
         // becomes a target, the dispatch here would need rethinking.)
-        VpcVirtualizationType::Flat => {
-            Err(eyre::eyre!("flat VPC virtualization type not supported",))
-        }
+        Flat => Err(eyre::eyre!("flat VPC virtualization type not supported",)),
     }
 }
 
@@ -277,7 +310,14 @@ fn parse_prefixes(prefixes: &[String]) -> Vec<IpNet> {
 }
 
 pub fn build(conf: NvueConfig) -> eyre::Result<String> {
-    let template = template_for(conf.vpc_virtualization_type)?;
+    let nvue_version = conf
+        .hbn_version
+        .as_ref()
+        .map(|hbn_version| NvueVersion::from_str(hbn_version.as_str()))
+        // For now, assuming HBN 3 is cleaner than fixing all of the call sites
+        // that assume they can leave `hbn_version` unset.
+        .unwrap_or(Ok(NvueVersion::Hbn3))?;
+    let template = template_for(conf.vpc_virtualization_type, nvue_version)?;
     let use_admin_network = conf.use_admin_network;
     let is_etv = matches!(
         conf.vpc_virtualization_type,
@@ -2150,10 +2190,15 @@ struct TmplVni {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::collections::BTreeSet;
 
     use carbide_test_support::Outcome::Yields;
-    use carbide_test_support::{Check, check_values, scenarios, value_scenarios};
+    use carbide_test_support::{
+        Case, Check, check_cases, check_values, scenarios, value_scenarios,
+    };
+    use nvue_client::config::NvueConfigWithHeader;
+    use nvue_client::validator::{ConfigValidator, NvueImplementation};
 
     use super::*;
 
@@ -2555,7 +2600,13 @@ mod tests {
 
     #[test]
     fn test_template_for_etv() {
-        assert!(template_for(VpcVirtualizationType::EthernetVirtualizer).is_ok());
+        assert!(
+            template_for(
+                VpcVirtualizationType::EthernetVirtualizer,
+                NvueVersion::Hbn3
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2563,12 +2614,18 @@ mod tests {
         // EthernetVirtualizerWithNvue is the same as EthernetVirtualizer
         // now, and while we shouldn't see it coming through anymore, lets
         // still make sure we support it.
-        assert!(template_for(VpcVirtualizationType::EthernetVirtualizerWithNvue).is_ok());
+        assert!(
+            template_for(
+                VpcVirtualizationType::EthernetVirtualizerWithNvue,
+                NvueVersion::Hbn3
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn test_template_for_fnn() {
-        assert!(template_for(VpcVirtualizationType::Fnn).is_ok());
+        assert!(template_for(VpcVirtualizationType::Fnn, NvueVersion::Hbn3).is_ok());
     }
 
     /// Helper to compare build() output against a golden file, using the same
@@ -2593,44 +2650,72 @@ mod tests {
 
     #[test]
     fn test_build_etv_no_ipv6_acls_even_with_ipv6_data() {
-        // ETV templates do not support IPv6 ACLs. Even when IPv6 prefix data
-        // is provided, the ETV template should not emit any IPv6 ACL blocks.
-        let mut conf = minimal_nvue_config();
-        conf.use_vpc_isolation = true;
-        conf.deny_prefixes = vec!["192.0.2.0/24".into(), "2001:db8:dead::/48".into()];
-        conf.site_fabric_prefixes = vec!["10.0.0.0/16".into(), "fd00::/48".into()];
-        conf.ct_port_configs = vec![PortConfig {
-            interface_name: "pf0vf0_if".into(),
-            vlan: 100,
-            host_ip: "10.0.1.2".into(),
-            host_route: "10.0.1.0/24".into(),
-            host_ipv6: None,
-            host_ipv6_route: None,
-            vni: Some(1000),
-            l3_vni: Some(100),
-            gateway_cidrs: vec!["10.0.1.1/24".into()],
-            vpc_prefixes: vec!["10.0.1.0/24".into(), "2001:db8:1::/48".into()],
-            vpc_peer_prefixes: vec!["10.0.2.0/24".into(), "2001:db8:2::/48".into()],
-            vpc_peer_vnis: vec![],
-            svi_ip: None,
-            tenant_vrf_loopback_ip: None,
-            is_l2_segment: true,
-            is_phy: false,
-            is_service: false,
-            network_security_group_id: None,
-            routing_profile: None,
-            interface_routing_profile: None,
-            ipv6_port_config: None,
-        }];
-        conf.ct_access_vlans = vec![VlanConfig {
-            vlan_id: 100,
-            network: "10.0.1.0/24".into(),
-            ip: "10.0.1.2".into(),
-            ipv6_vlan_config: None,
-        }];
-        assert_build_matches_golden(
-            conf,
-            include_str!("../templates/tests/nvue_build_etv_ipv6_data.yaml.expected"),
+        fn case_config(hbn_version: Option<&str>) -> NvueConfig {
+            // ETV templates do not support IPv6 ACLs. Even when IPv6 prefix data
+            // is provided, the ETV template should not emit any IPv6 ACL blocks.
+            let mut conf = minimal_nvue_config();
+            conf.use_vpc_isolation = true;
+            conf.deny_prefixes = vec!["192.0.2.0/24".into(), "2001:db8:dead::/48".into()];
+            conf.site_fabric_prefixes = vec!["10.0.0.0/16".into(), "fd00::/48".into()];
+            conf.ct_port_configs = vec![PortConfig {
+                interface_name: "pf0vf0_if".into(),
+                vlan: 100,
+                host_ip: "10.0.1.2".into(),
+                host_route: "10.0.1.0/24".into(),
+                host_ipv6: None,
+                host_ipv6_route: None,
+                vni: Some(1000),
+                l3_vni: Some(100),
+                gateway_cidrs: vec!["10.0.1.1/24".into()],
+                vpc_prefixes: vec!["10.0.1.0/24".into(), "2001:db8:1::/48".into()],
+                vpc_peer_prefixes: vec!["10.0.2.0/24".into(), "2001:db8:2::/48".into()],
+                vpc_peer_vnis: vec![],
+                svi_ip: None,
+                tenant_vrf_loopback_ip: None,
+                is_l2_segment: true,
+                is_phy: false,
+                is_service: false,
+                network_security_group_id: None,
+                routing_profile: None,
+                interface_routing_profile: None,
+                ipv6_port_config: None,
+            }];
+            conf.ct_access_vlans = vec![VlanConfig {
+                vlan_id: 100,
+                network: "10.0.1.0/24".into(),
+                ip: "10.0.1.2".into(),
+                ipv6_vlan_config: None,
+            }];
+            conf.hbn_version = hbn_version.map(String::from);
+            conf
+        }
+
+        check_cases(
+            [
+                Case {
+                    scenario: "legacy template",
+                    input: None,
+                    expect: Yields(
+                        include_str!("../templates/tests/nvue_build_etv_ipv6_data.yaml.expected")
+                            .into(),
+                    ),
+                },
+                Case {
+                    scenario: "HBN 4 template",
+                    input: Some("4.0.0"),
+                    expect: Yields(
+                        include_str!(
+                            "../templates/tests/hbn-4/nvue_build_etv_ipv6_data.yaml.expected"
+                        )
+                        .into(),
+                    ),
+                },
+            ],
+            |hbn_version| {
+                build(case_config(hbn_version))
+                    .map(Cow::Owned)
+                    .map_err(|error| error.to_string())
+            },
         );
     }
 
@@ -3606,15 +3691,322 @@ type: ipv6
 
     #[test]
     fn test_build_fnn_dual_stack_interface() {
-        let mut conf = dual_stack_fnn_config();
-        conf.ct_routing_profile
-            .as_mut()
-            .expect("fixture should have a routing profile")
-            .leak_tenant_host_routes_to_underlay = true;
-        assert_build_matches_golden(
-            conf,
-            include_str!("../templates/tests/nvue_build_fnn_dual_stack.yaml.expected"),
+        fn case_config(hbn_version: Option<&str>) -> NvueConfig {
+            let mut conf = dual_stack_fnn_config();
+            conf.ct_routing_profile
+                .as_mut()
+                .expect("fixture should have a routing profile")
+                .leak_tenant_host_routes_to_underlay = true;
+            conf.hbn_version = hbn_version.map(String::from);
+            conf
+        }
+
+        check_cases(
+            [
+                Case {
+                    scenario: "legacy template",
+                    input: None,
+                    expect: Yields(
+                        include_str!("../templates/tests/nvue_build_fnn_dual_stack.yaml.expected")
+                            .trim_end_matches('\n')
+                            .into(),
+                    ),
+                },
+                Case {
+                    scenario: "HBN 4 template",
+                    input: Some("4.0.0"),
+                    expect: Yields(
+                        include_str!(
+                            "../templates/tests/hbn-4/nvue_build_fnn_dual_stack.yaml.expected"
+                        )
+                        .trim_end_matches('\n')
+                        .into(),
+                    ),
+                },
+            ],
+            |hbn_version| {
+                build(case_config(hbn_version))
+                    .map(|output| Cow::Owned(output.trim_end_matches('\n').to_owned()))
+                    .map_err(|error| error.to_string())
+            },
         );
+    }
+
+    #[test]
+    fn test_fnn_dual_stack_fixture_validates_against_hbn_3_2_3() {
+        let startup = include_str!("../templates/tests/nvue_build_fnn_dual_stack.yaml.expected");
+        let config = NvueConfigWithHeader::from_yaml(startup)
+            .expect("the FNN dual-stack fixture should parse as NVUE startup YAML")
+            .into_nvue_config();
+        let payload = serde_json::to_value(config).expect("the NVUE config should serialize");
+
+        ConfigValidator::new(NvueImplementation::Hbn3_2_3)
+            .validate(&payload)
+            .unwrap_or_else(|error| {
+                let violations = error
+                    .violations
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                panic!("HBN 3.2.3 should accept the FNN dual-stack config: {error}\n{violations}");
+            });
+    }
+
+    #[test]
+    fn test_build_fnn_validates_against_hbn_4() {
+        let mut conf = dual_stack_fnn_config();
+        conf.hbn_version = Some("4.0.0".into());
+        assert_build_validates_with_schema(conf, NvueImplementation::Hbn4_0_0rc);
+    }
+
+    #[test]
+    fn test_build_etv_validates_against_hbn_4() {
+        let mut conf = minimal_nvue_config();
+        conf.use_vpc_isolation = true;
+        conf.deny_prefixes = vec!["192.0.2.0/24".into(), "2001:db8:dead::/48".into()];
+        conf.site_fabric_prefixes = vec!["10.0.0.0/16".into(), "fd00::/48".into()];
+        conf.ct_port_configs = vec![PortConfig {
+            interface_name: "pf0vf0_if".into(),
+            vlan: 100,
+            host_ip: "10.0.1.2".into(),
+            host_route: "10.0.1.0/24".into(),
+            host_ipv6: None,
+            host_ipv6_route: None,
+            vni: Some(1000),
+            l3_vni: Some(100),
+            gateway_cidrs: vec!["10.0.1.1/24".into()],
+            vpc_prefixes: vec!["10.0.1.0/24".into(), "2001:db8:1::/48".into()],
+            vpc_peer_prefixes: vec!["10.0.2.0/24".into(), "2001:db8:2::/48".into()],
+            vpc_peer_vnis: vec![],
+            svi_ip: None,
+            tenant_vrf_loopback_ip: None,
+            is_l2_segment: true,
+            is_phy: false,
+            is_service: false,
+            network_security_group_id: None,
+            routing_profile: None,
+            interface_routing_profile: None,
+            ipv6_port_config: None,
+        }];
+        conf.ct_access_vlans = vec![VlanConfig {
+            vlan_id: 100,
+            network: "10.0.1.0/24".into(),
+            ip: "10.0.1.2".into(),
+            ipv6_vlan_config: None,
+        }];
+        conf.hbn_version = Some("4.0.0".into());
+        assert_build_validates_with_schema(conf, NvueImplementation::Hbn4_0_0rc);
+    }
+
+    #[test]
+    fn test_etv_nsg_hbn_4() {
+        const HOST_IPV4_PREFIX: &str = "10.0.1.0/24";
+        const REMOTE_IPV4_PREFIX: &str = "192.0.2.0/24";
+        const HOST_IPV6_PREFIX: &str = "2001:db8:1::/64";
+        const REMOTE_IPV6_PREFIX: &str = "2001:db8:2::/64";
+
+        let mut conf = minimal_nvue_config();
+        conf.hbn_version = Some("4.0.0".into());
+        conf.ct_port_configs = vec![PortConfig {
+            interface_name: "pf0vf0_if".into(),
+            vlan: 100,
+            host_ip: "10.0.1.2".into(),
+            host_route: HOST_IPV4_PREFIX.into(),
+            host_ipv6: None,
+            host_ipv6_route: None,
+            vni: Some(1000),
+            l3_vni: Some(100),
+            gateway_cidrs: vec!["10.0.1.1/24".into()],
+            vpc_prefixes: vec![],
+            vpc_peer_prefixes: vec![],
+            vpc_peer_vnis: vec![],
+            svi_ip: None,
+            tenant_vrf_loopback_ip: None,
+            is_l2_segment: true,
+            is_phy: false,
+            is_service: false,
+            network_security_group_id: Some("test-nsg".into()),
+            routing_profile: None,
+            interface_routing_profile: None,
+            ipv6_port_config: None,
+        }];
+        let base_rule = NetworkSecurityGroupRule {
+            id: String::new(),
+            ingress: true,
+            ipv6: false,
+            priority: 0,
+            src_port_start: None,
+            src_port_end: None,
+            dst_port_start: None,
+            dst_port_end: None,
+            can_match_any_protocol: false,
+            can_be_stateful: false,
+            protocol: String::new(),
+            action: "permit".into(),
+            src_prefixes: vec![],
+            dst_prefixes: vec![],
+        };
+        conf.network_security_groups = vec![NetworkSecurityGroup {
+            id: "test-nsg".into(),
+            stateful_egress: false,
+            rules: vec![
+                NetworkSecurityGroupRule {
+                    id: "https-ingress".into(),
+                    ingress: true,
+                    ipv6: false,
+                    priority: 0,
+                    protocol: "tcp".into(),
+                    src_prefixes: vec![REMOTE_IPV4_PREFIX.into()],
+                    dst_prefixes: vec![HOST_IPV4_PREFIX.into()],
+                    dst_port_start: Some(443),
+                    dst_port_end: Some(443),
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "dns-egress".into(),
+                    ingress: false,
+                    ipv6: false,
+                    priority: 1,
+                    protocol: "udp".into(),
+                    src_prefixes: vec![HOST_IPV4_PREFIX.into()],
+                    dst_prefixes: vec![REMOTE_IPV4_PREFIX.into()],
+                    src_port_start: Some(53),
+                    src_port_end: Some(53),
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "icmp-ingress".into(),
+                    ingress: true,
+                    ipv6: false,
+                    priority: 2,
+                    protocol: "icmp".into(),
+                    src_prefixes: vec![REMOTE_IPV4_PREFIX.into()],
+                    dst_prefixes: vec![HOST_IPV4_PREFIX.into()],
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "any-egress".into(),
+                    ingress: false,
+                    ipv6: false,
+                    priority: 3,
+                    protocol: "any".into(),
+                    src_prefixes: vec![HOST_IPV4_PREFIX.into()],
+                    dst_prefixes: vec![REMOTE_IPV4_PREFIX.into()],
+                    can_match_any_protocol: true,
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "https-ingress-v6".into(),
+                    ingress: true,
+                    ipv6: true,
+                    priority: 4,
+                    protocol: "tcp".into(),
+                    src_prefixes: vec![REMOTE_IPV6_PREFIX.into()],
+                    dst_prefixes: vec![HOST_IPV6_PREFIX.into()],
+                    dst_port_start: Some(443),
+                    dst_port_end: Some(443),
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "dns-egress-v6".into(),
+                    ingress: false,
+                    ipv6: true,
+                    priority: 5,
+                    protocol: "udp".into(),
+                    src_prefixes: vec![HOST_IPV6_PREFIX.into()],
+                    dst_prefixes: vec![REMOTE_IPV6_PREFIX.into()],
+                    src_port_start: Some(53),
+                    src_port_end: Some(53),
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "icmp-ingress-v6".into(),
+                    ingress: true,
+                    ipv6: true,
+                    priority: 6,
+                    protocol: "icmp6".into(),
+                    src_prefixes: vec![REMOTE_IPV6_PREFIX.into()],
+                    dst_prefixes: vec![HOST_IPV6_PREFIX.into()],
+                    ..base_rule.clone()
+                },
+                NetworkSecurityGroupRule {
+                    id: "any-egress-v6".into(),
+                    ingress: false,
+                    ipv6: true,
+                    priority: 7,
+                    protocol: "any".into(),
+                    src_prefixes: vec![HOST_IPV6_PREFIX.into()],
+                    dst_prefixes: vec![REMOTE_IPV6_PREFIX.into()],
+                    can_match_any_protocol: true,
+                    ..base_rule
+                },
+            ],
+        }];
+
+        let startup = build(conf).expect("HBN 4 ETV NSG config should render");
+        assert_matches_golden_contents(
+            &startup,
+            include_str!("../templates/tests/hbn-4/nvue_build_etv_with_nsg.yaml.expected"),
+        );
+        assert_nvue_startup_validates_schema(&startup, NvueImplementation::Hbn4_0_0rc);
+    }
+
+    fn assert_matches_golden_contents(actual: &str, expected: &str) {
+        let actual = actual.trim_end_matches('\n');
+        let expected = expected.trim_end_matches('\n');
+        let comparison = crate::util::compare_lines(actual, expected, None);
+        if !comparison.is_identical() {
+            eprintln!("diff against expected contents:\n{}", comparison.report());
+            panic!("output does not match expected contents");
+        }
+    }
+
+    fn assert_nvue_startup_validates_schema(startup: &str, implementation: NvueImplementation) {
+        let config = NvueConfigWithHeader::from_yaml(startup)
+            .expect("NVUE startup YAML should parse")
+            .into_nvue_config();
+        let payload = serde_json::to_value(config).expect("the NVUE config should serialize");
+
+        ConfigValidator::new(implementation)
+            .validate(&payload)
+            .map_err(|error| {
+                let violations = error
+                    .violations
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!("{implementation:?}: {error}\n{violations}")
+            })
+            .expect("schema must validate the NVUE config");
+    }
+
+    fn assert_build_validates_with_schema(conf: NvueConfig, implementation: NvueImplementation) {
+        let mode = conf.vpc_virtualization_type;
+        let startup = build(conf).unwrap_or_else(|error| {
+            panic!("{implementation:?} {mode:?} config should render: {error:#}")
+        });
+        let config = NvueConfigWithHeader::from_yaml(&startup)
+            .unwrap_or_else(|error| {
+                panic!("{implementation:?} {mode:?} startup YAML should parse: {error}\n{startup}")
+            })
+            .into_nvue_config();
+        let payload = serde_json::to_value(config).expect("the NVUE config should serialize");
+
+        ConfigValidator::new(implementation)
+            .validate(&payload)
+            .unwrap_or_else(|error| {
+                let violations = error
+                    .violations
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                panic!(
+                    "{implementation:?} should accept the {mode:?} config: {error}\n{violations}"
+                );
+            });
     }
 
     /// Verifies repeated discovered resolvers produce one stable FRR command,
