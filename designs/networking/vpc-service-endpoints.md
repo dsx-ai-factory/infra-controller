@@ -130,7 +130,7 @@ Each part copies a pattern that exists or that a sibling design defines:
 
 ```toml
 [service_links]
-vlans = [3911, 3912]
+vlans = [2980, 2981]
 link_pool = "100.126.0.0/16"
 peer_asn = 65100
 uplink = "p0_if"
@@ -304,7 +304,7 @@ A VPC can both publish services and have endpoints. On a DPU whose instance is a
 The leaf side of one link, for the tray port of bastion-1's DPU:
 
 ```text
-interface swp12.3911
+interface swp12.2980
  vrf services
  ip address 100.126.12.44/31
 !
@@ -335,19 +335,19 @@ On bastion-1's DPU, for VPC `prod`:
 
 ```yaml
 interface:
-  p0_if.3911:
+  p0_if.2980:
     type: sub
     base-interface: p0_if
-    vlan: 3911
+    vlan: 2980
     ip:
       address:
         100.126.12.45/31: {}
       vrf: vpc_2024501
     acl:
-      svc_dnat_2024501_3911: { inbound: {} }
-      svc_snat_2024501_3911: { outbound: {} }
+      svc_dnat_2024501_2980: { inbound: {} }
+      svc_snat_2024501_2980: { outbound: {} }
 acl:
-  svc_dnat_2024501_3911:
+  svc_dnat_2024501_2980:
     type: ipv4
     rule:
       '1':
@@ -358,7 +358,7 @@ acl:
             source-ip: 100.80.0.40/32
             source-port: { '443': {} }
         action: { dest-nat: { translate-ip: { 10.20.1.5: {} } } }
-  svc_snat_2024501_3911:
+  svc_snat_2024501_2980:
     type: ipv4
     rule:
       '1':
@@ -392,13 +392,13 @@ On reg-2's DPU, for VPC `registry`, the provider link carries the load-balancer 
 
 ```yaml
 acl:
-  svc_dnat_2024610_3911:
+  svc_dnat_2024610_2980:
     type: ipv4
     rule:
       '1':
         match: { ip: { dest-ip: 100.80.0.40/32, protocol: tcp, dest-port: { '443': {} } } }
         action: { dest-nat: { translate-ip: { 10.20.1.12: {} }, translate-port: { '8443': {} } } }
-  svc_snat_2024610_3911:
+  svc_snat_2024610_2980:
     type: ipv4
     rule:
       '1':
