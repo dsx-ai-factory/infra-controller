@@ -209,6 +209,18 @@ config:
     validLifetime: 3600
     declineProbationPeriod: 900
 
+    ## kea-dhcp4 multi-threading (kea: multi-threading). Off by default.
+    ## Enable on large sites, where one thread can fall behind a fleet-wide
+    ## DHCP retry storm. Tune the two sizes together: Kea's memfile guidance
+    ## is a queue of 7 x threadPoolSize, and 4/28 is that recommendation and
+    ## the DHCP integration-test configuration. threadPoolSize 0 lets Kea pick
+    ## the pool size from the detected CPU count. Each size must be at most
+    ## 65535. DHCPv6 stays single-threaded.
+    multiThreading:
+      enabled: false
+      threadPoolSize: 4
+      packetQueueSize: 28
+
     ## DHCP server identifier (option 54) advertised to clients — issue #3663.
     ##
     ## Kea defaults option 54 to the POD IP, which is unreachable from BMCs.
