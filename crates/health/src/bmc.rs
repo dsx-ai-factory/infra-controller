@@ -54,8 +54,10 @@ use tokio::time::Instant as TokioInstant;
 use url::Url;
 
 use crate::HealthError;
+use crate::collectors::{ReachabilityService, endpoint_credential_rejected};
 use crate::endpoint::{BmcAddr, BmcCredentials, EndpointMetadata};
 use crate::metrics::{BmcLatencyMetrics, BmcLatencyObservation};
+use crate::sink::{DataSink, EventContext};
 
 pub(crate) const CREDENTIAL_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -442,6 +444,7 @@ pub struct BmcClient {
     /// [`CredentialFetchFailure`]. Only touched around a fetch attempt, so the
     /// healthy request path never takes this lock.
     credential_fetch_failure: StdMutex<Option<CredentialFetchFailure>>,
+    credential_rejection_sink: ArcSwapOption<(Arc<dyn DataSink>, EventContext)>,
     bmc_identity: Arc<StdMutex<BmcIdentity>>,
     service_root: ArcSwapOption<Raw>,
 }
@@ -553,6 +556,7 @@ impl BmcClient {
                 credentials_changed: false,
             }),
             credential_fetch_failure: StdMutex::new(None),
+            credential_rejection_sink: ArcSwapOption::empty(),
             bmc_identity,
             service_root: ArcSwapOption::empty(),
         })
@@ -683,6 +687,15 @@ impl BmcClient {
         }
 
         false
+    }
+
+    /// Updates the log destination and current endpoint identity before discovery reads.
+    pub(crate) fn set_credential_rejection_sink(
+        &self,
+        destination: Option<(Arc<dyn DataSink>, EventContext)>,
+    ) {
+        self.credential_rejection_sink
+            .store(destination.map(Arc::new));
     }
 
     pub fn credential_provider(&self) -> Arc<dyn CredentialProvider> {
@@ -868,6 +881,16 @@ impl BmcClient {
                 if is_credential_rejection(&failure.error) {
                     tracing::warn!(error = ?failure.error, endpoint = ?self.addr,
                         "BMC rejected refreshed credentials");
+
+                    drop(probe);
+
+                    if let Some(destination) = self.credential_rejection_sink.load_full() {
+                        let (sink, context) = destination.as_ref();
+                        sink.handle_event(
+                            context,
+                            &endpoint_credential_rejected(ReachabilityService::Redfish),
+                        );
+                    }
                 } else if failure.answered && !is_unauthenticated_refusal(&failure.error) {
                     probe.succeeded(protected);
                 } else {

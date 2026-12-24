@@ -431,7 +431,7 @@ async fn scrape_switch_nmxt_metrics_tls(
         .map_err(|e| HealthError::GenericError(format!("{url}: invalid NMX-T URL: {e}")))?;
 
     let response = http_client
-        .get(&url, [], request_timeout)
+        .get(&url, [], request_timeout, |_| {})
         .await
         .map_err(|e| HealthError::GenericError(format!("HTTP request failed for {url}: {e}")))?;
 
