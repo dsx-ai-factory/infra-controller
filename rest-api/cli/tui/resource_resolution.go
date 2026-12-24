@@ -110,6 +110,9 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 	case strings.HasPrefix(commandName, "machine ") && parameter == "chassisId":
 		descriptor.ResourceType = "machine-chassis"
 		descriptor.ParentParameter = "machineId"
+	case strings.HasPrefix(commandName, "network-segment ") && parameter == "networkSegmentId":
+		descriptor.ResourceType = "network-segment"
+		descriptor.ParentParameter = "vpcId"
 	}
 
 	if descriptor.ResourceType == "rule" || descriptor.ResourceType == "task-run" || descriptor.ResourceType == "domain" || descriptor.ResourceType == "dpu-machine" {
@@ -351,6 +354,13 @@ func (s *Session) GeneratedResourceItems(
 		}
 		items, err := s.fetchMachineChassis(ctx, parent)
 		return items, true, err
+	case "network-segment":
+		parent, err := requiredResolvedValue(descriptor, resolvedValues)
+		if err != nil {
+			return nil, true, err
+		}
+		items, err := s.fetchBindableNetworkSegments(ctx, parent)
+		return items, true, err
 	case "rule":
 		siteID := strings.TrimSpace(resolvedValues[descriptor.ScopeParameter])
 		if siteID == "" {
@@ -568,6 +578,58 @@ func (s *Session) fetchLabelKeys(ctx context.Context, resourceType string) ([]Na
 		}
 	}
 	return nil, fmt.Errorf("%s label keys exceed 1000 pages", resourceType)
+}
+
+// fetchBindableNetworkSegments lists the HostInband segments on the VPC's Site,
+// the only type that can be bound to a VPC.
+func (s *Session) fetchBindableNetworkSegments(ctx context.Context, vpcID string) ([]NamedItem, error) {
+	siteID, err := s.bindSiteID(ctx, vpcID)
+	if err != nil {
+		return nil, err
+	}
+
+	segments, err := s.fetchAll(ctx, apiPath(s, "network-segment"), map[string]string{"siteId": siteID, "type": "HostInband"})
+	if err != nil {
+		return nil, err
+	}
+	items := make([]NamedItem, len(segments))
+	for i, segment := range segments {
+		name := strings.TrimSpace(str(segment, "name"))
+		if name == "" {
+			name = str(segment, "id")
+		}
+		items[i] = NamedItem{
+			Name:   name,
+			ID:     str(segment, "id"),
+			Status: str(segment, "status"),
+			Extra:  map[string]string{"siteId": siteID},
+			Raw:    segment,
+		}
+	}
+	return items, nil
+}
+
+// bindSiteID returns the VPC's Site. Only a Tenant Admin of the VPC's Tenant can
+// read the VPC, while binding needs a Provider Admin, so a 403 falls back to the
+// Site in scope.
+func (s *Session) bindSiteID(ctx context.Context, vpcID string) (string, error) {
+	vpc, err := s.fetchResourceObject(ctx, "vpc/"+url.PathEscape(vpcID))
+	var apiErr *appcli.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden {
+		if s.Scope.SiteID == "" {
+			return "", fmt.Errorf("cannot read VPC %s to find its Site; select a Site first: %w", vpcID, err)
+		}
+		return s.Scope.SiteID, nil
+	}
+	if err != nil {
+		return "", err
+	}
+
+	siteID := str(vpc, "siteId")
+	if siteID == "" {
+		return "", fmt.Errorf("VPC %s has no siteId", vpcID)
+	}
+	return siteID, nil
 }
 
 func (s *Session) fetchMachineChassis(ctx context.Context, machineID string) ([]NamedItem, error) {

@@ -52,7 +52,10 @@ pub(crate) async fn find_ids(
 ) -> Result<Response<rpc::NetworkSegmentIdList>, Status> {
     log_request_data(&request);
 
-    let filter: model::network_segment::NetworkSegmentSearchFilter = request.into_inner().into();
+    let filter: model::network_segment::NetworkSegmentSearchFilter = request
+        .into_inner()
+        .try_into()
+        .map_err(CarbideError::from)?;
 
     let network_segments_ids =
         db::network_segment::find_ids(&api.database_connection, filter).await?;
