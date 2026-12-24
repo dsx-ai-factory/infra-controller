@@ -67,7 +67,8 @@ The service discovers BMC endpoints from NICo and queries them through Redfish.
 It monitors host BMCs, DPU BMCs, and configured switch or power-shelf BMCs. The
 primary monitoring path is sensor collection. Additional collectors can gather
 entity metrics (see [Hardware Entity Metrics](#hardware-entity-metrics)),
-firmware, log, NMX-T, NMX-C, NVUE REST, and leak-related data when configured.
+[drive health](#drive-health), firmware, log, NMX-T, NMX-C, NVUE REST, and
+leak-related data when configured.
 
 ### Helm Configuration
 
@@ -468,6 +469,43 @@ and thresholds. Sensor classifications include:
 If numeric threshold data indicates a problem but the BMC reports the sensor as
 healthy, NICo treats the sensor as healthy. In that case the BMC health state is
 the authority.
+
+### Drive Health
+
+The drive health collector reports failed drives that a machine's BMC exposes
+through Redfish. It is **disabled by default**. To enable it, add this section
+to the hardware health service config:
+
+```toml
+[collectors.drive_health]
+interval = "5m"
+```
+
+Keep `[sinks.health_report]` enabled so the service can submit machine health
+reports to NICo. The service rejects an enabled collector if the sink is
+disabled or the interval is zero. If omitted, `interval` defaults to `"5m"`.
+For Helm deployments that use environment variables, set
+`NICO_HEALTH__COLLECTORS__DRIVE_HEALTH__ENABLED` to `"true"` in the chart's `env`
+map. Environment settings override the TOML file.
+
+The collector uses the shared Redfish entity inventory. It starts entity
+discovery on machine BMCs even when sensor and entity metrics collection are
+disabled. Its `interval` controls how often it evaluates that inventory, not how
+often the BMC is polled. Entity discovery refreshes it separately at
+`collectors.discovery.refresh_interval` (default `"5m"`).
+
+A discovered drive raises an alert if Redfish reports `StatusIndicator = Fail`
+or `Status.State = Disabled`. The collector ignores entries with
+`Status.State = Absent` or `Protocol = USB`, even if they report a failure
+indicator. `Status.Health` and `FailurePredicted` do not trigger alerts.
+
+In [component health](#inspect-current-health), look for
+`hardware-health.drive-health` and the
+[`DriveHealth` probe](../architecture/health/health_probe_ids.md#drivehealth).
+Drive alerts are informational and do not block allocations. When a later
+report no longer includes an alert for a drive, NICo clears that alert. If the
+inventory is not ready or contains no drives, the collector sends no report,
+not an all-clear.
 
 ### Hardware Entity Metrics
 
