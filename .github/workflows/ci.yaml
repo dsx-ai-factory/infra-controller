@@ -317,7 +317,7 @@ jobs:
         run: echo "version=$(cat dev/docker/kea.version)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python for CI helpers
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.13'
 
