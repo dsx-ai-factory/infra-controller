@@ -2,8 +2,6 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-17), first draft. 0.2 (2026-12-20), the two forms of `NatGateway`, the guard rails and the gateway status. 0.3 (2026-12-22), after review: a DPU removes the connection-tracking entries of a translation it drops before it reports, and the reverse order of the remote prefix check is stated.
-
 Statements about current behavior describe `main` at commit `836080a9b77a04cf38c7f81323833c8dfce6a244`.
 
 Requirement: follows from [#10319](https://github.com/dsx-ai-factory/infra-controller/issues/10319), split out of [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988). This document amends the public IP design and the load-balancer design (section 6).
