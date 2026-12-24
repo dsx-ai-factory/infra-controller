@@ -81,6 +81,26 @@ fn bluefield_bmc_reports_resolve_existing_firmware_profiles() {
             Some(expected_profile)
         );
     }
+
+    let report = EndpointExplorationReport {
+        vendor: Some(BMCVendor::Nvidia),
+        systems: vec![ComputerSystem {
+            id: "Bluefield".into(),
+            ..Default::default()
+        }],
+        chassis: vec![Chassis {
+            id: "Bluefield_BMC".into(),
+            model: Some("Nvidia-BMCMezz".into()),
+            part_number: Some("900-9D3B6-00CV-AA0".into()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let selected = snapshot.find_fw_info_for_host_report(&report);
+    assert_eq!(
+        selected.as_ref().map(|fw| fw.model.as_str()),
+        Some("Bluefield 3 SmartNIC Main Card")
+    );
 }
 
 const LENOVO_CFG: &str = r#"
