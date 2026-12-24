@@ -1922,6 +1922,24 @@ async fn test_instance_delete_with_nvl_config(pool: sqlx::PgPool) {
         .map(|response| response.into_inner())
         .unwrap();
     assert_eq!(ids_all.partition_ids.len(), 0);
+
+    // The released host's observation no longer reports its GPUs in the removed tenant partition.
+    let observation = mh
+        .host()
+        .db_machine(&pool)
+        .await
+        .status
+        .nvlink_status_observation
+        .expect("expected nvlink_status_observation to be set");
+    assert_eq!(observation.nvlink_gpus.len(), 4);
+    assert!(
+        observation
+            .nvlink_gpus
+            .iter()
+            .all(|gpu| gpu.partition_id.is_none() && gpu.logical_partition_id.is_none()),
+        "released GPUs still observed in a tenant partition: {:?}",
+        observation.nvlink_gpus
+    );
 }
 
 /// Every `nvlink_partitions` row, in no particular order.

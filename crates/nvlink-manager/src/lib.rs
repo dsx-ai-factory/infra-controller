@@ -687,6 +687,8 @@ pub struct PartitionProcessingContext {
     unknown_partition_addition_operations: HashMap<u32, NmxcPartitionOperation>,
     /// Pending NMX-C `Create` for tray default partitions (key: GPU `slot_id`), merged after scanning hosts.
     pending_tray_partition_creates_by_slot: HashMap<i32, NmxcPartitionOperation>,
+    /// Observations of hosts without an instance, written best-effort after the pass's own.
+    idle_host_observations: HashMap<HostMachineId, MachineNvLinkStatusObservation>,
 }
 
 fn nmx_c_partition_id_string(pi: &PartitionInfo) -> String {
@@ -905,6 +907,7 @@ impl PartitionProcessingContext {
             unknown_partition_removal_operations: HashMap::new(),
             unknown_partition_addition_operations: HashMap::new(),
             pending_tray_partition_creates_by_slot: HashMap::new(),
+            idle_host_observations: HashMap::new(),
         }
     }
 
@@ -1135,6 +1138,66 @@ impl PartitionProcessingContext {
         MachineNvLinkStatusObservation {
             observed_at: Utc::now(),
             nvlink_gpus,
+        }
+    }
+
+    /// Queue a `Remove` for each tracked physical partition that NMX-C lists with no GPUs.
+    ///
+    /// A `Remove` is otherwise only queued while processing a GPU that is in the partition. If the
+    /// last GPUs left some other way, such as an NMX-C update that took effect but was reported
+    /// as failed, nothing maps to the partition any more and its row would stay forever. A
+    /// partition that another operation of this pass updates or removes is left to that operation.
+    fn enqueue_removal_of_empty_partitions(&mut self) {
+        let targeted: HashSet<u32> =
+            self.nmx_c_operations
+                .values()
+                .flatten()
+                .filter_map(|operation| match operation.operation_type {
+                    NmxcPartitionOperationType::Update(id)
+                    | NmxcPartitionOperationType::Remove(id) => Some(id),
+                    _ => None,
+                })
+                .collect();
+        let mut empty: Vec<(u32, &NvlPartition)> = self
+            .db_nvl_partitions
+            .iter()
+            .filter(|(nmx_c_id, _)| !targeted.contains(nmx_c_id))
+            .filter(|(nmx_c_id, _)| {
+                self.nmx_c_partitions
+                    .get(&libnmxc::nmxc_model::PartitionId {
+                        partition_id: **nmx_c_id,
+                    })
+                    .is_some_and(|partition| partition.gpu_uid_list.is_empty())
+            })
+            .map(|(nmx_c_id, partition)| (*nmx_c_id, partition))
+            .collect();
+        empty.sort_by_key(|(nmx_c_id, _)| *nmx_c_id);
+        let operations: Vec<(NvLinkLogicalPartitionId, NmxcPartitionOperation)> = empty
+            .into_iter()
+            .map(|(nmx_c_id, partition)| {
+                tracing::info!(
+                    nvlink_partition_id = %partition.id,
+                    nmx_c_partition_id = nmx_c_id,
+                    "Removing physical partition that NMX-C lists with no GPUs"
+                );
+                (
+                    partition.logical_partition_id.unwrap_or_default(),
+                    NmxcPartitionOperation {
+                        domain_uuid: Some(partition.domain_uuid),
+                        operation_type: NmxcPartitionOperationType::Remove(nmx_c_id),
+                        gpu_uids: vec![],
+                        name: partition.name.clone().into(),
+                        db_partition_id: Some(partition.id),
+                        multicast_groups_limit: None,
+                    },
+                )
+            })
+            .collect();
+        for (logical_partition_id, operation) in operations {
+            self.nmx_c_operations
+                .entry(logical_partition_id)
+                .or_default()
+                .push(operation);
         }
     }
 
@@ -1714,9 +1777,9 @@ struct CheckPartitionsInput<'a> {
 struct PartitionCheckOutcome {
     /// NMX-C operations that completed.
     completed_operations: usize,
-    /// Whether GPU health was fetched from NMX-C and every host alert and
-    /// isolation status write required succeeded. Partition reconciliation
-    /// does not depend on it.
+    /// Whether GPU health was fetched from NMX-C and every host alert,
+    /// isolation status and idle-host observation write required succeeded.
+    /// Partition reconciliation does not depend on it.
     health_recorded: bool,
 }
 
@@ -3237,6 +3300,15 @@ impl NvlPartitionMonitor {
             &self.instrumentation,
         );
 
+        // A failed write keeps the group out of the skip cache so it is retried; NMX-C
+        // operations below still proceed.
+        let idle_observations_recorded = self
+            .record_idle_host_nvlink_status_observations(std::mem::take(
+                &mut partition_processing_context.idle_host_observations,
+            ))
+            .await;
+        let health_recorded = health_recorded && idle_observations_recorded;
+
         let nmx_c_operations = partition_processing_context.nmx_c_operations;
 
         if !nmx_c_operations.is_empty() {
@@ -3591,6 +3663,13 @@ impl NvlPartitionMonitor {
                         instance.machine_id,
                         partition_ctx.isolated_host_observation(mh),
                     );
+                } else if mh.host_snapshot.status.nvlink_info.is_some() {
+                    // An instance released before isolation cleanup ran would otherwise keep
+                    // its old tenant-partition observation.
+                    let observation = partition_ctx.isolated_host_observation(mh);
+                    partition_ctx
+                        .idle_host_observations
+                        .insert(mh.host_snapshot.id, observation);
                 }
                 continue;
             }
@@ -3598,6 +3677,14 @@ impl NvlPartitionMonitor {
                 // For machines with no instance, check if machine is in admin network and any cleanup is required
                 self.check_machine_and_handle_gpu_removals(mh, partition_ctx, GpuRemovalMode::Idle)
                     .ok();
+                // Report where NMX-C has the GPUs now, so an observation left from the released
+                // instance does not keep showing them in its tenant partition.
+                if mh.host_snapshot.status.nvlink_info.is_some() {
+                    let observation = partition_ctx.isolated_host_observation(mh);
+                    partition_ctx
+                        .idle_host_observations
+                        .insert(mh.host_snapshot.id, observation);
+                }
                 continue;
             };
             metrics.num_instances_scanned += 1;
@@ -3923,6 +4010,8 @@ impl NvlPartitionMonitor {
 
         metrics.num_machine_nvl_status_updates = machine_gpu_statuses.len();
 
+        partition_ctx.enqueue_removal_of_empty_partitions();
+
         // Add all default partition removals to the normal list so they get executed.
         for operations in partition_ctx.unknown_partition_removal_operations.values() {
             for operation in operations {
@@ -4223,6 +4312,44 @@ impl NvlPartitionMonitor {
             ))
         })?;
         Ok(())
+    }
+
+    /// Records where NMX-C has the GPUs of hosts without an instance, so an observation left from
+    /// a released instance stops reporting them in a tenant partition. Best effort: a host that
+    /// is gone or whose stored observation is newer must not block reconciliation, and neither
+    /// needs a retry. Returns false after a database failure, so the caller retries the group.
+    async fn record_idle_host_nvlink_status_observations(
+        &self,
+        observations: HashMap<HostMachineId, MachineNvLinkStatusObservation>,
+    ) -> bool {
+        if observations.is_empty() {
+            return true;
+        }
+        let result: NvLinkManagerResult<()> = async {
+            let mut txn = self.db_pool.txn_begin().await?;
+            for (machine_id, observation) in &observations {
+                if let db::ConditionalWrite::NotApplied(reason) =
+                    db::machine::update_nvlink_status_observation(
+                        &mut txn,
+                        &(*machine_id).into(),
+                        observation,
+                    )
+                    .await?
+                {
+                    tracing::debug!(%machine_id, ?reason, "Idle host NVLink observation not applied");
+                }
+            }
+            txn.commit().await?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "Failed to record NVLink observations of hosts without an instance");
+                false
+            }
+        }
     }
 
     async fn execute_nmx_c_operations(
@@ -5689,6 +5816,68 @@ mod nmxc_operation_tests {
 
     use super::*;
 
+    /// A tracked partition that NMX-C lists with no GPUs is removed, unless another operation of
+    /// the pass already updates it. Partitions with members and partitions NMX-C does not list
+    /// are not touched here.
+    #[test]
+    fn empty_tracked_partitions_are_queued_for_removal() {
+        let logical_partition_id = NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0x40));
+        let domain_uuid = NvLinkFabricId::from(uuid::Uuid::from_u128(9));
+        let now = chrono::Utc::now();
+        let row = |nmx_c_id: i32| NvlPartition {
+            id: NvLinkPartitionId::new(),
+            nmx_c_partition_id: nmx_c_id,
+            domain_uuid,
+            name: NvlPartitionName::try_from(format!("row-{nmx_c_id}")).unwrap(),
+            created: now,
+            updated: now,
+            deleted: None,
+            logical_partition_id: Some(logical_partition_id),
+            multicast_groups_limit: None,
+        };
+        let listed = |id: u32, gpus: Vec<u64>| PartitionInfo {
+            partition_id: Some(libnmxc::nmxc_model::PartitionId { partition_id: id }),
+            name: format!("nmx-{id}"),
+            gpu_uid_list: gpus,
+            ..Default::default()
+        };
+        let rows = vec![row(1), row(2), row(3), row(4)];
+        let empty_row_id = rows[0].id;
+        let mut ctx = PartitionProcessingContext::new(
+            // 1: empty; 2: has members; 3: empty but updated this pass; 4: not listed.
+            vec![listed(1, vec![]), listed(2, vec![0xa1]), listed(3, vec![])],
+            &[],
+            rows,
+            HashMap::new(),
+        );
+        ctx.nmx_c_operations.insert(
+            logical_partition_id,
+            vec![NmxcPartitionOperation {
+                domain_uuid: Some(domain_uuid),
+                operation_type: NmxcPartitionOperationType::Update(3),
+                gpu_uids: vec![0xb2],
+                name: "row-3".to_string(),
+                db_partition_id: None,
+                multicast_groups_limit: None,
+            }],
+        );
+
+        ctx.enqueue_removal_of_empty_partitions();
+
+        let queued: Vec<_> = ctx.nmx_c_operations[&logical_partition_id]
+            .iter()
+            .map(|op| match op.operation_type {
+                NmxcPartitionOperationType::Update(id) => ("update", id, op.db_partition_id),
+                NmxcPartitionOperationType::Remove(id) => ("remove", id, op.db_partition_id),
+                _ => ("other", 0, None),
+            })
+            .collect();
+        assert_eq!(
+            queued,
+            vec![("update", 3, None), ("remove", 1, Some(empty_row_id))]
+        );
+    }
+
     #[test]
     fn fatal_default_partition_delete_is_recorded_before_it_propagates() {
         const METRIC_NAME: &str = "carbide_nvlink_partition_monitor_nmxc_op_latency_milliseconds";
@@ -6502,6 +6691,135 @@ mod machine_group_tests {
             !blocks_allocation(&after_clear),
             "machine is allocatable again"
         );
+
+        join_set.shutdown().await;
+        Ok(())
+    }
+
+    /// An idle host's observation that was not persisted is not a good check: cached as one,
+    /// the group would be skipped and the stale observation kept until its next full check.
+    /// NMX-C operations still run, and the next pass retries the write.
+    #[sqlx_test]
+    async fn failed_idle_observation_write_fails_the_check_and_is_retried_next_pass(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use model::hardware_info::NvLinkGpu;
+        use model::machine::ManagedHostState;
+
+        let gpu_guid: u64 = 0x1234_5678_9abc_def0;
+        let domain_uuid: NvLinkFabricId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
+        let id = machine_id(42);
+
+        async fn check_group(
+            monitor: &NvlPartitionMonitor,
+            snapshot: ManagedHostStateSnapshot,
+        ) -> GroupResult {
+            let machine_id = snapshot.host_snapshot.id;
+            let nvlink_info = snapshot.host_snapshot.status.nvlink_info.clone();
+            let all_snapshots = HashMap::from([(machine_id, snapshot)]);
+            let chassis_snapshots = vec![&all_snapshots[&machine_id]];
+            monitor
+                .process_nmx_c_partition_monitor_group(ProcessMachineGroupInput {
+                    group_id: "CHASSIS-A".to_string(),
+                    group_type: nmx_c_endpoint::ManagedHostGroupType::Chassis,
+                    snapshots: &chassis_snapshots,
+                    endpoint_url: Some("http://nmxc.example:9370"),
+                    rack_id: None,
+                    all_managed_host_snapshots: &all_snapshots,
+                    machine_nvlink_info: HashMap::from([(machine_id, nvlink_info)]),
+                    db_nvl_partitions: &[],
+                    db_nvl_logical_partitions: &[],
+                })
+                .await
+        }
+
+        let mut txn = pool.txn_begin().await?;
+        db::machine::create(txn.as_mut(), None, &id, ManagedHostState::Ready, None, 2).await?;
+        db::machine::update_nvlink_info(
+            txn.as_mut(),
+            &id,
+            MachineNvLinkInfo {
+                domain_uuid,
+                chassis_serial: "CHASSIS-A".to_string(),
+                gpus: vec![NvLinkGpu {
+                    tray_index: 0,
+                    slot_id: 0,
+                    device_id: 1,
+                    guid: gpu_guid,
+                }],
+            },
+        )
+        .await?;
+        // Rejects observation writes until dropped; other machine columns stay writable.
+        sqlx::query(
+            "CREATE FUNCTION reject_observation_write() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'observation write rejected'; END $$",
+        )
+        .execute(txn.as_mut())
+        .await?;
+        sqlx::query(
+            "CREATE TRIGGER reject_observation_write
+             BEFORE UPDATE OF nvlink_status_observation ON machines
+             FOR EACH ROW EXECUTE FUNCTION reject_observation_write()",
+        )
+        .execute(txn.as_mut())
+        .await?;
+        txn.commit().await?;
+
+        let mut join_set = JoinSet::new();
+        let work_lock_manager = db::work_lock_manager::start(
+            &mut join_set,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await?;
+        let test_meter = TestMeter::default();
+        let nmxc = Arc::new(NmxcSimClient::default());
+        let monitor = NvlPartitionMonitor::new(
+            pool.clone(),
+            nmxc.clone(),
+            test_meter.meter(),
+            NvLinkConfig::default(),
+            HostHealthConfig::default(),
+            work_lock_manager,
+            Instrumentation::new(test_meter.meter()),
+        );
+
+        // Pass 1: the write is rejected, yet the GPU is still parked in its tray partition.
+        let rejected = check_group(&monitor, load_snapshot(&pool, &id).await?).await;
+        assert!(
+            !rejected.check_ok,
+            "an unrecorded observation is not a good check"
+        );
+        assert_eq!(
+            nmxc.partitions(),
+            vec![("tray_partition_0".to_string(), vec![gpu_guid])],
+            "NMX-C operations proceed"
+        );
+        let after_rejected = load_snapshot(&pool, &id).await?;
+        assert!(
+            after_rejected
+                .host_snapshot
+                .status
+                .nvlink_status_observation
+                .is_none(),
+            "nothing persisted while the write is rejected"
+        );
+
+        // Pass 2: the write goes through.
+        sqlx::query("DROP TRIGGER reject_observation_write ON machines")
+            .execute(&pool)
+            .await?;
+        let retried = check_group(&monitor, after_rejected).await;
+        assert!(retried.check_ok, "the retried pass is a good check");
+        let observation = load_snapshot(&pool, &id)
+            .await?
+            .host_snapshot
+            .status
+            .nvlink_status_observation
+            .expect("retried write persisted the observation");
+        assert_eq!(observation.nvlink_gpus.len(), 1);
 
         join_set.shutdown().await;
         Ok(())
@@ -7671,6 +7989,108 @@ mod machine_group_tests {
                 health_report::HealthAlertClassification::isolate_from_nvlink_partitions(),
             ],
         }
+    }
+
+    /// A host without an instance, marked for isolation or not, has its observation
+    /// refreshed from NMX-C, so one left from a released instance stops reporting its
+    /// GPUs in a tenant partition.
+    #[sqlx_test]
+    async fn hosts_without_an_instance_get_a_fresh_observation(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        const GPU_A: u64 = 0x1000;
+        const GPU_B: u64 = 0x1001;
+
+        let mut join_set = JoinSet::new();
+        let work_lock_manager = db::work_lock_manager::start(
+            &mut join_set,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await?;
+        let test_meter = TestMeter::default();
+        let monitor = NvlPartitionMonitor::new(
+            pool.clone(),
+            Arc::new(NmxcSimClient::default()),
+            test_meter.meter(),
+            NvLinkConfig::default(),
+            HostHealthConfig::default(),
+            work_lock_manager,
+            Instrumentation::new(test_meter.meter()),
+        );
+        let domain_uuid: NvLinkFabricId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
+
+        for marked in [false, true] {
+            let mut managed_snapshot = snapshot(&HostSpec {
+                id_byte: 13,
+                chassis_serial: Some("CHASSIS-A"),
+                rack_id: None,
+                domain: None,
+            });
+            managed_snapshot
+                .host_snapshot
+                .network_config
+                .value
+                .use_admin_network = Some(true);
+            let info = managed_snapshot
+                .host_snapshot
+                .status
+                .nvlink_info
+                .as_mut()
+                .expect("test snapshot has nvlink info");
+            info.domain_uuid = domain_uuid;
+            info.gpus = [GPU_A, GPU_B]
+                .into_iter()
+                .zip(1..)
+                .map(|(guid, device_id)| NvLinkGpu {
+                    tray_index: 1,
+                    slot_id: 1,
+                    device_id,
+                    guid,
+                })
+                .collect();
+            if marked {
+                managed_snapshot
+                    .aggregate_health
+                    .alerts
+                    .push(nvlink_isolation_alert());
+            }
+            let machine_id = managed_snapshot.host_snapshot.id;
+            let nvlink_info = managed_snapshot.host_snapshot.status.nvlink_info.clone();
+            let mut ctx = super::PartitionProcessingContext::new(
+                Vec::new(),
+                &[],
+                Vec::new(),
+                HashMap::from([(machine_id, nvlink_info)]),
+            );
+
+            let statuses = monitor.check_nv_link_partitions(
+                &mut ctx,
+                HashMap::from([(machine_id, managed_snapshot)]),
+                &mut NvlPartitionMonitorMetrics::new(),
+            )?;
+
+            assert!(
+                statuses.is_empty(),
+                "marked={marked}: the instance observation map is for hosts with an instance"
+            );
+            let observation = ctx
+                .idle_host_observations
+                .get(&machine_id)
+                .unwrap_or_else(|| panic!("marked={marked}: no observation queued"));
+            let mut guids: Vec<u64> = observation.nvlink_gpus.iter().map(|g| g.guid).collect();
+            guids.sort_unstable();
+            assert_eq!(guids, vec![GPU_A, GPU_B], "marked={marked}");
+            assert!(
+                observation
+                    .nvlink_gpus
+                    .iter()
+                    .all(|g| g.partition_id.is_none() && g.logical_partition_id.is_none()),
+                "marked={marked}: GPUs in no partition are not reported in one"
+            );
+        }
+        Ok(())
     }
 
     /// A host marked for NVLink isolation leaves every partition, including its
