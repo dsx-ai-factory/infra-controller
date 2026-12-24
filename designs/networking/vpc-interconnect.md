@@ -2,8 +2,6 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), provider rules now match [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840), the DPU observation carries its own version, routing overrides are covered, and fixes from review. 0.3 (2026-12-20), the peer session terminates on the site's edge DPUs over operator-provisioned slots, the lifecycle is the one all edge objects share, and ports, the provider contract and the session options move to later work. 0.4 (2026-12-21), a site can give each VPC an edge route target, so a peered VPC no longer learns what the edge DPUs export, and the open question on peered VPCs is replaced. 0.5 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU. 0.6 (2026-12-22), after review: edge config versions never repeat, an edge DPU that leaves is waited for until it reports or is fenced, a new edge DPU takes slots for its group's VPCs, a group change is refused while a DPU holds slots, and the edge ASN is a two-byte ASN reserved for edge route targets. 0.7 (2026-12-22), one edge DPU of a group is preferred for each VPC's internet slot and the others are standby, while every edge DPU stays active for interconnect attachments. 0.8 (2026-12-23), edge groups and placement land once, with the public IP design's milestone 4, and a site with edge DPUs runs its admin network on FNN so every DPU renders the FNN template.
-
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
 Requirement: [#10318](https://github.com/dsx-ai-factory/infra-controller/issues/10318), split out of [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).
@@ -38,7 +36,7 @@ With no `[[edge_dpus]]` configured, attachments are refused and nothing else cha
 
 ### 1.2 Definitions
 
-- **Edge DPU.** A DPU named in `[[edge_dpus]]` that carries VPC edge services: public IPs, NAT gateways, routable prefixes and interconnects. It hosts no tenant.
+- **Edge DPU.** A gateway node: the DPU of a server that runs no tenant instance, listed in `[[edge_dpus]]`. NICo configures it through DPF and HBN like any other DPU. It carries each VPC of its group in the VPC's own routing instance and runs the services that need a fixed address or a session with something outside the site: public IPs in edge placement, NAT gateways with an address, and interconnects.
 - **Edge group.** The edge DPUs that share a `group` name in `[[edge_dpus]]`, typically two. They back each other up. A VPC with an edge service lives on one group: all its slots are on that group's edge DPUs, and only they render it.
 - **Interconnect slot.** One sub-interface on an edge DPU uplink, with a VLAN, the DPU's address and the far end's address. The operator provisions it once, with a matching sub-interface on the far end. The far end is the eBGP peer.
 - **Attachment.** One VPC peered with the customer's router. It holds one interconnect slot on every edge DPU of its VPC's group, and each slot carries its own BGP session.
@@ -68,6 +66,8 @@ Out of scope for v1: IPv6 (open question 3), VPN tunnels over the internet, laye
 ## 2. System Architecture
 
 ### 2.1 Where Each Edge Service Lives
+
+Two kinds of DPU do the work. A tray DPU is the DPU in front of a tenant host, and what it renders serves only its own host. An edge DPU is a gateway node: the DPU of a server that runs no tenant instance, whose uplinks carry operator-provisioned VLAN slots to the border and to customer routers. It holds a copy of each VPC of its group, so to the VPC's tray DPUs it is one more VTEP of the VPC, and the services that need one fixed address or a session with something outside the site run there. Edge DPUs come in groups, typically two, so one carries on when the other fails.
 
 This document covers the interconnect slots of the edge DPUs. The internet slots belong to the sibling public IP and NAT gateway designs.
 
@@ -624,7 +624,7 @@ An edge DPU carries at most `edge_max_vpcs_per_dpu` routing instances for edge V
 
 ## 8. Later Work
 
-Designed in earlier revisions and not part of v1:
+Not part of v1:
 
 - `InterconnectPort`: an operator-managed customer port with vetted peer ASNs and prefixes, assigned to one tenant organization.
 - An interconnect provider contract and manager that apply attachments to border routers.
