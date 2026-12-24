@@ -36,7 +36,7 @@ use model::firmware::{
 };
 use model::site_explorer::{
     ComputerSystem, EndpointExplorationReport, EndpointType, InitialResetPhase, Inventory,
-    PowerDrainState, PreingestionState, Service,
+    PowerDrainState, PreingestionState, Service, UpgradeFirmwareWait,
 };
 use rpc::forge::DhcpDiscovery;
 use tokio::io::AsyncWriteExt;
@@ -266,7 +266,7 @@ async fn test_preingestion_defers_once_on_an_incomplete_report(
             assert!(
                 matches!(
                     after.preingestion_state,
-                    PreingestionState::UpgradeFirmwareWait { .. }
+                    PreingestionState::UpgradeFirmwareWait(_)
                 ),
                 "{}: expected an upgrade, got {:?}",
                 case.scenario,
@@ -438,7 +438,7 @@ async fn lenovo_preingestion_releases_firmware_lockdown(
         let endpoints = db::explored_endpoints::find_all_by_ip(address, &pool).await?;
         if matches!(
             endpoints[0].preingestion_state,
-            PreingestionState::UpgradeFirmwareWait { .. }
+            PreingestionState::UpgradeFirmwareWait(_)
         ) {
             uploaded = true;
             break;
@@ -558,12 +558,12 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
     let endpoint = endpoints.first().unwrap();
     match &endpoint.preingestion_state {
         // We expect it to be waiting for task completion
-        PreingestionState::UpgradeFirmwareWait {
+        PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
             task_id,
             final_version,
             upgrade_type,
             ..
-        } => {
+        }) => {
             println!("Waiting on {task_id} {upgrade_type:?} {final_version}");
         }
         _ => {
@@ -579,9 +579,9 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
     let endpoints = db::explored_endpoints::find_all(&pool).await?;
     assert!(endpoints.len() == 1);
     let endpoint = endpoints.first().unwrap();
-    if let PreingestionState::UpgradeFirmwareWait {
+    if let PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
         firmware_number, ..
-    } = endpoint.preingestion_state
+    }) = endpoint.preingestion_state
     {
         assert_eq!(firmware_number, Some(1));
     } else {
@@ -661,6 +661,296 @@ async fn test_preingestion_bmc_upgrade(pool: PgPool) -> Result<(), Box<dyn std::
         2.0,
         "later state-machine iterations must not recount completed tasks"
     );
+    Ok(())
+}
+
+/// A firmware push that fails every time is sent a limited number of times:
+/// the first push plus `max_firmware_upgrade_retries`. After that the endpoint
+/// goes to `Failed` and no more uploads happen. Each repeat is a full upload
+/// and a failed flash attempt on the BMC. The count is part of the persisted
+/// state, so a manager restart does not give the endpoint a new budget.
+#[sqlx_test]
+async fn test_preingestion_failed_firmware_push_stops_after_limit(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = TestHarness::builder(pool.clone()).build().await;
+    let domain = env.test_domain().await;
+    let nc = env.network_controller();
+    let underlay_segment = nc.create_underlay_segment(&domain).await;
+    let config = default_config::get();
+
+    let redfish_sim = Arc::new(RedfishSim::default());
+    redfish_sim.set_firmware_task_fails(true);
+    redfish_sim.set_firmware_upload_delay(Duration::ZERO);
+    // One retry: the first push plus the retry are expected.
+    const MAX_RETRIES: u32 = 2;
+    const EXPECTED_UPLOADS: usize = MAX_RETRIES as usize + 1;
+    let new_manager = || {
+        let mut manager_config = config.preingestion_manager();
+        manager_config.max_firmware_upgrade_retries = MAX_RETRIES;
+        PreingestionManager::new(
+            pool.clone(),
+            manager_config,
+            redfish_sim.clone(),
+            env.test_meter.meter(),
+            None,
+            None,
+            None,
+            env.api().work_lock_manager_handle(),
+            config.ntp_servers.clone(),
+            env.api().instrumentation().clone(),
+        )
+    };
+
+    let response = env
+        .api()
+        .discover_dhcp(
+            DhcpDiscovery::builder("b8:3f:d2:90:97:a6", underlay_segment.relay_address)
+                .vendor_string("iDRac")
+                .tonic_request(),
+        )
+        .await?
+        .into_inner();
+
+    // A BMC version low enough to start a pre-ingestion upgrade.
+    let mut txn = pool.txn_begin().await.unwrap();
+    common::insert_endpoint_version(&mut txn, response.address.as_str(), "4.9", "1.13.2", false)
+        .await?;
+    txn.commit().await?;
+
+    // Runs one manager pass, then acts as site explorer: stores the same
+    // report again, which clears the "waiting for explorer refresh" flag. The
+    // firmware versions do not change. Returns the state after the pass.
+    async fn run_pass(
+        mgr: &PreingestionManager,
+        pool: &PgPool,
+    ) -> Result<PreingestionState, Box<dyn std::error::Error>> {
+        mgr.run_single_iteration().await?;
+        let mut txn = pool.txn_begin().await?;
+        let endpoints = db::explored_endpoints::find_all(txn.as_mut()).await?;
+        assert_eq!(endpoints.len(), 1);
+        let endpoint = endpoints.into_iter().next().unwrap();
+        assert_eq!(
+            db::explored_endpoints::try_update(
+                endpoint.address,
+                endpoint.report_version,
+                &endpoint.report,
+                false,
+                &mut txn,
+            )
+            .await?,
+            db::ConditionalWrite::Applied(())
+        );
+        txn.commit().await?;
+        Ok(endpoint.preingestion_state)
+    }
+
+    // The first push fails: the persisted state carries the count.
+    let mgr = new_manager();
+    let mut last_state = None;
+    for _ in 0..20 {
+        let state = run_pass(&mgr, &pool).await?;
+        let failed_once = matches!(state, PreingestionState::RecheckVersionsAfterFailure { .. });
+        last_state = Some(state);
+        if failed_once {
+            break;
+        }
+    }
+    assert!(
+        matches!(
+            last_state,
+            Some(PreingestionState::RecheckVersionsAfterFailure { retry_count: 1, .. })
+        ),
+        "last state: {last_state:?}"
+    );
+    assert_eq!(redfish_sim.firmware_upload_count(), 1);
+
+    // A new manager, as after a restart, continues from the persisted count.
+    drop(mgr);
+    let mgr = new_manager();
+    for _ in 0..20 {
+        let state = run_pass(&mgr, &pool).await?;
+        let failed = matches!(state, PreingestionState::Failed { .. });
+        last_state = Some(state);
+        if failed {
+            break;
+        }
+    }
+    let Some(PreingestionState::Failed { reason }) = &last_state else {
+        panic!(
+            "endpoint did not reach Failed after {} uploads; last state: {last_state:?}",
+            redfish_sim.firmware_upload_count(),
+        );
+    };
+    assert!(
+        reason.contains(&format!("attempt {EXPECTED_UPLOADS} of {EXPECTED_UPLOADS}")),
+        "reason: {reason}"
+    );
+    assert!(reason.contains("BMC to 6.00.30.00"), "reason: {reason}");
+    assert!(reason.contains("ApplyFailed"), "reason: {reason}");
+    assert_eq!(redfish_sim.firmware_upload_count(), EXPECTED_UPLOADS);
+
+    // `Failed` is terminal: more passes send nothing to the BMC.
+    for _ in 0..3 {
+        let state = run_pass(&mgr, &pool).await?;
+        assert!(
+            matches!(state, PreingestionState::Failed { .. }),
+            "state: {state:?}"
+        );
+    }
+    assert_eq!(redfish_sim.firmware_upload_count(), EXPECTED_UPLOADS);
+
+    Ok(())
+}
+
+/// The failed-push count belongs to one component. The UEFI update uses all
+/// its retries. An operator then removes the UEFI from the update order of
+/// the model and restarts. When the BMC update starts, its count must start
+/// at 0.
+#[sqlx_test]
+async fn test_preingestion_failed_push_count_starts_at_zero_for_another_component(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const MAX_RETRIES: u32 = 2;
+    const MODEL: &str = "PowerEdge R750";
+
+    let env = TestHarness::builder(pool.clone()).build().await;
+    let domain = env.test_domain().await;
+    let nc = env.network_controller();
+    let underlay_segment = nc.create_underlay_segment(&domain).await;
+    let config = default_config::get();
+
+    let redfish_sim = Arc::new(RedfishSim::default());
+    redfish_sim.set_firmware_task_fails(true);
+    redfish_sim.set_firmware_upload_delay(Duration::ZERO);
+    let new_manager = |config: &carbide_test_harness::CarbideConfig| {
+        let mut manager_config = config.preingestion_manager();
+        manager_config.max_firmware_upgrade_retries = MAX_RETRIES;
+        PreingestionManager::new(
+            pool.clone(),
+            manager_config,
+            redfish_sim.clone(),
+            env.test_meter.meter(),
+            None,
+            None,
+            None,
+            env.api().work_lock_manager_handle(),
+            config.ntp_servers.clone(),
+            env.api().instrumentation().clone(),
+        )
+    };
+
+    let response = env
+        .api()
+        .discover_dhcp(
+            DhcpDiscovery::builder("b8:3f:d2:90:97:a6", underlay_segment.relay_address)
+                .vendor_string("iDRac")
+                .tonic_request(),
+        )
+        .await?
+        .into_inner();
+
+    // The BMC and the UEFI are both below the pre-ingestion minimum. For this
+    // model the UEFI update starts first.
+    let mut txn = pool.txn_begin().await.unwrap();
+    common::insert_endpoint_version(&mut txn, response.address.as_str(), "4.9", "1.0", false)
+        .await?;
+    txn.commit().await?;
+
+    // Runs one manager pass, then acts as site explorer: stores the same
+    // report again, which clears the "waiting for explorer refresh" flag.
+    // Returns the state after the pass.
+    async fn run_pass(
+        mgr: &PreingestionManager,
+        pool: &PgPool,
+    ) -> Result<PreingestionState, Box<dyn std::error::Error>> {
+        mgr.run_single_iteration().await?;
+        let mut txn = pool.txn_begin().await?;
+        let endpoints = db::explored_endpoints::find_all(txn.as_mut()).await?;
+        assert_eq!(endpoints.len(), 1);
+        let endpoint = endpoints.into_iter().next().unwrap();
+        assert_eq!(
+            db::explored_endpoints::try_update(
+                endpoint.address,
+                endpoint.report_version,
+                &endpoint.report,
+                false,
+                &mut txn,
+            )
+            .await?,
+            db::ConditionalWrite::Applied(())
+        );
+        txn.commit().await?;
+        Ok(endpoint.preingestion_state)
+    }
+
+    // The UEFI push fails until all its retries are used. One more failure
+    // would move the endpoint to `Failed`.
+    let mgr = new_manager(&config);
+    let mut state = run_pass(&mgr, &pool).await?;
+    for _ in 0..20 {
+        if matches!(
+            state,
+            PreingestionState::RecheckVersionsAfterFailure { retry_count, .. }
+                if retry_count == MAX_RETRIES
+        ) {
+            break;
+        }
+        state = run_pass(&mgr, &pool).await?;
+    }
+    assert!(
+        matches!(
+            state,
+            PreingestionState::RecheckVersionsAfterFailure {
+                retry_count: MAX_RETRIES,
+                upgrade_type: Some(FirmwareComponentType::Uefi),
+                ..
+            }
+        ),
+        "state: {state:?}"
+    );
+    assert_eq!(redfish_sim.firmware_upload_count(), MAX_RETRIES as usize);
+
+    // The operator removes the UEFI from the update order and restarts.
+    drop(mgr);
+    let mut config_without_uefi = config.clone();
+    let firmware = config_without_uefi
+        .host_models
+        .values_mut()
+        .find(|firmware| firmware.model == MODEL)
+        .expect("firmware config for the model");
+    firmware.ordering = vec![FirmwareComponentType::Bmc];
+    let mgr = new_manager(&config_without_uefi);
+
+    // Run until the BMC push is sent. Its count starts at 0.
+    for _ in 0..20 {
+        state = run_pass(&mgr, &pool).await?;
+        if matches!(
+            state,
+            PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
+                upgrade_type: FirmwareComponentType::Bmc,
+                ..
+            })
+        ) {
+            break;
+        }
+    }
+    assert!(
+        matches!(
+            state,
+            PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
+                retry_count: 0,
+                upgrade_type: FirmwareComponentType::Bmc,
+                ..
+            })
+        ),
+        "state: {state:?}"
+    );
+    assert_eq!(
+        redfish_sim.firmware_upload_count(),
+        MAX_RETRIES as usize + 1
+    );
+
     Ok(())
 }
 
@@ -747,8 +1037,10 @@ async fn test_preingestion_uefi_activation_powers_on_an_off_host(
         for _ in 0..4 {
             mgr.run_single_iteration().await?;
             let endpoints = db::explored_endpoints::find_all_by_ip(ip_addr, &pool).await?;
-            if let PreingestionState::UpgradeFirmwareWait { upgrade_type, .. } =
-                &endpoints[0].preingestion_state
+            if let PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
+                upgrade_type,
+                ..
+            }) = &endpoints[0].preingestion_state
             {
                 assert!(
                     upgrade_type.is_uefi(),
@@ -1092,12 +1384,12 @@ async fn test_preingestion_bmc_upgrade_uses_runtime_host_firmware_config(
     assert_eq!(endpoints.len(), 1);
     let mut endpoint = endpoints.into_iter().next().unwrap();
     match &endpoint.preingestion_state {
-        PreingestionState::UpgradeFirmwareWait {
+        PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
             task_id,
             final_version,
             upgrade_type,
             ..
-        } => {
+        }) => {
             assert_eq!(task_id, "0");
             assert_eq!(final_version.as_str(), "6.50.00.00");
             assert_eq!(*upgrade_type, FirmwareComponentType::Bmc);
@@ -1253,18 +1545,18 @@ filename = "/dev/null"
             .remove(0);
         if matches!(
             endpoint.preingestion_state,
-            PreingestionState::UpgradeFirmwareWait { .. } | PreingestionState::Complete
+            PreingestionState::UpgradeFirmwareWait(_) | PreingestionState::Complete
         ) {
             state = Some(endpoint.preingestion_state);
             break;
         }
     }
     match state {
-        Some(PreingestionState::UpgradeFirmwareWait {
+        Some(PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
             final_version,
             upgrade_type,
             ..
-        }) => {
+        })) => {
             assert_eq!(final_version, TARGET_BUNDLE);
             assert_eq!(upgrade_type, FirmwareComponentType::Gpu);
         }
@@ -1511,12 +1803,12 @@ async fn test_preingestion_preupdate_powercycling(
     let mut endpoint = endpoints.into_iter().next().unwrap();
     match &endpoint.preingestion_state {
         // We expect it to be waiting for task completion
-        PreingestionState::UpgradeFirmwareWait {
+        PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
             task_id,
             final_version,
             upgrade_type,
             ..
-        } => {
+        }) => {
             println!("Waiting on {task_id} {upgrade_type:?} {final_version}");
         }
         _ => {
@@ -1940,9 +2232,9 @@ async fn run_until_firmware_number(
         };
         last_state = Some(endpoint.preingestion_state.clone());
 
-        if let PreingestionState::UpgradeFirmwareWait {
+        if let PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
             firmware_number, ..
-        } = endpoint.preingestion_state
+        }) = endpoint.preingestion_state
             && firmware_number == Some(expected_firmware_number)
         {
             return Ok(());
