@@ -16,9 +16,12 @@ Before operating hardware, review [Flow component-manager configuration](../../c
 
 ## Inventory queries
 
-NVLink Domain topology is nullable when unavailable. A Domain lists its
-declared `members`. Each member's `componentId` is the ID of the tray that
-NICo Core discovered at that position, or `null` until it is discovered.
+In v2.5.0, the REST Domain ID is the rack group ID. With
+[Core-backed Domain inventory](https://github.com/dsx-ai-factory/infra-controller/pull/10393),
+REST uses the Core Domain ID and lists the Domain's declared `members`.
+Each member's `componentId` is the ID of the tray that NICo Core discovered
+at that position, or `null` until it is discovered. Topology is `null` when
+unavailable.
 
 Rack, Tray, and NVLink Domain list endpoints use deterministic pagination.
 When `orderBy` is omitted, results are ordered by name ascending with an

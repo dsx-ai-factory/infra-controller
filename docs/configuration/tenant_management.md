@@ -237,8 +237,12 @@ The accept request can fail for these other reasons:
 - Set `isRepairTenant: true` when releasing an instance, which is what the repair tenant workflow requires.
 - Read a set of otherwise provider-only resources, including machines, machine health, SKUs, racks, trays, and expected machines, at the sites of a provider it holds a `Ready` tenant account with, wherever the capability is effective. A site override that disables it also removes these reads at that site.
 - Receive alternative VPC routing profiles from `tenant/current/routing-profile`.
-- Change its own routing profile at a Site to any other profile with an access tier that is numerically at or above that of the tenant's current default routing profile. See [Using the REST API](../manuals/vpc/vpc_routing_profiles.md#using-the-rest-api) in VPC Routing Profiles.
-- Read Site routing profile definitions through `site/routing-profile` for any profile with an access tier that is numerically at or above that of the tenant's current default routing profile.
+- With [routing profile updates](https://github.com/dsx-ai-factory/infra-controller/pull/8547), change its own routing profile at a Site to any other profile with an access tier that is numerically at or above that of the tenant's current default routing profile. See [Using the REST API](../manuals/vpc/vpc_routing_profiles.md#using-the-rest-api) in VPC Routing Profiles.
+- With the same update, read Site routing profile definitions through `site/routing-profile` for any profile with an access tier that is numerically at or above that of the tenant's current default routing profile.
+
+In v2.5.0, use `GET /v2/org/{org}/nico/tenant/current/routing-profile` with the `siteId` query
+parameter. The REST API cannot change the Tenant default or read Site
+profile definitions in this release.
 
 Attaching interfaces to another tenant's VPC is a separate capability. See
 [Granting Cross-Tenant Interface Creation](#granting-cross-tenant-interface-creation).

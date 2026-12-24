@@ -2,6 +2,12 @@
 
 This document defines the combined state machines for **Machine** (each compute tray / managed host lifecycle), **Switch** (each NVLink switch), **Power Shelf** (each power shelf), and **Rack** (collection of machines, switches, and power shelves). The diagram below shows all four, together with the top-level states of the rack's NVLink Domain.
 
+<Note>
+In v2.5.0, the rack controller starts ingestion when enough switches are
+`Ready` and runs maintenance itself. See the [v2.5 rack state machine](https://github.com/dsx-ai-factory/infra-controller/blob/release/v2.5/docs/architecture/state_machines/rackstatemachine.md).
+The diagrams below describe [Domain-based rack maintenance](https://github.com/dsx-ai-factory/infra-controller/pull/10389).
+</Note>
+
 The rack state machine counts the rack's devices against its rack profile, raises rack health alerts, and observes child device failures. It does not run maintenance or validation. Firmware upgrade, NVOS update, compute power reset, and NMX-C configuration run on the rack's NVLink Domain; see the [NVLink Domain State Machine](nvlink_domain.md). For how operator maintenance requests reach the Domain, see [On-Demand Rack Maintenance](rack.md). For switch-only and power-shelf-only diagrams, see [Switch State Diagram](switch.md) and [Power Shelf State Diagram](power_shelf.md).
 
 ## Combined State Diagram (Machine, Switch, Power Shelf, Rack)

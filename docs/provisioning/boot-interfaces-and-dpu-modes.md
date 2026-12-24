@@ -332,6 +332,13 @@ The `nico-admin-cli` commands are thin wrappers over the listed Forge RPCs.
 
 ### Expected machines
 
+<Warning>
+In v2.5.0, `em delete`, `em replace-all`, and `em erase` can remove expected
+records for hardware that is still present. Save the inventory first and check
+every BMC MAC you intend to keep. The [removal check and override](expected-inventory.md#version-compatibility)
+in this table require a newer build.
+</Warning>
+
 | admin-cli | Forge RPC | Purpose |
 |---|---|---|
 | `em add …` | `AddExpectedMachine` | Add one host (BMC creds, `--dpu-policy`, `--interfaces`, metadata). |

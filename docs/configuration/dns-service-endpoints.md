@@ -95,13 +95,14 @@ lookup.
 
 > **Warning:** `carbide-pxe.forge` is hardcoded in the stock `nico-agent`
 > binary. That exact DNS record must resolve correctly on the OOB network;
-> publishing only `nico-pxe.nico` is not enough. If the lookup fails, the
-> agent still starts. When configuring DHCPv4 for a host with an IPv4 primary
+> publishing only `nico-pxe.nico` is not enough. In v2.5.0, a lookup error
+> prevents the agent from starting. Agents with [PXE lookup retries](https://github.com/dsx-ai-factory/infra-controller/pull/9248)
+> can start and retry missing addresses during network reconciliation.
+> When configuring DHCPv4 for a host with an IPv4 primary
 > loopback, the agent needs an IPv4 PXE address even if every interface has a
 > boot URL override. For a host with an IPv6 primary loopback, DHCP needs an
 > IPv6 PXE address (an AAAA record) when it generates a boot URL. An interface
-> with tenant DHCP options skips URL generation. The agent retries missing
-> PXE addresses during network reconciliation.
+> with tenant DHCP options skips URL generation.
 > Changing the hostname requires rebuilding the DPU agent.
 
 ---
@@ -215,6 +216,12 @@ the name. The namespace is the Helm release namespace unless
 `nico-ntp.namespaceOverride` is set. Pod numbers run from `0` to one less than
 `nico-ntp.replicas`.
 Use the name, namespace, and replica count configured for your deployment.
+
+In v2.5.0, `siteConfig.ntp_servers` accepts only IPv4 addresses. For DPU-local
+DHCPv6 option 56, publish reachable IPv6 NTP addresses in AAAA records for
+`carbide-ntp.forge`. Per-family site configuration requires
+[IPv6 NTP support](https://github.com/dsx-ai-factory/infra-controller/pull/8352)
+in both Core and the DPU agent.
 
 Provides NTP time synchronisation for DPU agents and managed hosts. The bundled
 service defaults to three pods for redundancy. Configure multiple DNS A

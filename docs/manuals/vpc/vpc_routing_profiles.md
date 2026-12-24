@@ -276,7 +276,9 @@ This restriction exists because FNN VPC behavior depends on the tenant's permitt
 
 ### Process for Changing a Tenant's Routing Profile
 
-A Tenant's default routing profile can be changed via either the REST API (preferred route) or the [`nico-admin-cli`](#using-the-admin-cli). Follow this sequence for either method:
+In v2.5.0, a Site operator can change the Tenant default with
+[`nico-admin-cli`](#using-the-admin-cli). Builds with [expanded REST support](#using-the-rest-api)
+also allow changes through the REST API. Follow this sequence for either method:
 
 1. Confirm the tenant's current default routing profile.
 2. Confirm that the destination routing profile is already defined in `fnn.routing_profiles` on the API server.
@@ -287,6 +289,15 @@ A Tenant's default routing profile can be changed via either the REST API (prefe
 If the tenant has active FNN VPCs, those VPCs must be deleted before the tenant profile can be changed. Non-FNN VPCs can remain active.
 
 ### Using the REST API
+
+<Note>
+In v2.5.0, a Tenant Admin can read the current Tenant's profiles with
+`GET /v2/org/{org}/nico/tenant/current/routing-profile` and the `siteId`
+query parameter. You can also read or change a specific VPC's routing
+profile through `/vpc/{id}/routing-profile`. The operations below that
+look up a Tenant by ID, change a Tenant default, or read Site profile
+definitions require [expanded routing profile support](https://github.com/dsx-ai-factory/infra-controller/pull/8547).
+</Note>
 
 The REST API changes a Tenant's default routing profile at one Site, which must be Registered with native networking enabled. If the Tenant has active FNN VPCs, or the Tenant changes concurrently, the request fails with HTTP 412; REST does not retry it.
 
@@ -322,7 +333,7 @@ This is the recommended workflow for changing a Tenant's routing profile using t
    Authorization: Bearer <access-token>
    ```
 
-   Request as a `TENANT_ADMIN`:
+   Request as a `TENANT_ADMIN` (also available in v2.5.0):
 
    ```http
    GET /v2/org/example-tenant/nico/tenant/current/routing-profile?siteId=497f6eca-6276-4993-bfeb-53cbbbba6f08 HTTP/1.1
