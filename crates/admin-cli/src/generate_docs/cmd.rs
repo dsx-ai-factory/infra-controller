@@ -425,6 +425,7 @@ fn uses_clap_synopsis(path: &[String]) -> bool {
         ),
         (Some("machine-validation"), Some("logs"))
             | (Some("redfish"), Some("simple-update"))
+            | (Some("resource-pool"), Some("grow"))
             | (Some("machine"), Some("states"))
             | (
                 Some("machine" | "instance" | "managed-host" | "switch"),
@@ -976,13 +977,18 @@ An inline `HostInband` value and `mac=<mac>` selector.
     }
 
     #[test]
-    fn network_segment_prefix_synopsis_preserves_required_option_values() {
-        let path = [BIN, "network-segment", "add-prefix"].map(String::from);
-
-        assert!(uses_clap_synopsis(&path));
-        assert_eq!(
-            clap_usage(&path),
-            "Usage: nico-admin-cli network-segment add-prefix [OPTIONS] --id <NetworkSegmentId> --prefix <CIDR-prefix>"
+    fn synopses_preserve_required_option_values() {
+        value_scenarios!(run = |(group, command)| {
+            let path = [BIN, group, command].map(String::from);
+            assert!(uses_clap_synopsis(&path));
+            clap_usage(&path)
+        };
+            "segment and prefix operands" {
+                ("network-segment", "add-prefix") => "Usage: nico-admin-cli network-segment add-prefix [OPTIONS] --id <NetworkSegmentId> --prefix <CIDR-prefix>".to_owned(),
+            }
+            "growth filename operand" {
+                ("resource-pool", "grow") => "Usage: nico-admin-cli resource-pool grow <--filename <FILENAME>>".to_owned(),
+            }
         );
     }
 
