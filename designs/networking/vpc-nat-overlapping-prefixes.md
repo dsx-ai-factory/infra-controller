@@ -203,7 +203,7 @@ An edge DPU carries every VPC that holds a slot on it and takes routes from the 
 
 A VPC's internet slots are freed when it has no gateway and no edge-placed public IP left, and only after every edge DPU of its group reports a config without the VPC. Once a VPC holds no slot, the prefix refusal no longer applies to it.
 
-**Connection state left behind.** Entries in a shared zone outlive the rules that made them, and an established TCP entry can be kept for a day or more. A VPC that later takes the same prefix and a slot on that DPU could match one of them with the same 5-tuple and leave with the old VPC's address. So when a DPU drops a port translation, it removes the connection-tracking entries that translate to the translation's address before it reports the config. On an edge DPU that is the gateway's address, and on a tray DPU the egress address of the link. The address is held after the release and belongs to one VPC, so it selects that VPC's entries and no other. Core already waits for the report before it frees the slot or the link. How the agent removes the entries inside HBN is open question 8, and check N6 tests it.
+**Connection state left behind.** Entries in a shared zone outlive the rules that made them, and an established TCP entry can be kept for a day or more. A VPC that later takes the same prefix and a slot on that DPU could match one of them with the same 5-tuple and leave with the old VPC's address. So when a DPU drops a port translation, it removes the connection-tracking entries that translate to the translation's address before it reports the config. On an edge DPU that is the gateway's address, and on a tray DPU the egress address of the link. The address is held after the release and belongs to one VPC, so it selects that VPC's entries and no other. Core already waits for the report before it frees the slot or the link. The same holds when a VPC keeps its gateway and deletes a prefix the gateway translates. The DPU removes the entries whose original source is in that prefix and that translate to the gateway's address before it reports the config without the prefix, and Core counts the prefix as retained for the VPC until every DPU of the gateway reported that config. How the agent removes the entries inside HBN is open question 8, and check N6 tests it.
 
 ### 3.4 The Fix: One Zone per VRF
 
@@ -297,7 +297,7 @@ Each check belongs to the milestone that introduces the behavior and must pass o
 - **N3.** On a DPU with a zone per VRF, two VPCs with the same prefix and the same instance address port-translate flows with identical 5-tuples at the same time. Each leaves with its own address and each reply reaches its own VPC.
 - **N4.** A zone at its limit drops new flows of that VPC only. Existing flows of that VPC and new flows of another VPC continue, in hardware and in software forwarding.
 - **N5.** A table at its limit, with zones shared, drops new flows and passes nothing untranslated.
-- **N6.** After an edge DPU drops a VPC's gateway and reports the config, no connection-tracking entry translates to the gateway's address. A flow from another VPC with the same 5-tuple gets a new entry and leaves with its own gateway's address.
+- **N6.** After an edge DPU drops a VPC's gateway and reports the config, no connection-tracking entry translates to the gateway's address. A flow from another VPC with the same 5-tuple gets a new entry and leaves with its own gateway's address. The same holds after a VPC deletes a prefix and keeps its gateway.
 
 ### 3.10 Implementation Milestones
 
@@ -341,7 +341,7 @@ Per gateway: `status.state` and `status.message`, which name the DPU that has no
 6. Core does not start while a VPC with an edge slot shares address space with another VPC.
 7. Sites without public pools behave as before.
 8. An interconnect attachment whose remote prefix overlaps a stored VPC prefix is refused, and so is a VPC prefix that overlaps a remote prefix.
-9. After a VPC's gateway is deleted and its slot freed, a VPC that takes the same prefix and a slot on the same edge DPU leaves with its own gateway's address, including for a 5-tuple the deleted VPC used.
+9. After a VPC's gateway is deleted and its slot freed, or after a VPC deletes a prefix and keeps its gateway, a VPC that takes the same prefix and a slot on the same edge DPU leaves with its own gateway's address, including for a 5-tuple the first VPC used.
 
 ## 5. Alternatives Considered
 
@@ -405,4 +405,4 @@ Questions 1 to 3, 5 and 8 are for HBN maintainers and question 7 is for DPF main
 5. **Stateful security groups.** Do reflexive ACL entries use the same zone as translation, and are they per VRF? Do they count against the same table limit?
 6. **Prefix or address.** Is refusing on prefixes acceptable for v1, or should G2 to G4 compare the addresses that are translated?
 7. **Service chaining.** Can a DPUServiceChain place a service between a physical port and HBN's uplink interface and keep the `hbn_uplink` marking valid? Does adding such a service to the flavor mean reprovisioning DPUs? The answers close candidate (b). The design does not plan to use it.
-8. **Removing a VPC's entries.** When a translation rule is removed through NVUE, does HBN remove the connection-tracking entries it created? If not, can the agent remove the entries whose translated address is a given address, for flows in hardware as well as in software?
+8. **Removing a VPC's entries.** When a translation rule is removed through NVUE, does HBN remove the connection-tracking entries it created? If not, can the agent remove the entries whose translated address is a given address, and among them those whose original source is in a given prefix, for flows in hardware as well as in software?
