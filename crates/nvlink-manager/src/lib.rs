@@ -3659,6 +3659,13 @@ impl NvlPartitionMonitor {
                         instance.machine_id,
                         partition_ctx.isolated_host_observation(mh),
                     );
+                } else if mh.host_snapshot.status.nvlink_info.is_some() {
+                    // An instance released before isolation cleanup ran would otherwise keep
+                    // its old tenant-partition observation.
+                    let observation = partition_ctx.isolated_host_observation(mh);
+                    partition_ctx
+                        .idle_host_observations
+                        .insert(mh.host_snapshot.id, observation);
                 }
                 continue;
             }
@@ -7844,6 +7851,108 @@ mod machine_group_tests {
                 health_report::HealthAlertClassification::isolate_from_nvlink_partitions(),
             ],
         }
+    }
+
+    /// A host without an instance, marked for isolation or not, has its observation
+    /// refreshed from NMX-C, so one left from a released instance stops reporting its
+    /// GPUs in a tenant partition.
+    #[sqlx_test]
+    async fn hosts_without_an_instance_get_a_fresh_observation(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        const GPU_A: u64 = 0x1000;
+        const GPU_B: u64 = 0x1001;
+
+        let mut join_set = JoinSet::new();
+        let work_lock_manager = db::work_lock_manager::start(
+            &mut join_set,
+            pool.clone(),
+            Default::default(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await?;
+        let test_meter = TestMeter::default();
+        let monitor = NvlPartitionMonitor::new(
+            pool.clone(),
+            Arc::new(NmxcSimClient::default()),
+            test_meter.meter(),
+            NvLinkConfig::default(),
+            HostHealthConfig::default(),
+            work_lock_manager,
+            Instrumentation::new(test_meter.meter()),
+        );
+        let domain_uuid: NvLinkFabricId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
+
+        for marked in [false, true] {
+            let mut managed_snapshot = snapshot(&HostSpec {
+                id_byte: 13,
+                chassis_serial: Some("CHASSIS-A"),
+                rack_id: None,
+                domain: None,
+            });
+            managed_snapshot
+                .host_snapshot
+                .network_config
+                .value
+                .use_admin_network = Some(true);
+            let info = managed_snapshot
+                .host_snapshot
+                .status
+                .nvlink_info
+                .as_mut()
+                .expect("test snapshot has nvlink info");
+            info.domain_uuid = domain_uuid;
+            info.gpus = [GPU_A, GPU_B]
+                .into_iter()
+                .zip(1..)
+                .map(|(guid, device_id)| NvLinkGpu {
+                    tray_index: 1,
+                    slot_id: 1,
+                    device_id,
+                    guid,
+                })
+                .collect();
+            if marked {
+                managed_snapshot
+                    .aggregate_health
+                    .alerts
+                    .push(nvlink_isolation_alert());
+            }
+            let machine_id = managed_snapshot.host_snapshot.id;
+            let nvlink_info = managed_snapshot.host_snapshot.status.nvlink_info.clone();
+            let mut ctx = super::PartitionProcessingContext::new(
+                Vec::new(),
+                &[],
+                Vec::new(),
+                HashMap::from([(machine_id, nvlink_info)]),
+            );
+
+            let statuses = monitor.check_nv_link_partitions(
+                &mut ctx,
+                HashMap::from([(machine_id, managed_snapshot)]),
+                &mut NvlPartitionMonitorMetrics::new(),
+            )?;
+
+            assert!(
+                statuses.is_empty(),
+                "marked={marked}: the instance observation map is for hosts with an instance"
+            );
+            let observation = ctx
+                .idle_host_observations
+                .get(&machine_id)
+                .unwrap_or_else(|| panic!("marked={marked}: no observation queued"));
+            let mut guids: Vec<u64> = observation.nvlink_gpus.iter().map(|g| g.guid).collect();
+            guids.sort_unstable();
+            assert_eq!(guids, vec![GPU_A, GPU_B], "marked={marked}");
+            assert!(
+                observation
+                    .nvlink_gpus
+                    .iter()
+                    .all(|g| g.partition_id.is_none() && g.logical_partition_id.is_none()),
+                "marked={marked}: GPUs in no partition are not reported in one"
+            );
+        }
+        Ok(())
     }
 
     /// A host marked for NVLink isolation leaves every partition, including its
