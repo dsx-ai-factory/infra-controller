@@ -231,6 +231,12 @@ var commandPathReplacements = map[string][]string{
 	"reprovision-machine-dpu":               {"machine", "dpu", "reprovision"},
 	"reset-machine-bmc":                     {"machine", "bmc", "reset"},
 	"start-machine-validation":              {"machine", "validation", "start"},
+
+	"create-machine-validation-test":            {"machine", "validation", "test", "create"},
+	"get-machine-validation-test":               {"machine", "validation", "test", "get"},
+	"update-machine-validation-test":            {"machine", "validation", "test", "update"},
+	"verify-machine-validation-test":            {"machine", "validation", "test", "verify"},
+	"approve-machine-validation-test-full-host": {"machine", "validation", "test", "approve-full-host"},
 }
 
 // additionalCommandPathAliases preserves established command paths when an

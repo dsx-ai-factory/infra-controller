@@ -1166,6 +1166,31 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Handler: apiHandler.NewGetMachineValidationTestHandler(dbSession, tc, scp, cfg),
 		},
 		{
+			Path:    apiPathPrefix + "/machine-validation/test",
+			Method:  http.MethodPost,
+			Handler: apiHandler.NewCreateMachineValidationTestHandler(dbSession, tc, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/machine-validation/test/:id/version/:version",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateMachineValidationTestHandler(dbSession, tc, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/machine-validation/test/:id/version/:version",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetMachineValidationTestHandler(dbSession, tc, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/machine-validation/test/:id/version/:version/verify",
+			Method:  http.MethodPost,
+			Handler: apiHandler.NewVerifyMachineValidationTestHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/machine-validation/test/:id/version/:version/approve-full-host",
+			Method:  http.MethodPost,
+			Handler: apiHandler.NewApproveFullHostMachineValidationTestHandler(dbSession, scp),
+		},
+		{
 			Path:    apiPathPrefix + "/site/:siteID/machine-validation/machine/:machineID/results",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetMachineValidationResultsHandler(dbSession, tc, scp, cfg),

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestCreateMachineValidationTestHandler(t *testing.T) {
@@ -88,8 +90,12 @@ func TestCreateMachineValidationTestHandler(t *testing.T) {
 		},
 	)
 
+	var addRequest *corev1.MachineValidationTestAddRequest
 	scpClient.Mock.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"),
-		"AddMachineValidationTest", mock.Anything).Return(createWorkflowRun, nil)
+		"AddMachineValidationTest", mock.MatchedBy(func(request *corev1.MachineValidationTestAddRequest) bool {
+			addRequest = request
+			return true
+		})).Return(createWorkflowRun, nil)
 
 	// set-up get workflow
 	getWorkflowID := "get-workflow-id"
@@ -130,6 +136,17 @@ func TestCreateMachineValidationTestHandler(t *testing.T) {
 
 	scpClientWithTimeout.Mock.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
+	scpClientWithFailedRead := &tmocks.Client{}
+
+	failedReadWorkflowRun := &tmocks.WorkflowRun{}
+	failedReadWorkflowRun.On("GetID").Return(getWorkflowID)
+	failedReadWorkflowRun.Mock.On("Get", mock.Anything, mock.Anything).Return(errors.New("site unavailable"))
+
+	scpClientWithFailedRead.Mock.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"),
+		"AddMachineValidationTest", mock.Anything).Return(createWorkflowRun, nil)
+	scpClientWithFailedRead.Mock.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"),
+		"GetMachineValidationTests", mock.Anything).Return(failedReadWorkflowRun, nil)
+
 	tests := []struct {
 		name           string
 		reqOrgName     string
@@ -138,6 +155,7 @@ func TestCreateMachineValidationTestHandler(t *testing.T) {
 		expectedErr    bool
 		expectedStatus int
 		scpClient      *tmocks.Client
+		wantCorePlugin *corev1.MachineValidationPlugin
 	}{
 		{
 			name:       "error when user not found in request context",
@@ -215,6 +233,19 @@ func TestCreateMachineValidationTestHandler(t *testing.T) {
 			scpClient:      scpClientWithTimeout,
 		},
 		{
+			name:       "error when the created test cannot be read back",
+			reqOrgName: ipOrg1,
+			reqBodyModel: &model.APIMachineValidationTestCreateRequest{
+				Name:    testName,
+				Command: testCommand,
+				Args:    testArgs,
+			},
+			user:           pvu,
+			expectedErr:    true,
+			expectedStatus: http.StatusInternalServerError,
+			scpClient:      scpClientWithFailedRead,
+		},
+		{
 			name:       "no error",
 			reqOrgName: ipOrg1,
 			reqBodyModel: &model.APIMachineValidationTestCreateRequest{
@@ -226,6 +257,32 @@ func TestCreateMachineValidationTestHandler(t *testing.T) {
 			expectedErr:    false,
 			expectedStatus: http.StatusCreated,
 			scpClient:      scpClient,
+		},
+		{
+			name:       "error when plugin request includes Command",
+			reqOrgName: ipOrg1,
+			reqBodyModel: &model.APIMachineValidationTestCreateRequest{
+				Name:    testName,
+				Command: testCommand,
+				Plugin:  &model.APIMachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi", "diag"}},
+			},
+			user:           pvu,
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
+			scpClient:      scpClient,
+		},
+		{
+			name:       "no error for plugin request without Command and Args",
+			reqOrgName: ipOrg1,
+			reqBodyModel: &model.APIMachineValidationTestCreateRequest{
+				Name:   testName,
+				Plugin: &model.APIMachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi", "diag"}},
+			},
+			user:           pvu,
+			expectedErr:    false,
+			expectedStatus: http.StatusCreated,
+			scpClient:      scpClient,
+			wantCorePlugin: &corev1.MachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi", "diag"}},
 		},
 	}
 	for _, tc := range tests {
@@ -262,6 +319,7 @@ func TestCreateMachineValidationTestHandler(t *testing.T) {
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusCreated)
 			assert.Equal(t, tc.expectedStatus, rec.Code)
+			assert.True(t, json.Valid(rec.Body.Bytes()), "got %s", rec.Body.String())
 			if !tc.expectedErr {
 				apiResponse := &model.APIMachineValidationTest{}
 				err := json.Unmarshal(rec.Body.Bytes(), apiResponse)
@@ -269,6 +327,7 @@ func TestCreateMachineValidationTestHandler(t *testing.T) {
 				// validate response fields
 				assert.Equal(t, testID, apiResponse.TestID)
 				assert.Equal(t, testVersion, apiResponse.Version)
+				assert.True(t, proto.Equal(tc.wantCorePlugin, addRequest.GetPlugin()), "got %v", addRequest.GetPlugin())
 			}
 		})
 	}

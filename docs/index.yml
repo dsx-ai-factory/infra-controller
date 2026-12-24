@@ -546,6 +546,10 @@ navigation:
                   path: automation/ansible/modules/machine_validation_run.md
                 - page: machine_validation_run_info
                   path: automation/ansible/modules/machine_validation_run_info.md
+                - page: machine_validation_test_version_approve_full_host
+                  path: automation/ansible/modules/machine_validation_test_version_approve_full_host.md
+                - page: machine_validation_test_version_verify
+                  path: automation/ansible/modules/machine_validation_test_version_verify.md
                 - page: measured_boot_trusted_machine
                   path: automation/ansible/modules/measured_boot_trusted_machine.md
                 - page: measured_boot_trusted_machine_info
