@@ -2,8 +2,6 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-12-10), first draft. 0.2 (2026-12-11), the NAT gateway's dependency on the interconnect design is stated, a load balancer's state follows its bindings, and fixes from review. 0.3 (2026-12-20), the load balancer is an object of its own, the NAT gateway is rendered on the edge DPUs or on each tray, and a lifecycle section is added. 0.4 (2026-12-21), edge DPUs form groups, a VPC lives on one group, and `edge_max_vpcs_per_dpu` bounds the VPCs on an edge DPU. 0.5 (2026-12-22), edge DPUs join and leave groups as the interconnect design now describes, a DPU that left the site is waited for until it reports or is fenced, addresses stay out of the egress and link pools, and `internet_routing_profiles` applies. 0.6 (2026-12-22), a VPC can have several NAT gateways with separate source prefixes, one edge DPU of the group is preferred for each VPC and the others are standby, the edge DPUs announce the gateway addresses through a NAT anchor that the tray DPUs originate, the edge DPUs learn the internet routes from the border, and the open question on several edge DPUs is settled. 0.7 (2026-12-23), an edge DPU keeps the gateway addresses out of EVPN with a route map on the VRF's export, which holds whatever policy its EVPN session carries. 0.8 (2026-12-23), the gateway address deny joins the VRF's one export route map, a standby prepends by its place in the order, the anchor check spares the default route, and the milestones name one owner for edge placement and distributed egress. The gateway's status lists the edge DPUs that announce its address, and a VPC's gateways are all of one kind.
-
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
 Requirement: [#10319](https://github.com/dsx-ai-factory/infra-controller/issues/10319), split out of [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).
@@ -40,7 +38,7 @@ On [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988) the m
 - **Backend.** An instance in `backend_instance_ids`. Its DPU translates for it, checks it and announces the VIP for it.
 - **Health check.** A TCP connect or an HTTP GET that the backend's DPU sends to its own backend on an interval, with a healthy and an unhealthy threshold.
 - **Internet link.** A tray DPU's uplink sub-interface toward the leaf's internet VRF for one VPC, with an eBGP session to the leaf. The document `vpc-public-ip.md` defines it.
-- **Edge DPU.** A DPU listed in `[[edge_dpus]]`. It hosts no tenant and carries edge services for the VPCs of its group.
+- **Edge DPU.** A gateway node: the DPU of a server that runs no tenant instance, listed in `[[edge_dpus]]`. NICo configures it through DPF and HBN like any other DPU. It carries each VPC of its group in the VPC's own routing instance and runs the services that need a fixed address or a session with something outside the site: public IPs in edge placement, NAT gateways with an address, and interconnects.
 - **Edge group.** The edge DPUs that share a `group` name in `[[edge_dpus]]`, typically two. They back each other up. A VPC with an edge service lives on one group: a NAT gateway with an address holds the VPC's internet slot on every edge DPU of its VPC's group, and only they render it.
 - **Tray DPU.** A DPU in front of a tenant host. It carries the VPCs of its host's instance.
 - **Preferred edge DPU.** The edge DPU of the group that carries a VPC's traffic through its gateways. Core picks it per VPC (section 3.11).
@@ -67,6 +65,8 @@ Out of scope: internal VIPs (host BGP anycast), SCTP listeners, TLS termination 
 ## 2. System Architecture
 
 ### 2.1 Where Each Edge Service Lives
+
+Two kinds of DPU do the work. A tray DPU is the DPU in front of a tenant host, and what it renders serves only its own host. An edge DPU is a gateway node: the DPU of a server that runs no tenant instance, whose uplinks carry operator-provisioned VLAN slots to the border and to customer routers. It holds a copy of each VPC of its group, so to the VPC's tray DPUs it is one more VTEP of the VPC, and the services that need one fixed address or a session with something outside the site run there. Edge DPUs come in groups, typically two, so one carries on when the other fails.
 
 The focused boxes carry the load-balancer listeners and distributed egress on each host's own DPU, and the NAT gateway with an address on the edge DPUs.
 
@@ -834,7 +834,7 @@ Per load balancer: the state, the message, and per backend the health and the DP
 
 **Deny rows for the gateway addresses in the EVPN session's outbound policy.** A tray DPU already filters what it sends to the route servers there, and the rows would sit next to the others. An edge DPU whose host runs no instance is rendered without that policy, though, and would export each gateway /32 to every DPU that imports the VPC's routes. The route map on the VRF's export is rendered with the VPC, so every edge DPU has it.
 
-**A route map of its own for the gateway addresses on the VRF's export.** Revision 0.7 used one. A VRF takes a single route map on its export into EVPN, and a routing profile with route targets per prefix already puts `EXPORT_RT_<vrf>_V4` there, so the deny is a rule in that map.
+**A route map of its own for the gateway addresses on the VRF's export.** A VRF takes a single route map on its export into EVPN, and a routing profile with route targets per prefix already puts `EXPORT_RT_<vrf>_V4` there, so the deny is a rule in that map.
 
 **A static route through a tray DPU's own address.** The edge DPU would route the address to a next hop that only the tray DPUs announce, such as a host route of one of them. The route would follow one tray DPU and not the VPC. The anchor is announced by all of them, and the packets that no connection takes are dropped by the local /32 on whichever tray DPU they reach, so they do not loop back through the default.
 
@@ -868,7 +868,7 @@ Per load balancer: the state, the message, and per backend the health and the DP
 3. **No healthy backend.** Withdraw the VIP, as designed, or announce it from every backend so clients reach something?
 4. **Agent stops on a backend's DPU.** Should the announcement be tied to something that expires without the agent?
 5. **Health-check source.** Should Core add an allow rule for it to the backend's security group?
-6. **Several edge DPUs.** Settled in revision 0.6. Both edge DPUs of the VPC's group render a NAT gateway with the same address, one of them is preferred for the VPC, and the other is standby (section 3.11).
-7. **The AS path toward the border.** Settled in revision 0.6. The edge DPU originates the gateway address from its own static route, so the border sees a path of one AS, the edge DPU's (section 3.11.2).
+6. **Several edge DPUs.** Settled. Both edge DPUs of the VPC's group render a NAT gateway with the same address, one of them is preferred for the VPC, and the other is standby (section 3.11).
+7. **The AS path toward the border.** Settled. The edge DPU originates the gateway address from its own static route, so the border sees a path of one AS, the edge DPU's (section 3.11.2).
 8. **A DPU added to a group.** The order depends only on the VPC id and the DPU ids, so an edge DPU that joins a group becomes the preferred one for part of the group's existing VPCs, and those VPCs move to it once its sessions are up. Should a VPC keep the preferred edge DPU it had, and only new VPCs count the new DPU?
-9. **Groups of more than two.** Settled in revision 0.8. Each standby prepends by its place in the order, so two standbys never tie once the preferred edge DPU is gone (section 3.11.1).
+9. **Groups of more than two.** Settled. Each standby prepends by its place in the order, so two standbys never tie once the preferred edge DPU is gone (section 3.11.1).
