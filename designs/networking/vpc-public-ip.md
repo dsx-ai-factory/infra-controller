@@ -405,7 +405,7 @@ In the VPC's BGP instance on the DPU:
 - Outbound, route map `tray_internet_public_<vni>` permits only this DPU's addresses for the VPC: each public /32, the egress /32, and the VIP of each load balancer the instance backs. Nothing learned from the host or from EVPN goes to the leaf.
 - Each announced /32 is a blackhole static route in the VRF. The VRF redistributes static routes through the same route map, so only these /32s are redistributed and the site's null routes in the VRF stay local. Translated traffic never reaches the blackhole.
 
-**VPCs that already have a default.** In a VPC whose routing profile imports a default from a gateway the site built, the leaf's default wins on the DPU with the link, and destinations that only the gateway's default reached would go to the leaf. In edge placement the VPC's DPUs would get two defaults in EVPN, the edge DPUs' and the gateway's, and BGP would pick between them. Core cannot see what an imported route target carries, so the operator lists the profiles that bring no such default in `internet_routing_profiles`. Core refuses a public IP or NAT gateway in a VPC whose profile is not listed, or that overrides its route-target imports. A lower local preference would not help, because a reply from a public IP has to leave through the link to be translated. Routing by source is later work.
+**VPCs that already have a default.** In a VPC whose routing profile imports a default from a gateway the site built, the leaf's default wins on the DPU with the link, and destinations that only the gateway's default reached would go to the leaf. In edge placement the VPC's DPUs would get two defaults in EVPN, the edge DPUs' and the gateway's, and BGP would pick between them. Core cannot see what an imported route target carries, so the operator lists the profiles that bring no such default in `internet_routing_profiles`. Core refuses a public IP or NAT gateway in a VPC whose profile is not listed, or that overrides its route-target imports. The check holds for the VPC's life: while it has a public IP or a NAT gateway, Core refuses a `ChangeVpcRoutingProfile` to a profile that is not listed and an `UpdateVpc` whose `routing_profile_overrides` set `route_target_imports` (`FAILED_PRECONDITION`). A lower local preference would not help, because a reply from a public IP has to leave through the link to be translated. Routing by source is later work.
 
 ### 3.6 What Stays on the Host
 
@@ -650,11 +650,11 @@ Migrations add the `public_ips`, `tray_internet_links`, `edge_slot_assignments` 
 Each step is one or more pull requests. Each pull request touches at most two of the review domains in `AGENTS.md` and leaves the tree working on a site with no public pool, no edge DPUs and no `[tray_internet]` section.
 
 1. This document.
-2. Schema: public IP, internet link, slot assignment and address hold tables.
+2. Schema: every table the later steps use, so they need no migration of their own: public IPs, internet links, slot assignments, address holds, and each DPU's edge config version and object reports.
 3. Core: `PublicIp`, pool allocation, RPCs, RBAC and admin-cli.
 4. Core: site configuration, placement, slot and link allocation, and the network config fields. This milestone also brings what the interconnect and load balancer designs share: edge groups with `group` and `edge_max_vpcs_per_dpu`, group placement, joining and leaving a group, `EdgeVpc` and the edge config version.
-5. Agent: the link, its rules, session, announcements and EVPN exclusion, and the status report, with golden files under `crates/agent/templates/tests` like the existing FNN renderings. Checks V1, V4, V5, V6, V8.
-6. Core: the shared lifecycle, address holds and reuse delay. Checks V7, V9, V10.
+5. Core: the shared lifecycle, storing what each DPU reports, address holds, `public_address_reuse_delay` and `edge_report_stale_after`. Checks V7, V9, V10. It comes before any DPU renders a public IP, so Core never hands out an address a DPU may still announce.
+6. Agent: on a tray DPU the link, its rules, session, announcements and EVPN exclusion; on an edge DPU the edge VPC, its internet slot, the same rules and the border session; on both the status report. Golden files go under `crates/agent/templates/tests` like the existing FNN renderings. Checks V1, V4, V5, V6, V8.
 7. Agent and Core: distributed egress on the tray link. It needs the `NatGateway` object and is the same step as milestone 4 of `vpc-load-balancer.md`. Checks V2, V3.
 
 ## 4. Technical Considerations
@@ -696,7 +696,7 @@ Per public IP and NAT gateway: the state and the message, which names the DPU an
 9. In edge placement at a site with two edge groups, VPCs that take their first edge service are placed on the groups alternately, and only the edge DPUs of a VPC's group render its public IPs. When every group is at `edge_max_vpcs_per_dpu`, a create for a further VPC is refused with `RESOURCE_EXHAUSTED`.
 10. A supplied address that a NAT gateway or load balancer holds, that lies in `egress_pool` or `link_pool`, or that is `192.0.0.8`, is refused, and so is a second public IP that targets the same instance in one VPC.
 11. A public IP deleted and created again in the same VPC for another instance stays `pending` until the old DPU reports a config without it, and only the new instance answers on the address afterwards.
-12. A public IP or NAT gateway in a VPC whose routing profile is not in `internet_routing_profiles` is refused. Core refuses to start when a pool overlaps a VPC prefix.
+12. A public IP or NAT gateway in a VPC whose routing profile is not in `internet_routing_profiles` is refused. Core refuses to start when a pool overlaps a VPC prefix. While the VPC has either, moving it to a profile that is not listed or overriding its route-target imports is refused.
 13. A DPU that stops reporting keeps its address and link holds after its machine is removed from the site, until `dpu fenced` is run for it.
 14. In edge placement with two edge DPUs in a group, a VPC's outside traffic goes to its preferred edge DPU, and to the other one while the preferred one is gone. A public IP stays reachable through either.
 
