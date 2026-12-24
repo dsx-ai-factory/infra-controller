@@ -8,7 +8,7 @@ Requirement: [#10318](https://github.com/dsx-ai-factory/infra-controller/issues/
 
 ## Summary
 
-- An `InterconnectAttachment` connects one VPC to a customer's router, such as an office or an on-premises datacenter, with eBGP. The session terminates on the edge DPUs of the VPC's edge group, in the VPC's own routing instance.
+- An `InterconnectAttachment` connects one VPC to a customer's router, such as an office or an on-premises datacenter, with eBGP. The session terminates on the edge DPUs (gateway DPUs) of the VPC's edge group, in the VPC's own routing instance.
 - The operator provisions interconnect slots on each edge DPU in site configuration. A slot is a VLAN sub-interface on a DPU uplink with an address pair. Core assigns an attachment one free slot on every edge DPU of its VPC's group and reports the slots in the attachment's status, so the customer can configure the far end.
 - Edge DPUs with the same `group` back each other up, and a VPC lives on one group. An edge DPU carries at most `edge_max_vpcs_per_dpu` VPCs, 20 by default. A site grows by adding a group.
 - The request carries the VPC, the peer ASN and the prefixes the peer may announce. Core vets the prefixes like VPC address space: private, and overlapping nothing in use at the site. The edge DPU accepts only those prefixes from the peer and tells the peer only the VPC's prefixes.
@@ -36,7 +36,7 @@ With no `[[edge_dpus]]` configured, attachments are refused and nothing else cha
 
 ### 1.2 Definitions
 
-- **Edge DPU.** A gateway node: the DPU of a server that runs no tenant instance, listed in `[[edge_dpus]]`. NICo configures it through DPF and HBN like any other DPU. It carries each VPC of its group in the VPC's own routing instance and runs the services that need a fixed address or a session with something outside the site: public IPs in edge placement, NAT gateways with an address, and interconnects.
+- **Edge DPU (gateway DPU).** The DPU of a server that runs no tenant instance, listed in `[[edge_dpus]]`. NICo configures it through DPF and HBN like any other DPU. It carries each VPC of its group in the VPC's own routing instance and runs the services that need a fixed address or a session with something outside the site: public IPs in edge placement, NAT gateways with an address, and interconnects.
 - **Edge group.** The edge DPUs that share a `group` name in `[[edge_dpus]]`, typically two. They back each other up. A VPC with an edge service lives on one group: all its slots are on that group's edge DPUs, and only they render it.
 - **Interconnect slot.** One sub-interface on an edge DPU uplink, with a VLAN, the DPU's address and the far end's address. The operator provisions it once, with a matching sub-interface on the far end. The far end is the eBGP peer.
 - **Attachment.** One VPC peered with the customer's router. It holds one interconnect slot on every edge DPU of its VPC's group, and each slot carries its own BGP session.
@@ -67,7 +67,7 @@ Out of scope for v1: IPv6 (open question 3), VPN tunnels over the internet, laye
 
 ### 2.1 Where Each Edge Service Lives
 
-Two kinds of DPU do the work. A tray DPU is the DPU in front of a tenant host, and what it renders serves only its own host. An edge DPU is a gateway node: the DPU of a server that runs no tenant instance, whose uplinks carry operator-provisioned VLAN slots to the border and to customer routers. It holds a copy of each VPC of its group, so to the VPC's tray DPUs it is one more VTEP of the VPC, and the services that need one fixed address or a session with something outside the site run there. Edge DPUs come in groups, typically two, so one carries on when the other fails.
+Two kinds of DPU do the work. A tray DPU is the DPU in front of a tenant host, and what it renders serves only its own host. An edge DPU, or gateway DPU, is the DPU of a server that runs no tenant instance, whose uplinks carry operator-provisioned VLAN slots to the border and to customer routers. It holds a copy of each VPC of its group, so to the VPC's tray DPUs it is one more VTEP of the VPC, and the services that need one fixed address or a session with something outside the site run there. Edge DPUs come in groups, typically two, so one carries on when the other fails.
 
 This document covers the interconnect slots of the edge DPUs. The internet slots belong to the sibling public IP and NAT gateway designs.
 
