@@ -823,7 +823,8 @@ pub(crate) const CHECKS: &[Check] = &[
                  once, with the index of the first bad byte. The packet's vendor class turns bad at \
                  an index of its own (a number from 1 to 200, the bad bytes placed after that many \
                  good ones), so a line with that index in the `nico-dhcp` pod's log in \
-                 `nico-system` (read with `kubectl` on the first site controller that can read \
+                 the namespace `site.namespace` names (default `nico-system`; read with `kubectl` on \
+                 the first site controller that can read \
                  the pods' logs, counted before the packet and after it, both from one instant: \
                  a minute before the first read, by the controller's clock) shows this packet \
                  reached the server. A packet that leaves no such line is reported and goes no \
@@ -891,7 +892,8 @@ pub(crate) const CHECKS: &[Check] = &[
         id: "fabric.dhcp.api-placement",
         expected: "the NICo DHCP pods and the NICo API pods do not all run on one node, so the DHCP-to-API path crosses the pod network between nodes",
         detail: "Reads: with `kubectl` on the first site controller that can list the pods, the \
-                 running pods of `nico-system` with the node each runs on, the nodes of the ready \
+                 running pods of the namespace `site.namespace` names (default `nico-system`) \
+                 with the node each runs on, the nodes of the ready \
                  endpoints of the `nico-api` Service (a pod that is running and not ready serves \
                  nothing), and the nodes of the cluster with whether each takes new pods. A DHCP \
                  pod (`nico-dhcp`) reaches the API through the `nico-api` Service; when every ready \

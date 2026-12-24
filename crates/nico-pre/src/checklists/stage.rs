@@ -396,7 +396,8 @@ pub(crate) const CHECKS: &[Check] = &[
                  rejects it before it calls the API and logs \"Invalid UTF-8 byte string for \
                  vendor_class\" with that index; nothing is allocated and no interface is \
                  created. A line with the packet's index in the `nico-dhcp` pod's log in \
-                 `nico-system` (read with `kubectl` on the first site controller that can list \
+                 the namespace `site.namespace` names (default `nico-system`; read with `kubectl` on \
+                 the first site controller that can list \
                  the pods, counted before each packet and after it, both from one instant: a \
                  minute before the first read, by the controller's clock) shows that this packet \
                  arrived.\n\
