@@ -22,6 +22,7 @@ use std::time::Duration;
 use carbide_network::ip::IpAddressFamily;
 use carbide_uuid::machine::{AsMachineId, MachineIdSubtypeTrait, MachineInterfaceId};
 use carbide_uuid::network::NetworkSegmentId;
+use carbide_uuid::power_shelf::PowerShelfId;
 use common::api_fixtures::network_segment::{
     FIXTURE_ADMIN_NETWORK_SEGMENT_GATEWAY, FIXTURE_HOST_INBAND_NETWORK_SEGMENT_GATEWAY,
     FIXTURE_UNDERLAY_NETWORK_SEGMENT_GATEWAY, create_host_inband_network_segment,
@@ -44,6 +45,7 @@ use model::expected_machine::{
 use model::machine_interface::InterfaceType;
 use model::machine_interface_address::MachineInterfaceAssociation;
 use model::network_segment::NetworkSegmentType;
+use model::power_shelf::{NewPowerShelf, PowerShelfConfig};
 use model::test_support::ManagedHostConfig;
 use rpc::forge::forge_server::Forge;
 use rpc::forge::{ExpireDhcpLeaseRequest, ManagedHostNetworkConfigRequest};
@@ -1189,6 +1191,73 @@ async fn test_dhcp_checks_expected_device_after_owner_cleanup(
     assert_unexpected_device_refused(&error);
     let (_, addresses) = interface_addresses_for_mac(&pool, mac).await?;
     assert!(addresses.is_empty());
+
+    Ok(())
+}
+
+/// A managed device keeps getting addresses: after its lease is released, an
+/// interface that still has an owner is served again without a declaration.
+#[crate::sqlx_test]
+async fn test_dhcp_serves_managed_owner_without_declaration(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env_with_dhcp_expiry(pool.clone()).await;
+    let underlay_segment = env
+        .underlay_segment
+        .expect("test environment should have an underlay segment");
+    let relay = FIXTURE_UNDERLAY_NETWORK_SEGMENT_GATEWAY.ip();
+    let mac: MacAddress = "7A:7B:7C:7D:7E:5E".parse()?;
+
+    let lease = env
+        .api
+        .discover_dhcp(DhcpDiscovery::builder(mac, relay).tonic_request())
+        .await?
+        .into_inner();
+    ignore_unexpected_devices(&pool, underlay_segment).await?;
+    let (interface_id, _) = interface_addresses_for_mac(&pool, mac).await?;
+
+    // The interface belongs to a power shelf that no expected record declares.
+    let power_shelf_id = PowerShelfId::from(uuid::Uuid::new_v4());
+    let mut txn = pool.txn_begin().await?;
+    db::power_shelf::create(
+        &mut txn,
+        &NewPowerShelf {
+            id: power_shelf_id,
+            config: PowerShelfConfig {
+                name: "managed-owner".to_string(),
+                capacity: None,
+                voltage: None,
+            },
+            bmc_mac_address: None,
+            metadata: None,
+            rack_id: None,
+        },
+    )
+    .await?;
+    db::machine_interface::associate_interface_with_machine(
+        &interface_id,
+        MachineInterfaceAssociation::PowerShelf(power_shelf_id),
+        &mut txn,
+    )
+    .await?;
+    txn.commit().await?;
+
+    env.api
+        .expire_dhcp_lease(tonic::Request::new(ExpireDhcpLeaseRequest {
+            ip_address: lease.address,
+            mac_address: Some(mac.to_string()),
+        }))
+        .await?;
+    let (_, addresses) = interface_addresses_for_mac(&pool, mac).await?;
+    assert!(addresses.is_empty());
+
+    let replacement = env
+        .api
+        .discover_dhcp(DhcpDiscovery::builder(mac, relay).tonic_request())
+        .await?
+        .into_inner();
+    assert_eq!(replacement.segment_id, Some(underlay_segment));
+    assert!(!replacement.address.is_empty());
 
     Ok(())
 }
