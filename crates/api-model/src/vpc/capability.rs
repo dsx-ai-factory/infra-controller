@@ -810,6 +810,7 @@ mod tests {
             can_stretch,
             allocation_strategy: AllocationStrategy::Dynamic,
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         }
     }
 

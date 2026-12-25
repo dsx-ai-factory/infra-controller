@@ -127,6 +127,15 @@ pub struct NetworkDefinition {
     /// edits do not update the stored segment.
     #[serde(default)]
     pub infer_slaac_eui64_addresses: bool,
+    /// Hands new dynamic DHCP addresses only to MACs that an expected machine,
+    /// switch, or power shelf declares, or that belong to a device NICo already
+    /// manages. Addresses that were already allocated keep working.
+    ///
+    /// This defaults to `false` and is only valid on underlay networks. The
+    /// value is applied when the segment is first seeded; later config edits do
+    /// not update the stored segment.
+    #[serde(default)]
+    pub ignore_unexpected_devices: bool,
     /// Set to the name of a VPC to attach this network segment to a VPC on creation. Will fail if
     /// the VPC is not defined. You probably want to add a vpc with a corresponding name to the
     /// config via `[vpcs.<name>]` for this to work when data is initially being seeded.
@@ -150,6 +159,13 @@ impl NetworkDefinition {
             return Err(crate::ConfigValidationError::InvalidValue(format!(
                 "network \"{name}\": reserve_first must be non-negative, got {}",
                 self.reserve_first
+            )));
+        }
+        if self.ignore_unexpected_devices
+            && self.segment_type != NetworkDefinitionSegmentType::Underlay
+        {
+            return Err(crate::ConfigValidationError::InvalidValue(format!(
+                "network \"{name}\": ignore_unexpected_devices is only supported on underlay networks"
             )));
         }
         Ok(())
@@ -224,6 +240,9 @@ pub struct NetworkSegmentConfig {
     /// state. Inference also requires dynamic allocation, exactly one IPv6
     /// `/64`, and an interface without an IPv6 address.
     pub infer_slaac_eui64_addresses: bool,
+    /// Whether DHCP hands new addresses on this underlay segment only to
+    /// devices that NICo expects or already manages.
+    pub ignore_unexpected_devices: bool,
     pub vpc_id: Option<VpcId>,
 }
 
@@ -345,6 +364,7 @@ pub struct NewNetworkSegment {
     pub can_stretch: Option<bool>,
     pub allocation_strategy: AllocationStrategy,
     pub infer_slaac_eui64_addresses: bool,
+    pub ignore_unexpected_devices: bool,
 }
 
 impl FromStr for NetworkSegmentType {
@@ -406,6 +426,7 @@ impl<'r> FromRow<'r, PgRow> for NetworkSegment {
                 segment_type: row.try_get("network_segment_type")?,
                 allocation_strategy: row.try_get("allocation_strategy")?,
                 infer_slaac_eui64_addresses: row.try_get("infer_slaac_eui64_addresses")?,
+                ignore_unexpected_devices: row.try_get("ignore_unexpected_devices")?,
                 vpc_id: row.try_get("vpc_id")?,
             },
             status: NetworkSegmentStatus {
@@ -511,6 +532,7 @@ impl NewNetworkSegment {
             can_stretch: None,
             allocation_strategy: value.allocation_strategy,
             infer_slaac_eui64_addresses: value.infer_slaac_eui64_addresses,
+            ignore_unexpected_devices: value.ignore_unexpected_devices,
         })
     }
 }
@@ -555,6 +577,7 @@ mod tests {
                 segment_type: NetworkSegmentType::Admin,
                 allocation_strategy,
                 infer_slaac_eui64_addresses,
+                ignore_unexpected_devices: false,
                 vpc_id: None,
             },
             status: NetworkSegmentStatus {
@@ -847,6 +870,7 @@ mod tests {
             reserve_first: 5,
             allocation_strategy: AllocationStrategy::Dynamic,
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
             vpc_name: None,
         }
     }
@@ -961,6 +985,32 @@ mod tests {
     }
 
     #[test]
+    fn build_from_network_definition_ignores_unexpected_devices_only_on_underlay() {
+        scenarios!(
+            run = |segment_type| {
+                let mut definition = definition("192.0.2.0/24", None, None);
+                definition.segment_type = segment_type;
+                definition.ignore_unexpected_devices = true;
+
+                NewNetworkSegment::build_from(
+                    "test-segment",
+                    uuid::Uuid::new_v4().into(),
+                    &definition,
+                )
+                .map(|segment| segment.ignore_unexpected_devices)
+                .map_err(drop)
+            };
+            "underlay keeps the setting" {
+                NetworkDefinitionSegmentType::Underlay => Yields(true),
+            }
+
+            "admin rejects the setting" {
+                NetworkDefinitionSegmentType::Admin => Fails,
+            }
+        );
+    }
+
+    #[test]
     fn network_definition_requires_gateway_when_ipv4_is_present() {
         scenarios!(
             run = |prefix_v6| {
@@ -1039,6 +1089,7 @@ mod tests {
             reserve_first: 0,
             allocation_strategy: AllocationStrategy::default(),
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
             vpc_name: None,
         }
     }

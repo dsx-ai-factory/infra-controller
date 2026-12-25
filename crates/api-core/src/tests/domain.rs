@@ -60,6 +60,7 @@ fn network_segment_request(
         vpc_id: None,
         segment_type: NetworkSegmentType::Admin as i32,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     }
 }
 

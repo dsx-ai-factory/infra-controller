@@ -264,6 +264,7 @@ pub(crate) async fn create_network_segment(
         vpc_id,
         segment_type: segment_type as _,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     };
 
     let segment = api

@@ -459,6 +459,24 @@ The prefix and relay fields have the following contract:
 | `mtu` | MTU advertised to clients on this segment, in bytes. Accepted range: 576–9000, inclusive. |
 | `reserve_first` | Number of leading addresses in the prefix to hold back from the dynamic pool. A typical value is 5. |
 | `allocation_strategy` | `dynamic` (default) permits pool allocation and Fixed reservations; `reserved` serves leases only for [reserved addresses](expected-machine-interfaces.md#allow-only-reserved-addresses) and does not allocate from a pool. |
+| `ignore_unexpected_devices` | Optional. Defaults to `false` and applies only to `underlay` segments. When `true`, limits new DHCP allocations to expected or already managed devices. |
+
+Set `ignore_unexpected_devices` in the initial network definition or in the
+network segment creation RPC. The admin CLI creates segments with the setting
+off. Editing the definition of an existing segment does not change the setting.
+
+DHCP can allocate a new address for a MAC declared by an Expected Machine
+(BMC, declared interface, or DPU OS MAC in a `dpu_loopback` entry), an Expected
+Switch (BMC or NVOS interface), or an Expected Power Shelf (BMC). An interface
+owned by a managed device can also receive a new address. Existing addresses
+keep working. After release, a MAC with neither a declaration nor a managed
+owner does not receive a replacement address.
+
+On a `dynamic` segment, Core returns `FailedPrecondition` and no options when
+a DHCPv6 information request would create an interface for an unexpected
+MAC. An existing interface on the selected segment can still receive options.
+Normal segment checks apply to interfaces on other segments. A `reserved`
+segment can return options to an unknown MAC without recording it.
 
 Supply `type`, `mtu`, and `reserve_first` in every definition. Optional address
 fields must be omitted rather than set to an empty string.

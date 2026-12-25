@@ -194,3 +194,38 @@ async fn network_segment_reads_reject_invalid_allocation_strategy(pool: PgPool) 
     assert_eq!(index, "\"allocation_strategy\"");
     assert!(source.to_string().contains("unsupported"), "{source:?}");
 }
+
+#[crate::sqlx_test]
+async fn only_underlay_segments_can_ignore_unexpected_devices(pool: PgPool) {
+    for (segment_type, accepted) in [
+        (NetworkSegmentType::Underlay, true),
+        (NetworkSegmentType::Admin, false),
+    ] {
+        let mut txn = pool
+            .txn_begin()
+            .await
+            .expect("begin segment constraint test");
+        let result = sqlx::query(
+            "INSERT INTO network_segments
+                 (name, version, network_segment_type, ignore_unexpected_devices)
+             VALUES ('ignore-unexpected-devices', 'V1-T0', $1, true)",
+        )
+        .bind(segment_type)
+        .execute(&mut *txn)
+        .await;
+        match result {
+            Ok(_) => assert!(accepted, "{segment_type:?} must reject the setting"),
+            Err(sqlx::Error::Database(error)) => {
+                assert!(
+                    !accepted,
+                    "{segment_type:?} must accept the setting: {error}"
+                );
+                assert_eq!(
+                    error.constraint(),
+                    Some("network_segments_ignore_unexpected_devices_check")
+                );
+            }
+            Err(error) => panic!("unexpected error for {segment_type:?}: {error}"),
+        }
+    }
+}

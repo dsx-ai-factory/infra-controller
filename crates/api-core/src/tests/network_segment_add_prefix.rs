@@ -35,6 +35,7 @@ fn underlay_seed(prefix: &str, gateway: Option<&str>) -> NetworkDefinition {
         reserve_first: 5,
         allocation_strategy: Default::default(),
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
         vpc_name: None,
     }
 }
@@ -197,6 +198,7 @@ async fn added_prefixes_survive_retry_and_startup(pool: sqlx::PgPool) -> eyre::R
                 dhcpv6_link_address: Some("2001:db8:ffff::45".parse()?),
                 // Enabled inference must survive both append and seed reconciliation.
                 infer_slaac_eui64_addresses: true,
+                ignore_unexpected_devices: false,
                 ..underlay_seed("2001:db8:45::/64", None)
             },
             "192.0.45.0/24",

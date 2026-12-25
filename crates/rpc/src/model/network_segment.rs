@@ -116,6 +116,12 @@ impl TryFrom<rpc::forge::NetworkSegmentCreationRequest> for NewNetworkSegment {
             ));
         }
 
+        if value.ignore_unexpected_devices && segment_type != NetworkSegmentType::Underlay {
+            return Err(RpcDataConversionError::InvalidArgument(
+                "ignore_unexpected_devices is only supported on underlay segments.".to_string(),
+            ));
+        }
+
         // This TryFrom implementation is part of the API handler logic for
         // network segment creation, and is not used by FNN. Therefore, the only
         // type of tenant segment we could be creating is a stretchable one.
@@ -137,6 +143,7 @@ impl TryFrom<rpc::forge::NetworkSegmentCreationRequest> for NewNetworkSegment {
             can_stretch,
             allocation_strategy: AllocationStrategy::Dynamic,
             infer_slaac_eui64_addresses: value.infer_slaac_eui64_addresses,
+            ignore_unexpected_devices: value.ignore_unexpected_devices,
         })
     }
 }
@@ -227,6 +234,7 @@ impl From<NetworkSegment> for rpc::NetworkSegment {
                 prefixes,
                 segment_type: src.config.segment_type as i32,
                 infer_slaac_eui64_addresses: src.config.infer_slaac_eui64_addresses,
+                ignore_unexpected_devices: src.config.ignore_unexpected_devices,
             }),
             status: Some(rpc::forge::NetworkSegmentStatus {
                 flags,
@@ -272,6 +280,7 @@ mod tests {
                 NetworkSegmentType::HostInband => rpc::forge::NetworkSegmentType::HostInband as i32,
             },
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         }
     }
 
@@ -396,6 +405,29 @@ mod tests {
                     vec![ipv4_prefix("192.0.2.0/32", None)],
                     NetworkSegmentType::Tenant,
                 ) => Fails,
+            }
+        );
+    }
+
+    #[test]
+    fn try_from_creation_request_ignores_unexpected_devices_only_on_underlay() {
+        scenarios!(
+            run = |segment_type| {
+                let mut request = make_test_creation_request(
+                    vec![ipv4_prefix("192.0.2.0/24", Some("192.0.2.1"))],
+                    segment_type,
+                );
+                request.ignore_unexpected_devices = true;
+                NewNetworkSegment::try_from(request)
+                    .map(|segment| segment.ignore_unexpected_devices)
+                    .map_err(drop)
+            };
+            "underlay keeps the setting" {
+                NetworkSegmentType::Underlay => Yields(true),
+            }
+
+            "admin rejects the setting" {
+                NetworkSegmentType::Admin => Fails,
             }
         );
     }
