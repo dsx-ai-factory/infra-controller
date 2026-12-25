@@ -45,24 +45,15 @@ func NewNVLinkLogicalPartitionManager(client *Client) NVLinkLogicalPartitionMana
 }
 
 func nvLinkLogicalPartitionFromStandard(api standard.NVLinkLogicalPartition) NVLinkLogicalPartition {
-	nl := NVLinkLogicalPartition{SiteID: api.GetSiteId()}
-	if api.Id != nil {
-		nl.ID = *api.Id
+	return NVLinkLogicalPartition{
+		ID:          api.Id,
+		SiteID:      api.SiteId,
+		Name:        api.Name,
+		Description: api.Description.Get(),
+		Status:      string(api.Status),
+		Created:     api.Created,
+		Updated:     api.Updated,
 	}
-	if api.Name != nil {
-		nl.Name = *api.Name
-	}
-	nl.Description = api.Description.Get()
-	if api.Status != nil {
-		nl.Status = string(*api.Status)
-	}
-	if api.Created != nil {
-		nl.Created = *api.Created
-	}
-	if api.Updated != nil {
-		nl.Updated = *api.Updated
-	}
-	return nl
 }
 
 // Create creates a new NVLink Logical Partition

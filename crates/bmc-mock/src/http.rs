@@ -34,6 +34,22 @@ pub(crate) fn ok_no_content() -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
+/// `200 OK` with the Base `Success` message, which bmcweb and AMI send for a
+/// completed action or update instead of `204 No Content`. An empty object is
+/// neither the resource nor a success message, so Redfish clients that decode
+/// responses reject it.
+pub(crate) fn ok_success() -> Response {
+    json!({"@Message.ExtendedInfo": [{
+        "@odata.type": "#Message.v1_1_1.Message",
+        "Message": "The request completed successfully.",
+        "MessageArgs": [],
+        "MessageId": "Base.1.13.0.Success",
+        "MessageSeverity": "OK",
+        "Resolution": "None",
+    }]})
+    .into_ok_response()
+}
+
 /// Redfish error envelope (DSP0266 section 7.12) with the given status.
 pub(crate) fn redfish_error(status: StatusCode, message: &str) -> Response {
     json!({"error": {"code": "Base.1.0.GeneralError", "message": message}}).into_response(status)

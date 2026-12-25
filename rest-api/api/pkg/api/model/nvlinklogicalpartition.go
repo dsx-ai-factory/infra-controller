@@ -20,12 +20,61 @@ var (
 	ErrValidationNVLinkLogicalPartitionAssociation = errors.New("at least one security group association is required")
 )
 
+// APINVLinkLogicalPartitionGetAllRequest captures query parameters for listing
+// NVLink Logical Partitions. The json tags key validation errors by query
+// parameter name.
+type APINVLinkLogicalPartitionGetAllRequest struct {
+	SiteID string   `json:"siteId" query:"siteId"`
+	Name   []string `json:"name" query:"name"`
+	Status string   `json:"status" query:"status"`
+	// Query registers the parameter for ValidateKnownQueryParams; handlers normalize it with common.GetSearchQuery.
+	Query             *string  `json:"query" query:"query"`
+	IncludeRelation   []string `json:"includeRelation" query:"includeRelation"`
+	IncludeInterfaces bool     `json:"includeInterfaces" query:"includeInterfaces"`
+	IncludeVpcs       bool     `json:"includeVpcs" query:"includeVpcs"`
+	IncludeStats      bool     `json:"includeStats" query:"includeStats"`
+}
+
+// Validate ensures the query parameter values passed in the request are acceptable.
+func (anlpgar *APINVLinkLogicalPartitionGetAllRequest) Validate() error {
+	statuses := make([]any, 0, len(cdbm.NVLinkLogicalPartitionStatusMap))
+	for status, ok := range cdbm.NVLinkLogicalPartitionStatusMap {
+		if ok {
+			statuses = append(statuses, string(status))
+		}
+	}
+
+	relations := make([]any, 0, len(cdbm.NVLinkLogicalPartitionRelatedEntities))
+	for relation, ok := range cdbm.NVLinkLogicalPartitionRelatedEntities {
+		if ok {
+			relations = append(relations, relation)
+		}
+	}
+
+	return validation.ValidateStruct(anlpgar,
+		validation.Field(&anlpgar.SiteID,
+			validation.When(anlpgar.SiteID != "", validationis.UUID.Error(validationErrorInvalidUUID)),
+		),
+		validation.Field(&anlpgar.Status,
+			validation.When(anlpgar.Status != "", validation.In(statuses...).Error("Invalid Status value in query")),
+		),
+		validation.Field(&anlpgar.IncludeRelation,
+			validation.Each(
+				validation.Required.Error(validationErrorValueRequired),
+				validation.In(relations...).Error("Invalid includeRelation value in query"),
+			),
+		),
+	)
+}
+
 // APINVLinkLogicalPartitionCreateRequest is the data structure to capture instance request to create a new NVLinkLogicalPartition
 type APINVLinkLogicalPartitionCreateRequest struct {
 	// Name is the name of the NVLinkLogicalPartition
 	Name string `json:"name"`
 	// Description is the description of the NVLinkLogicalPartition
 	Description *string `json:"description"`
+	// Labels is a set of user-defined key-value pairs
+	Labels map[string]string `json:"labels"`
 	// SiteID is the ID of the Site
 	SiteID string `json:"siteId"`
 }
@@ -44,7 +93,7 @@ func (anlpcr *APINVLinkLogicalPartitionCreateRequest) Validate() error {
 	if err != nil {
 		return err
 	}
-	return nil
+	return util.ValidateLabels(anlpcr.Labels)
 }
 
 // ToProto builds the workflow request that asks a Site to create the
@@ -69,16 +118,22 @@ type APINVLinkLogicalPartitionUpdateRequest struct {
 	Name *string `json:"name"`
 	// Description is the description of the NVLinkLogicalPartition
 	Description *string `json:"description"`
+	// Labels replaces the existing labels; an empty map clears them.
+	Labels map[string]string `json:"labels"`
 }
 
 // Validate ensure the values passed in request are acceptable
 func (anlpur *APINVLinkLogicalPartitionUpdateRequest) Validate() error {
-	return validation.ValidateStruct(anlpur,
+	err := validation.ValidateStruct(anlpur,
 		validation.Field(&anlpur.Name,
 			validation.When(anlpur.Name != nil, validation.Required.Error(validationErrorStringLength)),
 			validation.When(anlpur.Name != nil, validation.By(util.ValidateNameCharacters)),
 			validation.When(anlpur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
 	)
+	if err != nil {
+		return err
+	}
+	return util.ValidateLabels(anlpur.Labels)
 }
 
 // ToProto builds the workflow request that asks a Site to update the
@@ -108,6 +163,8 @@ type APINVLinkLogicalPartition struct {
 	Name string `json:"name"`
 	// Description is the description of the NVLinkLogicalPartition
 	Description *string `json:"description"`
+	// Labels is a set of user-defined key-value pairs
+	Labels APILabels `json:"labels"`
 	// SiteID is the ID of the Site
 	SiteID string `json:"siteId"`
 	// Site is the summary of the Site
@@ -138,6 +195,7 @@ func NewAPINVLinkLogicalPartition(dbnlp *cdbm.NVLinkLogicalPartition, dbvpcs []c
 		ID:          dbnlp.ID.String(),
 		Name:        dbnlp.Name,
 		Description: dbnlp.Description,
+		Labels:      APILabels(dbnlp.Labels),
 		SiteID:      dbnlp.SiteID.String(),
 		TenantID:    dbnlp.TenantID.String(),
 		Status:      dbnlp.Status,

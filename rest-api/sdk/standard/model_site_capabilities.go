@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the SiteCapabilities type satisfies the MappedNullable interface at compile time
@@ -25,29 +27,36 @@ type SiteCapabilities struct {
 	// Whether tenant administrators may create their own private IP Blocks at this Site. Controlled by the Site's Infrastructure Provider and disabled by default. Disabling it preserves access to existing blocks.
 	TenantSitePrefix *bool `json:"tenantSitePrefix,omitempty"`
 	// Whether the Site supports native networking
-	NativeNetworking *bool `json:"nativeNetworking,omitempty"`
+	NativeNetworking bool `json:"nativeNetworking"`
 	// Whether the Site supports Network Security Groups
-	NetworkSecurityGroup *bool `json:"networkSecurityGroup,omitempty"`
+	NetworkSecurityGroup bool `json:"networkSecurityGroup"`
 	// Whether the latest successfully stored Site configuration inventory reports that NVLink partitioning is enabled in the Site's Core configuration. False also represents a new Site that has not reported Site configuration inventory yet. An inventory report from an older Core that omits the setting leaves the stored value unchanged. This value is managed by Site configuration inventory and cannot be updated through the Site API.
-	NvLinkPartition *bool `json:"nvLinkPartition,omitempty"`
+	NvLinkPartition bool `json:"nvLinkPartition"`
 	// Whether the Site supports Flow-based operations
-	Flow *bool `json:"flow,omitempty"`
+	Flow bool `json:"flow"`
 	// Whether the Site supports image-based operating system provisioning
-	ImageBasedOperatingSystem *bool `json:"imageBasedOperatingSystem,omitempty"`
+	ImageBasedOperatingSystem bool `json:"imageBasedOperatingSystem"`
 	// Whether the latest successfully stored Site configuration inventory reports that Core supports VPCs with SLAAC enabled. False also represents a missing Site configuration or an inventory report that omits the capability. This value is managed by Site configuration inventory and cannot be updated through the Site API.
 	VpcSlaac *bool `json:"vpcSlaac,omitempty"`
 	// Whether this Site accepts non-empty power resource groups and power profiles for DPS power management. When false, omission and explicit clearing remain allowed.
 	DpsPowerManagement *bool `json:"dpsPowerManagement,omitempty"`
 }
 
+type _SiteCapabilities SiteCapabilities
+
 // NewSiteCapabilities instantiates a new SiteCapabilities object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewSiteCapabilities() *SiteCapabilities {
+func NewSiteCapabilities(nativeNetworking bool, networkSecurityGroup bool, nvLinkPartition bool, flow bool, imageBasedOperatingSystem bool) *SiteCapabilities {
 	this := SiteCapabilities{}
 	var tenantSitePrefix bool = false
 	this.TenantSitePrefix = &tenantSitePrefix
+	this.NativeNetworking = nativeNetworking
+	this.NetworkSecurityGroup = networkSecurityGroup
+	this.NvLinkPartition = nvLinkPartition
+	this.Flow = flow
+	this.ImageBasedOperatingSystem = imageBasedOperatingSystem
 	var dpsPowerManagement bool = false
 	this.DpsPowerManagement = &dpsPowerManagement
 	return &this
@@ -97,164 +106,124 @@ func (o *SiteCapabilities) SetTenantSitePrefix(v bool) {
 	o.TenantSitePrefix = &v
 }
 
-// GetNativeNetworking returns the NativeNetworking field value if set, zero value otherwise.
+// GetNativeNetworking returns the NativeNetworking field value
 func (o *SiteCapabilities) GetNativeNetworking() bool {
-	if o == nil || IsNil(o.NativeNetworking) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.NativeNetworking
+
+	return o.NativeNetworking
 }
 
-// GetNativeNetworkingOk returns a tuple with the NativeNetworking field value if set, nil otherwise
+// GetNativeNetworkingOk returns a tuple with the NativeNetworking field value
 // and a boolean to check if the value has been set.
 func (o *SiteCapabilities) GetNativeNetworkingOk() (*bool, bool) {
-	if o == nil || IsNil(o.NativeNetworking) {
+	if o == nil {
 		return nil, false
 	}
-	return o.NativeNetworking, true
+	return &o.NativeNetworking, true
 }
 
-// HasNativeNetworking returns a boolean if a field has been set.
-func (o *SiteCapabilities) HasNativeNetworking() bool {
-	if o != nil && !IsNil(o.NativeNetworking) {
-		return true
-	}
-
-	return false
-}
-
-// SetNativeNetworking gets a reference to the given bool and assigns it to the NativeNetworking field.
+// SetNativeNetworking sets field value
 func (o *SiteCapabilities) SetNativeNetworking(v bool) {
-	o.NativeNetworking = &v
+	o.NativeNetworking = v
 }
 
-// GetNetworkSecurityGroup returns the NetworkSecurityGroup field value if set, zero value otherwise.
+// GetNetworkSecurityGroup returns the NetworkSecurityGroup field value
 func (o *SiteCapabilities) GetNetworkSecurityGroup() bool {
-	if o == nil || IsNil(o.NetworkSecurityGroup) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.NetworkSecurityGroup
+
+	return o.NetworkSecurityGroup
 }
 
-// GetNetworkSecurityGroupOk returns a tuple with the NetworkSecurityGroup field value if set, nil otherwise
+// GetNetworkSecurityGroupOk returns a tuple with the NetworkSecurityGroup field value
 // and a boolean to check if the value has been set.
 func (o *SiteCapabilities) GetNetworkSecurityGroupOk() (*bool, bool) {
-	if o == nil || IsNil(o.NetworkSecurityGroup) {
+	if o == nil {
 		return nil, false
 	}
-	return o.NetworkSecurityGroup, true
+	return &o.NetworkSecurityGroup, true
 }
 
-// HasNetworkSecurityGroup returns a boolean if a field has been set.
-func (o *SiteCapabilities) HasNetworkSecurityGroup() bool {
-	if o != nil && !IsNil(o.NetworkSecurityGroup) {
-		return true
-	}
-
-	return false
-}
-
-// SetNetworkSecurityGroup gets a reference to the given bool and assigns it to the NetworkSecurityGroup field.
+// SetNetworkSecurityGroup sets field value
 func (o *SiteCapabilities) SetNetworkSecurityGroup(v bool) {
-	o.NetworkSecurityGroup = &v
+	o.NetworkSecurityGroup = v
 }
 
-// GetNvLinkPartition returns the NvLinkPartition field value if set, zero value otherwise.
+// GetNvLinkPartition returns the NvLinkPartition field value
 func (o *SiteCapabilities) GetNvLinkPartition() bool {
-	if o == nil || IsNil(o.NvLinkPartition) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.NvLinkPartition
+
+	return o.NvLinkPartition
 }
 
-// GetNvLinkPartitionOk returns a tuple with the NvLinkPartition field value if set, nil otherwise
+// GetNvLinkPartitionOk returns a tuple with the NvLinkPartition field value
 // and a boolean to check if the value has been set.
 func (o *SiteCapabilities) GetNvLinkPartitionOk() (*bool, bool) {
-	if o == nil || IsNil(o.NvLinkPartition) {
+	if o == nil {
 		return nil, false
 	}
-	return o.NvLinkPartition, true
+	return &o.NvLinkPartition, true
 }
 
-// HasNvLinkPartition returns a boolean if a field has been set.
-func (o *SiteCapabilities) HasNvLinkPartition() bool {
-	if o != nil && !IsNil(o.NvLinkPartition) {
-		return true
-	}
-
-	return false
-}
-
-// SetNvLinkPartition gets a reference to the given bool and assigns it to the NvLinkPartition field.
+// SetNvLinkPartition sets field value
 func (o *SiteCapabilities) SetNvLinkPartition(v bool) {
-	o.NvLinkPartition = &v
+	o.NvLinkPartition = v
 }
 
-// GetFlow returns the Flow field value if set, zero value otherwise.
+// GetFlow returns the Flow field value
 func (o *SiteCapabilities) GetFlow() bool {
-	if o == nil || IsNil(o.Flow) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.Flow
+
+	return o.Flow
 }
 
-// GetFlowOk returns a tuple with the Flow field value if set, nil otherwise
+// GetFlowOk returns a tuple with the Flow field value
 // and a boolean to check if the value has been set.
 func (o *SiteCapabilities) GetFlowOk() (*bool, bool) {
-	if o == nil || IsNil(o.Flow) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Flow, true
+	return &o.Flow, true
 }
 
-// HasFlow returns a boolean if a field has been set.
-func (o *SiteCapabilities) HasFlow() bool {
-	if o != nil && !IsNil(o.Flow) {
-		return true
-	}
-
-	return false
-}
-
-// SetFlow gets a reference to the given bool and assigns it to the Flow field.
+// SetFlow sets field value
 func (o *SiteCapabilities) SetFlow(v bool) {
-	o.Flow = &v
+	o.Flow = v
 }
 
-// GetImageBasedOperatingSystem returns the ImageBasedOperatingSystem field value if set, zero value otherwise.
+// GetImageBasedOperatingSystem returns the ImageBasedOperatingSystem field value
 func (o *SiteCapabilities) GetImageBasedOperatingSystem() bool {
-	if o == nil || IsNil(o.ImageBasedOperatingSystem) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.ImageBasedOperatingSystem
+
+	return o.ImageBasedOperatingSystem
 }
 
-// GetImageBasedOperatingSystemOk returns a tuple with the ImageBasedOperatingSystem field value if set, nil otherwise
+// GetImageBasedOperatingSystemOk returns a tuple with the ImageBasedOperatingSystem field value
 // and a boolean to check if the value has been set.
 func (o *SiteCapabilities) GetImageBasedOperatingSystemOk() (*bool, bool) {
-	if o == nil || IsNil(o.ImageBasedOperatingSystem) {
+	if o == nil {
 		return nil, false
 	}
-	return o.ImageBasedOperatingSystem, true
+	return &o.ImageBasedOperatingSystem, true
 }
 
-// HasImageBasedOperatingSystem returns a boolean if a field has been set.
-func (o *SiteCapabilities) HasImageBasedOperatingSystem() bool {
-	if o != nil && !IsNil(o.ImageBasedOperatingSystem) {
-		return true
-	}
-
-	return false
-}
-
-// SetImageBasedOperatingSystem gets a reference to the given bool and assigns it to the ImageBasedOperatingSystem field.
+// SetImageBasedOperatingSystem sets field value
 func (o *SiteCapabilities) SetImageBasedOperatingSystem(v bool) {
-	o.ImageBasedOperatingSystem = &v
+	o.ImageBasedOperatingSystem = v
 }
 
 // GetVpcSlaac returns the VpcSlaac field value if set, zero value otherwise.
@@ -334,21 +303,11 @@ func (o SiteCapabilities) ToMap() (map[string]interface{}, error) {
 	if !IsNil(o.TenantSitePrefix) {
 		toSerialize["tenantSitePrefix"] = o.TenantSitePrefix
 	}
-	if !IsNil(o.NativeNetworking) {
-		toSerialize["nativeNetworking"] = o.NativeNetworking
-	}
-	if !IsNil(o.NetworkSecurityGroup) {
-		toSerialize["networkSecurityGroup"] = o.NetworkSecurityGroup
-	}
-	if !IsNil(o.NvLinkPartition) {
-		toSerialize["nvLinkPartition"] = o.NvLinkPartition
-	}
-	if !IsNil(o.Flow) {
-		toSerialize["flow"] = o.Flow
-	}
-	if !IsNil(o.ImageBasedOperatingSystem) {
-		toSerialize["imageBasedOperatingSystem"] = o.ImageBasedOperatingSystem
-	}
+	toSerialize["nativeNetworking"] = o.NativeNetworking
+	toSerialize["networkSecurityGroup"] = o.NetworkSecurityGroup
+	toSerialize["nvLinkPartition"] = o.NvLinkPartition
+	toSerialize["flow"] = o.Flow
+	toSerialize["imageBasedOperatingSystem"] = o.ImageBasedOperatingSystem
 	if !IsNil(o.VpcSlaac) {
 		toSerialize["vpcSlaac"] = o.VpcSlaac
 	}
@@ -356,6 +315,55 @@ func (o SiteCapabilities) ToMap() (map[string]interface{}, error) {
 		toSerialize["dpsPowerManagement"] = o.DpsPowerManagement
 	}
 	return toSerialize, nil
+}
+
+func (o *SiteCapabilities) UnmarshalJSON(data []byte) (err error) {
+	varSiteCapabilities := _SiteCapabilities{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varSiteCapabilities)
+
+	if err != nil {
+		return err
+	}
+
+	*o = SiteCapabilities(varSiteCapabilities)
+
+	return err
+}
+
+func (o *SiteCapabilities) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"nativeNetworking",
+		"networkSecurityGroup",
+		"nvLinkPartition",
+		"flow",
+		"imageBasedOperatingSystem",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into SiteCapabilities")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varSiteCapabilities := _SiteCapabilities{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSiteCapabilities)
+	if err != nil {
+		return err
+	}
+
+	*o = SiteCapabilities(varSiteCapabilities)
+	return nil
 }
 
 type NullableSiteCapabilities struct {

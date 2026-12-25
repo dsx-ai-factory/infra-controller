@@ -726,8 +726,14 @@ func (gaskh GetAllSSHKeyHandler) Handle(c echo.Context) error {
 	if qSshKeyGroupID != "" {
 		sshKeyGroup, err := common.GetSSHKeyGroupFromIDString(ctx, nil, qSshKeyGroupID, gaskh.dbSession, nil)
 		if err != nil {
-			logger.Warn().Err(err).Msg("error getting SSH Key Group in request")
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, "Could not find SSH Key Group specified in request", nil)
+			if errors.Is(err, common.ErrInvalidID) {
+				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid SSH Key Group ID specified in query", nil)
+			}
+			if errors.Is(err, cdb.ErrDoesNotExist) {
+				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Could not find SSH Key Group specified in query", nil)
+			}
+			logger.Error().Err(err).Msg("error retrieving SSH Key Group specified in query")
+			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve SSH Key Group specified in query, DB error", nil)
 		}
 		if sshKeyGroup.TenantID != tenant.ID {
 			logger.Warn().Msg("tenant in SSH Key Group does not belong to tenant in org")

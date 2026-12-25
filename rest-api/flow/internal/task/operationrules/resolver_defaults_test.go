@@ -29,7 +29,8 @@ func TestGetHardcodedDefaultRule_FirmwarePollTimeout(t *testing.T) {
 					continue
 				}
 				firmwareSteps++
-				assert.Equal(t, "60m", step.MainOperation.Parameters[ParamPollTimeout])
+				assert.Equal(t, "2h", step.MainOperation.Parameters[ParamPollTimeout])
+				assert.Equal(t, "2m", step.MainOperation.Parameters[ParamPollInterval])
 			}
 			assert.Equal(t, tc.firmwareSteps, firmwareSteps)
 		})

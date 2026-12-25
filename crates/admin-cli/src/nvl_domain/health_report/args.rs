@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use clap::Parser;
 
 #[derive(Parser, Debug)]
@@ -35,12 +35,12 @@ Print an empty health report template:
 ")]
 pub(crate) enum Args {
     #[clap(about = "List health report sources for an NVLink domain")]
-    Show { domain_id: NvLinkDomainId },
+    Show { domain_id: NvLinkFabricId },
     #[clap(about = "Print an empty health report template")]
     PrintEmptyTemplate,
     #[clap(about = "Remove a health report source from an NVLink domain")]
     Remove {
-        domain_id: NvLinkDomainId,
+        domain_id: NvLinkFabricId,
         report_source: String,
     },
 }

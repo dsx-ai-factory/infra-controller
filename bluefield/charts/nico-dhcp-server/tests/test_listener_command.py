@@ -99,6 +99,32 @@ class ListenerCommandTest(unittest.TestCase):
         self.assertEqual(network_config["name"], "nico-service-vpc-ipv4")
         self.assertEqual(network_config["mtu"], 9000)
 
+    def test_ipv6_addition_preserves_ipv4_resources(self):
+        """Verify IPv6 adds only its NAD, preserving IPv4 resource identities and pod templates."""
+        # Compare the complete rendered IPv4 resources with and without IPv6.
+        command = [
+            "helm", "template", "nico-service-vpc", str(CHART),
+            "--set", "serviceDaemonSet.enabled=false",
+            "--set", "serviceVpcNetworks.ipv4.enabled=true",
+        ]
+        before = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        after = subprocess.run(
+            [*command, "--set", "serviceVpcNetworks.ipv6.enabled=true"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertEqual(after.returncode, 0, after.stderr)
+
+        # Retaining every existing resource proves IPv6 changes no IPv4 identity or pod template.
+        existing = list(yaml.safe_load_all(before.stdout))
+        mixed = list(yaml.safe_load_all(after.stdout))
+        ipv6 = next(
+            resource for resource in mixed
+            if resource["metadata"]["name"] == "nico-service-vpc-ipv6"
+        )
+        mixed.remove(ipv6)
+        self.assertCountEqual(mixed, existing)
+
     def test_listener_addresses_and_exec(self):
         rendered = subprocess.run(
             ["helm", "template", "dhcp-test", str(CHART), "--show-only", "templates/daemonset.yaml"],

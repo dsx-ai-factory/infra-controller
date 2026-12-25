@@ -35,6 +35,13 @@ pub struct AutomaticFirmwareUpdateReference {
 
 impl AutomaticFirmwareUpdateReference {
     pub const REF_NAME: &'static str = "AutomaticDpuFirmwareUpdate";
+
+    /// Whether a saved DPU request names the automatic firmware update producer.
+    pub fn is_initiator(initiator: &str) -> bool {
+        initiator
+            .split_once('/')
+            .is_some_and(|(source, _)| source == Self::REF_NAME)
+    }
 }
 
 pub enum DpuReprovisionInitiator {

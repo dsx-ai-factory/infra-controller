@@ -631,23 +631,23 @@ pub async fn allocate(
             // skipped (e.g. a v6 prefix on a v4-only host).
             let mut all_addresses = Vec::new();
             for prefix in &segment.prefixes {
-                match iface.assign_ips_from((machine, prefix)) {
-                    Ok(mut assigned) => all_addresses.append(&mut assigned),
-                    Err(DatabaseError::InvalidConfiguration(
-                        ConfigValidationError::NetworkSegmentUnavailableOnHost,
-                    )) => {
-                        tracing::debug!(
-                            network_segment_id = %segment.id,
-                            prefix = %prefix.prefix,
-                            "Host has no address in this prefix, skipping.",
-                        );
-                    }
-                    Err(e) => return Err(e),
+                let mut assigned = iface.assign_ips_from((machine, prefix))?;
+                if assigned.is_empty() {
+                    tracing::debug!(
+                        machine_id = %machine.id,
+                        network_segment_id = %segment.id,
+                        prefix = %prefix.prefix,
+                        "Host has no address in this prefix, skipping.",
+                    );
                 }
+                all_addresses.append(&mut assigned);
             }
             if all_addresses.is_empty() {
                 return Err(DatabaseError::InvalidConfiguration(
-                    ConfigValidationError::NetworkSegmentUnavailableOnHost,
+                    ConfigValidationError::NetworkSegmentUnavailableOnHost {
+                        machine_id: machine.id.into(),
+                        segment_id: segment.id,
+                    },
                 ));
             }
             all_addresses
@@ -846,21 +846,17 @@ impl<ID: MachineIdSubtypeTrait> AssignIpsFrom<(&Machine<ID>, &NetworkPrefix)>
             .collect::<Vec<_>>();
 
         if host_interfaces_in_instance_segment.len() > 1 {
-            tracing::error!(
-                "Managed host has multiple interfaces in the desired network segment. Cannot know which to assign to the instance config."
-            );
-            return Err(DatabaseError::FindOneReturnedManyResultsError(
-                self.network_segment_id
-                    .map(uuid::Uuid::from)
-                    .unwrap_or_default(),
+            return Err(DatabaseError::InvalidConfiguration(
+                ConfigValidationError::InvalidValue(format!(
+                    "machine {} has multiple host interfaces on network segment {}; cannot choose a MAC/IP for the instance",
+                    machine.id, network_prefix.segment_id,
+                )),
             ));
         }
 
         let Some(inband_host_interface) = host_interfaces_in_instance_segment.into_iter().next()
         else {
-            return Err(DatabaseError::InvalidConfiguration(
-                ConfigValidationError::NetworkSegmentUnavailableOnHost,
-            ));
+            return Ok(Vec::new());
         };
 
         let matching_addresses = inband_host_interface
@@ -879,9 +875,7 @@ impl<ID: MachineIdSubtypeTrait> AssignIpsFrom<(&Machine<ID>, &NetworkPrefix)>
         }
 
         let Some(address) = matching_addresses.into_iter().next() else {
-            return Err(DatabaseError::InvalidConfiguration(
-                ConfigValidationError::NetworkSegmentUnavailableOnHost,
-            ));
+            return Ok(Vec::new());
         };
 
         let assigned_address = IpNetwork::new(address, network_prefix.prefix.prefix())?;
@@ -945,37 +939,6 @@ impl AssignIpsFrom<OverlayAddressAllocation> for InstanceInterfaceConfig {
         }
 
         Ok(addresses)
-    }
-}
-
-pub async fn allocate_svi_ip(
-    // Note: This is a crate::Transaction, not a PgConnection, because we will be doing table locking,
-    // which must happen in a transaction.
-    txn: &mut crate::Transaction<'_>,
-    segment: &NetworkSegment,
-) -> DatabaseResult<(NetworkPrefixId, IpAddr)> {
-    let dhcp_handler = UsedOverlayNetworkIpResolver {
-        segment_id: segment.id,
-        busy_ips: vec![],
-    };
-
-    // If either requested addresses are auto-generated, we lock the entire table.
-    lock_table_for_allocation(txn.as_mut()).await?;
-
-    let mut addresses_allocator = IpAllocator::new(
-        txn.as_mut(),
-        segment,
-        dhcp_handler,
-        AddressSelectionStrategy::NextAvailableIp,
-    )
-    .await?;
-    match addresses_allocator.next() {
-        Some((id, Ok(address))) => Ok((id, address.ip())),
-        Some((_, Err(err))) => Err(err),
-        _ => Err(DatabaseError::ResourceExhausted(format!(
-            "Unable to allocate SVI IP for : No free IPs in segment {}.",
-            segment.id
-        ))),
     }
 }
 
@@ -1200,6 +1163,68 @@ mod tests {
                 "192.0.2.3/32".parse().unwrap(),
                 "2001:db8::3/128".parse().unwrap(),
             ])
+        );
+    }
+
+    /// HostInband must exclude both parked IPs and whole instance prefixes.
+    /// Replacing its resolver with the physical allocator would lose the latter.
+    #[crate::sqlx_test]
+    async fn host_inband_svi_preserves_instance_prefix_exclusions(pool: sqlx::PgPool) {
+        let mut txn = pool.txn_begin().await.unwrap();
+        let (instance_id, _, vpc_id) = seed_fk_fixtures(txn.as_mut(), "host-inband-svi").await;
+        let mut definition = crate::test_support::network_segment::admin_segment(
+            "host-inband-svi",
+            "192.0.2.0/28",
+            "192.0.2.1",
+            2,
+        );
+        definition.segment_type = NetworkSegmentType::HostInband;
+        definition.vpc_id = Some(vpc_id);
+        let segment = crate::network_segment::persist(
+            definition,
+            &mut txn,
+            model::network_segment::NetworkSegmentControllerState::Ready,
+        )
+        .await
+        .unwrap();
+
+        // The instance owns the whole first /30, not just its visible .3 address.
+        insert_instance_addresses(
+            txn.as_mut(),
+            &[InstanceAddress {
+                instance_id,
+                segment_id: segment.id,
+                vpc_id,
+                address: "192.0.2.3".parse().unwrap(),
+                prefix: "192.0.2.0/30".parse().unwrap(),
+                hostname: None,
+            }],
+        )
+        .await
+        .unwrap();
+        let parked = "192.0.2.4".parse().unwrap();
+        crate::machine_interface_address::insert_reserved(
+            txn.as_mut(),
+            "02:00:00:00:99:71".parse().unwrap(),
+            parked,
+            model::allocation_type::AllocationType::Static,
+        )
+        .await
+        .unwrap();
+        let reservations =
+            crate::machine_interface_address::find_reserved(txn.as_mut(), None, Some(parked))
+                .await
+                .unwrap();
+
+        let address = crate::network_segment::allocate_svi_ip(&segment, &mut txn)
+            .await
+            .unwrap();
+        assert_eq!(address, "192.0.2.5".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            crate::machine_interface_address::find_reserved(txn.as_mut(), None, Some(parked),)
+                .await
+                .unwrap(),
+            reservations
         );
     }
 

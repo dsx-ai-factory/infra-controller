@@ -36,7 +36,7 @@ type FirmwareUpdateRequest struct {
 	AuthenticationData NullableFirmwareAuthenticationData `json:"authenticationData,omitempty"`
 	// Optional authentication for downloading firmware files, independent of device login credentials. Mutually exclusive with a non-null authenticationData. Omitted or null means no download authentication. Not supported for DPU-only updates or by the legacy NICo compute firmware controller.
 	DownloadCredentials NullableFirmwareAuthenticationData `json:"downloadCredentials,omitempty"`
-	// Optional device logins shared by all directly dispatched tray targets. Requires overrideReadinessCheck=true. Omitted or null preserves configured credential lookup. Rack firmware endpoints ignore this field. Unsupported for standalone compute reprovisioning, DPU updates, the Core compute backend and legacy compute controllers. NVOS logins are supported only for switches. Credentials remain encrypted in task storage and workflow payloads; backend registration may persist them in its own credential store. Supported targets must already exist in the site's Flow inventory.
+	// Supplied device logins apply to firmware dispatch and status polling. Requires overrideReadinessCheck=true. Omitted or null preserves configured credential lookup. Rack firmware endpoints ignore this field. Unsupported for standalone compute reprovisioning, DPU updates, the Core compute backend and legacy compute controllers. NVOS logins are supported only for switches. Credentials remain encrypted in task storage and workflow payloads; backend registration may persist them in its own credential store. Supported targets must already exist in the site's Flow inventory.
 	DeviceCredentialOverrides NullableDeviceCredentialOverrides `json:"deviceCredentialOverrides,omitempty"`
 	// Optional Operation Rule UUID. When set, pins this firmware update to the named rule and overrides Flow's default rule resolution.
 	RuleId *string `json:"ruleId,omitempty"`
@@ -479,27 +479,6 @@ func (o FirmwareUpdateRequest) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *FirmwareUpdateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varFirmwareUpdateRequest := _FirmwareUpdateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -512,6 +491,36 @@ func (o *FirmwareUpdateRequest) UnmarshalJSON(data []byte) (err error) {
 	*o = FirmwareUpdateRequest(varFirmwareUpdateRequest)
 
 	return err
+}
+
+func (o *FirmwareUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"siteId",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into FirmwareUpdateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varFirmwareUpdateRequest := _FirmwareUpdateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareUpdateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = FirmwareUpdateRequest(varFirmwareUpdateRequest)
+	return nil
 }
 
 type NullableFirmwareUpdateRequest struct {

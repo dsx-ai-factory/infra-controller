@@ -76,7 +76,14 @@ pub(super) async fn detach(args: Args, api_client: &ApiClient) -> CarbideCliResu
         // VPC details we just grabbed and only clear
         // the NSG ID field.
         let _vpc = api_client
-            .update_vpc_config(v, vpc.version, vpc.metadata, None)
+            .update_vpc_config(
+                v,
+                vpc.version,
+                vpc.metadata,
+                None,
+                vpc.config
+                    .and_then(|config| config.default_nvlink_logical_partition_id),
+            )
             .await?;
 
         println!("Network security group successfully detached from VPC {v}");

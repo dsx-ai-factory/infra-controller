@@ -33,8 +33,7 @@ output is a one-element array containing the stored id, config, and new version.
 Table and CSV output has one row per entry.
 
 Output defaults to stdout. --output requires a path that does not exist; the \
-file is created before the operation, even if the operation later fails. \
---sort-by and --extended have no effect.",
+file is created before the operation, even if the operation later fails.",
     after_long_help = "\
 EXAMPLES:
 

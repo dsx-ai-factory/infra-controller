@@ -60,12 +60,14 @@ impl TryFrom<Args> for Option<::rpc::forge::ExpectedMachineRequest> {
                     "cannot specify both a BMC MAC address and --id; provide only one",
                 )),
             (None, Some(id)) => Ok(Some(::rpc::forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: String::new(),
                 id: Some(::rpc::common::Uuid {
                     value: id.to_string(),
                 }),
             })),
             (Some(mac), None) => Ok(Some(::rpc::forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: mac.to_string(),
                 id: None,
             })),

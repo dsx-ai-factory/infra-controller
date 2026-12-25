@@ -225,7 +225,8 @@ impl NicFirmwareProfileConfig {
 }
 
 /// `NicFirmwareHardware` identifies the exact profile entry a device needs.
-#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
+#[serde(deny_unknown_fields)]
 pub struct NicFirmwareHardware {
     /// Manufacturer part number, compared literally.
     pub part_number: String,

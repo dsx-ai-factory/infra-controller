@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -24,37 +26,51 @@ var _ MappedNullable = &MachineInterface{}
 // MachineInterface Describes an interface attached to a machine
 type MachineInterface struct {
 	// Unique UUID v4 identifier for the Machine Interface
-	Id *string `json:"id,omitempty"`
+	Id string `json:"id"`
 	// ID of the Machine
-	MachineId *string `json:"machineId,omitempty"`
+	MachineId string `json:"machineId"`
 	// ID of the interface in Site Controller
-	ControllerInterfaceId NullableString `json:"controllerInterfaceId,omitempty"`
+	ControllerInterfaceId NullableString `json:"controllerInterfaceId"`
 	// ID of the network segment in Site Controller
-	ControllerSegmentId NullableString `json:"controllerSegmentId,omitempty"`
+	ControllerSegmentId NullableString `json:"controllerSegmentId"`
 	// ID of the DPU attached to this interface in the Site Controller
-	AttachedDpuMachineID NullableString `json:"attachedDpuMachineID,omitempty"`
+	AttachedDpuMachineID NullableString `json:"attachedDpuMachineID"`
 	// ID of the Subnet
-	SubnetId NullableString `json:"subnetId,omitempty"`
+	SubnetId NullableString `json:"subnetId"`
 	// Hostname of the Machine Interface
-	Hostname NullableString `json:"hostname,omitempty"`
+	Hostname NullableString `json:"hostname"`
 	// Boolean which indicates if the Machine Interface is primary
-	IsPrimary *bool `json:"isPrimary,omitempty"`
+	IsPrimary bool `json:"isPrimary"`
 	// Mac address of the Machine Interface
-	MacAddress NullableString `json:"macAddress,omitempty"`
+	MacAddress NullableString `json:"macAddress"`
 	// Array of IP addresses
-	IpAddresses []string `json:"ipAddresses,omitempty"`
+	IpAddresses []string `json:"ipAddresses"`
 	// Date/time when the Machine Interface was created
-	Created *time.Time `json:"created,omitempty"`
+	Created time.Time `json:"created"`
 	// Date/time when the Machine Interface was last updated
-	Updated *time.Time `json:"updated,omitempty"`
+	Updated time.Time `json:"updated"`
 }
+
+type _MachineInterface MachineInterface
 
 // NewMachineInterface instantiates a new MachineInterface object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineInterface() *MachineInterface {
+func NewMachineInterface(id string, machineId string, controllerInterfaceId NullableString, controllerSegmentId NullableString, attachedDpuMachineID NullableString, subnetId NullableString, hostname NullableString, isPrimary bool, macAddress NullableString, ipAddresses []string, created time.Time, updated time.Time) *MachineInterface {
 	this := MachineInterface{}
+	this.Id = id
+	this.MachineId = machineId
+	this.ControllerInterfaceId = controllerInterfaceId
+	this.ControllerSegmentId = controllerSegmentId
+	this.AttachedDpuMachineID = attachedDpuMachineID
+	this.SubnetId = subnetId
+	this.Hostname = hostname
+	this.IsPrimary = isPrimary
+	this.MacAddress = macAddress
+	this.IpAddresses = ipAddresses
+	this.Created = created
+	this.Updated = updated
 	return &this
 }
 
@@ -66,80 +82,66 @@ func NewMachineInterfaceWithDefaults() *MachineInterface {
 	return &this
 }
 
-// GetId returns the Id field value if set, zero value otherwise.
+// GetId returns the Id field value
 func (o *MachineInterface) GetId() string {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Id
+
+	return o.Id
 }
 
-// GetIdOk returns a tuple with the Id field value if set, nil otherwise
+// GetIdOk returns a tuple with the Id field value
 // and a boolean to check if the value has been set.
 func (o *MachineInterface) GetIdOk() (*string, bool) {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Id, true
+	return &o.Id, true
 }
 
-// HasId returns a boolean if a field has been set.
-func (o *MachineInterface) HasId() bool {
-	if o != nil && !IsNil(o.Id) {
-		return true
-	}
-
-	return false
-}
-
-// SetId gets a reference to the given string and assigns it to the Id field.
+// SetId sets field value
 func (o *MachineInterface) SetId(v string) {
-	o.Id = &v
+	o.Id = v
 }
 
-// GetMachineId returns the MachineId field value if set, zero value otherwise.
+// GetMachineId returns the MachineId field value
 func (o *MachineInterface) GetMachineId() string {
-	if o == nil || IsNil(o.MachineId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.MachineId
+
+	return o.MachineId
 }
 
-// GetMachineIdOk returns a tuple with the MachineId field value if set, nil otherwise
+// GetMachineIdOk returns a tuple with the MachineId field value
 // and a boolean to check if the value has been set.
 func (o *MachineInterface) GetMachineIdOk() (*string, bool) {
-	if o == nil || IsNil(o.MachineId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.MachineId, true
+	return &o.MachineId, true
 }
 
-// HasMachineId returns a boolean if a field has been set.
-func (o *MachineInterface) HasMachineId() bool {
-	if o != nil && !IsNil(o.MachineId) {
-		return true
-	}
-
-	return false
-}
-
-// SetMachineId gets a reference to the given string and assigns it to the MachineId field.
+// SetMachineId sets field value
 func (o *MachineInterface) SetMachineId(v string) {
-	o.MachineId = &v
+	o.MachineId = v
 }
 
-// GetControllerInterfaceId returns the ControllerInterfaceId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetControllerInterfaceId returns the ControllerInterfaceId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineInterface) GetControllerInterfaceId() string {
-	if o == nil || IsNil(o.ControllerInterfaceId.Get()) {
+	if o == nil || o.ControllerInterfaceId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.ControllerInterfaceId.Get()
 }
 
-// GetControllerInterfaceIdOk returns a tuple with the ControllerInterfaceId field value if set, nil otherwise
+// GetControllerInterfaceIdOk returns a tuple with the ControllerInterfaceId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInterface) GetControllerInterfaceIdOk() (*string, bool) {
@@ -149,40 +151,23 @@ func (o *MachineInterface) GetControllerInterfaceIdOk() (*string, bool) {
 	return o.ControllerInterfaceId.Get(), o.ControllerInterfaceId.IsSet()
 }
 
-// HasControllerInterfaceId returns a boolean if a field has been set.
-func (o *MachineInterface) HasControllerInterfaceId() bool {
-	if o != nil && o.ControllerInterfaceId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetControllerInterfaceId gets a reference to the given NullableString and assigns it to the ControllerInterfaceId field.
+// SetControllerInterfaceId sets field value
 func (o *MachineInterface) SetControllerInterfaceId(v string) {
 	o.ControllerInterfaceId.Set(&v)
 }
 
-// SetControllerInterfaceIdNil sets the value for ControllerInterfaceId to be an explicit nil
-func (o *MachineInterface) SetControllerInterfaceIdNil() {
-	o.ControllerInterfaceId.Set(nil)
-}
-
-// UnsetControllerInterfaceId ensures that no value is present for ControllerInterfaceId, not even an explicit nil
-func (o *MachineInterface) UnsetControllerInterfaceId() {
-	o.ControllerInterfaceId.Unset()
-}
-
-// GetControllerSegmentId returns the ControllerSegmentId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetControllerSegmentId returns the ControllerSegmentId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineInterface) GetControllerSegmentId() string {
-	if o == nil || IsNil(o.ControllerSegmentId.Get()) {
+	if o == nil || o.ControllerSegmentId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.ControllerSegmentId.Get()
 }
 
-// GetControllerSegmentIdOk returns a tuple with the ControllerSegmentId field value if set, nil otherwise
+// GetControllerSegmentIdOk returns a tuple with the ControllerSegmentId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInterface) GetControllerSegmentIdOk() (*string, bool) {
@@ -192,40 +177,23 @@ func (o *MachineInterface) GetControllerSegmentIdOk() (*string, bool) {
 	return o.ControllerSegmentId.Get(), o.ControllerSegmentId.IsSet()
 }
 
-// HasControllerSegmentId returns a boolean if a field has been set.
-func (o *MachineInterface) HasControllerSegmentId() bool {
-	if o != nil && o.ControllerSegmentId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetControllerSegmentId gets a reference to the given NullableString and assigns it to the ControllerSegmentId field.
+// SetControllerSegmentId sets field value
 func (o *MachineInterface) SetControllerSegmentId(v string) {
 	o.ControllerSegmentId.Set(&v)
 }
 
-// SetControllerSegmentIdNil sets the value for ControllerSegmentId to be an explicit nil
-func (o *MachineInterface) SetControllerSegmentIdNil() {
-	o.ControllerSegmentId.Set(nil)
-}
-
-// UnsetControllerSegmentId ensures that no value is present for ControllerSegmentId, not even an explicit nil
-func (o *MachineInterface) UnsetControllerSegmentId() {
-	o.ControllerSegmentId.Unset()
-}
-
-// GetAttachedDpuMachineID returns the AttachedDpuMachineID field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetAttachedDpuMachineID returns the AttachedDpuMachineID field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineInterface) GetAttachedDpuMachineID() string {
-	if o == nil || IsNil(o.AttachedDpuMachineID.Get()) {
+	if o == nil || o.AttachedDpuMachineID.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.AttachedDpuMachineID.Get()
 }
 
-// GetAttachedDpuMachineIDOk returns a tuple with the AttachedDpuMachineID field value if set, nil otherwise
+// GetAttachedDpuMachineIDOk returns a tuple with the AttachedDpuMachineID field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInterface) GetAttachedDpuMachineIDOk() (*string, bool) {
@@ -235,40 +203,23 @@ func (o *MachineInterface) GetAttachedDpuMachineIDOk() (*string, bool) {
 	return o.AttachedDpuMachineID.Get(), o.AttachedDpuMachineID.IsSet()
 }
 
-// HasAttachedDpuMachineID returns a boolean if a field has been set.
-func (o *MachineInterface) HasAttachedDpuMachineID() bool {
-	if o != nil && o.AttachedDpuMachineID.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetAttachedDpuMachineID gets a reference to the given NullableString and assigns it to the AttachedDpuMachineID field.
+// SetAttachedDpuMachineID sets field value
 func (o *MachineInterface) SetAttachedDpuMachineID(v string) {
 	o.AttachedDpuMachineID.Set(&v)
 }
 
-// SetAttachedDpuMachineIDNil sets the value for AttachedDpuMachineID to be an explicit nil
-func (o *MachineInterface) SetAttachedDpuMachineIDNil() {
-	o.AttachedDpuMachineID.Set(nil)
-}
-
-// UnsetAttachedDpuMachineID ensures that no value is present for AttachedDpuMachineID, not even an explicit nil
-func (o *MachineInterface) UnsetAttachedDpuMachineID() {
-	o.AttachedDpuMachineID.Unset()
-}
-
-// GetSubnetId returns the SubnetId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSubnetId returns the SubnetId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineInterface) GetSubnetId() string {
-	if o == nil || IsNil(o.SubnetId.Get()) {
+	if o == nil || o.SubnetId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.SubnetId.Get()
 }
 
-// GetSubnetIdOk returns a tuple with the SubnetId field value if set, nil otherwise
+// GetSubnetIdOk returns a tuple with the SubnetId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInterface) GetSubnetIdOk() (*string, bool) {
@@ -278,40 +229,23 @@ func (o *MachineInterface) GetSubnetIdOk() (*string, bool) {
 	return o.SubnetId.Get(), o.SubnetId.IsSet()
 }
 
-// HasSubnetId returns a boolean if a field has been set.
-func (o *MachineInterface) HasSubnetId() bool {
-	if o != nil && o.SubnetId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSubnetId gets a reference to the given NullableString and assigns it to the SubnetId field.
+// SetSubnetId sets field value
 func (o *MachineInterface) SetSubnetId(v string) {
 	o.SubnetId.Set(&v)
 }
 
-// SetSubnetIdNil sets the value for SubnetId to be an explicit nil
-func (o *MachineInterface) SetSubnetIdNil() {
-	o.SubnetId.Set(nil)
-}
-
-// UnsetSubnetId ensures that no value is present for SubnetId, not even an explicit nil
-func (o *MachineInterface) UnsetSubnetId() {
-	o.SubnetId.Unset()
-}
-
-// GetHostname returns the Hostname field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetHostname returns the Hostname field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineInterface) GetHostname() string {
-	if o == nil || IsNil(o.Hostname.Get()) {
+	if o == nil || o.Hostname.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Hostname.Get()
 }
 
-// GetHostnameOk returns a tuple with the Hostname field value if set, nil otherwise
+// GetHostnameOk returns a tuple with the Hostname field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInterface) GetHostnameOk() (*string, bool) {
@@ -321,72 +255,47 @@ func (o *MachineInterface) GetHostnameOk() (*string, bool) {
 	return o.Hostname.Get(), o.Hostname.IsSet()
 }
 
-// HasHostname returns a boolean if a field has been set.
-func (o *MachineInterface) HasHostname() bool {
-	if o != nil && o.Hostname.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetHostname gets a reference to the given NullableString and assigns it to the Hostname field.
+// SetHostname sets field value
 func (o *MachineInterface) SetHostname(v string) {
 	o.Hostname.Set(&v)
 }
 
-// SetHostnameNil sets the value for Hostname to be an explicit nil
-func (o *MachineInterface) SetHostnameNil() {
-	o.Hostname.Set(nil)
-}
-
-// UnsetHostname ensures that no value is present for Hostname, not even an explicit nil
-func (o *MachineInterface) UnsetHostname() {
-	o.Hostname.Unset()
-}
-
-// GetIsPrimary returns the IsPrimary field value if set, zero value otherwise.
+// GetIsPrimary returns the IsPrimary field value
 func (o *MachineInterface) GetIsPrimary() bool {
-	if o == nil || IsNil(o.IsPrimary) {
+	if o == nil {
 		var ret bool
 		return ret
 	}
-	return *o.IsPrimary
+
+	return o.IsPrimary
 }
 
-// GetIsPrimaryOk returns a tuple with the IsPrimary field value if set, nil otherwise
+// GetIsPrimaryOk returns a tuple with the IsPrimary field value
 // and a boolean to check if the value has been set.
 func (o *MachineInterface) GetIsPrimaryOk() (*bool, bool) {
-	if o == nil || IsNil(o.IsPrimary) {
+	if o == nil {
 		return nil, false
 	}
-	return o.IsPrimary, true
+	return &o.IsPrimary, true
 }
 
-// HasIsPrimary returns a boolean if a field has been set.
-func (o *MachineInterface) HasIsPrimary() bool {
-	if o != nil && !IsNil(o.IsPrimary) {
-		return true
-	}
-
-	return false
-}
-
-// SetIsPrimary gets a reference to the given bool and assigns it to the IsPrimary field.
+// SetIsPrimary sets field value
 func (o *MachineInterface) SetIsPrimary(v bool) {
-	o.IsPrimary = &v
+	o.IsPrimary = v
 }
 
-// GetMacAddress returns the MacAddress field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMacAddress returns the MacAddress field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineInterface) GetMacAddress() string {
-	if o == nil || IsNil(o.MacAddress.Get()) {
+	if o == nil || o.MacAddress.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.MacAddress.Get()
 }
 
-// GetMacAddressOk returns a tuple with the MacAddress field value if set, nil otherwise
+// GetMacAddressOk returns a tuple with the MacAddress field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineInterface) GetMacAddressOk() (*string, bool) {
@@ -396,41 +305,24 @@ func (o *MachineInterface) GetMacAddressOk() (*string, bool) {
 	return o.MacAddress.Get(), o.MacAddress.IsSet()
 }
 
-// HasMacAddress returns a boolean if a field has been set.
-func (o *MachineInterface) HasMacAddress() bool {
-	if o != nil && o.MacAddress.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMacAddress gets a reference to the given NullableString and assigns it to the MacAddress field.
+// SetMacAddress sets field value
 func (o *MachineInterface) SetMacAddress(v string) {
 	o.MacAddress.Set(&v)
 }
 
-// SetMacAddressNil sets the value for MacAddress to be an explicit nil
-func (o *MachineInterface) SetMacAddressNil() {
-	o.MacAddress.Set(nil)
-}
-
-// UnsetMacAddress ensures that no value is present for MacAddress, not even an explicit nil
-func (o *MachineInterface) UnsetMacAddress() {
-	o.MacAddress.Unset()
-}
-
-// GetIpAddresses returns the IpAddresses field value if set, zero value otherwise.
+// GetIpAddresses returns the IpAddresses field value
+// If the value is explicit nil, the zero value for []string will be returned
 func (o *MachineInterface) GetIpAddresses() []string {
-	if o == nil || IsNil(o.IpAddresses) {
+	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.IpAddresses
 }
 
-// GetIpAddressesOk returns a tuple with the IpAddresses field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetIpAddressesOk returns a tuple with the IpAddresses field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *MachineInterface) GetIpAddressesOk() ([]string, bool) {
 	if o == nil || IsNil(o.IpAddresses) {
 		return nil, false
@@ -438,82 +330,57 @@ func (o *MachineInterface) GetIpAddressesOk() ([]string, bool) {
 	return o.IpAddresses, true
 }
 
-// HasIpAddresses returns a boolean if a field has been set.
-func (o *MachineInterface) HasIpAddresses() bool {
-	if o != nil && !IsNil(o.IpAddresses) {
-		return true
-	}
-
-	return false
-}
-
-// SetIpAddresses gets a reference to the given []string and assigns it to the IpAddresses field.
+// SetIpAddresses sets field value
 func (o *MachineInterface) SetIpAddresses(v []string) {
 	o.IpAddresses = v
 }
 
-// GetCreated returns the Created field value if set, zero value otherwise.
+// GetCreated returns the Created field value
 func (o *MachineInterface) GetCreated() time.Time {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Created
+
+	return o.Created
 }
 
-// GetCreatedOk returns a tuple with the Created field value if set, nil otherwise
+// GetCreatedOk returns a tuple with the Created field value
 // and a boolean to check if the value has been set.
 func (o *MachineInterface) GetCreatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Created) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Created, true
+	return &o.Created, true
 }
 
-// HasCreated returns a boolean if a field has been set.
-func (o *MachineInterface) HasCreated() bool {
-	if o != nil && !IsNil(o.Created) {
-		return true
-	}
-
-	return false
-}
-
-// SetCreated gets a reference to the given time.Time and assigns it to the Created field.
+// SetCreated sets field value
 func (o *MachineInterface) SetCreated(v time.Time) {
-	o.Created = &v
+	o.Created = v
 }
 
-// GetUpdated returns the Updated field value if set, zero value otherwise.
+// GetUpdated returns the Updated field value
 func (o *MachineInterface) GetUpdated() time.Time {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		var ret time.Time
 		return ret
 	}
-	return *o.Updated
+
+	return o.Updated
 }
 
-// GetUpdatedOk returns a tuple with the Updated field value if set, nil otherwise
+// GetUpdatedOk returns a tuple with the Updated field value
 // and a boolean to check if the value has been set.
 func (o *MachineInterface) GetUpdatedOk() (*time.Time, bool) {
-	if o == nil || IsNil(o.Updated) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Updated, true
+	return &o.Updated, true
 }
 
-// HasUpdated returns a boolean if a field has been set.
-func (o *MachineInterface) HasUpdated() bool {
-	if o != nil && !IsNil(o.Updated) {
-		return true
-	}
-
-	return false
-}
-
-// SetUpdated gets a reference to the given time.Time and assigns it to the Updated field.
+// SetUpdated sets field value
 func (o *MachineInterface) SetUpdated(v time.Time) {
-	o.Updated = &v
+	o.Updated = v
 }
 
 func (o MachineInterface) MarshalJSON() ([]byte, error) {
@@ -526,43 +393,89 @@ func (o MachineInterface) MarshalJSON() ([]byte, error) {
 
 func (o MachineInterface) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Id) {
-		toSerialize["id"] = o.Id
-	}
-	if !IsNil(o.MachineId) {
-		toSerialize["machineId"] = o.MachineId
-	}
-	if o.ControllerInterfaceId.IsSet() {
-		toSerialize["controllerInterfaceId"] = o.ControllerInterfaceId.Get()
-	}
-	if o.ControllerSegmentId.IsSet() {
-		toSerialize["controllerSegmentId"] = o.ControllerSegmentId.Get()
-	}
-	if o.AttachedDpuMachineID.IsSet() {
-		toSerialize["attachedDpuMachineID"] = o.AttachedDpuMachineID.Get()
-	}
-	if o.SubnetId.IsSet() {
-		toSerialize["subnetId"] = o.SubnetId.Get()
-	}
-	if o.Hostname.IsSet() {
-		toSerialize["hostname"] = o.Hostname.Get()
-	}
-	if !IsNil(o.IsPrimary) {
-		toSerialize["isPrimary"] = o.IsPrimary
-	}
-	if o.MacAddress.IsSet() {
-		toSerialize["macAddress"] = o.MacAddress.Get()
-	}
-	if !IsNil(o.IpAddresses) {
-		toSerialize["ipAddresses"] = o.IpAddresses
-	}
-	if !IsNil(o.Created) {
-		toSerialize["created"] = o.Created
-	}
-	if !IsNil(o.Updated) {
-		toSerialize["updated"] = o.Updated
-	}
+	toSerialize["id"] = o.Id
+	toSerialize["machineId"] = o.MachineId
+	toSerialize["controllerInterfaceId"] = o.ControllerInterfaceId.Get()
+	toSerialize["controllerSegmentId"] = o.ControllerSegmentId.Get()
+	toSerialize["attachedDpuMachineID"] = o.AttachedDpuMachineID.Get()
+	toSerialize["subnetId"] = o.SubnetId.Get()
+	toSerialize["hostname"] = o.Hostname.Get()
+	toSerialize["isPrimary"] = o.IsPrimary
+	toSerialize["macAddress"] = o.MacAddress.Get()
+	toSerialize["ipAddresses"] = o.IpAddresses
+	toSerialize["created"] = o.Created
+	toSerialize["updated"] = o.Updated
 	return toSerialize, nil
+}
+
+func (o *MachineInterface) UnmarshalJSON(data []byte) (err error) {
+	varMachineInterface := _MachineInterface{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineInterface)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineInterface(varMachineInterface)
+
+	return err
+}
+
+func (o *MachineInterface) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"machineId",
+		"isPrimary",
+		"created",
+		"updated",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineInterface")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["controllerInterfaceId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "controllerInterfaceId")
+	}
+	if _, exists := allProperties["controllerSegmentId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "controllerSegmentId")
+	}
+	if _, exists := allProperties["attachedDpuMachineID"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "attachedDpuMachineID")
+	}
+	if _, exists := allProperties["subnetId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "subnetId")
+	}
+	if _, exists := allProperties["hostname"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "hostname")
+	}
+	if _, exists := allProperties["macAddress"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "macAddress")
+	}
+	if _, exists := allProperties["ipAddresses"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "ipAddresses")
+	}
+
+	varMachineInterface := _MachineInterface{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineInterface)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineInterface(varMachineInterface)
+	return nil
 }
 
 type NullableMachineInterface struct {

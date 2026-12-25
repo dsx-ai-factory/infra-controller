@@ -39,6 +39,9 @@ impl TryFrom<NvlPartition> for rpc_forge::NvLinkPartition {
             nmx_m_id: src.nmx_c_partition_id.to_string(),
             domain_uuid: Some(src.domain_uuid),
             logical_partition_id: src.logical_partition_id,
+            multicast_groups_limit: src
+                .multicast_groups_limit
+                .and_then(|limit| u32::try_from(limit).ok()),
         })
     }
 }

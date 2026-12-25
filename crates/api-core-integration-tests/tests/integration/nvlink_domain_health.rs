@@ -16,7 +16,7 @@
  */
 
 use carbide_test_harness::prelude::*;
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use health_report::{HealthAlertClassification, HealthProbeAlert, HealthReport};
 use rpc::forge::{self as rpc_forge};
 use tonic::Request;
@@ -46,7 +46,7 @@ async fn test_insert_list_remove_nvlink_domain_health_report(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = TestHarness::builder(pool).build().await;
-    let domain_id: NvLinkDomainId = "00000000-0000-0000-0000-000000000001".parse()?;
+    let domain_id: NvLinkFabricId = "00000000-0000-0000-0000-000000000001".parse()?;
     let report = alert_report("external-monitor")?;
 
     env.api()
@@ -153,7 +153,7 @@ async fn test_remove_nonexistent_nvlink_domain_health_report_source(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = TestHarness::builder(pool).build().await;
-    let domain_id: NvLinkDomainId = "00000000-0000-0000-0000-000000000002".parse()?;
+    let domain_id: NvLinkFabricId = "00000000-0000-0000-0000-000000000002".parse()?;
 
     let result = env
         .api()

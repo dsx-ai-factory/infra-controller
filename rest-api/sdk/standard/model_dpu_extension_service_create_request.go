@@ -33,6 +33,8 @@ type DpuExtensionServiceCreateRequest struct {
 	DeploymentType NullableDpuExtensionServiceDeploymentType `json:"deploymentType,omitempty"`
 	// Required for `DemandDriven` DpfHelmChart services; omitted or null for `Baseline` Helm and KubernetesPod services
 	DpuTarget NullableDpuExtensionServiceDpuTarget `json:"dpuTarget,omitempty"`
+	// At most one service-facing interface, supported only for DemandDriven DpfHelmChart services. Omission, null, or an empty array creates no service network. A nonempty array is reconciled; poll the service status for readiness.
+	ServiceVpcInterfaces []ServiceVpcInterfaceRequirement `json:"serviceVpcInterfaces,omitempty"`
 	// ID for the Site the DPU Extension Service belongs to
 	SiteId string                               `json:"siteId"`
 	Data   DpuExtensionServiceCreateRequestData `json:"data"`
@@ -242,6 +244,38 @@ func (o *DpuExtensionServiceCreateRequest) UnsetDpuTarget() {
 	o.DpuTarget.Unset()
 }
 
+// GetServiceVpcInterfaces returns the ServiceVpcInterfaces field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *DpuExtensionServiceCreateRequest) GetServiceVpcInterfaces() []ServiceVpcInterfaceRequirement {
+	if o == nil {
+		var ret []ServiceVpcInterfaceRequirement
+		return ret
+	}
+	return o.ServiceVpcInterfaces
+}
+
+// GetServiceVpcInterfacesOk returns a tuple with the ServiceVpcInterfaces field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *DpuExtensionServiceCreateRequest) GetServiceVpcInterfacesOk() ([]ServiceVpcInterfaceRequirement, bool) {
+	if o == nil || IsNil(o.ServiceVpcInterfaces) {
+		return nil, false
+	}
+	return o.ServiceVpcInterfaces, true
+}
+
+// HasServiceVpcInterfaces returns a boolean if a field has been set.
+func (o *DpuExtensionServiceCreateRequest) HasServiceVpcInterfaces() bool {
+	if o != nil && !IsNil(o.ServiceVpcInterfaces) {
+		return true
+	}
+
+	return false
+}
+
+// SetServiceVpcInterfaces gets a reference to the given []ServiceVpcInterfaceRequirement and assigns it to the ServiceVpcInterfaces field.
+func (o *DpuExtensionServiceCreateRequest) SetServiceVpcInterfaces(v []ServiceVpcInterfaceRequirement) {
+	o.ServiceVpcInterfaces = v
+}
+
 // GetSiteId returns the SiteId field value
 func (o *DpuExtensionServiceCreateRequest) GetSiteId() string {
 	if o == nil {
@@ -375,6 +409,9 @@ func (o DpuExtensionServiceCreateRequest) ToMap() (map[string]interface{}, error
 	if o.DpuTarget.IsSet() {
 		toSerialize["dpuTarget"] = o.DpuTarget.Get()
 	}
+	if o.ServiceVpcInterfaces != nil {
+		toSerialize["serviceVpcInterfaces"] = o.ServiceVpcInterfaces
+	}
 	toSerialize["siteId"] = o.SiteId
 	toSerialize["data"] = o.Data
 	if !IsNil(o.Credentials) {
@@ -387,30 +424,6 @@ func (o DpuExtensionServiceCreateRequest) ToMap() (map[string]interface{}, error
 }
 
 func (o *DpuExtensionServiceCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"name",
-		"serviceType",
-		"siteId",
-		"data",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varDpuExtensionServiceCreateRequest := _DpuExtensionServiceCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -423,6 +436,39 @@ func (o *DpuExtensionServiceCreateRequest) UnmarshalJSON(data []byte) (err error
 	*o = DpuExtensionServiceCreateRequest(varDpuExtensionServiceCreateRequest)
 
 	return err
+}
+
+func (o *DpuExtensionServiceCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"name",
+		"serviceType",
+		"siteId",
+		"data",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into DpuExtensionServiceCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varDpuExtensionServiceCreateRequest := _DpuExtensionServiceCreateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuExtensionServiceCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = DpuExtensionServiceCreateRequest(varDpuExtensionServiceCreateRequest)
+	return nil
 }
 
 type NullableDpuExtensionServiceCreateRequest struct {

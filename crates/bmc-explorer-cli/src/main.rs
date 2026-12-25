@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
+use carbide_network::ip::IpAddressFamily;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::nv_redfish::NvRedfishClientPool;
 use carbide_secrets::credentials::Credentials;
@@ -85,15 +86,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proxy_address = Arc::new(ArcSwap::new(None.into()));
     let credential_provider = Arc::new(TestCredentialManager::new(fallback_credentials.clone()));
 
-    // The explorer performs credential-lifecycle work, so it takes the
-    // direct pool.
+    // The debug tool uses the supplied credentials directly.
     let meter_provider = opentelemetry::metrics::noop::NoopMeterProvider::new();
     let instrumentation = carbide_instrument::Instrumentation::from_meter_provider(&meter_provider);
     let (_, redfish_client_pool) = carbide_redfish::libredfish::new_pool_with_direct(
         credential_provider.clone(),
         rf_pool,
         proxy_address.clone(),
-        instrumentation.clone(),
+        instrumentation,
     );
     let bmc_client = Arc::new(AuthenticatedBmcClient::new(
         redfish_client_pool,
@@ -103,13 +103,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         carbide_ipmi::test_support(),
         credential_provider.clone(),
     ));
-    let explorer = BmcEndpointExplorer::new(
-        bmc_client,
-        // Standalone debug tool: no database, so rotation bookkeeping is skipped.
-        None,
-        instrumentation,
-    )
-    .with_drive_firmware(args.explore_drive_firmware);
+    let explorer =
+        BmcEndpointExplorer::new(bmc_client).with_drive_firmware(args.explore_drive_firmware);
 
     let ip = args.bmc_ip.parse()?;
     let port = args.bmc_port;
@@ -124,6 +119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bmc_ip_address,
                     carbide_site_explorer::BmcAccess::Direct(fallback_credentials.clone()),
                     boot_interface.as_ref(),
+                    IpAddressFamily::Ipv4,
                 )
                 .await?;
         }
@@ -138,6 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         bmc_ip_address,
                         carbide_site_explorer::BmcAccess::Direct(fallback_credentials),
                         boot_interface.as_ref(),
+                        IpAddressFamily::Ipv4,
                     )
                     .await?,
             )

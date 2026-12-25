@@ -18,7 +18,10 @@
 // credential password) are redacted from that readable JSON by RedactSecrets
 // and carried separately as an AES-GCM ciphertext (EncryptedSecrets) so they
 // never appear in Temporal history in cleartext; the site decrypts them and
-// calls MergeSecrets before the call.
+// calls MergeSecrets before the call. Response fields named in
+// ResponseSecretFields take the same route back: the site redacts them and
+// stores their ciphertext inside the response body, and the cloud merges them
+// before decoding.
 package grpcproxy
 
 import (
@@ -93,10 +96,19 @@ type Request struct {
 	// history; the site decrypts it with the shared site key and merges the
 	// values back into RequestJSON before invoking the backend.
 	EncryptedSecrets []byte `json:"encryptedSecrets,omitempty"`
+
+	// ResponseSecretFields names the top-level protojson response fields the
+	// site redacts from ResponseJSON and returns as ciphertext under
+	// EncryptedSecretsKey. A site agent that predates this field ignores it
+	// and returns them in ResponseJSON.
+	ResponseSecretFields []string `json:"responseSecretFields,omitempty"`
 }
 
 // Response is the generic proxy workflow/activity output.
 type Response struct {
-	// ResponseJSON is the protojson-encoded response message.
+	// ResponseJSON is the protojson-encoded response message with the fields
+	// named in Request.ResponseSecretFields redacted. Their AES-GCM
+	// ciphertext, encrypted with the shared site key, sits under
+	// EncryptedSecretsKey; the cloud decrypts it and merges the values back.
 	ResponseJSON json.RawMessage `json:"responseJson,omitempty"`
 }

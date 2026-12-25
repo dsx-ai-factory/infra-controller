@@ -44,7 +44,7 @@ use carbide_secrets::certificates::CertificateProvider;
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialManager, CredentialType, Credentials,
 };
-use carbide_site_explorer::{AuthenticatedBmc, EndpointExplorationService, EndpointExplorer};
+use carbide_site_explorer::{AuthenticatedBmc, EndpointExplorationService};
 use carbide_utils::redfish::{BmcAccessInfo, parse_uri_host_ip};
 use carbide_uuid::machine::{
     AsMachineId, DpuMachineId, MachineId, MachineInterfaceId, StableHostMachineId,
@@ -78,7 +78,8 @@ use crate::{CarbideError, CarbideResult};
 pub(crate) struct RequestReceivedAt(pub(crate) tokio::time::Instant);
 
 /// Records request arrival before authorization and business admission. The
-/// listener installs this outermost; firmware reads consume the extension.
+/// listener installs this outermost; firmware reads and force-delete preparation
+/// consume the extension.
 fn record_grpc_receipt<B>(mut request: axum::extract::Request<B>) -> axum::extract::Request<B> {
     request
         .extensions_mut()
@@ -87,7 +88,7 @@ fn record_grpc_receipt<B>(mut request: axum::extract::Request<B>) -> axum::extra
 }
 
 /// Builds the listener's receipt layer independently of admission configuration.
-/// Firmware reads consume its stamp even when admission is disabled.
+/// Opted-in handlers consume its stamp even when admission is disabled.
 pub(crate) fn grpc_receipt_layer<B>() -> tower::util::MapRequestLayer<
     impl Fn(axum::extract::Request<B>) -> axum::extract::Request<B> + Clone,
 > {
@@ -124,7 +125,6 @@ pub struct Api {
     pub runtime_config: Arc<CarbideConfig>,
     pub(crate) dpu_health_log_limiter: LogLimiter<DpuMachineId>,
     pub dynamic_settings: DynamicSettings,
-    pub(crate) endpoint_explorer: Arc<dyn EndpointExplorer>,
     /// Authenticated BMC client for admin operations, supplied independently of
     /// endpoint exploration.
     pub(crate) bmc_client: Arc<dyn AuthenticatedBmc>,
@@ -176,7 +176,6 @@ fn _validate_api_auto_traits(api: &Api) {
         runtime_config,
         dpu_health_log_limiter,
         dynamic_settings,
-        endpoint_explorer,
         bmc_client,
         endpoint_exploration_service,
         scout_stream_registry,
@@ -211,7 +210,6 @@ fn _validate_api_auto_traits(api: &Api) {
     assert_send_sync(runtime_config);
     assert_send_sync(dpu_health_log_limiter);
     assert_send_sync(dynamic_settings);
-    assert_send_sync(endpoint_explorer);
     assert_send_sync(bmc_client);
     assert_send_sync(endpoint_exploration_service);
     assert_send_sync(scout_stream_registry);
@@ -337,9 +335,11 @@ impl Forge for Api {
 
     async fn cancel_vpc_creation(
         &self,
-        request: Request<rpc::CancelVpcCreationRequest>,
+        _request: Request<rpc::CancelVpcCreationRequest>,
     ) -> Result<Response<rpc::CancelVpcCreationResponse>, Status> {
-        crate::handlers::vpc::cancel_creation(self, request).await
+        Err(Status::unimplemented(
+            "VPC creation cancellation is deprecated",
+        ))
     }
 
     async fn update_vpc(
@@ -3365,6 +3365,13 @@ impl Forge for Api {
         crate::handlers::firmware::delete_host_firmware_config(self, request).await
     }
 
+    async fn set_firmware_baseline(
+        &self,
+        request: Request<rpc::SetFirmwareBaselineRequest>,
+    ) -> Result<Response<rpc::SetFirmwareBaselineResponse>, Status> {
+        crate::handlers::firmware_baseline::set_firmware_baseline(self, request).await
+    }
+
     async fn create_nic_firmware_profile(
         &self,
         request: Request<rpc::CreateNicFirmwareProfileRequest>,
@@ -3426,6 +3433,20 @@ impl Forge for Api {
         request: Request<rpc::GetDesiredNicFirmwareRequest>,
     ) -> Result<Response<rpc::GetDesiredNicFirmwareResponse>, Status> {
         crate::handlers::nic_firmware::get_desired(self, request).await
+    }
+
+    async fn request_nic_firmware_update(
+        &self,
+        request: Request<rpc::RequestNicFirmwareUpdateRequest>,
+    ) -> Result<Response<rpc::NicFirmwareUpdateStatus>, Status> {
+        crate::handlers::nic_firmware::idle::request(self, request).await
+    }
+
+    async fn get_nic_firmware_update_status(
+        &self,
+        request: Request<rpc::GetNicFirmwareUpdateStatusRequest>,
+    ) -> Result<Response<rpc::NicFirmwareUpdateStatus>, Status> {
+        crate::handlers::nic_firmware::idle::status(self, request).await
     }
 
     async fn delete_nic_firmware_profile(
@@ -3603,6 +3624,20 @@ impl Forge for Api {
         request: Request<rpc::NvLinkLogicalPartitionUpdateRequest>,
     ) -> Result<Response<rpc::NvLinkLogicalPartitionUpdateResult>, Status> {
         crate::handlers::logical_partition::update(self, request).await
+    }
+
+    async fn set_nv_link_logical_partition_multicast_groups_limit(
+        &self,
+        request: Request<rpc::SetNvLinkLogicalPartitionMulticastGroupsLimitRequest>,
+    ) -> Result<Response<rpc::NvLinkLogicalPartition>, Status> {
+        crate::handlers::logical_partition::set_multicast_groups_limit(self, request).await
+    }
+
+    async fn recreate_nv_link_partition(
+        &self,
+        request: Request<rpc::RecreateNvLinkPartitionRequest>,
+    ) -> Result<Response<()>, Status> {
+        crate::handlers::nvl_partition::recreate(self, request).await
     }
 
     async fn nmxc_browse(
@@ -3909,6 +3944,20 @@ impl Forge for Api {
         crate::handlers::attestation::fail_attestation(self, request).await
     }
 
+    async fn set_attestation_standing_waiver(
+        &self,
+        request: tonic::Request<rpc::SetAttestationStandingWaiverRequest>,
+    ) -> Result<tonic::Response<rpc::AttestationStandingWaiver>, Status> {
+        crate::handlers::attestation::set_attestation_standing_waiver(self, request).await
+    }
+
+    async fn clear_attestation_standing_waiver(
+        &self,
+        request: tonic::Request<MachineId>,
+    ) -> Result<tonic::Response<()>, Status> {
+        crate::handlers::attestation::clear_attestation_standing_waiver(self, request).await
+    }
+
     async fn list_attestation(
         &self,
         request: tonic::Request<rpc::SpdmListAttestationRequest>,
@@ -3921,6 +3970,13 @@ impl Forge for Api {
         request: tonic::Request<rpc::ListMachineAttestationStatusesRequest>,
     ) -> Result<Response<rpc::ListMachineAttestationStatusesResponse>, Status> {
         crate::handlers::attestation::list_machine_attestation_statuses(self, request).await
+    }
+
+    async fn get_machine_attestation_state(
+        &self,
+        request: tonic::Request<MachineId>,
+    ) -> Result<Response<rpc::MachineAttestationState>, Status> {
+        crate::handlers::attestation::get_machine_attestation_state(self, request).await
     }
 
     async fn get_attestation(
@@ -4530,9 +4586,10 @@ pub(crate) fn truncate(mut s: String, len: usize) -> String {
     if s.len() < len || len < 3 {
         return s;
     }
-    s.truncate(len);
-    if s.is_char_boundary(len - 2) {
-        s.replace_range(len - 2..len, "..");
+    let end = s.floor_char_boundary(len);
+    s.truncate(end);
+    if end >= 2 && s.is_char_boundary(end - 2) {
+        s.replace_range(end - 2..end, "..");
     }
     s
 }
@@ -4752,5 +4809,10 @@ mod tests {
         let s = "hello world".to_string();
         let len = 10;
         assert_eq!(truncate(s, len), "hello wo..");
+    }
+
+    #[test]
+    fn truncate_cuts_at_a_character_boundary() {
+        assert_eq!(truncate("aaaaaaaaaé".to_string(), 10), "aaaaaaa..");
     }
 }

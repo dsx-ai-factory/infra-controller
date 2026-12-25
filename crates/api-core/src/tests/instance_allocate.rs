@@ -868,8 +868,7 @@ async fn test_zero_dpu_instance_allocation_auto(
     let free_before = (prefix.free_ip_count, prefix.free_ip_count_v2);
     assert_eq!(free_before, (251, Some(251)));
 
-    let instance = crate::handlers::instance::allocate(
-        env.api.as_ref(),
+    let allocation_request = || {
         tonic::Request::new(forge::InstanceAllocationRequest {
             machine_id: Some(stable_host_id(&zero_dpu_host)),
             instance_type_id: None,
@@ -908,16 +907,120 @@ async fn test_zero_dpu_instance_allocation_auto(
             metadata: None,
             allow_unhealthy_machine: false,
             external_validation_request_id: None,
-        }),
+        })
+    };
+
+    // Keep the interface on the HostInband segment, but give it an address
+    // outside every configured prefix.
+    let update_address =
+        "UPDATE machine_interface_addresses SET address = $1 WHERE interface_id = $2";
+    let changed = sqlx::query(update_address)
+        .bind(std::net::IpAddr::from([192, 0, 2, 3]))
+        .bind(interfaces[0].id)
+        .execute(&pool)
+        .await?;
+    assert_eq!(changed.rows_affected(), 1);
+
+    let reported = env.find_machine(&zero_dpu_host.host_snapshot.id).await;
+    let restrictions = reported[0]
+        .status
+        .as_ref()
+        .unwrap()
+        .instance_network_restrictions
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        restrictions.network_segment_ids,
+        vec![host_inband_segment.id]
+    );
+    // The address change does not alter the host's segment or VPC binding.
+    assert_eq!(
+        restrictions.vpc_binding(),
+        forge::HostVpcBindingType::VpcBindingAny
+    );
+    assert!(restrictions.bound_vpc_ids.is_empty());
+
+    let error = crate::handlers::instance::allocate(env.api.as_ref(), allocation_request())
+        .await
+        .expect_err("no matching HostInband address must prevent instance allocation");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        error.message(),
+        format!(
+            "machine {} has no interface address in any prefix of HostInband network segment {}",
+            stable_host_id(&zero_dpu_host),
+            host_inband_segment.id,
+        )
+    );
+
+    sqlx::query(update_address)
+        .bind(interfaces[0].addresses[0])
+        .bind(interfaces[0].id)
+        .execute(&pool)
+        .await?;
+
+    // A second data NIC on the same segment must not become a second
+    // auto-configured interface or be misreported as an unknown segment.
+    let duplicate_interface_id: uuid::Uuid = sqlx::query_scalar(
+        "INSERT INTO machine_interfaces (
+            machine_id, segment_id, mac_address, primary_interface, hostname,
+            association_type, interface_type)
+         VALUES ($1, $2, '02:00:00:10:25:00', false, 'duplicate-inband', 'Machine', 'Data')
+         RETURNING id",
     )
-    .await
-    .expect("zero-DPU instance allocation with auto: true should succeed")
-    .into_inner();
+    .bind(zero_dpu_host.host_snapshot.id)
+    .bind(host_inband_segment.id)
+    .fetch_one(&pool)
+    .await?;
+
+    let segments = db::instance_network_config::batch_get_inband_segments_by_machine_ids(
+        &pool,
+        &[zero_dpu_host.host_snapshot.id],
+    )
+    .await?;
+    assert_eq!(
+        segments[&zero_dpu_host.host_snapshot.id],
+        vec![host_inband_segment.id],
+    );
+
+    let error = crate::handlers::instance::allocate(env.api.as_ref(), allocation_request())
+        .await
+        .expect_err("two host NICs on one segment have ambiguous MAC/IP ownership");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(
+        error.message().contains("multiple host interfaces"),
+        "{error}"
+    );
+    assert!(
+        error
+            .message()
+            .contains(&host_inband_segment.id.to_string()),
+        "{error}"
+    );
+    assert!(
+        error
+            .message()
+            .contains(&zero_dpu_host.host_snapshot.id.to_string()),
+        "{error}"
+    );
+    let instance_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM instances WHERE machine_id = $1")
+            .bind(zero_dpu_host.host_snapshot.id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(instance_count, 0, "failed allocation must roll back");
+
+    sqlx::query("DELETE FROM machine_interfaces WHERE id = $1")
+        .bind(duplicate_interface_id)
+        .execute(&pool)
+        .await?;
+
+    let instance = crate::handlers::instance::allocate(env.api.as_ref(), allocation_request())
+        .await
+        .expect("zero-DPU instance allocation with auto: true should succeed")
+        .into_inner();
     let instance_id = instance.id.expect("allocated instance should have an id");
 
-    // Make sure getting the Machine over RPC has the correct instance network restrictions. While
-    // not strictly testing instance allocation, it's very related, because cloud-api will be using
-    // the static_vpc_id field to determine where allocation should happen.
     let rpc_machine: forge::Machine = env
         .find_machine(&zero_dpu_host.host_snapshot.id)
         .await
@@ -940,6 +1043,11 @@ async fn test_zero_dpu_instance_allocation_auto(
         vec![host_inband_segment.id],
         "Machine that was just ingested should have instance network restrictions listing its network segment ID's",
     );
+    assert_eq!(
+        instance_network_restrictions.vpc_binding(),
+        forge::HostVpcBindingType::VpcBindingAny,
+    );
+    assert!(instance_network_restrictions.bound_vpc_ids.is_empty());
 
     // Flat VPCs are operator-managed; tenant status should not wait for a NICo
     // data-plane readiness signal after allocation.
@@ -1285,6 +1393,20 @@ async fn test_zero_dpu_auto_update_rejects_host_inband_segment_bound_to_differen
         ))
         .await
         .expect("operator should be able to bind the HostInband segment after allocation");
+
+    let reported = env.find_machine(&zero_dpu_host.host_snapshot.id).await;
+    let restrictions = reported[0]
+        .status
+        .as_ref()
+        .unwrap()
+        .instance_network_restrictions
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        restrictions.vpc_binding(),
+        forge::HostVpcBindingType::VpcBindingBound
+    );
+    assert_eq!(restrictions.bound_vpc_ids, vec![conflicting_vpc_id]);
 
     let result = env
         .api
@@ -1774,7 +1896,10 @@ async fn test_reject_zero_dpu_instance_allocation_multiple_vpcs(
         })
         .await?;
 
-    let host_snapshot_rpc: forge::Machine = zero_dpu_host.host_snapshot.clone().into();
+    let host_snapshot_rpc = env
+        .find_machine(&zero_dpu_host.host_snapshot.id)
+        .await
+        .remove(0);
 
     let host_inband_segment = db::network_segment::find_by_name(&env.pool, "HOST_INBAND").await?;
     let host_inband_2_segment =
@@ -1814,6 +1939,15 @@ async fn test_reject_zero_dpu_instance_allocation_multiple_vpcs(
         host_inband_2_segment.id,
     );
     let flat_vpc_id = default_flat_vpc_id(&env).await;
+    assert_eq!(
+        instance_network_restrictions.vpc_binding(),
+        forge::HostVpcBindingType::VpcBindingBound,
+    );
+    let mut expected_vpc_ids = vec![flat_vpc_id, vpc_id_by_name(&env, "test flat vpc 2").await];
+    expected_vpc_ids.sort_unstable();
+    let mut bound_vpc_ids = instance_network_restrictions.bound_vpc_ids;
+    bound_vpc_ids.sort_unstable();
+    assert_eq!(bound_vpc_ids, expected_vpc_ids);
 
     // Allocate an auto-networked instance into the first Flat VPC. The second
     // HostInband segment is deliberately bound to a different Flat VPC, so

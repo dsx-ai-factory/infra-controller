@@ -20,7 +20,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use carbide_utils::none_if_empty::NoneIfEmpty;
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::rack::RackId;
 use mac_address::MacAddress;
 use nv_redfish::bmc_http::reqwest::Client as ReqwestClient;
@@ -39,8 +39,8 @@ fn parse_static_nvlink_domain_uuid(
     value: Option<&str>,
     endpoint_kind: &str,
     rack_id: Option<&str>,
-) -> Option<NvLinkDomainId> {
-    value.and_then(|value| match NvLinkDomainId::from_str(value) {
+) -> Option<NvLinkFabricId> {
+    value.and_then(|value| match NvLinkFabricId::from_str(value) {
         Ok(domain_uuid) => Some(domain_uuid),
         Err(error) => {
             tracing::warn!(
@@ -131,7 +131,7 @@ impl StaticEndpointSource {
                     "power_shelf",
                     cfg.rack_id.as_deref(),
                 )
-                .filter(|domain_uuid| domain_uuid != &NvLinkDomainId::nil());
+                .filter(|domain_uuid| domain_uuid != &NvLinkFabricId::nil());
 
                 Some(EndpointMetadata::PowerShelf(PowerShelfData {
                     id,
@@ -162,7 +162,7 @@ impl StaticEndpointSource {
                     "switch",
                     cfg.rack_id.as_deref(),
                 )
-                .filter(|domain_uuid| domain_uuid != &NvLinkDomainId::nil());
+                .filter(|domain_uuid| domain_uuid != &NvLinkFabricId::nil());
 
                 let endpoint_role = match switch.endpoint_role {
                     StaticSwitchEndpointRole::Bmc => SwitchEndpointRole::Bmc,
@@ -452,7 +452,7 @@ mod tests {
     #[tokio::test]
     async fn test_static_endpoint_with_switch_serial_sets_metadata() {
         let switch_id = test_switch_id("switch-a");
-        let nvlink_domain_uuid = NvLinkDomainId::new();
+        let nvlink_domain_uuid = NvLinkFabricId::new();
 
         let configs = vec![StaticBmcEndpoint {
             ip: ip("10.0.1.1"),
@@ -597,7 +597,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_static_switch_endpoint_omits_invalid_or_nil_domain_uuid() {
-        let nil_domain_uuid = NvLinkDomainId::nil().to_string();
+        let nil_domain_uuid = NvLinkFabricId::nil().to_string();
 
         let cases = [
             ("10.0.1.2", "11:22:33:44:55:67", "not-a-uuid"),
@@ -652,7 +652,7 @@ mod tests {
     #[tokio::test]
     async fn test_static_endpoint_with_power_shelf_metadata() {
         let power_shelf_id = test_power_shelf_id("power-shelf-a");
-        let domain_uuid = NvLinkDomainId::new();
+        let domain_uuid = NvLinkFabricId::new();
         let configs = vec![StaticBmcEndpoint {
             ip: ip("10.0.2.1"),
             port: Some(443),
@@ -702,7 +702,7 @@ mod tests {
             power_shelf: Some(StaticPowerShelfEndpoint {
                 id: Some(power_shelf_id.to_string()),
                 serial: None,
-                nvlink_domain_uuid: Some(NvLinkDomainId::nil().to_string()),
+                nvlink_domain_uuid: Some(NvLinkFabricId::nil().to_string()),
             }),
             switch: None,
             rack_id: None,

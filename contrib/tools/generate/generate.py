@@ -26,6 +26,10 @@ def main():
     parser.add_argument('--root', default=None, help='Repo root (passed through to backends that need it)')
     parser.add_argument('--docs-output', default=None, help='Directory for generated Markdown doc pages (ansible backend only)')
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--released-modules', default=None,
+                        help='JSON map of module name -> earliest published version '
+                             '(ansible backend; the release workflow builds it from '
+                             'the Galaxy publication record via release_history.py)')
     args = parser.parse_args()
 
     spec = load_spec(args.spec)
@@ -38,11 +42,12 @@ def main():
         # a sibling module) must surface its real traceback.
         if exc.name != 'backends.%s' % args.backend:
             raise
-        sys.exit('Unknown backend %r — create tools/generate/backends/%s.py to add it.' % (
+        sys.exit('Unknown backend %r — create contrib/tools/generate/backends/%s.py to add it.' % (
             args.backend, args.backend,
         ))
 
-    backend_mod.generate(spec, args.output, root=args.root, docs_output=args.docs_output, dry_run=args.dry_run)
+    backend_mod.generate(spec, args.output, root=args.root, docs_output=args.docs_output, dry_run=args.dry_run,
+                         released_modules=args.released_modules)
 
 
 if __name__ == '__main__':

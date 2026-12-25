@@ -28,12 +28,11 @@ use model::test_support::ManagedHostConfig;
 use rpc::forge::forge_agent_control_response::LegacyAction;
 use rpc::forge::forge_server::Forge;
 use rpc::forge_agent_control_response::Action;
-use rpc::machine_discovery::AttestKeyInfo;
 use rpc::{DiscoveryData, DiscoveryInfo, MachineDiscoveryInfo, MachineDiscoveryReporter};
 use strum::IntoEnumIterator;
 use tonic::Request;
 
-use super::tpm_attestation::{AK_NAME_SERIALIZED, AK_PUB_SERIALIZED, EK_PUB_SERIALIZED};
+use crate::test_support::tpm::TEST_TPM;
 use crate::tests::common::api_fixtures::{TestEnv, TestMachine, forge_agent_control};
 use crate::tests::common::rpc_builder::DhcpDiscovery;
 
@@ -105,11 +104,7 @@ pub(in crate::tests) async fn host_discover_machine(
 ) -> StableHostMachineId {
     let mut discovery_info = DiscoveryInfo::try_from(HardwareInfo::from(host_config)).unwrap();
 
-    discovery_info.attest_key_info = Some(AttestKeyInfo {
-        ek_pub: EK_PUB_SERIALIZED.to_vec(),
-        ak_pub: AK_PUB_SERIALIZED.to_vec(),
-        ak_name: AK_NAME_SERIALIZED.to_vec(),
-    });
+    discovery_info.attest_key_info = Some(TEST_TPM.key_info());
 
     let response = env
         .api
@@ -139,11 +134,7 @@ pub(in crate::tests) async fn host_discover_machine_with_reporter(
 ) -> MachineId {
     let mut discovery_info = DiscoveryInfo::try_from(HardwareInfo::from(host_config)).unwrap();
 
-    discovery_info.attest_key_info = Some(AttestKeyInfo {
-        ek_pub: EK_PUB_SERIALIZED.to_vec(),
-        ak_pub: AK_PUB_SERIALIZED.to_vec(),
-        ak_name: AK_NAME_SERIALIZED.to_vec(),
-    });
+    discovery_info.attest_key_info = Some(TEST_TPM.key_info());
 
     let response = env
         .api

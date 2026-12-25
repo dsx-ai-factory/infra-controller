@@ -702,7 +702,7 @@ mod tests {
 
     use carbide_test_support::Outcome::{Fails, Yields};
     use carbide_test_support::{Case, Check, check_cases, check_values};
-    use carbide_uuid::nvlink::NvLinkDomainId;
+    use carbide_uuid::nvlink::NvLinkFabricId;
     use model::hardware_info::MemoryDeviceGroup;
 
     use super::*;
@@ -1087,7 +1087,7 @@ mod tests {
 
     #[derive(Debug, PartialEq)]
     struct NvLinkProjection {
-        domain_uuid: Option<NvLinkDomainId>,
+        domain_uuid: Option<NvLinkFabricId>,
         chassis_serial: String,
         gpus: Vec<NvLinkGpuProjection>,
     }
@@ -1822,7 +1822,7 @@ mod tests {
         }
     }
 
-    fn nvlink_domain() -> NvLinkDomainId {
+    fn nvlink_domain() -> NvLinkFabricId {
         "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
             .parse()
             .expect("valid NVLink domain ID")

@@ -31,8 +31,8 @@ use hyper::http::StatusCode;
 
 use super::Base;
 use super::health::{
-    HealthHistoryRecord, HealthHistoryTable, fetch_machine_health_history,
-    fetch_power_shelf_health_history, fetch_rack_health_history, fetch_switch_health_history,
+    HealthHistoryTable, fetch_machine_health_history, fetch_power_shelf_health_history,
+    fetch_rack_health_history, fetch_switch_health_history,
 };
 
 #[derive(Template)]
@@ -50,7 +50,7 @@ struct HealthHistory {
 
 impl super::Base for HealthHistory {}
 
-/// Parses `id_str` into the typed id, then loads its health-history records via
+/// Parses `id_str` into the typed id, then loads its full health history via
 /// `fetch`. On failure it returns the HTTP response to send back (a `400` for an
 /// unparseable id, a `500` for a transport error), so callers can `?`-style
 /// short-circuit with `Err(response) => response`.
@@ -61,8 +61,8 @@ impl super::Base for HealthHistory {}
 async fn load_records<Id>(
     api: &Api,
     id_str: &str,
-    fetch: impl AsyncFn(&Api, &Id) -> Result<Vec<HealthHistoryRecord>, tonic::Status>,
-) -> Result<(Id, Vec<HealthHistoryRecord>), Response>
+    fetch: impl AsyncFn(&Api, &Id, u32) -> Result<HealthHistoryTable, tonic::Status>,
+) -> Result<(Id, HealthHistoryTable), Response>
 where
     Id: FromStr + std::fmt::Display,
 {
@@ -70,8 +70,9 @@ where
         return Err((StatusCode::BAD_REQUEST, "invalid id").into_response());
     };
 
-    match fetch(api, &id).await {
-        Ok(records) => Ok((id, records)),
+    // A zero page size requests every retained record.
+    match fetch(api, &id, 0).await {
+        Ok(history) => Ok((id, history)),
         Err(err) => {
             tracing::error!(error = %err, id = %id, "find health histories");
             Err((StatusCode::INTERNAL_SERVER_ERROR, String::new()).into_response())
@@ -84,13 +85,13 @@ fn render_page(
     id: String,
     object_type: &str,
     object_url_path: &str,
-    records: Vec<HealthHistoryRecord>,
+    history: HealthHistoryTable,
 ) -> Response {
     let display = HealthHistory {
         id,
         object_type: object_type.to_string(),
         object_url_path: object_url_path.to_string(),
-        history: HealthHistoryTable { records },
+        history,
     };
     (StatusCode::OK, Html(display.render().unwrap())).into_response()
 }
@@ -100,7 +101,7 @@ pub(super) async fn show_machine_health_history(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match load_records::<MachineId>(&state, &id, fetch_machine_health_history).await {
-        Ok((id, records)) => render_page(id.to_string(), "Host", "machine", records),
+        Ok((id, history)) => render_page(id.to_string(), "Host", "machine", history),
         Err(response) => response,
     }
 }
@@ -110,7 +111,7 @@ pub(super) async fn show_machine_health_history_json(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match load_records::<MachineId>(&state, &id, fetch_machine_health_history).await {
-        Ok((_id, records)) => (StatusCode::OK, Json(records)).into_response(),
+        Ok((_id, history)) => (StatusCode::OK, Json(history.records)).into_response(),
         Err(response) => response,
     }
 }
@@ -120,7 +121,7 @@ pub(super) async fn show_switch_health_history(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match load_records::<SwitchId>(&state, &id, fetch_switch_health_history).await {
-        Ok((id, records)) => render_page(id.to_string(), "Switch", "switch", records),
+        Ok((id, history)) => render_page(id.to_string(), "Switch", "switch", history),
         Err(response) => response,
     }
 }
@@ -130,7 +131,7 @@ pub(super) async fn show_switch_health_history_json(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match load_records::<SwitchId>(&state, &id, fetch_switch_health_history).await {
-        Ok((_id, records)) => (StatusCode::OK, Json(records)).into_response(),
+        Ok((_id, history)) => (StatusCode::OK, Json(history.records)).into_response(),
         Err(response) => response,
     }
 }
@@ -140,7 +141,7 @@ pub(super) async fn show_rack_health_history(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match load_records::<RackId>(&state, &id, fetch_rack_health_history).await {
-        Ok((id, records)) => render_page(id.to_string(), "Rack", "rack", records),
+        Ok((id, history)) => render_page(id.to_string(), "Rack", "rack", history),
         Err(response) => response,
     }
 }
@@ -150,7 +151,7 @@ pub(super) async fn show_rack_health_history_json(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match load_records::<RackId>(&state, &id, fetch_rack_health_history).await {
-        Ok((_id, records)) => (StatusCode::OK, Json(records)).into_response(),
+        Ok((_id, history)) => (StatusCode::OK, Json(history.records)).into_response(),
         Err(response) => response,
     }
 }
@@ -160,7 +161,7 @@ pub(super) async fn show_power_shelf_health_history(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match load_records::<PowerShelfId>(&state, &id, fetch_power_shelf_health_history).await {
-        Ok((id, records)) => render_page(id.to_string(), "Power Shelf", "power-shelf", records),
+        Ok((id, history)) => render_page(id.to_string(), "Power Shelf", "power-shelf", history),
         Err(response) => response,
     }
 }
@@ -170,7 +171,7 @@ pub(super) async fn show_power_shelf_health_history_json(
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match load_records::<PowerShelfId>(&state, &id, fetch_power_shelf_health_history).await {
-        Ok((_id, records)) => (StatusCode::OK, Json(records)).into_response(),
+        Ok((_id, history)) => (StatusCode::OK, Json(history.records)).into_response(),
         Err(response) => response,
     }
 }

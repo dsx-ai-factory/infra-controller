@@ -13,6 +13,14 @@ import (
 // the remaining readable JSON.
 const RedactedPlaceholder = "[REDACTED]"
 
+// EncryptedSecretsKey is the top-level key under which a redacted response
+// carries the ciphertext of its redacted fields. The ciphertext travels inside
+// the response body, not in a field beside it, so a workflow worker that
+// predates response redaction forwards it instead of dropping it. A message
+// field name cannot start with "@"; protojson uses that prefix only for the
+// "@type" key of google.protobuf.Any.
+const EncryptedSecretsKey = "@encryptedSecrets"
+
 // RedactSecrets removes the named top-level fields from payload, replacing each
 // present field with RedactedPlaceholder, and returns the redacted payload plus
 // a JSON object of the extracted secret fields. fields are JSON (for protojson
@@ -99,4 +107,40 @@ func MergeSecrets(redacted []byte, secretsJSON []byte) ([]byte, error) {
 		return nil, fmt.Errorf("merge secrets: %w", err)
 	}
 	return out, nil
+}
+
+// AttachEncryptedSecrets stores ciphertext in a redacted response under
+// EncryptedSecretsKey. redacted must be a JSON object.
+func AttachEncryptedSecrets(redacted []byte, ciphertext []byte) ([]byte, error) {
+	attachment, err := json.Marshal(map[string][]byte{EncryptedSecretsKey: ciphertext})
+	if err != nil {
+		return nil, fmt.Errorf("attach encrypted secrets: %w", err)
+	}
+	return MergeSecrets(redacted, attachment)
+}
+
+// DetachEncryptedSecrets undoes AttachEncryptedSecrets. A payload without
+// EncryptedSecretsKey, such as the response of a site agent that predates
+// response redaction, comes back unchanged with a nil ciphertext.
+func DetachEncryptedSecrets(payload []byte) (redacted []byte, ciphertext []byte, err error) {
+	var m map[string]json.RawMessage
+	unmarshalErr := json.Unmarshal(payload, &m)
+	if unmarshalErr != nil {
+		return nil, nil, fmt.Errorf("detach encrypted secrets: %w", unmarshalErr)
+	}
+	value, ok := m[EncryptedSecretsKey]
+	if !ok {
+		return payload, nil, nil
+	}
+
+	ciphertextErr := json.Unmarshal(value, &ciphertext)
+	if ciphertextErr != nil {
+		return nil, nil, fmt.Errorf("detach encrypted secrets: %w", ciphertextErr)
+	}
+	delete(m, EncryptedSecretsKey)
+	redacted, err = json.Marshal(m)
+	if err != nil {
+		return nil, nil, fmt.Errorf("detach encrypted secrets: %w", err)
+	}
+	return redacted, ciphertext, nil
 }

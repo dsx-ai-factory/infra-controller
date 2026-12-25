@@ -48,6 +48,20 @@ func TestRepeatableGetQuerySerialization(t *testing.T) {
 				"status":          {"Ready"},
 			},
 		},
+		{
+			name: "NVLink partition names use repeated query parameters",
+			path: "/v2/org/test-org/nico/nvlink-logical-partition",
+			execute: func(client *APIClient) error {
+				_, _, err := client.NVLinkLogicalPartitionAPI.GetAllNvlinkLogicalPartition(ctx, "test-org").
+					Name([]string{"partition-a", "partition-b"}).
+					Execute()
+				return err
+			},
+			query: url.Values{
+				"name":       {"partition-a", "partition-b"},
+				"pageNumber": {"1"},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::fmt::{Display, Write};
 
 use chrono::{DateTime, Utc};
+use config_version::ConfigVersion;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgRow;
@@ -235,15 +236,23 @@ impl Display for SkuComponentTpm {
     }
 }
 
-// Store information for communication between the state
-// machine and other components.  This is kept as a json
-// field in the machines table
+/// The controller revision on which Core accepted a SKU verification request.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SkuVerificationRequestRevision {
+    state_version: ConfigVersion,
+    requested_at: DateTime<Utc>,
+}
+
+/// SKU validation and matching status stored in the machine's `hw_sku_status` JSON.
 #[derive(Clone, Debug, Default, Deserialize, FromRow, Serialize)]
 pub struct SkuStatus {
-    // The time of the last SKU validation request or None.
-    // used by the state machine to determing if a machine needs
-    // to be validated against its assigned SKU
+    /// Time of the last SKU validation request, also exposed by the public API.
     pub verify_request_time: Option<DateTime<Utc>>,
+    /// Binds the matching request time to one controller revision. Older
+    /// writers only update `verify_request_time` and preserve other JSON fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[sqlx(default, json(nullable))]
+    pub verify_request_revision: Option<SkuVerificationRequestRevision>,
     // Periodically the state machine will attempt to find a match
     // for this machine.  This is the last time an attempt was made.
     // None means no attempt has been made.  This value is not valid
@@ -256,6 +265,26 @@ pub struct SkuStatus {
     // if the assigned SKU exists or the assigned SKU is not from the
     // expected machine.
     pub last_generate_attempt: Option<DateTime<Utc>>,
+}
+
+impl SkuStatus {
+    /// Check whether this request still applies to the supplied controller revision.
+    ///
+    /// # Arguments
+    /// * `revision` - Current machine state revision, also the time boundary for legacy requests.
+    pub(crate) fn verification_requested_for(&self, revision: ConfigVersion) -> bool {
+        let Some(requested_at) = self.verify_request_time else {
+            return false;
+        };
+        if let Some(request) = &self.verify_request_revision
+            && request.requested_at == requested_at
+        {
+            return request.state_version == revision;
+        }
+        // Rows written by an older Core use the timestamp alone, including
+        // when it overwrote a newer Core's request during a rolling upgrade.
+        requested_at > revision.timestamp()
+    }
 }
 
 /// First SKU schema version that validates storage by drive size range and
@@ -710,8 +739,37 @@ fn diff_storage_by_location(actual_sku: &Sku, expected_sku: &Sku, diffs: &mut Ve
 #[cfg(test)]
 mod tests {
     use carbide_test_support::{Check, check_values, value_scenarios};
+    use serde_json::json;
 
     use super::*;
+
+    /// Decode stored statuses as a mixed-version site would after the controller clock moves back.
+    #[test]
+    fn verification_request_survives_clock_skew_and_legacy_writes() {
+        // A second Core advanced the revision while its wall clock was behind.
+        let earlier_revision: ConfigVersion = "V4-T2000000".parse().unwrap();
+        let current_revision: ConfigVersion = "V5-T1000000".parse().unwrap();
+        let request_time = earlier_revision.timestamp();
+        let marker = json!({"state_version": earlier_revision, "requested_at": request_time});
+        value_scenarios!(run = |status| serde_json::from_value::<SkuStatus>(status).unwrap()
+            .verification_requested_for(current_revision);
+            // Comparing wall time here would replay the completed request.
+            "an advanced revision consumes a request with a later timestamp" {
+                json!({"verify_request_time": request_time, "verify_request_revision": marker}) => false,
+            }
+            // Pre-upgrade machines have no revision member in their stored JSON.
+            "a legacy row uses its public timestamp" {
+                json!({"verify_request_time": request_time}) => true,
+            }
+            // An older writer changes one JSON field and leaves this marker behind.
+            "a legacy writer replaced the timestamp after the marked request" {
+                json!({
+                    "verify_request_time": request_time + chrono::TimeDelta::seconds(1),
+                    "verify_request_revision": marker,
+                }) => true,
+            }
+        );
+    }
 
     #[test]
     fn discovered_drive_description_preserves_known_and_unknown_fields() {

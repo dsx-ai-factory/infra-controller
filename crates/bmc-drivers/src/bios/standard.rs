@@ -116,6 +116,14 @@ where
     ) -> Result<Option<bool>, PlatformError> {
         Ok(None)
     }
+
+    /// Redfish has no standard infinite-boot setting to stage.
+    async fn enable_infinite_boot(
+        &self,
+        _cx: &OpCx<'_, B>,
+    ) -> Result<DriverOutcome, PlatformError> {
+        Err(PlatformError::Unsupported)
+    }
 }
 
 #[cfg(test)]

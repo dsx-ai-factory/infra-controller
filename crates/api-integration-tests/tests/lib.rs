@@ -17,6 +17,8 @@
 // Keep these suites in one executable so libtest can run their environments in parallel.
 use db::TransactionVending as _;
 mod decommission;
+#[cfg(target_os = "linux")]
+mod mat_attestation;
 mod rack;
 
 use std::collections::{BTreeMap, HashMap};
@@ -236,7 +238,21 @@ async fn run_integration() -> eyre::Result<()> {
     // Begin the integration test by starting an API server. This will be shared between multiple
     // individual machine-a-tron-based tests, which can run in parallel against the same instance.
     let cancel_token = CancellationToken::new();
-    let server_handle_1 = utils::start_api_server(
+    // `exercise_ib_partition_mtu_fallback` and `prepare_measured_boot_metric_aliases` create
+    // fixtures after the machine scenarios. Shorten the IB controller and measured-boot collector
+    // intervals on both servers so their metrics appear without the shared config's longer waits.
+    // These intervals apply for the whole test.
+    let catalogue_overrides: toml::Table = toml::from_str(
+        r#"
+        [ib_partition_state_controller.controller]
+        iteration_time = "100ms"
+        processor_dispatch_interval = "50ms"
+
+        [measured_boot_collector]
+        run_interval = "1s"
+        "#,
+    )?;
+    let server_handle_1 = utils::start_api_server_with_config(
         &mut test_env,
         TestApiServerArgs {
             bmc_proxy: Some(HostPortPair::HostAndPort(
@@ -249,6 +265,7 @@ async fn run_integration() -> eyre::Result<()> {
             insecure_discovery: true,
         },
         cancel_token.clone(),
+        catalogue_overrides.clone(),
     )
     .await?;
     let first_startup_bindings = db::resource_pool::binding::all(&test_env.db_pool).await?;
@@ -266,7 +283,7 @@ async fn run_integration() -> eyre::Result<()> {
     assert_eq!(vni_binding.backend_name, None);
     assert!(!vni_binding.binding_id.is_nil());
 
-    let server_handle_2 = utils::start_api_server(
+    let server_handle_2 = utils::start_api_server_with_config(
         &mut test_env,
         TestApiServerArgs {
             bmc_proxy: Some(HostPortPair::HostAndPort(
@@ -279,6 +296,7 @@ async fn run_integration() -> eyre::Result<()> {
             insecure_discovery: true,
         },
         cancel_token.clone(),
+        catalogue_overrides,
     )
     .await?;
 
@@ -288,22 +306,29 @@ async fn run_integration() -> eyre::Result<()> {
         "the second server must reuse the first server's pool bindings"
     );
 
-    // Startup rejects remote bindings, so add this fixture after both servers
-    // start. Its missing accepted definition makes the direct poll below emit
-    // the unavailable counter for the catalogue.
+    // Insert unregistered bindings after startup. Their missing definitions emit
+    // each provider's unavailable counter without contacting an external service.
     let mut txn = test_env.db_pool.txn_begin().await?;
-    db::resource_pool::binding::bind_or_verify(
-        &mut txn,
-        &model::resource_pool::ResourcePoolSelection {
-            pool_name: "metrics-unregistered-pool".into(),
-            value_domain: ResourcePoolValueDomain::Integer,
-            backend_name: Some("metrics-provider".into()),
-            backend_kind: ResourcePoolBackendKind::Grpc,
-            authority_id: "metrics-provider".into(),
-            remote_pool: "metrics-pool".into(),
-        },
-    )
-    .await?;
+    for (name, backend_kind) in [
+        ("metrics-unregistered-grpc", ResourcePoolBackendKind::Grpc),
+        (
+            "metrics-unregistered-postgres",
+            ResourcePoolBackendKind::Postgres,
+        ),
+    ] {
+        db::resource_pool::binding::bind_or_verify(
+            &mut txn,
+            &model::resource_pool::ResourcePoolSelection {
+                pool_name: name.into(),
+                value_domain: ResourcePoolValueDomain::Integer,
+                backend_name: Some(name.into()),
+                backend_kind,
+                authority_id: name.into(),
+                remote_pool: "metrics-pool".into(),
+            },
+        )
+        .await?;
+    }
     txn.commit().await?;
 
     // Observable MQTT instruments export their initial zeros without a broker
@@ -578,6 +603,7 @@ async fn run_integration() -> eyre::Result<()> {
         r#"carbide_resourcepool_stats_fresh{pool="vpc-vni"} 1"#,
         r#"carbide_resourcepool_stats_last_success_timestamp_seconds{pool="vpc-vni"}"#,
         r#"carbide_resourcepool_stats_poll_failures_total{backend="grpc",failure="unavailable"}"#,
+        r#"carbide_resourcepool_stats_poll_failures_total{backend="postgres",failure="unavailable"}"#,
     ] {
         metrics::wait_for_metric_line(&test_env.carbide_metrics_addrs, line).await?;
     }
@@ -691,7 +717,30 @@ async fn run_integration() -> eyre::Result<()> {
         )
         .await?;
     }
+    for name in [
+        "carbide_site_explorer_create_power_shelves_latency_seconds",
+        "carbide_site_explorer_create_switches_latency_seconds",
+    ] {
+        metrics::wait_for_metric_line(
+            &test_env.carbide_metrics_addrs,
+            &format!("# TYPE {name} histogram\n"),
+        )
+        .await?;
+    }
     let mut metric_infos = metrics::collect_metric_infos(&test_env.carbide_metrics_addrs)?;
+    for name in [
+        "carbide_site_explorer_create_power_shelves_latency_seconds",
+        "carbide_site_explorer_create_switches_latency_seconds",
+        "site_explorer_create_power_shelves_latency_seconds",
+        "site_explorer_create_switches_latency_seconds",
+    ] {
+        assert!(
+            metric_infos
+                .iter()
+                .any(|metric| metric.name == name && metric.ty == "histogram"),
+            "creation histogram {name} must come from the live API scrape",
+        );
+    }
     metric_infos.push(collect_ssh_console_metric_info().await?);
     metric_infos.extend(collect_dhcp_metric_infos().await?);
     metric_infos.extend(metrics::parse_metric_infos(
@@ -2530,6 +2579,7 @@ where
         bmc_mock_certs_dir: None,
         configure_carbide_bmc_proxy_host: None,
         persist_dir: None,
+        tpm: None,
         cleanup_on_quit: false,
         register_expected_machines: true,
         host_bmc_password: None,

@@ -76,18 +76,24 @@ data:
           "standardFlowEnabled": true,
           "implicitFlowEnabled": false,
           "fullScopeAllowed": true,
+          "attributes": {
+            "pkce.code.challenge.method": "S256"
+          },
           "defaultClientScopes": [
             "web-origins",
             "acr",
             "profile",
             "roles",
-            "email"
+            "email",
+            "basic",
+            "service_account"
           ],
           "optionalClientScopes": [
             "address",
             "phone",
             "offline_access",
-            "microprofile-jwt"
+            "microprofile-jwt",
+            "kc-admin-api"
           ],
           "protocolMappers": [
             {
@@ -209,7 +215,8 @@ data:
         "email",
         "roles",
         "web-origins",
-        "acr"
+        "acr",
+        "basic"
       ],
       "defaultOptionalClientScopes": [
         "offline_access",

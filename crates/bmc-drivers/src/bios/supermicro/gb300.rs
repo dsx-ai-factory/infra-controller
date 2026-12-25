@@ -5,14 +5,15 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
+    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, FixedBiosSettings, OpCx,
+    PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 
 use crate::bios::attributes::BiosAttribute;
-use crate::bios::nvidia::gbx00::with_option_roms_enabled;
+use crate::bios::nvidia::gbx00::{OPTION_ROMS, with_option_roms_enabled};
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, expected};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected};
 use crate::resources::RedfishResourcesExt as _;
 
 /// Supermicro GB300 NVL compute trays: NVIDIA tray firmware naming the UEFI
@@ -25,6 +26,10 @@ const UEFI_PASSWORD_NAME: &str = "AdminPassword";
 const ATTRIBUTES: &[BiosAttribute] =
     &[BiosAttribute::string("SecurityDeviceSupport", "Enabled").required()];
 
+fn reserved() -> FixedBiosSettings {
+    FixedBiosSettings::new(exact(ATTRIBUTES).chain([OPTION_ROMS]))
+}
+
 #[async_trait]
 impl<B: Bmc> Bios<B> for Gb300Bios
 where
@@ -34,6 +39,10 @@ where
         &StandardBios
     }
 
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        reserved()
+    }
+
     async fn apply(
         &self,
         cx: &OpCx<'_, B>,
@@ -41,7 +50,10 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<DriverOutcome, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        let wanted = with_option_roms_enabled(expected(ATTRIBUTES, &current, profile), &current);
+        let wanted = with_option_roms_enabled(
+            expected(ATTRIBUTES, &current, profile, &reserved()),
+            &current,
+        );
         cx.stage_bios_attributes(&wanted.attributes).await
     }
 
@@ -52,7 +64,10 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<BiosStatus, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        let wanted = with_option_roms_enabled(expected(ATTRIBUTES, &current, profile), &current);
+        let wanted = with_option_roms_enabled(
+            expected(ATTRIBUTES, &current, profile, &reserved()),
+            &current,
+        );
         Ok(compare(&current, &wanted))
     }
 

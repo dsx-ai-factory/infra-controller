@@ -25,7 +25,7 @@ var _ MappedNullable = &ExploredManager{}
 // ExploredManager Redfish Manager reported during exploration.
 type ExploredManager struct {
 	Id                 string                      `json:"id"`
-	EthernetInterfaces []ExploredEthernetInterface `json:"ethernetInterfaces,omitempty"`
+	EthernetInterfaces []ExploredEthernetInterface `json:"ethernetInterfaces"`
 }
 
 type _ExploredManager ExploredManager
@@ -34,9 +34,10 @@ type _ExploredManager ExploredManager
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExploredManager(id string) *ExploredManager {
+func NewExploredManager(id string, ethernetInterfaces []ExploredEthernetInterface) *ExploredManager {
 	this := ExploredManager{}
 	this.Id = id
+	this.EthernetInterfaces = ethernetInterfaces
 	return &this
 }
 
@@ -72,17 +73,19 @@ func (o *ExploredManager) SetId(v string) {
 	o.Id = v
 }
 
-// GetEthernetInterfaces returns the EthernetInterfaces field value if set, zero value otherwise.
+// GetEthernetInterfaces returns the EthernetInterfaces field value
+// If the value is explicit nil, the zero value for []ExploredEthernetInterface will be returned
 func (o *ExploredManager) GetEthernetInterfaces() []ExploredEthernetInterface {
-	if o == nil || IsNil(o.EthernetInterfaces) {
+	if o == nil {
 		var ret []ExploredEthernetInterface
 		return ret
 	}
+
 	return o.EthernetInterfaces
 }
 
-// GetEthernetInterfacesOk returns a tuple with the EthernetInterfaces field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetEthernetInterfacesOk returns a tuple with the EthernetInterfaces field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *ExploredManager) GetEthernetInterfacesOk() ([]ExploredEthernetInterface, bool) {
 	if o == nil || IsNil(o.EthernetInterfaces) {
 		return nil, false
@@ -90,16 +93,7 @@ func (o *ExploredManager) GetEthernetInterfacesOk() ([]ExploredEthernetInterface
 	return o.EthernetInterfaces, true
 }
 
-// HasEthernetInterfaces returns a boolean if a field has been set.
-func (o *ExploredManager) HasEthernetInterfaces() bool {
-	if o != nil && !IsNil(o.EthernetInterfaces) {
-		return true
-	}
-
-	return false
-}
-
-// SetEthernetInterfaces gets a reference to the given []ExploredEthernetInterface and assigns it to the EthernetInterfaces field.
+// SetEthernetInterfaces sets field value
 func (o *ExploredManager) SetEthernetInterfaces(v []ExploredEthernetInterface) {
 	o.EthernetInterfaces = v
 }
@@ -115,34 +109,11 @@ func (o ExploredManager) MarshalJSON() ([]byte, error) {
 func (o ExploredManager) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["id"] = o.Id
-	if !IsNil(o.EthernetInterfaces) {
-		toSerialize["ethernetInterfaces"] = o.EthernetInterfaces
-	}
+	toSerialize["ethernetInterfaces"] = o.EthernetInterfaces
 	return toSerialize, nil
 }
 
 func (o *ExploredManager) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varExploredManager := _ExploredManager{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -155,6 +126,39 @@ func (o *ExploredManager) UnmarshalJSON(data []byte) (err error) {
 	*o = ExploredManager(varExploredManager)
 
 	return err
+}
+
+func (o *ExploredManager) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredManager")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["ethernetInterfaces"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "ethernetInterfaces")
+	}
+
+	varExploredManager := _ExploredManager{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredManager)
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredManager(varExploredManager)
+	return nil
 }
 
 type NullableExploredManager struct {

@@ -34,9 +34,9 @@ type CredentialRotationStatus struct {
 	// Number of devices currently in a rotation backoff window.
 	Quarantined uint64 `json:"quarantined"`
 	// MAC addresses of the quarantined devices.
-	QuarantinedDeviceMacs []string `json:"quarantinedDeviceMacs,omitempty"`
+	QuarantinedDeviceMacs []string `json:"quarantinedDeviceMacs"`
 	// When the current target version was staged.
-	Started NullableTime `json:"started,omitempty"`
+	Started NullableTime `json:"started"`
 	// True only when every device in the queried set has reached the target with none pending and none quarantined.
 	Complete bool                            `json:"complete"`
 	Device   *DeviceCredentialRotationStatus `json:"device,omitempty"`
@@ -48,12 +48,14 @@ type _CredentialRotationStatus CredentialRotationStatus
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewCredentialRotationStatus(targetVersion uint32, converged uint64, pending uint64, quarantined uint64, complete bool) *CredentialRotationStatus {
+func NewCredentialRotationStatus(targetVersion uint32, converged uint64, pending uint64, quarantined uint64, quarantinedDeviceMacs []string, started NullableTime, complete bool) *CredentialRotationStatus {
 	this := CredentialRotationStatus{}
 	this.TargetVersion = targetVersion
 	this.Converged = converged
 	this.Pending = pending
 	this.Quarantined = quarantined
+	this.QuarantinedDeviceMacs = quarantinedDeviceMacs
+	this.Started = started
 	this.Complete = complete
 	return &this
 }
@@ -162,17 +164,19 @@ func (o *CredentialRotationStatus) SetQuarantined(v uint64) {
 	o.Quarantined = v
 }
 
-// GetQuarantinedDeviceMacs returns the QuarantinedDeviceMacs field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetQuarantinedDeviceMacs returns the QuarantinedDeviceMacs field value
+// If the value is explicit nil, the zero value for []string will be returned
 func (o *CredentialRotationStatus) GetQuarantinedDeviceMacs() []string {
 	if o == nil {
 		var ret []string
 		return ret
 	}
+
 	return o.QuarantinedDeviceMacs
 }
 
-// GetQuarantinedDeviceMacsOk returns a tuple with the QuarantinedDeviceMacs field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetQuarantinedDeviceMacsOk returns a tuple with the QuarantinedDeviceMacs field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *CredentialRotationStatus) GetQuarantinedDeviceMacsOk() ([]string, bool) {
 	if o == nil || IsNil(o.QuarantinedDeviceMacs) {
 		return nil, false
@@ -180,30 +184,23 @@ func (o *CredentialRotationStatus) GetQuarantinedDeviceMacsOk() ([]string, bool)
 	return o.QuarantinedDeviceMacs, true
 }
 
-// HasQuarantinedDeviceMacs returns a boolean if a field has been set.
-func (o *CredentialRotationStatus) HasQuarantinedDeviceMacs() bool {
-	if o != nil && !IsNil(o.QuarantinedDeviceMacs) {
-		return true
-	}
-
-	return false
-}
-
-// SetQuarantinedDeviceMacs gets a reference to the given []string and assigns it to the QuarantinedDeviceMacs field.
+// SetQuarantinedDeviceMacs sets field value
 func (o *CredentialRotationStatus) SetQuarantinedDeviceMacs(v []string) {
 	o.QuarantinedDeviceMacs = v
 }
 
-// GetStarted returns the Started field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetStarted returns the Started field value
+// If the value is explicit nil, the zero value for time.Time will be returned
 func (o *CredentialRotationStatus) GetStarted() time.Time {
-	if o == nil || IsNil(o.Started.Get()) {
+	if o == nil || o.Started.Get() == nil {
 		var ret time.Time
 		return ret
 	}
+
 	return *o.Started.Get()
 }
 
-// GetStartedOk returns a tuple with the Started field value if set, nil otherwise
+// GetStartedOk returns a tuple with the Started field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *CredentialRotationStatus) GetStartedOk() (*time.Time, bool) {
@@ -213,28 +210,9 @@ func (o *CredentialRotationStatus) GetStartedOk() (*time.Time, bool) {
 	return o.Started.Get(), o.Started.IsSet()
 }
 
-// HasStarted returns a boolean if a field has been set.
-func (o *CredentialRotationStatus) HasStarted() bool {
-	if o != nil && o.Started.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetStarted gets a reference to the given NullableTime and assigns it to the Started field.
+// SetStarted sets field value
 func (o *CredentialRotationStatus) SetStarted(v time.Time) {
 	o.Started.Set(&v)
-}
-
-// SetStartedNil sets the value for Started to be an explicit nil
-func (o *CredentialRotationStatus) SetStartedNil() {
-	o.Started.Set(nil)
-}
-
-// UnsetStarted ensures that no value is present for Started, not even an explicit nil
-func (o *CredentialRotationStatus) UnsetStarted() {
-	o.Started.Unset()
 }
 
 // GetComplete returns the Complete field value
@@ -307,12 +285,8 @@ func (o CredentialRotationStatus) ToMap() (map[string]interface{}, error) {
 	toSerialize["converged"] = o.Converged
 	toSerialize["pending"] = o.Pending
 	toSerialize["quarantined"] = o.Quarantined
-	if o.QuarantinedDeviceMacs != nil {
-		toSerialize["quarantinedDeviceMacs"] = o.QuarantinedDeviceMacs
-	}
-	if o.Started.IsSet() {
-		toSerialize["started"] = o.Started.Get()
-	}
+	toSerialize["quarantinedDeviceMacs"] = o.QuarantinedDeviceMacs
+	toSerialize["started"] = o.Started.Get()
 	toSerialize["complete"] = o.Complete
 	if !IsNil(o.Device) {
 		toSerialize["device"] = o.Device
@@ -321,31 +295,6 @@ func (o CredentialRotationStatus) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *CredentialRotationStatus) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"targetVersion",
-		"converged",
-		"pending",
-		"quarantined",
-		"complete",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varCredentialRotationStatus := _CredentialRotationStatus{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -358,6 +307,46 @@ func (o *CredentialRotationStatus) UnmarshalJSON(data []byte) (err error) {
 	*o = CredentialRotationStatus(varCredentialRotationStatus)
 
 	return err
+}
+
+func (o *CredentialRotationStatus) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"targetVersion",
+		"converged",
+		"pending",
+		"quarantined",
+		"complete",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into CredentialRotationStatus")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["quarantinedDeviceMacs"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "quarantinedDeviceMacs")
+	}
+	if _, exists := allProperties["started"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "started")
+	}
+
+	varCredentialRotationStatus := _CredentialRotationStatus{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varCredentialRotationStatus)
+	if err != nil {
+		return err
+	}
+
+	*o = CredentialRotationStatus(varCredentialRotationStatus)
+	return nil
 }
 
 type NullableCredentialRotationStatus struct {

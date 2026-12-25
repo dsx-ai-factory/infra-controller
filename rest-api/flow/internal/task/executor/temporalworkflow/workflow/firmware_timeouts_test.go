@@ -82,8 +82,8 @@ func TestFirmwareControl_LongSequentialStages(t *testing.T) {
 	expectTaskUpdateActivities(env)
 	env.OnActivity(stubStartFirmwareUpdate, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 	var computeReady, switchReady atomic.Bool
-	env.RegisterDelayedCallback(func() { computeReady.Store(true) }, 58*time.Minute)
-	env.RegisterDelayedCallback(func() { switchReady.Store(true) }, 78*time.Minute)
+	env.RegisterDelayedCallback(func() { computeReady.Store(true) }, 80*time.Minute)
+	env.RegisterDelayedCallback(func() { switchReady.Store(true) }, 160*time.Minute)
 	env.OnActivity(stubGetFirmwareUpdateStatus, mock.Anything, mock.Anything).Return(
 		func(_ context.Context, target common.Target) (*activitypkg.GetFirmwareStatusResult, error) {
 			ready := computeReady.Load()
@@ -100,7 +100,7 @@ func TestFirmwareControl_LongSequentialStages(t *testing.T) {
 	started := env.Now()
 	env.ExecuteWorkflow(firmwareControl, req, info)
 	require.NoError(t, env.GetWorkflowError())
-	require.Equal(t, 78*time.Minute, env.Now().Sub(started))
+	require.Equal(t, 160*time.Minute, env.Now().Sub(started))
 }
 
 func TestFirmwareStepExecutionTimeout(t *testing.T) {

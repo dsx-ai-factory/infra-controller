@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the ExploredMachineBootInterfaceTarget type satisfies the MappedNullable interface at compile time
@@ -22,16 +24,20 @@ var _ MappedNullable = &ExploredMachineBootInterfaceTarget{}
 
 // ExploredMachineBootInterfaceTarget Boot-interface target assessed during exploration.
 type ExploredMachineBootInterfaceTarget struct {
-	Pair    *ExploredMachineBootInterfacePair `json:"pair,omitempty"`
-	MacOnly NullableString                    `json:"macOnly,omitempty"`
+	Pair    NullableExploredMachineBootInterfacePair `json:"pair"`
+	MacOnly NullableString                           `json:"macOnly"`
 }
+
+type _ExploredMachineBootInterfaceTarget ExploredMachineBootInterfaceTarget
 
 // NewExploredMachineBootInterfaceTarget instantiates a new ExploredMachineBootInterfaceTarget object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExploredMachineBootInterfaceTarget() *ExploredMachineBootInterfaceTarget {
+func NewExploredMachineBootInterfaceTarget(pair NullableExploredMachineBootInterfacePair, macOnly NullableString) *ExploredMachineBootInterfaceTarget {
 	this := ExploredMachineBootInterfaceTarget{}
+	this.Pair = pair
+	this.MacOnly = macOnly
 	return &this
 }
 
@@ -43,48 +49,44 @@ func NewExploredMachineBootInterfaceTargetWithDefaults() *ExploredMachineBootInt
 	return &this
 }
 
-// GetPair returns the Pair field value if set, zero value otherwise.
+// GetPair returns the Pair field value
+// If the value is explicit nil, the zero value for ExploredMachineBootInterfacePair will be returned
 func (o *ExploredMachineBootInterfaceTarget) GetPair() ExploredMachineBootInterfacePair {
-	if o == nil || IsNil(o.Pair) {
+	if o == nil || o.Pair.Get() == nil {
 		var ret ExploredMachineBootInterfacePair
 		return ret
 	}
-	return *o.Pair
+
+	return *o.Pair.Get()
 }
 
-// GetPairOk returns a tuple with the Pair field value if set, nil otherwise
+// GetPairOk returns a tuple with the Pair field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredMachineBootInterfaceTarget) GetPairOk() (*ExploredMachineBootInterfacePair, bool) {
-	if o == nil || IsNil(o.Pair) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Pair, true
+	return o.Pair.Get(), o.Pair.IsSet()
 }
 
-// HasPair returns a boolean if a field has been set.
-func (o *ExploredMachineBootInterfaceTarget) HasPair() bool {
-	if o != nil && !IsNil(o.Pair) {
-		return true
-	}
-
-	return false
-}
-
-// SetPair gets a reference to the given ExploredMachineBootInterfacePair and assigns it to the Pair field.
+// SetPair sets field value
 func (o *ExploredMachineBootInterfaceTarget) SetPair(v ExploredMachineBootInterfacePair) {
-	o.Pair = &v
+	o.Pair.Set(&v)
 }
 
-// GetMacOnly returns the MacOnly field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMacOnly returns the MacOnly field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredMachineBootInterfaceTarget) GetMacOnly() string {
-	if o == nil || IsNil(o.MacOnly.Get()) {
+	if o == nil || o.MacOnly.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.MacOnly.Get()
 }
 
-// GetMacOnlyOk returns a tuple with the MacOnly field value if set, nil otherwise
+// GetMacOnlyOk returns a tuple with the MacOnly field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredMachineBootInterfaceTarget) GetMacOnlyOk() (*string, bool) {
@@ -94,28 +96,9 @@ func (o *ExploredMachineBootInterfaceTarget) GetMacOnlyOk() (*string, bool) {
 	return o.MacOnly.Get(), o.MacOnly.IsSet()
 }
 
-// HasMacOnly returns a boolean if a field has been set.
-func (o *ExploredMachineBootInterfaceTarget) HasMacOnly() bool {
-	if o != nil && o.MacOnly.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMacOnly gets a reference to the given NullableString and assigns it to the MacOnly field.
+// SetMacOnly sets field value
 func (o *ExploredMachineBootInterfaceTarget) SetMacOnly(v string) {
 	o.MacOnly.Set(&v)
-}
-
-// SetMacOnlyNil sets the value for MacOnly to be an explicit nil
-func (o *ExploredMachineBootInterfaceTarget) SetMacOnlyNil() {
-	o.MacOnly.Set(nil)
-}
-
-// UnsetMacOnly ensures that no value is present for MacOnly, not even an explicit nil
-func (o *ExploredMachineBootInterfaceTarget) UnsetMacOnly() {
-	o.MacOnly.Unset()
 }
 
 func (o ExploredMachineBootInterfaceTarget) MarshalJSON() ([]byte, error) {
@@ -128,13 +111,58 @@ func (o ExploredMachineBootInterfaceTarget) MarshalJSON() ([]byte, error) {
 
 func (o ExploredMachineBootInterfaceTarget) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Pair) {
-		toSerialize["pair"] = o.Pair
-	}
-	if o.MacOnly.IsSet() {
-		toSerialize["macOnly"] = o.MacOnly.Get()
-	}
+	toSerialize["pair"] = o.Pair.Get()
+	toSerialize["macOnly"] = o.MacOnly.Get()
 	return toSerialize, nil
+}
+
+func (o *ExploredMachineBootInterfaceTarget) UnmarshalJSON(data []byte) (err error) {
+	varExploredMachineBootInterfaceTarget := _ExploredMachineBootInterfaceTarget{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExploredMachineBootInterfaceTarget)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredMachineBootInterfaceTarget(varExploredMachineBootInterfaceTarget)
+
+	return err
+}
+
+func (o *ExploredMachineBootInterfaceTarget) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredMachineBootInterfaceTarget")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["pair"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "pair")
+	}
+	if _, exists := allProperties["macOnly"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "macOnly")
+	}
+
+	varExploredMachineBootInterfaceTarget := _ExploredMachineBootInterfaceTarget{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredMachineBootInterfaceTarget)
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredMachineBootInterfaceTarget(varExploredMachineBootInterfaceTarget)
+	return nil
 }
 
 type NullableExploredMachineBootInterfaceTarget struct {

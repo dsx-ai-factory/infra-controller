@@ -24,10 +24,17 @@ The site controller runs the NICo control plane on a Kubernetes cluster. A minim
 
 ### DPUs on Site Controller
 
-Data processing units (DPUs) are generally preferred in nodes hosting the NICo control plane components, but not strictly required. DPUs in these nodes are, however, the configuration that NICo QA regularly tests. If your site controller nodes are equipped with Bluefield-3 DPUs, ensure the following requirements are met:
+Data processing units (DPUs) are preferred but not required on site controller
+nodes. NICo QA regularly tests controllers with DPUs. Controller hardware
+does not switch DOCA Platform Framework (DPF) provisioning on or off for
+managed hosts. Setup installs DPF by default. Pass `--skip-dpf` if your
+deployment does not use it. Refer to
+[Choose Whether to Install DPF](../quick-start.md#choose-whether-to-install-dpf).
+
+If your site controller nodes have BlueField-3 DPUs, meet these requirements:
 
 - You have the correct DPU power cable from the server vendor.
-- The Bluefield-3's operating mode is DPU mode.
+- Set the BlueField-3 to DPU mode.
 - For BF3 DPUs, verify link speed and optics: BF3 runs at 200 Gb, so match ports to 200 Gb-capable optics, fiber, or DACs.
 - Verify that the DPU can connect to the outside world (`curl -I https://www.nvidia.com`).
 - The DPUs use the [tested BlueField-3 software versions](../../hcl.md#dpus).
@@ -40,9 +47,10 @@ NICo's control plane pods (DHCP, DNS, API, PXE, SSH console, and others) must be
 - The admin network
 - Tenant VPCs
 
-The reference architecture is MetalLB advertising L3 LoadBalancer VIPs to the site controller's DPU uplinks (if DPUs are present) or directly to the ToR switches (if site controller nodes have no DPUs).
-
-For better traffic isolation and routing, configure the LoadBalancer endpoints for NICo pods as route-tagged prefixes and import them into the admin and VPC routing profiles. See [VPC Routing Profiles](../../manuals/vpc/vpc_routing_profiles.md).
+In the reference architecture, MetalLB advertises Layer 3 `LoadBalancer` VIPs to BGP peers on the site controller DPUs. If the site controller
+nodes have no DPUs, MetalLB peers with the top-of-rack (ToR) switches. For Fabric Nearest Neighbor (FNN) sites, refer to
+[NICo service VIP reachability](../../manuals/vpc/vpc_routing_profiles.md#nico-service-vip-reachability) for the EVPN route target
+(`<asn>:50100` by convention) and the import and export policies for both topologies.
 
 ## Compute Systems (Managed Hosts)
 

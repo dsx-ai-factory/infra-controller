@@ -21,7 +21,6 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operationrules"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	taskdef "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/task"
-	identifier "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/Identifier"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/deviceinfo"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/errors"
@@ -29,7 +28,6 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/utils"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/bmc"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/component"
-	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/nvldomain"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/rack"
 )
 
@@ -93,15 +91,6 @@ func ComponentFrom(dao model.Component) *component.Component {
 		bmcsByType[t] = append(bmcsByType[t], BMCFrom(bd))
 	}
 
-	var nvlDomainID uuid.UUID
-	var nvlDomainExternalID *string
-	if dao.Rack != nil && dao.Rack.NVLDomainID != uuid.Nil {
-		nvlDomainID = dao.Rack.NVLDomainID
-		if dao.Rack.NVLDomain != nil {
-			nvlDomainExternalID = dao.Rack.NVLDomain.ExternalID
-		}
-	}
-
 	rackExternalID := ""
 	if dao.Rack != nil && dao.Rack.ExternalID != nil {
 		rackExternalID = *dao.Rack.ExternalID
@@ -123,16 +112,14 @@ func ComponentFrom(dao model.Component) *component.Component {
 			TrayIndex: dao.TrayIndex,
 			HostID:    dao.HostID,
 		},
-		BmcsByType:          bmcsByType,
-		ComponentID:         cutil.GetValueOrZero(dao.ComponentID),
-		RackID:              dao.RackID,
-		RackExternalID:      rackExternalID,
-		NVLDomainID:         nvlDomainID,
-		NVLDomainExternalID: nvlDomainExternalID,
-		PowerState:          powerStateFromDAO(dao.PowerState),
-		Status:              dao.Status,
-		Health:              dao.Health,
-		LeakStatus:          dao.LeakStatus,
+		BmcsByType:     bmcsByType,
+		ComponentID:    cutil.GetValueOrZero(dao.ComponentID),
+		RackID:         dao.RackID,
+		RackExternalID: rackExternalID,
+		PowerState:     powerStateFromDAO(dao.PowerState),
+		Status:         dao.Status,
+		Health:         dao.Health,
+		LeakStatus:     dao.LeakStatus,
 	}
 }
 
@@ -142,19 +129,11 @@ func RackFrom(dao *model.Rack) *rack.Rack {
 		return nil
 	}
 	modelName, description := rackMetadataFromDescription(dao.Description)
-	var domainExternalID *string
-	if dao.NVLDomain != nil {
-		domainExternalID = dao.NVLDomain.ExternalID
-	}
 
 	components := make([]component.Component, 0, len(dao.Components))
 	for _, c := range dao.Components {
 		converted := ComponentFrom(c)
 		converted.RackExternalID = cutil.GetValueOrZero(dao.ExternalID)
-		converted.NVLDomainExternalID = domainExternalID
-		if dao.NVLDomainID != uuid.Nil {
-			converted.NVLDomainID = dao.NVLDomainID
-		}
 		components = append(components, *converted)
 	}
 
@@ -172,10 +151,8 @@ func RackFrom(dao *model.Rack) *rack.Rack {
 		Loc: location.New(
 			[]byte(utils.MapToJSONString(dao.Location)),
 		),
-		Components:          components,
-		NVLDomainID:         dao.NVLDomainID,
-		NVLDomainExternalID: domainExternalID,
-		Health:              dao.Health,
+		Components: components,
+		Health:     dao.Health,
 	}
 }
 
@@ -205,18 +182,6 @@ func rackMetadataFromDescription(stored map[string]any) (string, string) {
 	}
 
 	return modelName, utils.MapToJSONString(publicDescription)
-}
-
-// NVLDomainFrom converts a DAO NVLDomain model to its domain object.
-func NVLDomainFrom(dao *model.NVLDomain) *nvldomain.NVLDomain {
-	if dao == nil {
-		return nil
-	}
-
-	return &nvldomain.NVLDomain{
-		Identifier:    identifier.Identifier{ID: dao.ID, Name: dao.Name, ExternalID: cutil.GetValueOrZero(dao.ExternalID)},
-		NMXCClusterID: dao.NMXCClusterID,
-	}
 }
 
 // TaskFrom converts a persisted task to its domain representation and rejects
@@ -368,26 +333,7 @@ func RackTo(r *rack.Rack) *model.Rack {
 		Description:  description,
 		Location:     r.Loc.ToMap(),
 		Components:   components,
-		NVLDomainID:  r.NVLDomainID,
 		Health:       r.Health,
-	}
-}
-
-// NVLDomainTo converts NVLDomain from internal model to DAO model
-func NVLDomainTo(n *nvldomain.NVLDomain) *model.NVLDomain {
-	if n == nil {
-		return nil
-	}
-
-	var externalID *string
-	if n.Identifier.ExternalID != "" {
-		externalID = &n.Identifier.ExternalID
-	}
-	return &model.NVLDomain{
-		ID:            n.Identifier.ID,
-		Name:          n.Identifier.Name,
-		ExternalID:    externalID,
-		NMXCClusterID: n.NMXCClusterID,
 	}
 }
 

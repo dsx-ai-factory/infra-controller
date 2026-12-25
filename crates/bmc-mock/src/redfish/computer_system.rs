@@ -114,6 +114,7 @@ pub(crate) fn add_routes<C: Callbacks + 'static>(
     const LOG_ENTRY_ID: &str = "{log_entry_id}";
     const PROCESSOR_ID: &str = "{processor_id}";
     const MEMORY_ID: &str = "{memory_id}";
+    const STORAGE_ID: &str = "{storage_id}";
     let bios = redfish::bios::resource(SYSTEM_ID);
     let routes = r
         .route(&collection().odata_id, get(get_system_collection::<C>))
@@ -124,7 +125,7 @@ pub(crate) fn add_routes<C: Callbacks + 'static>(
         .route(&reset_target(SYSTEM_ID), post(post_reset_system::<C>))
         .route(
             &bmc_vendor.make_settings_odata_id(&resource(SYSTEM_ID)),
-            patch(patch_settings::<C>),
+            get(get_system_settings::<C>).patch(patch_settings::<C>),
         )
         .route(
             &redfish::ethernet_interface::system_resource(SYSTEM_ID, ETH_ID).odata_id,
@@ -149,7 +150,7 @@ pub(crate) fn add_routes<C: Callbacks + 'static>(
         .route(
             &bmc_vendor
                 .make_settings_odata_id(&redfish::boot_option::resource(SYSTEM_ID, BOOT_OPTION_ID)),
-            patch(patch_boot_option_settings::<C>),
+            get(get_boot_option_settings::<C>).patch(patch_boot_option_settings::<C>),
         )
         .route(
             &bios.odata_id,
@@ -184,6 +185,10 @@ pub(crate) fn add_routes<C: Callbacks + 'static>(
             get(get_storage_collection::<C>),
         )
         .route(
+            &redfish::storage::system_resource(SYSTEM_ID, STORAGE_ID).odata_id,
+            get(get_storage::<C>),
+        )
+        .route(
             &redfish::processor::system_collection(SYSTEM_ID).odata_id,
             get(get_processors_collection::<C>),
         )
@@ -209,7 +214,7 @@ pub(crate) fn add_routes<C: Callbacks + 'static>(
         )
         .route(
             &bmc_vendor.make_settings_odata_id(&bios),
-            patch(patch_bios_settings::<C>),
+            get(get_bios_settings::<C>).patch(patch_bios_settings::<C>),
         )
         .route(
             &redfish::bios::change_password_target(&bios),
@@ -533,6 +538,18 @@ impl<C: Callbacks> SingleSystemState<C> {
         }
     }
 
+    /// The boot order the system reports: the one last written, else its boot
+    /// options in configured order. A system without boot options reports none.
+    fn boot_order(&self) -> Option<Vec<String>> {
+        let options = self.config.boot_options.as_ref()?;
+        Some(self.state.boot.order().unwrap_or_else(|| {
+            options
+                .iter()
+                .map(|option| option.boot_reference().to_string())
+                .collect()
+        }))
+    }
+
     fn bios_json(&self) -> Option<serde_json::Value> {
         self.config.base_bios.as_ref().map(|base_bios| {
             base_bios
@@ -562,6 +579,14 @@ impl<C: Callbacks> SingleSystemState<C> {
             .iter()
             .flatten()
             .find(|memory| memory.id == memory_id)
+    }
+
+    fn find_storage(&self, storage_id: &str) -> Option<&redfish::storage::Storage> {
+        self.config
+            .storage
+            .iter()
+            .flatten()
+            .find(|storage| storage.id == storage_id)
     }
 
     pub(crate) fn find_boot_option(
@@ -638,6 +663,9 @@ fn boot_source_patch(
     }
 }
 
+/// The override as the system reports it. A system that never had an override reports it
+/// Disabled, as BMCs do, so clients that require an inactive override before they set one
+/// can read that state.
 fn boot_source_override_json(
     settings: BootSourceOverride,
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -648,7 +676,11 @@ fn boot_source_override_json(
         ),
         (
             "BootSourceOverrideEnabled",
-            settings.duration.map(|duration| json!(duration)),
+            Some(json!(
+                settings
+                    .duration
+                    .unwrap_or(BootSourceOverrideEnabled::Disabled)
+            )),
         ),
         (
             "BootSourceOverrideTarget",
@@ -723,13 +755,7 @@ async fn get_system<C: Callbacks>(
     let config = &system_state.config;
     let resource = resource(&system_id);
     let power_state = system_state.state.power_state();
-    let boot = config.boot_options.as_ref().map(|options| {
-        let order = system_state.state.boot.order().unwrap_or_else(|| {
-            options
-                .iter()
-                .map(|v| v.boot_reference().to_string())
-                .collect()
-        });
+    let boot = system_state.boot_order().map(|order| {
         Boot::new().boot_order(order).boot_options(
             redfish::boot_option::collection(&system_id)
                 .odata_id
@@ -839,6 +865,14 @@ async fn get_system<C: Callbacks>(
     if !boot_source_override.is_empty() {
         document = document.patch(json!({"Boot": boot_source_override}));
     }
+    if config.boot_order_mode == BootOrderMode::ViaSettings {
+        document = document.patch(
+            state
+                .service_root_state
+                .vendor
+                .settings_annotation(&resource),
+        );
+    }
     if matches!(config.oem, Oem::NvidiaBluefield) {
         document = document.patch(json!({"Oem": {"Nvidia": redfish::oem::nvidia::bluefield::resource(&system_id).entity_ref()}}));
     }
@@ -914,6 +948,30 @@ async fn get_ethernet_interface_collection<C: Callbacks>(
         .into_ok_response()
 }
 
+/// The system settings object of a system that takes boot order through it.
+/// Writes apply at once, so it holds the current boot order.
+async fn get_system_settings<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    Path(system_id): Path<String>,
+) -> Response {
+    use super::schema::computer_system::{Boot, ComputerSystem};
+    let Some(system_state) = state.system_state.find(&system_id) else {
+        return http::not_found();
+    };
+    if system_state.config.boot_order_mode != BootOrderMode::ViaSettings {
+        return http::not_found();
+    }
+    let odata_id = state
+        .service_root_state
+        .vendor
+        .make_settings_odata_id(&resource(&system_id));
+    let mut settings = ComputerSystem::new(odata_id, "Settings", "System Pending Settings");
+    if let Some(order) = system_state.boot_order() {
+        settings = settings.boot(Boot::new().boot_order(order));
+    }
+    settings.into_json().into_ok_response()
+}
+
 async fn patch_settings<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path(system_id): Path<String>,
@@ -958,7 +1016,7 @@ async fn patch_settings<C: Callbacks>(
     ) {
         http::ok_no_content()
     } else {
-        json!({}).into_ok_response()
+        http::ok_success()
     }
 }
 
@@ -988,20 +1046,20 @@ async fn patch_system<C: Callbacks>(
             BootOrderMode::OrderedCollection => {
                 system_state.state.boot.set_order(new_boot_order);
                 if matches!(&state.oem_state, OemState::DellIdrac(_)) {
-                    redfish::oem::dell::idrac::create_job_with_location(state.clone())
+                    redfish::oem::dell::idrac::accepted_job(state.clone())
                 } else {
-                    json!({}).into_ok_response()
+                    http::ok_success()
                 }
             }
             BootOrderMode::ViaSettings => json!("Boot order setup must use Settings resource")
                 .into_response(StatusCode::BAD_REQUEST),
             BootOrderMode::Generic | BootOrderMode::WithIloSettings => {
                 system_state.state.boot.set_order(new_boot_order);
-                json!({}).into_ok_response()
+                http::ok_success()
             }
         }
     } else {
-        json!({}).into_ok_response()
+        http::ok_success()
     };
     if let Some(boot) = boot {
         system_state
@@ -1044,7 +1102,7 @@ async fn post_reset_system<C: Callbacks>(
                 &resource(&system_id).odata_id,
                 reset_type,
             ));
-            json!({}).into_ok_response()
+            http::ok_success()
         }
         Err(ActionError::BadRequest(_)) => StatusCode::BAD_REQUEST.into_response(),
         Err(ActionError::Internal(_)) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -1082,7 +1140,7 @@ async fn post_hpe_system_reset<C: Callbacks>(
         return http::bad_request("AuxCycle requires the system to be powered off");
     }
     match callbacks.device_effect(DeviceEffect::AuxPowerCycle).await {
-        Ok(()) => json!({}).into_ok_response(),
+        Ok(()) => http::ok_success(),
         Err(ActionError::BadRequest(error)) => http::bad_request(&error.to_string()),
         Err(ActionError::Internal(error)) => {
             tracing::error!(%error, system_id, "HPE AuxCycle failed");
@@ -1124,7 +1182,7 @@ async fn patch_secure_boot<C: Callbacks>(
     {
         system_state.state.set_secure_boot_enabled(v);
     }
-    json!({}).into_ok_response()
+    http::ok_success()
 }
 
 async fn get_boot_options_collection<C: Callbacks>(
@@ -1169,16 +1227,50 @@ async fn get_boot_options_collection<C: Callbacks>(
         .into_ok_response()
 }
 
+/// A system that takes writes through settings objects advertises one on each
+/// boot option too, which is where clients change the option's enablement.
 async fn get_boot_option<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path((system_id, boot_option_id)): Path<(String, String)>,
 ) -> Response {
-    state
+    let Some(system_state) = state.system_state.find(&system_id) else {
+        return http::not_found();
+    };
+    let Some(mut option) = system_state.boot_option(&boot_option_id) else {
+        return http::not_found();
+    };
+    if system_state.config.boot_order_mode == BootOrderMode::ViaSettings {
+        option = option.patch(
+            state
+                .service_root_state
+                .vendor
+                .settings_annotation(&redfish::boot_option::resource(&system_id, &boot_option_id)),
+        );
+    }
+    option.into_ok_response()
+}
+
+/// A boot option's settings object. Writes apply at once, so it holds the
+/// option's current values.
+async fn get_boot_option_settings<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    Path((system_id, boot_option_id)): Path<(String, String)>,
+) -> Response {
+    let Some(option) = state
         .system_state
         .find(&system_id)
         .and_then(|system_state| system_state.boot_option(&boot_option_id))
-        .map(JsonExt::into_ok_response)
-        .unwrap_or_else(http::not_found)
+    else {
+        return http::not_found();
+    };
+    let odata_id = state
+        .service_root_state
+        .vendor
+        .make_settings_odata_id(&redfish::boot_option::resource(&system_id, &boot_option_id));
+    let id = odata_id.rsplit('/').next().unwrap_or_default().to_owned();
+    option
+        .patch(json!({"@odata.id": odata_id, "Id": id}))
+        .into_ok_response()
 }
 
 async fn patch_boot_option_settings<C: Callbacks>(
@@ -1198,7 +1290,7 @@ async fn patch_boot_option_settings<C: Callbacks>(
     ) {
         http::ok_no_content()
     } else {
-        json!({}).into_ok_response()
+        http::ok_success()
     }
 }
 
@@ -1240,7 +1332,7 @@ async fn patch_hpe_boot_settings<C: Callbacks>(
         return http::not_found();
     };
     boot_order.set(Some(request.persistent_boot_config_order));
-    json!({}).into_ok_response()
+    http::ok_success()
 }
 
 async fn get_log_services_collection<C: Callbacks>(
@@ -1378,6 +1470,18 @@ async fn get_storage_collection<C: Callbacks>(
         .unwrap_or_else(http::not_found)
 }
 
+async fn get_storage<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    Path((system_id, storage_id)): Path<(String, String)>,
+) -> Response {
+    state
+        .system_state
+        .find(&system_id)
+        .and_then(|system_state| system_state.find_storage(&storage_id))
+        .map(|storage| storage.to_json(&system_id).into_ok_response())
+        .unwrap_or_else(http::not_found)
+}
+
 async fn get_processors_collection<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path(system_id): Path<String>,
@@ -1472,12 +1576,45 @@ async fn get_bios<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path(system_id): Path<String>,
 ) -> Response {
+    let settings = state
+        .service_root_state
+        .vendor
+        .settings_annotation(&redfish::bios::resource(&system_id));
     state
         .system_state
         .find(&system_id)
         .and_then(SingleSystemState::bios_json)
-        .map(JsonExt::into_ok_response)
+        .map(|bios| bios.patch(settings).into_ok_response())
         .unwrap_or_else(http::not_found)
+}
+
+/// The BIOS settings object. Writes apply at once, so it holds the current
+/// attributes.
+async fn get_bios_settings<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    Path(system_id): Path<String>,
+) -> Response {
+    let Some(bios) = state
+        .system_state
+        .find(&system_id)
+        .and_then(SingleSystemState::bios_json)
+    else {
+        return http::not_found();
+    };
+    let settings = redfish::Resource {
+        odata_id: Cow::Owned(
+            state
+                .service_root_state
+                .vendor
+                .make_settings_odata_id(&redfish::bios::resource(&system_id)),
+        ),
+        odata_type: Cow::Borrowed(redfish::schema::bios::Bios::ODATA_TYPE),
+        name: Cow::Borrowed("BIOS Pending Settings"),
+        id: Cow::Borrowed("Settings"),
+    };
+    redfish::bios::builder(&settings)
+        .with_attributes(bios["Attributes"].clone())
+        .into_ok_response()
 }
 
 async fn patch_bios_settings<C: Callbacks>(
@@ -1490,7 +1627,7 @@ async fn patch_bios_settings<C: Callbacks>(
     };
     system_state.state.bios.patch_settings(patch_bios_request);
     match system_state.state.bios.mode() {
-        BiosMode::DellOem => redfish::oem::dell::idrac::create_job_with_location(state),
+        BiosMode::DellOem => redfish::oem::dell::idrac::accepted_job(state),
         BiosMode::Generic => http::ok_no_content(),
     }
 }
@@ -1520,7 +1657,7 @@ async fn change_bios_password_action<C: Callbacks>(
         &request.old_password,
         request.new_password,
     ) {
-        json!({}).into_ok_response()
+        http::ok_success()
     } else {
         http::bad_request("the old BIOS password does not match")
     }
@@ -1567,6 +1704,15 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn get_status(router: &Router, path: &str) -> StatusCode {
+        router
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
     }
 
     #[tokio::test]
@@ -1789,6 +1935,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_system_without_an_override_reports_it_disabled() {
+        let (router, state) = dell_router();
+        let system_id = "System.Embedded.1";
+        assert_eq!(
+            state
+                .system_state
+                .find(system_id)
+                .unwrap()
+                .boot_source_override()
+                .duration,
+            None
+        );
+        let system = get_json(&router, &resource(system_id).odata_id).await;
+        assert_eq!(system["Boot"]["BootSourceOverrideEnabled"], "Disabled");
+    }
+
+    /// A reset or boot-override reply is a success the driver backend's
+    /// Redfish client decodes. An empty object is neither the requested
+    /// resource nor a success message, so the client reports the completed
+    /// request as an invalid response.
+    #[tokio::test]
+    async fn reset_and_boot_override_replies_decode_as_successes() {
+        let (router, _state) = dell_router();
+        let system_id = "System.Embedded.1";
+        for (method, path, body) in [
+            (
+                Method::POST,
+                reset_target(system_id),
+                json!({"ResetType": "ForceRestart"}),
+            ),
+            (
+                Method::PATCH,
+                resource(system_id).odata_id.to_string(),
+                json!({"Boot": {
+                    "BootSourceOverrideEnabled": "Once",
+                    "BootSourceOverrideTarget": "Pxe",
+                }}),
+            ),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(&path)
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let url = url::Url::parse(&format!("https://192.0.2.1{path}")).unwrap();
+            if let Err(error) =
+                nv_redfish::bmc_http::decode_modification::<()>(&url, status, &headers, &body)
+            {
+                panic!("{method} {path}: {error}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn the_system_advertises_its_reset_action() {
         let (router, _) = dell_router();
         let system_id = "System.Embedded.1";
@@ -1873,6 +2083,69 @@ mod tests {
             "the fixture advertises an empty Storage collection"
         );
         assert_eq!(collection["Members@odata.count"], 0);
+    }
+
+    #[tokio::test]
+    async fn storage_resource_links_drives_hosted_by_its_enclosures() {
+        let (router, _) = create_test_bmc(
+            &host_info(HardwareType::GenericSupermicro),
+            TestBmcConfig::default(),
+            String::new(),
+            false,
+            MachineRouterOptions::default(),
+        );
+        let collection = get_json(&router, "/redfish/v1/Systems/Self/Storage").await;
+        let members = collection["Members"].as_array().unwrap();
+        assert_eq!(members.len(), 1);
+        let member = members[0]["@odata.id"].as_str().unwrap().to_owned();
+        assert_eq!(member, "/redfish/v1/Systems/Self/Storage/NVMeSSD");
+
+        let storage = get_json(&router, &member).await;
+        assert_eq!(storage["Id"], "NVMeSSD");
+        assert_eq!(storage["Status"]["Health"], "OK");
+        let drives = storage["Drives"].as_array().unwrap();
+        assert_eq!(drives.len(), 8);
+        assert_eq!(storage["Drives@odata.count"], 8);
+        assert_eq!(
+            drives.first().unwrap()["@odata.id"],
+            "/redfish/v1/Chassis/NVMeSSD.0.Group.0.StorageBackplane/Drives/Disk.Bay.0"
+        );
+        assert_eq!(
+            drives.last().unwrap()["@odata.id"],
+            "/redfish/v1/Chassis/NVMeSSD.0.Group.1.StorageBackplane/Drives/Disk.Bay.3"
+        );
+        let enclosures = storage["Links"]["Enclosures"].as_array().unwrap();
+        assert_eq!(
+            enclosures
+                .iter()
+                .map(|enclosure| enclosure["@odata.id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "/redfish/v1/Chassis/NVMeSSD.0.Group.0.StorageBackplane",
+                "/redfish/v1/Chassis/NVMeSSD.0.Group.1.StorageBackplane",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_storage_resources_are_not_found() {
+        let (router, _) = create_test_bmc(
+            &host_info(HardwareType::GenericSupermicro),
+            TestBmcConfig::default(),
+            String::new(),
+            false,
+            MachineRouterOptions::default(),
+        );
+        for path in [
+            "/redfish/v1/Systems/Self/Storage/Missing",
+            "/redfish/v1/Systems/Missing/Storage/NVMeSSD",
+        ] {
+            assert_eq!(
+                get_status(&router, path).await,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
     }
 
     /// HPE OEM ordering round-trips without corrupting standard BootOption IDs.
@@ -2188,7 +2461,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
             let job = response.headers()[axum::http::header::LOCATION]
                 .to_str()
                 .unwrap();

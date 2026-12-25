@@ -11,8 +11,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/powershelf-manager/pkg/objects/pmc"
 	"github.com/NVIDIA/infra-controller/rest-api/powershelf-manager/pkg/objects/powersupply"
 
-	rfcommon "github.com/stmcginnis/gofish/common"
-	gofish "github.com/stmcginnis/gofish/redfish"
+	gofish "github.com/stmcginnis/gofish/schemas"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -43,7 +42,7 @@ func TestPowerShelfConstruction(t *testing.T) {
 	}
 	makePSU := func(id, name string) *powersupply.PowerSupply {
 		return &powersupply.PowerSupply{
-			Entity: rfcommon.Entity{
+			Entity: gofish.Entity{
 				ID:   id,
 				Name: name,
 			},
@@ -210,7 +209,7 @@ func TestPowerShelfPointerSemantics(t *testing.T) {
 					PMC:           nil,
 					Chassis:       &gofish.Chassis{Model: "CHModel"},
 					Manager:       &gofish.Manager{Model: "PMCModel"},
-					PowerSupplies: []*powersupply.PowerSupply{&powersupply.PowerSupply{Entity: rfcommon.Entity{ID: "psu-1"}}},
+					PowerSupplies: []*powersupply.PowerSupply{&powersupply.PowerSupply{Entity: gofish.Entity{ID: "psu-1"}}},
 				}
 				p.PMC = func() *pmc.PMC {
 					obj, err := pmc.New("00:11:22:33:44:55", "192.168.1.10", validVendor, newCred("u", "p"))

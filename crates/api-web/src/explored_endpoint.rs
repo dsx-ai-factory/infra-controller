@@ -323,7 +323,10 @@ pub(super) async fn show_html_unpaired(
     let paired_bmcs: HashSet<&str> = report
         .managed_hosts
         .iter()
-        .flat_map(|mh| [mh.host_bmc_ip.as_str(), mh.dpu_bmc_ip.as_str()])
+        .flat_map(|host| {
+            std::iter::once(host.host_bmc_ip.as_str())
+                .chain(host.dpus.iter().map(|dpu| dpu.bmc_ip.as_str()))
+        })
         .collect();
     let endpoints: Vec<ExploredEndpointDisplay> = report
         .endpoints

@@ -18,6 +18,8 @@ type APIDpuExtensionServiceDeploymentRequest struct {
 	DpuExtensionServiceID string `json:"dpuExtensionServiceId"`
 	// Version is the version of the DPU Extension Service to deploy
 	Version string `json:"version"`
+	// ServiceVpcIDs selects VPCs in registered interface order; empty preserves an existing selection.
+	ServiceVpcIDs []string `json:"serviceVpcIds"`
 }
 
 // Validate ensures that the values passed in request are acceptable
@@ -28,6 +30,9 @@ func (desdr APIDpuExtensionServiceDeploymentRequest) Validate() error {
 			validationis.UUID.Error(validationErrorInvalidUUID)),
 		validation.Field(&desdr.Version,
 			validation.Required.Error(validationErrorValueRequired)),
+		validation.Field(&desdr.ServiceVpcIDs,
+			validation.Length(0, 1),
+			validation.Each(validation.Required.Error(validationErrorValueRequired), validationis.UUID.Error(validationErrorInvalidUUID))),
 	)
 }
 
@@ -39,6 +44,8 @@ type APIDpuExtensionServiceDeployment struct {
 	DpuExtensionService *APIDpuExtensionServiceSummary `json:"dpuExtensionService"`
 	// Version is the deployed version of the DPU Extension Service
 	Version string `json:"version"`
+	// ServiceVpcIDs lists selected VPCs in registered interface order, including during termination.
+	ServiceVpcIDs []string `json:"serviceVpcIds"`
 	// Status is the deployment status
 	Status string `json:"status"`
 	// Created indicates when this deployment was created
@@ -50,11 +57,12 @@ type APIDpuExtensionServiceDeployment struct {
 // NewAPIDpuExtensionServiceDeployment creates and returns a new APIDpuExtensionServiceDeployment object
 func NewAPIDpuExtensionServiceDeployment(dbdesd *cdbm.DpuExtensionServiceDeployment) *APIDpuExtensionServiceDeployment {
 	apiDpuExtensionServiceDeployment := &APIDpuExtensionServiceDeployment{
-		ID:      dbdesd.ID.String(),
-		Version: dbdesd.Version,
-		Status:  dbdesd.Status,
-		Created: dbdesd.Created,
-		Updated: dbdesd.Updated,
+		ID:            dbdesd.ID.String(),
+		Version:       dbdesd.Version,
+		ServiceVpcIDs: append([]string{}, dbdesd.ServiceVpcIDs...),
+		Status:        dbdesd.Status,
+		Created:       dbdesd.Created,
+		Updated:       dbdesd.Updated,
 	}
 
 	if dbdesd.DpuExtensionService != nil {

@@ -19,7 +19,7 @@ use std::process::Stdio;
 use std::str::FromStr;
 
 use ::rpc::forge as rpc;
-use carbide_host_support::hardware_enumeration::discovery_ibs;
+use carbide_host_support::hardware_enumeration::ib_slots_to_reset;
 use carbide_instrument::Instrumentation;
 use carbide_uuid::machine::MachineId;
 use libmlx::firmware::operation::SupervisorConfig;
@@ -28,8 +28,6 @@ use regex::Regex;
 use serde::Deserialize;
 use tracing::Instrument;
 
-use crate::cfg::Options;
-use crate::client::create_forge_client;
 use crate::deprovision::cmdrun;
 use crate::metrics::{ScoutStorageDeviceCleanup, StorageDeviceType};
 use crate::mlx_access::DirectMlxAccess;
@@ -83,8 +81,8 @@ fn resolve_lenovo_mnv_cli_prog() -> Option<&'static str> {
 }
 
 lazy_static::lazy_static! {
-    static ref NVME_NS_RE: Regex = Regex::new(r".*:(0x[0-9]+)").unwrap();
-    static ref NVME_NSID_RE: Regex = Regex::new(r".*nsid:([0-9]+)").unwrap();
+    static ref NVME_NS_RE: Regex = Regex::new(r".*:\s*(0[xX][0-9A-Fa-f]+)\s*$").unwrap();
+    static ref NVME_NSID_RE: Regex = Regex::new(r".*nsid:\s*([0-9]+)").unwrap();
     static ref NVME_DEV_RE: Regex = Regex::new(r"/dev/nvme[0-9]+$").unwrap();
     static ref SD_DEV_RE: Regex = Regex::new(r"/dev/sd[a-z]+$").unwrap();
 }
@@ -955,39 +953,68 @@ async fn all_hdd_cleanup(instrumentation: &Instrumentation) -> Result<(), Carbid
 //     Ok(())
 // }
 
-// Reset non-DPU IB devices to IB mode, then keep their links visible to UFM
-// regardless of host driver state. Enumeration and every command share the
-// supervisor's host claim so firmware work cannot start between these steps.
-async fn reset_ib_devices() -> Result<(), CarbideClientError> {
+/// Whether host IB preparation also disables each card's UEFI expansion ROM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NicOptionRom {
+    /// Leave the ROM at the value `mlxconfig reset` restores.
+    #[default]
+    Keep,
+    /// Stop the card offering UEFI network boot ahead of the DPU.
+    Disable,
+}
+
+impl NicOptionRom {
+    /// The choice Core sent with a Discovery or Reset action.
+    pub(crate) fn requested(disable: bool) -> Self {
+        if disable { Self::Disable } else { Self::Keep }
+    }
+}
+
+/// The expansion ROM switch for the CPU architecture that boots this host.
+const EXP_ROM_UEFI_DISABLE: &str = if cfg!(target_arch = "aarch64") {
+    "EXP_ROM_UEFI_ARM_ENABLE=0"
+} else {
+    "EXP_ROM_UEFI_x86_ENABLE=0"
+};
+
+// Reset non-DPU IB devices the host may configure to IB mode, then keep their
+// links visible to UFM regardless of host driver state, and optionally disable
+// their expansion ROM.
+// Enumeration and every command share the supervisor's host claim so firmware
+// work cannot start between these steps.
+async fn reset_ib_devices(option_rom: NicOptionRom) -> Result<(), CarbideClientError> {
     let config = SupervisorConfig::from_env()
         .map_err(|error| CarbideClientError::GenericError(error.to_string()))?;
     reset_ib_devices_with(
         &config,
+        option_rom,
         || {
-            discovery_ibs()
-                .map_err(|error| {
-                    CarbideClientError::GenericError(format!(
-                        "failed to discover IB devices: {error}"
-                    ))
-                })?
-                .into_iter()
-                .filter_map(|ib| ib.pci_properties)
-                .map(|properties| {
-                    properties.slot.ok_or_else(|| {
-                        CarbideClientError::GenericError("IB device has no PCI slot".to_string())
-                    })
-                })
-                .collect()
+            ib_slots_to_reset().map_err(|error| {
+                CarbideClientError::GenericError(format!("failed to discover IB devices: {error}"))
+            })
         },
         run_ib_mlxconfig,
     )
     .await
 }
 
+/// Recognize an explicit, settled rejection of P1 so cards without the setting can finish cleanup.
+fn p1_is_unsupported(error: &MlxRunnerError) -> bool {
+    const UNSUPPORTED_PARAMETER: &str = "doesn't support KEEP_IB_LINK_UP_P1 parameter";
+
+    let MlxRunnerError::CommandExecution { stdout, stderr, .. } = error else {
+        return false;
+    };
+    [stdout, stderr]
+        .into_iter()
+        .any(|output| output.contains(UNSUPPORTED_PARAMETER))
+}
+
 /// Keep exclusion across discovery and both configuration passes. The injected
 /// boundaries let tests prove refusal before enumeration and command settlement.
 async fn reset_ib_devices_with(
     config: &SupervisorConfig,
+    option_rom: NicOptionRom,
     discover: impl FnOnce() -> Result<Vec<String>, CarbideClientError>,
     mut run_mlxconfig: impl AsyncFnMut(&str, &[&str]) -> Result<(), MlxRunnerError>,
 ) -> Result<(), CarbideClientError> {
@@ -1006,13 +1033,24 @@ async fn reset_ib_devices_with(
         }
 
         for slot in &slots {
-            if let Err(error) = run_mlxconfig(slot, &["set", "KEEP_IB_LINK_UP_P1=1"]).await {
-                access.observe_error(&error);
-                return Err(CarbideClientError::GenericError(format!(
-                    "failed to set KEEP_IB_LINK_UP_P1 on IB device {slot}: {error}"
-                )));
+            match run_mlxconfig(slot, &["set", "KEEP_IB_LINK_UP_P1=1"]).await {
+                Ok(()) => {
+                    tracing::info!(device = %slot, "Set KEEP_IB_LINK_UP_P1=1 on IB device successfully");
+                }
+                Err(error) => {
+                    access.observe_error(&error);
+                    if !p1_is_unsupported(&error) {
+                        return Err(CarbideClientError::GenericError(format!(
+                            "failed to set KEEP_IB_LINK_UP_P1 on IB device {slot}: {error}"
+                        )));
+                    }
+                    tracing::warn!(
+                        device = %slot,
+                        %error,
+                        "IB device does not support KEEP_IB_LINK_UP_P1",
+                    );
+                }
             }
-            tracing::info!(device = %slot, "Set KEEP_IB_LINK_UP_P1=1 on IB device successfully");
 
             match run_mlxconfig(slot, &["set", "KEEP_IB_LINK_UP_P2=1"]).await {
                 Ok(()) => {
@@ -1032,6 +1070,34 @@ async fn reset_ib_devices_with(
                         %error,
                         "KEEP_IB_LINK_UP_P2 not available on IB device (single-port)",
                     );
+                }
+            }
+
+            if option_rom == NicOptionRom::Disable {
+                match run_mlxconfig(slot, &["set", EXP_ROM_UEFI_DISABLE]).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            device = %slot,
+                            setting = EXP_ROM_UEFI_DISABLE,
+                            "Disabled UEFI expansion ROM on IB device",
+                        );
+                    }
+                    Err(error) => {
+                        access.observe_error(&error);
+                        if matches!(error, MlxRunnerError::ProcessUnsettled { .. }) {
+                            return Err(CarbideClientError::GenericError(format!(
+                                "could not confirm {EXP_ROM_UEFI_DISABLE} completed on IB device {slot}: {error}"
+                            )));
+                        }
+                        // Only boot time depends on the ROM, so a settled rejection,
+                        // including a card without the setting, must not stop discovery.
+                        tracing::warn!(
+                            device = %slot,
+                            setting = EXP_ROM_UEFI_DISABLE,
+                            %error,
+                            "Failed to disable UEFI expansion ROM on IB device",
+                        );
+                    }
                 }
             }
         }
@@ -1070,8 +1136,9 @@ async fn run_ib_mlxconfig(slot: &str, args: &[&str]) -> Result<(), MlxRunnerErro
     Ok(())
 }
 
-async fn do_cleanup(
+pub(crate) async fn do_cleanup(
     machine_id: &MachineId,
+    option_rom: NicOptionRom,
     instrumentation: &Instrumentation,
 ) -> CarbideClientResult<rpc::MachineCleanupInfo> {
     let mut cleanup_result = rpc::MachineCleanupInfo {
@@ -1173,7 +1240,7 @@ async fn do_cleanup(
     //     }
     // }
 
-    match reset_ib_devices().await {
+    match reset_ib_devices(option_rom).await {
         Ok(_) => {
             cleanup_result.ib = Some(rpc::machine_cleanup_info::CleanupStepResult {
                 result: rpc::machine_cleanup_info::CleanupResult::Ok as _,
@@ -1193,40 +1260,40 @@ async fn do_cleanup(
     Ok(cleanup_result)
 }
 
-pub(crate) async fn run(
-    config: &Options,
-    machine_id: &MachineId,
-    instrumentation: &Instrumentation,
-) -> CarbideClientResult<()> {
-    tracing::info!("full deprovision starts.");
-    if !platform::is_host() {
-        tracing::info!("full deprovision skipped, we are not running on a host.");
-        // do not send API cleanup_machine_completed
-        return Ok(());
-    }
-    tracing::info!("Machine cleanup starting, we are running on a host.");
-    let info = do_cleanup(machine_id, instrumentation).await?;
-    let mut client = create_forge_client(config).await?;
-    let request = tonic::Request::new(info);
-    client.cleanup_machine_completed(request).await?;
-    Ok(())
-}
-
-pub(crate) async fn run_no_api(tpm_path: &str) -> Result<(), CarbideClientError> {
+/// Prepare host registration, preserving mlxconfig parameters after a firmware update.
+/// Storage cleanup remains owned by RESET and its reported cleanup result.
+pub(crate) async fn prepare_discovery(
+    tpm_path: &str,
+    kind: crate::discovery::DiscoveryKind,
+    option_rom: NicOptionRom,
+) -> Result<(), CarbideClientError> {
     if !platform::is_host() {
         tracing::info!("No cleanup needed on DPU.");
         return Ok(());
     }
-    tracing::info!("no_api deprovision starts.");
+    prepare_host_discovery(
+        kind,
+        || crate::tpm::clear_tpm(tpm_path),
+        async || reset_ib_devices(option_rom).await,
+    )
+    .await
+}
 
-    crate::tpm::clear_tpm(tpm_path)?;
-
-    tracing::info!("Skipping NVMe and HDD/SAS cleanup in no-api path; RESET owns storage cleanup.");
-
-    // P1 failure stops startup. Optional P2 rejection may continue only after
-    // its process has stopped; unknown completion keeps hardware access blocked.
-    reset_ib_devices().await?;
-    tracing::debug!("IB devices reset OK");
+async fn prepare_host_discovery(
+    kind: crate::discovery::DiscoveryKind,
+    clear_tpm: impl FnOnce() -> Result<(), CarbideClientError>,
+    reset_ib: impl AsyncFnOnce() -> Result<(), CarbideClientError>,
+) -> Result<(), CarbideClientError> {
+    clear_tpm()?;
+    // The first discovery prepared every IB card. Repeating mlxconfig after a
+    // flash would overwrite settings, including on cards outside the update.
+    if kind == crate::discovery::DiscoveryKind::Initial {
+        // P1 failure stops startup unless the settled command reports P1 is unsupported.
+        // Optional P2 rejection may continue only after its process has stopped;
+        // unknown completion keeps hardware access blocked.
+        reset_ib().await?;
+        tracing::debug!("IB devices reset OK");
+    }
     Ok(())
 }
 
@@ -1239,6 +1306,37 @@ mod tests {
     use libmlx::firmware::operation::has_unresolved_firmware_claim;
 
     use super::*;
+
+    /// Both registration paths prepare the TPM. Only the first configures IB devices.
+    #[tokio::test]
+    async fn post_flash_discovery_preserves_ib_configuration() {
+        use crate::discovery::DiscoveryKind;
+
+        for (kind, expect_reset) in [
+            // Ordinary discovery still configures the host's IB devices.
+            (DiscoveryKind::Initial, true),
+            // Core requested fresh hardware discovery after flashing a selected NIC.
+            (DiscoveryKind::AfterFirmwareUpdate, false),
+        ] {
+            let mut tpm_cleared = false;
+            let mut ib_reset = false;
+            prepare_host_discovery(
+                kind,
+                || {
+                    tpm_cleared = true;
+                    Ok(())
+                },
+                async || {
+                    ib_reset = true;
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert!(tpm_cleared, "{kind:?}");
+            assert_eq!(ib_reset, expect_reset, "{kind:?}");
+        }
+    }
 
     /// Keep claim tests in a private root accepted by supervisor validation,
     /// independently of the build's ordinary temporary-directory permissions.
@@ -1268,6 +1366,7 @@ mod tests {
 
         let error = reset_ib_devices_with(
             &config,
+            NicOptionRom::Keep,
             || panic!("IB enumeration must not run while another owner holds the claim"),
             async |_: &str, _: &[&str]| {
                 panic!("mlxconfig must not run while another owner holds the claim")
@@ -1285,6 +1384,7 @@ mod tests {
         let mut commands = Vec::new();
         reset_ib_devices_with(
             &config,
+            NicOptionRom::Keep,
             || {
                 assert!(has_unresolved_firmware_claim(&config).unwrap());
                 discovered = true;
@@ -1380,6 +1480,7 @@ mod tests {
             let mut commands = Vec::new();
             let result = reset_ib_devices_with(
                 &config,
+                NicOptionRom::Keep,
                 || {
                     original_claim = Some(fs::read(&marker).unwrap());
                     Ok(vec!["0000:01:00.0".to_string(), "0000:02:00.0".to_string()])
@@ -1425,6 +1526,206 @@ mod tests {
                     case.scenario
                 );
             }
+        }
+    }
+
+    /// Verify that only a completed P1 rejection for the missing setting may continue,
+    /// and that completed failures release the host claim even when cleanup fails.
+    #[tokio::test]
+    async fn ib_reset_tolerates_only_unsupported_p1() {
+        const UNSUPPORTED_P1: &str = "-E- The Device doesn't support KEEP_IB_LINK_UP_P1 parameter";
+
+        struct Case {
+            scenario: &'static str,
+            failed_args: &'static [&'static str],
+            stdout: &'static str,
+            stderr: &'static str,
+            expected_error: Option<&'static str>,
+            expected_command_count: usize,
+        }
+        let cases = [
+            // The missing setting in stdout must not block P2 or the next card.
+            Case {
+                scenario: "unsupported P1 in stdout",
+                failed_args: &["set", "KEEP_IB_LINK_UP_P1=1"],
+                stdout: UNSUPPORTED_P1,
+                stderr: "",
+                expected_error: None,
+                expected_command_count: 6,
+            },
+            // A tool version that reports the same rejection on stderr must also continue.
+            Case {
+                scenario: "unsupported P1 in stderr",
+                failed_args: &["set", "KEEP_IB_LINK_UP_P1=1"],
+                stdout: "",
+                stderr: UNSUPPORTED_P1,
+                expected_error: None,
+                expected_command_count: 6,
+            },
+            // Unrelated messages in one stream must not count as an unsupported P1 rejection.
+            Case {
+                scenario: "unrelated P1 mention in the same stream",
+                failed_args: &["set", "KEEP_IB_LINK_UP_P1=1"],
+                stdout: "-E- The Device doesn't support ANOTHER_SETTING parameter\n\
+                         failed while applying KEEP_IB_LINK_UP_P1",
+                stderr: "",
+                expected_error: Some("failed to set KEEP_IB_LINK_UP_P1 on IB device"),
+                expected_command_count: 3,
+            },
+            // The same diagnostic must not turn a reset failure into success.
+            Case {
+                scenario: "reset failure with unsupported P1 wording",
+                failed_args: &["reset"],
+                stdout: UNSUPPORTED_P1,
+                stderr: "",
+                expected_error: Some("failed to reset IB device"),
+                expected_command_count: 1,
+            },
+        ];
+        let all_commands = [
+            "first reset",
+            "second reset",
+            "first set KEEP_IB_LINK_UP_P1=1",
+            "first set KEEP_IB_LINK_UP_P2=1",
+            "second set KEEP_IB_LINK_UP_P1=1",
+            "second set KEEP_IB_LINK_UP_P2=1",
+        ];
+        for case in cases {
+            let (_root, config) = ib_reset_fixture();
+            let mut commands = Vec::new();
+            let result = reset_ib_devices_with(
+                &config,
+                NicOptionRom::Keep,
+                || Ok(vec!["first".to_string(), "second".to_string()]),
+                async |slot: &str, args: &[&str]| {
+                    let command = format!("{slot} {}", args.join(" "));
+                    commands.push(command.clone());
+                    if slot == "first" && args == case.failed_args {
+                        return Err(MlxRunnerError::CommandExecution {
+                            command,
+                            exit_code: Some(1),
+                            stdout: case.stdout.to_string(),
+                            stderr: case.stderr.to_string(),
+                        });
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+
+            match (result, case.expected_error) {
+                (Ok(()), None) => {}
+                (Err(error), Some(expected)) => assert!(
+                    error.to_string().contains(expected),
+                    "{}: {error}",
+                    case.scenario
+                ),
+                (result, _) => panic!("{}: unexpected result: {result:?}", case.scenario),
+            }
+            assert_eq!(
+                commands,
+                all_commands[..case.expected_command_count],
+                "{}",
+                case.scenario
+            );
+            assert!(
+                !has_unresolved_firmware_claim(&config).unwrap(),
+                "{}",
+                case.scenario
+            );
+        }
+    }
+
+    /// Disabling the ROM follows each card's link settings. A settled rejection
+    /// only costs boot time, so preparation continues and releases the claim;
+    /// an unknown outcome stops and keeps hardware access blocked.
+    #[tokio::test]
+    async fn ib_reset_disables_option_rom_after_link_settings() {
+        let rom = format!("set {EXP_ROM_UEFI_DISABLE}");
+        let all_commands = [
+            "first reset".to_string(),
+            "second reset".to_string(),
+            "first set KEEP_IB_LINK_UP_P1=1".to_string(),
+            "first set KEEP_IB_LINK_UP_P2=1".to_string(),
+            format!("first {rom}"),
+            "second set KEEP_IB_LINK_UP_P1=1".to_string(),
+            "second set KEEP_IB_LINK_UP_P2=1".to_string(),
+            format!("second {rom}"),
+        ];
+        struct Case {
+            scenario: &'static str,
+            rom_error: Option<fn() -> MlxRunnerError>,
+            expected_command_count: usize,
+            retains_claim: bool,
+        }
+        let cases = [
+            Case {
+                scenario: "every card accepts",
+                rom_error: None,
+                expected_command_count: 8,
+                retains_claim: false,
+            },
+            Case {
+                scenario: "settled rejection continues to the next card",
+                rom_error: Some(|| MlxRunnerError::CommandExecution {
+                    command: "mlxconfig set".to_string(),
+                    exit_code: Some(1),
+                    stdout: String::new(),
+                    stderr: "-E- The Device doesn't support EXP_ROM_UEFI parameter".to_string(),
+                }),
+                expected_command_count: 8,
+                retains_claim: false,
+            },
+            Case {
+                scenario: "unknown completion stops and retains",
+                rom_error: Some(|| MlxRunnerError::ProcessUnsettled {
+                    command: "mlxconfig set".to_string(),
+                    source: io::Error::other("wait failed"),
+                }),
+                expected_command_count: 5,
+                retains_claim: true,
+            },
+        ];
+        for case in cases {
+            let (_root, config) = ib_reset_fixture();
+            let mut commands = Vec::new();
+            let result = reset_ib_devices_with(
+                &config,
+                NicOptionRom::Disable,
+                || Ok(vec!["first".to_string(), "second".to_string()]),
+                async |slot: &str, args: &[&str]| {
+                    commands.push(format!("{slot} {}", args.join(" ")));
+                    if slot == "first"
+                        && args == ["set", EXP_ROM_UEFI_DISABLE]
+                        && let Some(error) = case.rom_error
+                    {
+                        return Err(error());
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(result.is_err(), case.retains_claim, "{}", case.scenario);
+            if case.retains_claim {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains(EXP_ROM_UEFI_DISABLE),
+                    "{}: {error}",
+                    case.scenario
+                );
+            }
+            assert_eq!(
+                commands,
+                all_commands[..case.expected_command_count],
+                "{}",
+                case.scenario
+            );
+            assert_eq!(
+                has_unresolved_firmware_claim(&config).unwrap(),
+                case.retains_claim,
+                "{}",
+                case.scenario
+            );
         }
     }
 

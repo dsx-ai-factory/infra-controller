@@ -11,8 +11,7 @@ Metadata from Expected-Machine to Machine
 
 ```text
 nico-admin-cli machine metadata from-expected-machine
-[--replace-all] [--extended] [--sort-by]
-[-h|--help] <MACHINE>
+[--replace-all] [-h|--help] <MACHINE>
 ```
 
 ## DESCRIPTION
@@ -33,24 +32,6 @@ exist on the Machine will be added. - If set, the Machines Metadata will
 be set to the same values as they would if the Machine would get freshly
 ingested. Metadata that is currently set on the Machine will be
 overridden.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

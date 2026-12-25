@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,6 +28,11 @@ type GeneratedResourceDescriptor struct {
 	ScopeParameter     string
 	FreeFormReason     string
 	RegisteredSiteOnly bool
+	// AllowMAC preserves an explicit hardware address before inventory has an ID.
+	AllowMAC bool
+	// AllowUnlistedID gives an exact listed rack ID precedence. If the
+	// typed ID is unlisted, firmware can still use it or a rack matched by name.
+	AllowUnlistedID bool
 }
 
 // CanonicalGeneratedResourceType derives the resolver key for an OpenAPI
@@ -59,7 +67,7 @@ func CanonicalGeneratedResourceType(commandName, parameter string) string {
 		return "tray-component"
 	case "run":
 		return "task-run"
-	case "vpc1", "vpc2", "secondary-vpc":
+	case "vpc1", "vpc2", "secondary-vpc", "service-vpc":
 		return "vpc"
 	default:
 		return resourceType
@@ -74,6 +82,13 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 	}
 
 	switch {
+	case commandName == "site routing-profile-definition get" && parameter == "profileName":
+		descriptor.ResourceType = "site-routing-profile-definition"
+		descriptor.ScopeParameter = "siteId"
+	case commandName == "rack firmware-state get" && parameter == "id":
+		descriptor.AllowUnlistedID = true
+	case (commandName == "tray firmware-state get" || commandName == "tray power-state get") && parameter == "id":
+		descriptor.AllowMAC = true
 	case commandName == "allocation constraint update" && strings.EqualFold(parameter, "allocationConstraintId"):
 		descriptor.ResourceType = "allocation-constraint"
 		descriptor.ParentParameter = "allocationId"
@@ -97,7 +112,7 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 		descriptor.ParentParameter = "machineId"
 	}
 
-	if descriptor.ResourceType == "rule" || descriptor.ResourceType == "task-run" || descriptor.ResourceType == "domain" {
+	if descriptor.ResourceType == "rule" || descriptor.ResourceType == "task-run" || descriptor.ResourceType == "domain" || descriptor.ResourceType == "dpu-machine" {
 		descriptor.ScopeParameter = "siteId"
 	}
 	if descriptor.ResourceType == "task" {
@@ -112,9 +127,10 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 	return descriptor
 }
 
-// ResolveGeneratedResource resolves a supplied name/ID, or opens an
-// interactive selector when value is empty. supported is false only when the
-// parameter has no known list surface.
+// ResolveGeneratedResource resolves a supplied name or ID. An empty value uses
+// the inventory picker. A typed firmware selector can also open a picker when
+// an unlisted ID matches a rack's display name.
+// supported reports whether the parameter has a resolver or a literal fallback.
 func (s *Session) ResolveGeneratedResource(
 	ctx context.Context,
 	descriptor GeneratedResourceDescriptor,
@@ -126,6 +142,16 @@ func (s *Session) ResolveGeneratedResource(
 		return nil, false, fmt.Errorf("interactive session is required")
 	}
 	if value != "" {
+		if descriptor.AllowUnlistedID {
+			item, err = s.resolveRackFirmwareSelector(ctx, descriptor, value)
+			return item, true, err
+		}
+		if descriptor.AllowMAC {
+			_, parseErr := net.ParseMAC(value)
+			if parseErr == nil {
+				return &NamedItem{ID: value}, true, nil
+			}
+		}
 		switch descriptor.ResourceType {
 		case "machine-label-key", "expected-machine-label-key", "machine-chassis":
 			// Explicit keys and chassis IDs don't depend on discovery and
@@ -138,18 +164,14 @@ func (s *Session) ResolveGeneratedResource(
 		return nil, supported, err
 	}
 
-	value = strings.TrimSpace(value)
-	if value == "" {
+	matches := matchingGeneratedResourceItems(descriptor, items, value)
+	if len(matches) == 0 && descriptor.lookupValue(value) == "" {
 		if s.Resolver == nil {
-			return nil, true, fmt.Errorf(
-				"interactive resolver is required to select %s",
-				descriptor.ResourceType,
-			)
+			return nil, true, fmt.Errorf("interactive resolver is required to select %s", descriptor.ResourceType)
 		}
 		item, err = s.Resolver.SelectFromItems(label, items)
 		return item, true, err
 	}
-	matches := matchingGeneratedResourceItems(descriptor, items, value)
 	if len(matches) > 1 {
 		return nil, true, fmt.Errorf(
 			"ambiguous %s %q matches %d resources; use an exact ID",
@@ -165,29 +187,109 @@ func (s *Session) ResolveGeneratedResource(
 	return nil, true, fmt.Errorf("no %s matching %q found", descriptor.ResourceType, value)
 }
 
+// resolveRackFirmwareSelector keeps a literal ID usable when rack discovery
+// fails and lets the operator choose among any matching display names.
+func (s *Session) resolveRackFirmwareSelector(ctx context.Context, descriptor GeneratedResourceDescriptor, value string) (*NamedItem, error) {
+	// The inventory pages share the autocomplete HTTP deadline. The firmware
+	// request gets its own context once the operator has chosen a rack.
+	lookupCtx, cancel := context.WithTimeout(ctx, autocompleteFetchTimeout)
+	items, _, lookupErr := s.GeneratedResourceItems(lookupCtx, descriptor, nil)
+	expired := lookupCtx.Err() != nil
+	cancel()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	literal := &NamedItem{ID: value}
+	if lookupErr != nil || expired {
+		fmt.Fprintln(os.Stderr, Dim("Rack inventory is unavailable. Trying the supplied rack ID."))
+		return literal, nil
+	}
+	matches := matchingGeneratedResourceItems(descriptor, items, value)
+	if len(matches) == 0 {
+		return literal, nil
+	}
+	if matches[0].ID == value {
+		return &matches[0], nil
+	}
+
+	choices := []SelectItem{{Label: fmt.Sprintf("Use rack ID %q", value), ID: value}}
+	byID := map[string]*NamedItem{value: literal}
+	for i := range matches {
+		rack := &matches[i]
+		if byID[rack.ID] != nil {
+			continue
+		}
+		byID[rack.ID] = rack
+		choices = append(choices, SelectItem{Label: fmt.Sprintf("Use rack named %q (ID %q)", rack.Name, rack.ID), ID: rack.ID})
+	}
+	selected, err := Select("Which rack do you want to look up?", choices)
+	if err != nil {
+		return nil, err
+	}
+	return byID[selected.ID], nil
+}
+
+// lookupValue preserves whitespace in firmware rack IDs. Configured
+// routing-profile names are also exact keys.
+func (d GeneratedResourceDescriptor) lookupValue(value string) string {
+	if d.AllowUnlistedID || d.ResourceType == "site-routing-profile-definition" {
+		return value
+	}
+	return strings.TrimSpace(value)
+}
+
 // matchingGeneratedResourceItems matches value against item IDs, then names.
-// NVLink domain IDs can differ only in case, so domains match exactly; other
-// resources match case-insensitively.
+// Rack IDs take precedence with their original spelling. The firmware read also
+// accepts unlisted IDs, so a case-insensitive ID match could select another rack.
+// NVLink domains and configured routing profiles use case-sensitive keys.
 func matchingGeneratedResourceItems(
 	descriptor GeneratedResourceDescriptor,
 	items []NamedItem,
 	value string,
 ) []NamedItem {
+	if value == "" {
+		return nil
+	}
 	equal := strings.EqualFold
-	if descriptor.ResourceType == "domain" {
+	if descriptor.ResourceType == "domain" || descriptor.ResourceType == "site-routing-profile-definition" {
 		equal = func(a, b string) bool { return a == b }
 	}
+	lookup := descriptor.lookupValue(value)
 	var idMatches []NamedItem
 	var nameMatches []NamedItem
-	for i := range items {
-		if equal(items[i].ID, value) {
-			idMatches = append(idMatches, items[i])
-		} else if equal(items[i].Name, value) {
-			nameMatches = append(nameMatches, items[i])
+	for i, item := range items {
+		if descriptor.ResourceType == "rack" {
+			if item.ID == "" {
+				continue
+			}
+			if item.ID == value {
+				return items[i : i+1]
+			}
+		}
+		if lookup == "" {
+			continue
+		}
+		if !descriptor.AllowUnlistedID && equal(item.ID, lookup) {
+			idMatches = append(idMatches, item)
+		} else if equal(item.Name, lookup) {
+			nameMatches = append(nameMatches, item)
+		}
+	}
+	if descriptor.ResourceType == "rack" && value != lookup {
+		for _, item := range idMatches {
+			if item.ID == lookup {
+				return []NamedItem{item}
+			}
 		}
 	}
 	if len(idMatches) > 0 {
 		return idMatches
+	}
+	// When the only matching name repeats its rack ID in another case, keep
+	// the typed ID's spelling. Multiple names go to the picker for a choice.
+	if descriptor.AllowUnlistedID && len(nameMatches) == 1 && nameMatches[0].Name == nameMatches[0].ID {
+		return nil
 	}
 	return nameMatches
 }
@@ -207,6 +309,13 @@ func (s *Session) GeneratedResourceItems(
 		return nil, false, nil
 	}
 	switch descriptor.ResourceType {
+	case "site-routing-profile-definition":
+		siteID := strings.TrimSpace(resolvedValues[descriptor.ScopeParameter])
+		if siteID == "" {
+			siteID = strings.TrimSpace(s.Scope.SiteID)
+		}
+		items, err := s.fetchSiteRoutingProfileDefinitionsForSite(ctx, siteID)
+		return items, true, err
 	case "allocation-constraint":
 		parent, err := requiredResolvedValue(descriptor, resolvedValues)
 		if err != nil {
@@ -272,11 +381,26 @@ func (s *Session) GeneratedResourceItems(
 		}
 		items, err := s.fetchNVLinkDomainsForSite(ctx, siteID)
 		return items, true, err
+	case "dpu-machine":
+		siteID := strings.TrimSpace(resolvedValues[descriptor.ScopeParameter])
+		if siteID == "" {
+			siteID = strings.TrimSpace(s.Scope.SiteID)
+		}
+		if siteID == "" {
+			return nil, true, fmt.Errorf("siteId must be resolved before DPU machines")
+		}
+		items, err := s.fetchDPUMachinesForSite(ctx, siteID)
+		return items, true, err
 	default:
 		if s.Resolver == nil || !s.Resolver.HasFetcher(descriptor.ResourceType) {
 			return nil, false, nil
 		}
 		items, err := s.Resolver.Fetch(ctx, descriptor.ResourceType)
+		if descriptor.ResourceType == "rack" {
+			// Legacy rows have no rack URL. Leave the cached inventory intact
+			// for other commands that display those rows.
+			items = slices.DeleteFunc(slices.Clone(items), func(item NamedItem) bool { return item.ID == "" })
+		}
 		return items, true, err
 	}
 }
@@ -333,6 +457,31 @@ func (s *Session) fetchNVLinkDomainsForSite(ctx context.Context, siteID string) 
 	return items, nil
 }
 
+func (s *Session) fetchSiteRoutingProfileDefinitions(ctx context.Context) ([]NamedItem, error) {
+	return s.fetchSiteRoutingProfileDefinitionsForSite(ctx, strings.TrimSpace(s.Scope.SiteID))
+}
+
+func (s *Session) fetchSiteRoutingProfileDefinitionsForSite(ctx context.Context, siteID string) ([]NamedItem, error) {
+	if siteID == "" {
+		return nil, fmt.Errorf("siteId must be resolved before Site routing profile definitions")
+	}
+	profiles, err := s.fetchAll(ctx, apiPath(s, "site/routing-profile"), map[string]string{"siteId": siteID})
+	if err != nil {
+		return nil, err
+	}
+	items := make([]NamedItem, len(profiles))
+	for i, profile := range profiles {
+		name := str(profile, "name")
+		items[i] = NamedItem{
+			Name:  name,
+			ID:    name,
+			Extra: map[string]string{"siteId": siteID},
+			Raw:   profile,
+		}
+	}
+	return items, nil
+}
+
 func requiredResolvedValue(descriptor GeneratedResourceDescriptor, resolvedValues map[string]string) (string, error) {
 	value := strings.TrimSpace(resolvedValues[descriptor.ParentParameter])
 	if value == "" {
@@ -346,10 +495,15 @@ func requiredResolvedValue(descriptor GeneratedResourceDescriptor, resolvedValue
 }
 
 func (s *Session) fetchDPUMachines(ctx context.Context) ([]NamedItem, error) {
-	if s.Scope.SiteID == "" {
+	siteID := strings.TrimSpace(s.Scope.SiteID)
+	if siteID == "" {
 		return nil, fmt.Errorf("siteId must be resolved before DPU machines")
 	}
-	machines, err := s.fetchAll(ctx, apiPath(s, "dpu"), map[string]string{"siteId": s.Scope.SiteID})
+	return s.fetchDPUMachinesForSite(ctx, siteID)
+}
+
+func (s *Session) fetchDPUMachinesForSite(ctx context.Context, siteID string) ([]NamedItem, error) {
+	machines, err := s.fetchAll(ctx, apiPath(s, "dpu"), map[string]string{"siteId": siteID})
 	if err != nil {
 		return nil, err
 	}

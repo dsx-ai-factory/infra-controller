@@ -223,6 +223,7 @@ async fn create_test_env_inner(pool: PgPool, overrides: TestEnvOverrides) -> Tes
             explorer_config,
             test_harness.test_meter.meter(),
             exploration_service,
+            api.test_bmc_credential_reconciler(),
             endpoint_explorer.clone(),
             Default::default(),
             api.common_pools().clone(),
@@ -299,7 +300,6 @@ fn services(
         db_pool: pool.clone(),
         site_config: ControllerConfig {
             rms: config.rms.clone(),
-            rack_validation_config: config.rack_validation_config.clone(),
             rack_profiles: config.rack_profiles.clone(),
         }
         .into(),
@@ -480,6 +480,25 @@ impl TestRackDbBuilder {
 
         Ok(self.rack_id.clone())
     }
+}
+
+#[sqlx_test]
+async fn rack_environment_does_not_initialize_bmc_credentials(pool: PgPool) {
+    use carbide_secrets::credentials::{BmcCredentialType, CredentialKey};
+
+    let env = create_test_env(pool).await;
+    let credential = env
+        .api
+        .credential_manager()
+        .get_credentials(&CredentialKey::BmcCredentials {
+            credential_type: BmcCredentialType::SiteWideRoot,
+        })
+        .await
+        .expect("read the test credential store");
+    assert_eq!(
+        credential, None,
+        "rack-only fixtures must not initialize periodic exploration credentials"
+    );
 }
 
 #[sqlx_test]

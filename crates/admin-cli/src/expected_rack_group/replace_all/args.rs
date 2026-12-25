@@ -18,11 +18,6 @@
 use clap::Parser;
 
 #[derive(Parser, Debug)]
-// Inherited output flags are accepted but have no effect on writes.
-#[command(defer = |cmd| cmd.mut_args(|arg| match arg.get_id().as_str() {
-    "extended" | "sort_by" => arg.hide(true),
-    _ => arg,
-}))]
 #[command(after_long_help = "\
 EXAMPLES:
 
@@ -44,14 +39,11 @@ pub(crate) struct Args {
     /// expected_rack_groups_count must match the array length. An empty array
     /// clears all groups.
     ///
-    /// Each rack has rack_id and members. Each member requires type, manufacturer, id,
-    /// and position. Specify the rack-unit (U) position as an integer from 0 to 4294967295.
+    /// Each rack has rack_id and members. Each member requires type, manufacturer, and id.
+    /// Optional position is a rack-unit (U) integer from 0 to 4294967295.
     /// Each group requires a protocol string. Use an empty string to leave it unspecified.
     /// Metadata contains name, description, and labels as an array of {key, value} objects.
     /// To export the full list, run --format json expected-rack-group show without a group ID.
-    /// If a saved export contains cartridge_index, replace that key with position
-    /// and use the rack-unit value from your inventory. Fill in missing or null
-    /// positions before replacement.
     #[arg(short, long)]
     pub(super) filename: String,
 }

@@ -49,6 +49,7 @@ const PCI_SLOT_NAME: &str = "PCI_SLOT_NAME";
 const MEMORY_TYPE: &str = "MEMORY_DEVICE_0_MEMORY_TECHNOLOGY";
 const PCI_VENDOR_FROM_DB: &str = "ID_VENDOR_FROM_DATABASE";
 const PCI_DEVICE_ID: &str = "ID_MODEL_ID";
+const PCI_SUBSYS_ID: &str = "PCI_SUBSYS_ID";
 const BF_PRODUCT_NAME_REGEX: &str = "BlueField";
 const BF3_CPU_PART: &str = "0xd42";
 const NVIDIA_VENDOR_ID: &str = "0x10de";
@@ -74,11 +75,20 @@ pub type HardwareEnumerationResult<T> = Result<T, HardwareEnumerationError>;
 
 pub const LINK_TYPE_P1: &str = "LINK_TYPE_P1";
 
+// PCI subsystem IDs of adapters built into a GPU baseboard whose firmware
+// configuration the host may not change: mlxconfig fails on them with rc=516.
+const HOST_LOCKED_IB_ADAPTERS: &[&str] = &[
+    // ConnectX-7 mezz on the NVIDIA HGX B300 NVL8 (Umbriel) baseboard
+    "15B3:1113",
+];
+
 #[derive(Debug)]
 pub struct PciDevicePropertiesExt {
     pub sub_class: String,
     pub pci_properties: rpc_discovery::PciDeviceProperties,
     pub device_id: String,
+    // PCI_SUBSYS_ID of the parent PCI device, e.g. "15B3:1113"; empty when unknown.
+    subsystem_id: String,
 }
 
 impl PciDevicePropertiesExt {
@@ -106,14 +116,28 @@ impl PciDevicePropertiesExt {
         }
         false
     }
+
+    fn is_host_config_locked(&self) -> bool {
+        HOST_LOCKED_IB_ADAPTERS
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&self.subsystem_id))
+    }
 }
 
 impl TryFrom<&Device> for PciDevicePropertiesExt {
     type Error = HardwareEnumerationError;
     fn try_from(device: &Device) -> Result<Self, Self::Error> {
-        let slot = match device.parent() {
-            Some(parent) => convert_property_to_string(PCI_SLOT_NAME, "", &parent)?.to_string(),
-            None => String::new(),
+        let (slot, subsystem_id) = match device.parent() {
+            Some(parent) => (
+                convert_property_to_string(PCI_SLOT_NAME, "", &parent)?.to_string(),
+                parent
+                    .property_value(PCI_SUBSYS_ID)
+                    .and_then(|value| value.to_str())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+            ),
+            None => (String::new(), String::new()),
         };
         let device_id = convert_property_to_string(PCI_DEVICE_ID, "", device)?.to_string();
 
@@ -132,6 +156,7 @@ impl TryFrom<&Device> for PciDevicePropertiesExt {
                 device_id: Some(device_id.clone()),
             },
             device_id,
+            subsystem_id,
         })
     }
 }
@@ -149,7 +174,7 @@ fn convert_udev_to_mac(udev: String) -> Result<String, HardwareEnumerationError>
         .map_err(|_| HardwareEnumerationError::InvalidMacAddress(udev.clone()))?;
     // add colons
     let mut mac = chunks.into_iter().fold(String::new(), |mut s, chunk| {
-        let _ = write!(s, "{chunk}:");
+        write!(s, "{chunk}:").ok();
         s
     });
     // remove trailing colon from the above format
@@ -261,8 +286,51 @@ fn get_nvme_size_mb(context: &libudev::Context, controller: &Device) -> Option<u
     u32::try_from(total_sectors / 2048).ok()
 }
 
-// discovery all the non-DPU IB devices
+// An IB device found by `scan_ib_devices`, with the PCI properties cleanup needs.
+struct IbDevice {
+    guid: String,
+    properties: PciDevicePropertiesExt,
+}
+
+/// Discovers the non-DPU Mellanox IB devices of the host, with their GUID and PCI properties.
 pub fn discovery_ibs() -> HardwareEnumerationResult<Vec<rpc_discovery::InfinibandInterface>> {
+    Ok(scan_ib_devices()?
+        .into_iter()
+        .map(|device| rpc_discovery::InfinibandInterface {
+            guid: device.guid,
+            pci_properties: Some(device.properties.pci_properties),
+        })
+        .collect())
+}
+
+/// PCI slots of the IB devices that cleanup should reset: every device that
+/// `discovery_ibs` reports, except adapters the host may not configure.
+pub fn ib_slots_to_reset() -> HardwareEnumerationResult<Vec<String>> {
+    Ok(reset_slots(
+        scan_ib_devices()?
+            .into_iter()
+            .map(|device| device.properties),
+    ))
+}
+
+fn reset_slots(devices: impl IntoIterator<Item = PciDevicePropertiesExt>) -> Vec<String> {
+    devices
+        .into_iter()
+        .filter_map(|device| {
+            if device.is_host_config_locked() {
+                tracing::info!(
+                    device = device.pci_properties.slot.as_deref().unwrap_or_default(),
+                    subsystem_id = %device.subsystem_id,
+                    "Skipping IB device reset: firmware configuration is locked to the host"
+                );
+                return None;
+            }
+            device.pci_properties.slot
+        })
+        .collect()
+}
+
+fn scan_ib_devices() -> HardwareEnumerationResult<Vec<IbDevice>> {
     let device_debug_log = |device: &Device| {
         tracing::debug!(syspath = ?device.syspath(), "SysPath");
         for p in device.properties() {
@@ -282,7 +350,7 @@ pub fn discovery_ibs() -> HardwareEnumerationResult<Vec<rpc_discovery::Infiniban
     };
 
     let context = libudev::Context::new()?;
-    let mut ibs: Vec<rpc_discovery::InfinibandInterface> = Vec::new();
+    let mut ibs: Vec<IbDevice> = Vec::new();
     let mut enumerator = libudev::Enumerator::new(&context)?;
     enumerator.match_subsystem("infiniband")?;
     let devices = enumerator.scan_devices()?;
@@ -313,9 +381,9 @@ pub fn discovery_ibs() -> HardwareEnumerationResult<Vec<rpc_discovery::Infiniban
         // ID_PCI_SUBCLASS_FROM_DATABASE='Infiniband controller' or 'Ethernet controller'
         //   - because ports for VPI device can be configured in IB(1) or ETH(2) types
         if properties_ext.mlnx_ib_capable() {
-            ibs.push(rpc_discovery::InfinibandInterface {
+            ibs.push(IbDevice {
                 guid: convert_sysattr_to_string("node_guid", &device)?.replace(':', ""),
-                pci_properties: Some(properties_ext.pci_properties),
+                properties: properties_ext,
             });
         }
     }
@@ -1107,6 +1175,19 @@ mod tests {
                 ..Default::default()
             },
             device_id: device_id.to_string(),
+            subsystem_id: String::new(),
+        }
+    }
+
+    fn props_ext_with_subsystem(slot: &str, subsystem_id: &str) -> PciDevicePropertiesExt {
+        PciDevicePropertiesExt {
+            subsystem_id: subsystem_id.to_string(),
+            ..props_ext(
+                "0x1021",
+                "Mellanox Technologies",
+                Some(slot),
+                "Infiniband controller",
+            )
         }
     }
 
@@ -1344,6 +1425,40 @@ mod tests {
                 "0xa1ff" => false,
             }
         );
+    }
+
+    // Only adapters listed in HOST_LOCKED_IB_ADAPTERS are locked; other ConnectX
+    // cards with the same device ID stay configurable.
+    #[test]
+    fn is_host_config_locked_cases() {
+        value_scenarios!(
+            run = |subsystem_id| {
+                props_ext_with_subsystem("0000:95:00.0", subsystem_id).is_host_config_locked()
+            };
+            "B300 Umbriel ConnectX-7 mezz is locked" {
+                "15B3:1113" => true,
+                "15b3:1113" => true,
+            }
+
+            "other ConnectX adapters are configurable" {
+                "15B3:0023" => false,
+            }
+
+            "unknown subsystem is configurable" {
+                "" => false,
+            }
+        );
+    }
+
+    #[test]
+    fn reset_slots_skips_host_locked_adapters() {
+        let slots = reset_slots([
+            props_ext_with_subsystem("0000:95:00.0", "15B3:1113"),
+            props_ext_with_subsystem("0000:95:00.1", "15B3:1113"),
+            props_ext_with_subsystem("0000:3b:00.0", "15B3:0023"),
+        ]);
+
+        assert_eq!(slots, vec!["0000:3b:00.0".to_string()]);
     }
 
     // PciDevicePropertiesExt::mlnx_ib_capable: true only when slot is present

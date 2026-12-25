@@ -228,10 +228,12 @@ The component type is derived from its Core ID: `fm100` identifies a
 400; an absent component returns 404.
 
 You must be a Provider Admin in the Org that owns the Site, and the Site
-must be Registered. Core requires the component to be `Ready`.
-For `Compute`, the host must not be assigned to an Instance, and every attached DPU must
-support BFB installation through Redfish. For `NVSwitch` and `PowerShelf`,
-no managed host in the component's rack may be assigned to an instance.
+must be Registered.
+For a `Compute` tray, the host must have no attached Instance and must
+be outside Core's `ForceDeletion` state. Every attached DPU must support
+BFB installation through Redfish. An `NVSwitch` or `PowerShelf` must be
+in `Ready`, and no managed host in the component's rack may be assigned
+to an instance.
 `NVSwitch` also requires Core's RMS component-manager backend.
 Failed preconditions return 412.
 
@@ -240,14 +242,29 @@ factory-resets their BMCs, and deletes managed credentials. For `NVSwitch`, it f
 the managed NVOS and BMC credentials. For `PowerShelf`, it factory-resets
 the BMC and deletes its managed BMC credentials.
 
+For a `Compute` tray, after releasing an instance, wait for the host to
+return to `Ready` so tenant cleanup can finish. If you decommission
+earlier, tenant data can remain on disk even after the host reaches
+`Decommissioned`. Complete and verify required sanitization before
+removing host records, transferring the hardware, or reusing it.
+
+For `Compute`, earlier hardware operations can continue or retry
+after takeover. If a host UEFI password change was in progress,
+confirm that the BMC job has finished and verify directly on the host
+that the password is clear before removing host records, transferring
+the hardware, or reusing it.
+
 A 202 response confirms acceptance, not completion. For `Compute`, use
 Machine status to observe workflow progress. For `NVSwitch` and
 `PowerShelf`, inspect the Core controller state; the terminal success
 state is `decommissioning` with substate `decommissioned`. This endpoint
 returns no Flow Task or component progress.
 Requests are not retried automatically. After a timeout, the result is
-unknown; Core can still be processing the request. Repeating the request
-after Core leaves `Ready` returns 412.
+unknown because Core can still be processing the request. A repeated `Compute`
+request preserves the current step while the host is in Core's `Decommissioning`
+state. A new request from `Failed` starts again at `SuppressingSiteExplorer`.
+For `NVSwitch` and `PowerShelf`, repeating the request after the component
+leaves `Ready` returns 412.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -867,6 +884,8 @@ Updating NVOS on a selected NVSwitch also schedules a graceful restart of comput
 
 Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
+When deviceCredentialOverrides are supplied, an existing power action after successful firmware work on the same tray also uses the supplied login pairs for direct dispatch. Related compute restarts use those compute trays' configured credentials.
+
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
 	@param id Component ID or component MAC address
@@ -1361,6 +1380,17 @@ func (a *TrayAPIService) GetAllTrayExecute(r ApiGetAllTrayRequest) ([]Tray, *htt
 			body:  localVarBody,
 			error: localVarHTTPResponse.Status,
 		}
+		if localVarHTTPResponse.StatusCode == 400 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
 		if localVarHTTPResponse.StatusCode == 403 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
@@ -1691,6 +1721,17 @@ func (a *TrayAPIService) GetTrayExecute(r ApiGetTrayRequest) (*Tray, *http.Respo
 			body:  localVarBody,
 			error: localVarHTTPResponse.Status,
 		}
+		if localVarHTTPResponse.StatusCode == 400 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
 		if localVarHTTPResponse.StatusCode == 403 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
@@ -1714,6 +1755,257 @@ func (a *TrayAPIService) GetTrayExecute(r ApiGetTrayRequest) (*Tray, *http.Respo
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 412 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 504 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
+}
+
+type ApiGetTrayFirmwareStateRequest struct {
+	ctx        context.Context
+	ApiService *TrayAPIService
+	siteId     *string
+	org        string
+	id         string
+}
+
+// ID of the Site that owns the tray.
+func (r ApiGetTrayFirmwareStateRequest) SiteId(siteId string) ApiGetTrayFirmwareStateRequest {
+	r.siteId = &siteId
+	return r
+}
+
+func (r ApiGetTrayFirmwareStateRequest) Execute() (*TrayFirmwareState, *http.Response, error) {
+	return r.ApiService.GetTrayFirmwareStateExecute(r)
+}
+
+/*
+GetTrayFirmwareState Get Tray firmware state
+
+Read live installed firmware, effective expected firmware, recorded Core actions, and outstanding Flow firmware tasks for a compute tray, NVLink switch, or power shelf. Accepts the same component ID or BMC/PMC MAC selector as tray inventory. This request does not start an update.
+
+Org must have an Infrastructure Provider entity. User must have the Provider Admin role in that Org. The Site must belong to that Provider and have the `flow` capability enabled.
+
+Each section is collected independently. Installed versions, effective expectations, saved requests, backend jobs, and task status can describe different instants. They do not establish whole-update completion, which image is active or staged, or a universal compliance verdict. A `Running` Flow task does not prove hardware dispatch or correlate to a Core action. A failed Core RPC makes all three Core sections unavailable, while Flow tasks remain independently available.
+
+All response fields are present. Null indicates unavailable or inapplicable information as documented on each field. Successful empty collections are arrays; unavailable evidence has an explicit read error. An unimplemented Core read or absent evidence reports `Unsupported` in the affected sections. Core read timeouts report `DeadlineExceeded`. Other Core read failures, including permission denials and unavailable dependencies, report `ReadFailed`; a permission denial alone does not identify an older Core. A wrong component identity or entry count in Core's top-level reply reports `InvalidResponse`. An explicit unimplemented-method response from Flow or the site-agent proxy returns HTTP 501; a site worker that cannot execute the proxy workflow can instead time out.
+
+Component and rack IDs are external inventory identifiers. A tray can be read by MAC before it has a managed component ID. Task targets use retained inventory, including soft-deleted rows, at read time; they are not historical copies saved with the task. Internal hardware UUIDs are never substituted for external IDs. Unavailable target identities set the task's `rackId` and `targets` to null with a `targetsError`, while preserving the task's other fields.
+
+Tray tasks include only recorded membership within the tray's current rack; firmware work on a shelf does not imply work on other rack members. After a successful task-store read, more than 256 outstanding firmware tasks across that rack makes `operations.tasks` unavailable with `tasksError: LimitExceeded`, before filtering for this tray. For selected tasks waiting for admission, the separate waiting-context limit is 256 nonterminal tasks of all types across the rack; exceeding it sets `waitingContext.error: LimitExceeded` while retaining the firmware tasks.
+
+Flow limits the encoded proxy response to 1,991,680 bytes, independently of HTTP response size. On overflow, it first removes populated waiting references, then successful external target identities, then the complete task section, reporting `LimitExceeded` at each affected section. Existing errors in retained sections are preserved and target selections are never truncated. If the remaining response still exceeds the allowance, the request fails with HTTP 429.
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param org Name of the Org
+	@param id Component ID or component MAC address
+	@return ApiGetTrayFirmwareStateRequest
+*/
+func (a *TrayAPIService) GetTrayFirmwareState(ctx context.Context, org string, id string) ApiGetTrayFirmwareStateRequest {
+	return ApiGetTrayFirmwareStateRequest{
+		ApiService: a,
+		ctx:        ctx,
+		org:        org,
+		id:         id,
+	}
+}
+
+// Execute executes the request
+//
+//	@return TrayFirmwareState
+func (a *TrayAPIService) GetTrayFirmwareStateExecute(r ApiGetTrayFirmwareStateRequest) (*TrayFirmwareState, *http.Response, error) {
+	var (
+		localVarHTTPMethod  = http.MethodGet
+		localVarPostBody    interface{}
+		formFiles           []formFile
+		localVarReturnValue *TrayFirmwareState
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "TrayAPIService.GetTrayFirmwareState")
+	if err != nil {
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/v2/org/{org}/nico/tray/{id}/firmware"
+	localVarPath = strings.Replace(localVarPath, "{"+"org"+"}", url.PathEscape(parameterValueToString(r.org, "org")), -1)
+	localVarPath = strings.Replace(localVarPath, "{"+"id"+"}", url.PathEscape(parameterValueToString(r.id, "id")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+	if r.siteId == nil {
+		return localVarReturnValue, nil, reportError("siteId is required and must be specified")
+	}
+
+	parameterAddToHeaderOrQuery(localVarQueryParams, "siteId", r.siteId, "form", "")
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{"application/json"}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		if localVarHTTPResponse.StatusCode == 400 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 401 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 403 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 404 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 412 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 429 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 500 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 501 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 502 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 503 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {
@@ -2221,15 +2513,15 @@ func (a *TrayAPIService) GetTrayTasksExecute(r ApiGetTrayTasksRequest) ([]Task, 
 }
 
 type ApiPowerControlTrayRequest struct {
-	ctx                     context.Context
-	ApiService              *TrayAPIService
-	org                     string
-	id                      string
-	updatePowerStateRequest *UpdatePowerStateRequest
+	ctx                         context.Context
+	ApiService                  *TrayAPIService
+	org                         string
+	id                          string
+	updateTrayPowerStateRequest *UpdateTrayPowerStateRequest
 }
 
-func (r ApiPowerControlTrayRequest) UpdatePowerStateRequest(updatePowerStateRequest UpdatePowerStateRequest) ApiPowerControlTrayRequest {
-	r.updatePowerStateRequest = &updatePowerStateRequest
+func (r ApiPowerControlTrayRequest) UpdateTrayPowerStateRequest(updateTrayPowerStateRequest UpdateTrayPowerStateRequest) ApiPowerControlTrayRequest {
+	r.updateTrayPowerStateRequest = &updateTrayPowerStateRequest
 	return r
 }
 
@@ -2284,8 +2576,8 @@ func (a *TrayAPIService) PowerControlTrayExecute(r ApiPowerControlTrayRequest) (
 	localVarHeaderParams := make(map[string]string)
 	localVarQueryParams := url.Values{}
 	localVarFormParams := url.Values{}
-	if r.updatePowerStateRequest == nil {
-		return localVarReturnValue, nil, reportError("updatePowerStateRequest is required and must be specified")
+	if r.updateTrayPowerStateRequest == nil {
+		return localVarReturnValue, nil, reportError("updateTrayPowerStateRequest is required and must be specified")
 	}
 
 	// to determine the Content-Type header
@@ -2306,7 +2598,7 @@ func (a *TrayAPIService) PowerControlTrayExecute(r ApiPowerControlTrayRequest) (
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
 	// body params
-	localVarPostBody = r.updatePowerStateRequest
+	localVarPostBody = r.updateTrayPowerStateRequest
 	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
 	if err != nil {
 		return localVarReturnValue, nil, err

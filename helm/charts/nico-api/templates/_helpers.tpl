@@ -1,42 +1,22 @@
-{{/*
-Allow the release namespace to be overridden for multi-namespace deployments.
-*/}}
 {{- define "nico-api.namespace" -}}
-{{- default .Release.Namespace .Values.namespaceOverride | trunc 63 | trimSuffix "-" -}}
+{{- include "nico-helm-common.namespace" . -}}
 {{- end -}}
 
-{{/*
-Expand the name of the chart.
-*/}}
 {{- define "nico-api.name" -}}
-{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
-{{- end }}
+{{- include "nico-helm-common.name" . -}}
+{{- end -}}
 
-{{/*
-Create chart name and version as used by the chart label.
-*/}}
 {{- define "nico-api.chart" -}}
-{{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-{{- end }}
+{{- include "nico-helm-common.chart" . -}}
+{{- end -}}
 
-{{/*
-Common labels
-*/}}
 {{- define "nico-api.labels" -}}
-helm.sh/chart: {{ include "nico-api.chart" . }}
-app.kubernetes.io/managed-by: {{ .Release.Service }}
-app.kubernetes.io/part-of: site-controller
-app.kubernetes.io/name: {{ include "nico-api.name" . }}
-app.kubernetes.io/component: api
-{{- end }}
+{{- include "nico-helm-common.labels" (dict "context" . "component" "api") -}}
+{{- end -}}
 
-{{/*
-Selector labels
-*/}}
 {{- define "nico-api.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "nico-api.name" . }}
-app.kubernetes.io/component: api
-{{- end }}
+{{- include "nico-helm-common.selectorLabels" (dict "context" . "component" "api") -}}
+{{- end -}}
 
 {{/* Identify one observer credential request and Secret per namespaced DPUCluster. */}}
 {{- define "nico-api.serviceVpcObserverCredentialName" -}}
@@ -262,6 +242,8 @@ enabled with a non-empty (and non-null) objectTypes list.
   "hostname" .Values.hostname
   "machineStateController" .Values.machineStateController
   "namespaceOverride" .Values.namespaceOverride
+  "nicoPxeServiceUrl" .Values.nicoPxeServiceUrl
+  "powerShelfStateController" .Values.powerShelfStateController
   "releaseNamespace" .Release.Namespace
   "rms" .Values.rms
   "service" .Values.service
