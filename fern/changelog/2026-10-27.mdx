@@ -6,6 +6,26 @@ tags: ["unreleased", "deployment", "dpu", "health", "networking", "nvlink", "pro
 
 These notes cover changes available in builds that contain the linked pull requests. For shipped changes, refer to the numbered release notes.
 
+### Update nicocli commands and Go SDK calls
+
+[PR #9512](https://github.com/dsx-ai-factory/infra-controller/pull/9512)
+
+When upgrading scripts, pass `--include-interfaces` as a switch or use `--include-interfaces=true`. A space before `true` makes it a positional argument. For instance types, replace `--include-machine-association` with `--include-machine-assignment`.
+
+```bash
+nicocli nvlink-logical-partition get --include-interfaces "$partition_id"
+nicocli instance-type get --include-machine-assignment "$instance_type_id"
+```
+
+For the Go SDK in `rest-api/sdk/standard`, update these request builders before recompiling.
+
+- On instance type get, replace `IncludeMachineAssociation(true)` with `IncludeMachineAssignment(true)`.
+- On machine capability list, replace `Count("2")` with `Count(int32(2))`.
+- On NVLink logical partition get, replace `IncludeInterfaces("true")` with `IncludeInterfaces(true)`.
+- On VPC prefix list, replace `Status("Ready")` with `Status([]string{"Ready"})`. To match either of two statuses, use `Status([]string{"Ready", "Error"})`.
+
+For direct REST requests, use `deviceType=DPU` to filter machine capabilities. The old `devicetype` spelling and other unknown parameters now return HTTP 400. On tenant account list, omit `status` to return all statuses. An empty `status=` returns HTTP 400.
+
 ### Device login overrides for tray power control
 
 [PR #10289](https://github.com/dsx-ai-factory/infra-controller/pull/10289)
