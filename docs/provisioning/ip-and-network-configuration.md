@@ -118,60 +118,37 @@ combinations and gateway omission rules, refer to
 
 ### 1.3 Expected Interface IP Allocation
 
-Expected Machine declarations can allocate addresses for host OS, DPU OS, DPU
-BMC, and host BMC interfaces. These physical roles support three allocation policies:
+Use an Expected Machine declaration to choose how NICo assigns addresses to a physical interface:
 
 | Policy | Behavior |
 |---|---|
 | **Dynamic** | At DHCP discovery, NICo allocates an address from the segment selected by the DHCP relay or DHCPv6 link address. |
 | **Fixed** | NICo reserves the configured `fixed_ip` as Static for its address family before serving DHCP. The address normally selects the managed segment whose prefix contains it; [legacy inferred reservations](expected-machine-interfaces.md#network-segment-selection) can fall back to `static-assignments`. |
 | **Retained** | NICo selects an address through DHCP and immediately stores it as Static. It remains reserved until explicit removal or deletion of the machine-interface record. |
+| **Preserved** | NICo learns the first stateful DHCP address for each family and stores it as Static. After interface deletion, NICo keeps the address for the same MAC instead of returning it to the pool. |
 
-All four physical-interface roles (`host`, `dpu_os`, `dpu_bmc`, and `host_bmc`) support
-all three policies. The default is Dynamic for every role except `host_bmc`,
-which defaults to Retained. A declaration with `fixed_ip` and no explicit
-policy remains Fixed for backward compatibility.
+You can mix policies across interfaces on the same machine or site. The physical roles (`host`, `dpu_os`, `dpu_bmc`, and `host_bmc`) support all four policies. Preserved requires a matching physical MAC on an Admin, Underlay, or HostInband segment. It cannot apply to a DPU-backed host Admin link: that address follows the host when the primary DPU changes. A new declaration with no explicit policy uses Fixed if it has a `fixed_ip`. Otherwise, the Host BMC defaults to Retained and the other physical roles default to Dynamic.
 
 The separate `dpu_loopback` role reserves a Fixed address from `lo-ip` or
 `lo-ip-v6`, selected by the DPU OS/admin MAC. It does not participate in DHCP
 or physical-interface allocation. See [deterministic DPU loopback reservations](../manuals/networking/ip_resource_pools.md#deterministic-dpu-loopback-reservations).
 
-NICo applies the current configuration separately to each family's first
-successful DHCP or Static allocation. Mixing policies within the same site
-and Expected Machine is supported.
-Refer to [Configure Expected Machine Interfaces](expected-machine-interfaces.md)
-for the complete field reference and examples, and
-[Address Allocation Lifetime](expected-machine-interfaces.md#address-allocation-lifetime)
-for per-family allocation, recovery, and rollout limits.
+Each family uses the configuration in effect at its first successful DHCP or Static allocation. One Preserved declaration can cover both families. For a MAC other than the top-level BMC MAC, a separate Fixed declaration for one family takes precedence in that family. For example, with a Fixed IPv4 address and an addressless Preserved declaration, only IPv6 learns a Preserved address. A later policy edit does not change an existing allocation. See [IP Allocation Policies](expected-machine-interfaces.md#ip-allocation-policies) and [Preserve a DHCP Address](expected-machine-interfaces.md#preserve-a-dhcp-address).
 
 #### Physical Management Networks
 
-Every host BMC, DPU BMC, and DPU OOB interface needs an address on a physical
-management network. Dynamic and Retained allocations, and new explicit Fixed
-declarations, require a NICo-managed segment. Legacy inferred Fixed `host`
-declarations, and inferred Fixed `host_bmc` declarations without a segment
-guard, can instead use `static-assignments` for an address outside managed
-prefixes. The usual deployment places these interfaces on an OOB network
-represented by an `Underlay` segment. A host with no managed DPUs can instead
-place its BMC and host OS on one shared `HostInband` subnet/VLAN; see
-[Shared HostInband for a Host BMC and Host OS](#15-shared-hostinband-for-a-host-bmc-and-host-os).
-That exception applies only to the host BMC. DPU BMC and DPU OOB interfaces
-remain on `Underlay` segments.
+Every host BMC, DPU BMC, and DPU OOB interface needs an address on a physical management network. These policies require a NICo-managed segment except for two legacy Fixed cases. An inferred Fixed `host` declaration can use `static-assignments` outside managed prefixes. A Host BMC without a segment guard can also use that fallback with an inferred Fixed policy or a Fixed policy set only in the top-level compatibility fields.
+
+The usual deployment places these interfaces on an `Underlay` segment. A host with no managed DPUs can instead place its BMC and host OS on [one shared HostInband subnet](#15-shared-hostinband-for-a-host-bmc-and-host-os). DPU BMC and DPU OOB interfaces remain on `Underlay` segments.
 
 #### Host BMC Compatibility Fields
 
 The top-level Expected Machine fields `bmc_ip_address` and
 `bmc_ip_allocation` control host-BMC allocation.
 
-The `nico-admin-cli em add` and `em patch` flags accept policy values
-`unspecified`, `auto`, `dynamic`, `fixed`, and `retained`. The
-`bmc_ip_allocation` enum in the whole-table JSON consumed by `em replace-all`
-uses `Unspecified`, `Auto`, `Dynamic`, `Fixed`, and `Retained`. Direct gRPC
-clients use the corresponding `BMC_IP_ALLOCATION_TYPE_*` enum values.
+For `nico-admin-cli em add` and `em patch`, `--bmc-ip-allocation` accepts `unspecified`, `auto`, `dynamic`, `fixed`, `retained`, or `preserved`. In a JSON file for `em update` or `em replace-all`, the top-level `bmc_ip_allocation` accepts `Unspecified`, `Auto`, `Dynamic`, `Fixed`, `Retained`, or `Preserved`, or their respective numbers from `0` through `5`. A nested `ip_allocation` uses lowercase `"preserved"`. Direct gRPC clients use the corresponding `BMC_IP_ALLOCATION_TYPE_*` values for the top-level field.
 
-The table describes a newly created entry. On patch/update, omitting the policy
-preserves the stored effective policy rather than resetting it to Auto.
-Explicit `unspecified`/`Unspecified` resets the policy to Auto.
+The table describes a new entry configured only through the top-level fields. An explicit `unspecified` flag or `"Unspecified"` file value resets the top-level policy to Auto, which infers the policy from the address.
 
 | Expected Machine configuration | Effective policy | Behavior |
 |---|---|---|
@@ -179,15 +156,12 @@ Explicit `unspecified`/`Unspecified` resets the policy to Auto.
 | Set `bmc_ip_address`; omit `bmc_ip_allocation` or select Auto | **Fixed** | NICo reserves and serves the configured address. |
 | Select Dynamic without an address | **Dynamic** | DHCP allocates a normal lease that can expire and change. |
 | Select Retained without an address | **Retained** | Same retained behavior as the default. |
+| Select Preserved without an address | **Preserved** | NICo learns an address through DHCP and keeps it reserved for this BMC MAC after interface deletion. |
 | Select Fixed with `bmc_ip_address` | **Fixed** | Same fixed behavior as inferred Auto. |
 
-Fixed requires `bmc_ip_address`. Dynamic and Retained reject a configured
-address. NICo rejects an unspecified (`0.0.0.0` or `::`), multicast, or IPv4
-limited-broadcast (`255.255.255.255`) `bmc_ip_address`, including the
-IPv4-mapped IPv6 form of each. A retained address is not written back to the
-Expected Machine, so deleting the machine-interface row and re-ingesting the
-host can select a new address. Use a fixed address when it must survive interface recreation. Mixing
-policies within one site is supported.
+With top-level fields alone, Fixed requires `bmc_ip_address`. A nested `host_bmc.fixed_ip` can supply the same address. Dynamic, Retained, and Preserved reject a configured address. NICo rejects an unspecified (`0.0.0.0` or `::`), multicast, or IPv4 limited-broadcast (`255.255.255.255`) `bmc_ip_address`, including their IPv4-mapped IPv6 forms where applicable. NICo does not write a learned address back to `bmc_ip_address`.
+
+`em update --filename` uses Core PATCH when available. A supplied top-level policy overrides a nested edit even when it is unchanged from an export. When editing the nested policy, update or omit `bmc_ip_allocation` as well. To select Preserved, omit both `bmc_ip_address` and `host_bmc.fixed_ip`. For differences between PATCH, legacy full updates, and `em replace-all`, see [Configure Host BMC Allocation](expected-machine-interfaces.md#configure-host-bmc-allocation).
 
 #### Capacity and Network Setup
 
@@ -292,19 +266,8 @@ The shared topology has these requirements:
   `nico-admin-cli network-segment create` requires `--subdomain-id`.
 - Size the prefix for distinct host-BMC and host-OS addresses and set
   `reserve_first` high enough to protect gateway or infrastructure addresses.
-- Declare every data-NIC MAC for a host with no managed DPUs in that host's
-  Expected Machine `interfaces` array. Mark one data NIC `primary: true`; that
-  NIC is the host's boot interface, and declarations with more than one primary
-  are rejected. Setting
-  `network_segment_type: "host_inband"` is recommended so DHCP fails on a
-  segment-type mismatch instead of using a relay candidate of another type.
-  See the [zero-DPU site setup](../manuals/vpc/flat_vpcs_zero_dpu.md#site-operations-operator).
-- Register the BMC MAC and credentials at the top level of the Expected
-  Machine, and use a matching `host_bmc` interface entry for allocation. Omit
-  both `ip_allocation` and `fixed_ip` to use the default Retained behavior, or
-  select Fixed and set `fixed_ip` to an address in the HostInband prefix when
-  the address must survive interface deletion and re-ingestion. The compatible
-  top-level `bmc_ip_address` and `bmc_ip_allocation` fields remain supported.
+- Declare every data-NIC MAC for a host with no managed DPUs in that host's Expected Machine `interfaces` array. Mark one data NIC `primary: true`; it is the host's boot interface. NICo rejects declarations with more than one primary. In an admin CLI JSON manifest, set `"network_segment_type": 3` to require HostInband so DHCP rejects a relay candidate of another type. See the [zero-DPU site setup](../manuals/vpc/flat_vpcs_zero_dpu.md#site-operations-operator).
+- Register the BMC MAC and credentials at the top level of the Expected Machine. For a new `host_bmc` entry with no top-level address or policy, omitting `ip_allocation` and `fixed_ip` selects Retained. To reuse the address after interface deletion, set `ip_allocation` to `"preserved"` to keep the DHCP-selected address, or to `"fixed"` with a `fixed_ip` in the HostInband prefix to supply your own.
 - Configure the BMC-facing and host-NIC-facing switch ports so DHCP reaches
   `nico-dhcp` with relay/link metadata that identifies the HostInband prefix.
 
@@ -338,16 +301,8 @@ DHCPv6 for relay-facing physical networks is opt-in and uses a separate Kea6 wor
 
 - Whether the interface already has a DHCP or Static address for the requested
   family. NICo reuses it without applying later Expected Machine edits.
-- For a family's first DHCP or Static allocation, the source MAC's current Expected
-  Machine policy. Fixed uses a matching-family configured address; Dynamic and
-  Retained use the segment selected by relay metadata. Retained stores the
-  address directly as Static. Without an applicable declaration, NICo uses
-  ordinary DHCP.
-- After a DHCP or Static address is removed while its interface record remains,
-  ordinary DHCP allocation rules apply instead of Fixed or Retained intent.
-  Refer to
-  [Address Allocation Lifetime](expected-machine-interfaces.md#address-allocation-lifetime)
-  for the removal-history support boundary.
+- For a family's first allocation, Fixed uses the configured address for that family. Dynamic, Retained, and Preserved use the segment selected by the relay. Preserved first checks for a compatible parked address for the requesting MAC and family; a mismatch leaves the address reserved. Ordinary DHCP without an explicit replacement policy and allocations on a Tenant network do not release a parked physical address.
+- Removing a DHCP or Static address without deleting the interface does not reapply the inventory policy: subsequent pool allocation uses ordinary DHCP. An address learned under Preserved cannot be removed this way; deleting the interface parks it. See [Address Allocation Lifetime](expected-machine-interfaces.md#address-allocation-lifetime).
 - Vendor class (option 60) determines whether the client is a PXE/iPXE/BlueField boot client, which influences the boot options returned.
 
 This per-request `discover_dhcp` flow describes the site Kea service. The DPU-local DHCPv6 server that serves tenant hosts does not allocate through `discover_dhcp`. The agent receives the precomputed stateful binding or SLAAC prefix, interface fully qualified domain name (FQDN), DHCPv6 server preference, and any tenant DHCP Option Set values in `GetManagedHostNetworkConfig`. It combines them with startup-discovered DNS and NTP service addresses and fixed lifetimes (3,600-second preferred and 7,200-second valid, hardcoded in `crates/agent/src/dhcp.rs`) when configuring its local server. While Core includes a DHCP Option Set with IPv6 DNS servers in that response, those servers replace the startup-discovered list in option 23. Core omits the set in some instance states, including discovery-image boot and reprovisioning, even while the host uses tenant networking. Routed FNN tenant IPv6 addressing, router advertisement (RA) flags, DNS delivery, and exclusions are documented in [DPU Configuration](../dpu-management/dpu_configuration.md#tenant-ipv6-addressing-and-router-advertisements).
@@ -361,11 +316,7 @@ The hook callouts (`lease4_select` and `lease4_renew`) overwrite the lease that 
 
 ### 2.2 DHCP Configuration for Physical Machine Interfaces
 
-All physical interface types are served by the same `nico-dhcp` instance. For
-IPv4, `nico-api` selects candidate segments by finding the configured prefix
-that contains the relay's `giaddr`. The configured `gateway` is not the segment
-selector. DHCPv6 uses an exact configured link-address match when present and
-otherwise falls back to prefix containment.
+The relay-facing physical interfaces below use the site's DHCP service. For IPv4, `nico-api` selects candidate segments whose prefix contains the relay's `giaddr`, not by the configured `gateway`. DHCPv6 uses an exact configured link-address match when present and otherwise falls back to prefix containment. A DPU-backed host Admin link uses a separate allocation path; allocating an address there does not release a parked address for that MAC.
 
 | Interface | DHCP request originates on | Served from |
 |---|---|---|
@@ -430,6 +381,8 @@ it is omitted or another VPC already uses the value. NICo attaches all admin
 segments, including existing ones, to the admin VPC. Startup attempts to
 allocate missing switch virtual interface (SVI) addresses.
 
+With `reserve_first` set to `3` or more, FNN uses the third address in the prefix for the SVI. In the IPv6 example, that is `2001:db8:9::2`, independent of the `gateway` setting. If the designated physical address is attached to an interface or parked for a MAC, NICo reports a conflict instead of choosing another address. With fewer than three reserved addresses, NICo selects from the pool and skips those addresses. A tenant VPC can use the same numeric IP without blocking the physical SVI. See [Resolve an SVI Address Conflict](#resolve-an-svi-address-conflict).
+
 On each enabled startup, NICo reconciles `vpc_vni` with the existing admin VPC.
 Changing it updates that VPC's requested and active VNI; coordinate the change
 with your fabric configuration. This differs from the seed-only behavior of
@@ -446,6 +399,22 @@ address configuration disabled.
 
 This DPU-local service does not require enabling the central Kea6 workload.
 This configuration does not qualify IPv6 boot support in host firmware or iPXE.
+
+##### Resolve an SVI Address Conflict
+
+Use the conflicting IP and prefix from the `nico-api` error. For a configured FNN Admin segment, the next step depends on the [backends for the `vlan-id` and `vni` pools](../configuration/resource-pool-backends.md#support-boundary):
+
+- **Both pools are Integrated:** Startup saves the networks first. A conflict logs `Failed to update SVI IP` and startup continues. Existing SVIs remain in place, but none of the affected segment's missing SVIs are assigned.
+- **Either pool uses a provider (`grpc` or `postgres`):** A conflict while creating or repairing a configured FNN Admin segment stops that `nico-api` replica before it opens its API listener. A new segment is not saved; an existing segment keeps its prior state.
+
+Use a serving, authenticated admin API endpoint for the same site database. If none is available, give the IP, prefix, and startup error to the site administrator to restore API access before attempting these steps.
+
+1. Run [machine-interfaces show-reserved-addresses](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/machine-interfaces/machine-interfaces-show-reserved-addresses.md) with `--address` set to the conflicting IP. A row identifies the MAC for which NICo parked the address. If no row appears, run `nico-admin-cli ip find <ip>` and look for the matching machine interface ID. A tenant instance or containing prefix alone is not the physical owner. If you cannot identify the owner, stop and have the site administrator investigate.
+1. **If the device must keep the address, keep its allocation.** For a new segment that was never saved, choose a nonconflicting prefix in its `[networks.*]` definition before retrying. For a stored prefix, editing that definition does not move the SVI. Have the network owner plan a replacement for the conflicting segment; leave the address in place in the meantime.
+1. **If the SVI should get the address, coordinate with the device owner.** For an attached interface, follow [Address Allocation Lifetime](expected-machine-interfaces.md#address-allocation-lifetime) to reassign an ordinary address. The `static` address type alone does not establish preservation. If NICo reports that the address is preserved for a MAC, wait for planned interface deletion, then repeat the parked-address lookup. To release a confirmed parked address, use [machine-interfaces release-reserved-address](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/machine-interfaces/machine-interfaces-release-reserved-address.md) with both the conflicting `--address` and the listed `--mac-address`. Verify that it reports only the intended IP. Release never changes an attached address.
+1. After resolving the conflict, restart `nico-api` to retry startup assignment, or retry the segment or VPC operation that reported the conflict. Releasing an address alone does not assign the SVI. Run `nico-admin-cli network-segment show` to find the segment ID, then `nico-admin-cli network-segment show <segment-id>`. Confirm the expected `SVI IP` for each affected `Prefix`. The separate `Gateway` field and a ready API replica do not prove assignment.
+
+##### Network Prefix and Relay Configuration
 
 The prefix and relay fields have the following contract:
 
@@ -539,9 +508,7 @@ To configure these flows:
    already has a DHCP or Static allocation, changing the template does not
    replace it. Follow the targeted address update procedure in
    [Address Allocation Lifetime](expected-machine-interfaces.md#address-allocation-lifetime).
-1. **For reservation-only segments**, set
-   `allocation_strategy = "reserved"` and [reserve each required family](expected-machine-interfaces.md#allow-only-reserved-addresses)
-   before the interface requests a lease. Dynamic and Retained declarations cannot create a missing reservation.
+1. **For reservation-only segments**, set `allocation_strategy = "reserved"` and [reserve each required family](expected-machine-interfaces.md#allow-only-reserved-addresses) before the interface requests a lease. If the MAC still selects Preserved, a compatible parked address satisfies this requirement for its family. No policy can draw a new address from this segment's pool.
 1. **Set `dhcp_servers`** in `siteConfig` to the list of DHCP server IPs
    reachable from bare-metal hosts. This list is informational and is passed
    through to agents; it does not change how `nico-dhcp` itself serves leases.

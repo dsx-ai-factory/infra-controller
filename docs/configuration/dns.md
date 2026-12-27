@@ -50,7 +50,9 @@ These are `POST` and `GET` on `/v2/org/{org}/nico/domain/dns`, and `GET`, `PATCH
 
 ## Reverse DNS
 
-NICo publishes a PTR record only when the address has one owner and its name belongs to a live domain. Overlapping allocations suppress the answer even if an owner publishes no name. When an instance on a `host_inband` segment uses the host interface address, NICo counts the host interface as the owner.
+NICo publishes a PTR record only when it finds one owner for the address and one name in a live domain. It counts addresses attached to a machine interface and stored overlay instance addresses. An overlay address still counts while its segment is marked for deletion and the allocation remains stored. Multiple owners suppress the answer even if only one publishes a name. An instance that shares its host's address on a `host_inband` segment does not count as a second owner.
+
+An address that NICo [preserves for a MAC](../provisioning/expected-machine-interfaces.md#preserve-a-dhcp-address) still counts while attached to its interface. After interface deletion, the parked address no longer has an interface to count, so it does not suppress a tenant's PTR for the same numeric address.
 
 - For an address on a primary or BMC interface, the PTR record returns `<hostname>.<domain>`.
 - For an overlay instance address, the PTR record returns the instance name.

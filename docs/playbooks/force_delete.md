@@ -75,6 +75,8 @@ targets for a full rediscovery, use these flags:
   --delete-bmc-suppressions --delete-retained-boot-interfaces
 ```
 
+For re-ingestion, leave the command as shown: deleting an interface parks its Preserved addresses for the same MAC. Use `--release-preserved-addresses` only to free all Preserved addresses attached to the interfaces you are deleting. It requires `--delete-interfaces`, `--delete-bmc-interfaces`, or both. The CLI repeats the flags while polling; if you rerun a pending deletion manually, repeat the flags you intend to apply. To free just one address, let deletion park it, then [inspect and release the matching MAC and IP](../provisioning/expected-machine-interfaces.md#preserve-a-dhcp-address). The force-delete flag does not release addresses that were already parked.
+
 ### 3. Power-cycle the host through its BMC
 
 Wait for the force-delete CLI to finish successfully before continuing.
