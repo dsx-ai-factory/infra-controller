@@ -84,6 +84,7 @@ type bodyField struct {
 	schema     *Schema
 	wrapInList bool
 	itemType   SchemaType
+	allowEmpty bool
 }
 
 var exactlyOneBodyFieldsByOperation = map[string][]string{
@@ -152,6 +153,7 @@ type GeneratedCommandInfo struct {
 type commandBuildOptions struct {
 	clientFactory func(*cli.Context) (*Client, error)
 	record        func(GeneratedCommandInfo)
+	onResponse    func([]byte) error
 }
 
 // reservedBodyFlagNames are flag names owned by the CLI wrapper. Body
@@ -287,11 +289,19 @@ func GeneratedCommandInfos(spec *Spec) []GeneratedCommandInfo {
 // This keeps alternate interfaces on the generated CLI's flag, request-body,
 // pagination, output, and error behavior while reusing their active client.
 func RunGeneratedCommand(spec *Spec, client *Client, name string, args []string) error {
+	return RunGeneratedCommandWithResponseHandler(spec, client, name, args, nil)
+}
+
+// RunGeneratedCommandWithResponseHandler invokes onResponse after an accepted
+// HTTP response, before formatting it. Interactive callers can invalidate cached
+// inventory even when response validation or output fails after a successful write.
+func RunGeneratedCommandWithResponseHandler(spec *Spec, client *Client, name string, args []string, onResponse func([]byte) error) error {
 	if client == nil {
 		return fmt.Errorf("generated command client is required")
 	}
 
 	commands := buildCommands(spec, commandBuildOptions{
+		onResponse: onResponse,
 		clientFactory: func(*cli.Context) (*Client, error) {
 			return client, nil
 		},
@@ -336,7 +346,7 @@ func validateMissingFlagValues(args []string, commands []*cli.Command) error {
 	}
 
 	valueFlags := make(map[string]bool)
-	knownFlags := make(map[string]bool)
+	knownFlags := map[string]bool{"help": true, "h": true}
 	for _, commandFlag := range command.Flags {
 		takesValue := false
 		documentedFlag, ok := commandFlag.(cli.DocGenerationFlag)
@@ -820,7 +830,11 @@ func buildActionCommandWithOptions(spec *Spec, ro resolvedOp, subResource string
 					schema:     resolved,
 					wrapInList: wrapInList,
 					itemType:   itemType,
+					allowEmpty: ro.op.OperationID == "update-ipblock" && name == "description",
 				})
+				if ro.op.OperationID == "update-ipblock" && name == "description" {
+					usage += " (an empty string clears the description)"
+				}
 				flags = append(flags, schemaToFlag(flagName, usage, resolved))
 			}
 		}
@@ -912,6 +926,12 @@ func buildActionCommandWithOptions(spec *Spec, ro resolvedOp, subResource string
 			respBody, respHeaders, err := ro.executeWithQueryValues(client, pathParams, queryParams, body)
 			if err != nil {
 				return err
+			}
+			if options.onResponse != nil {
+				err = options.onResponse(respBody)
+				if err != nil {
+					return err
+				}
 			}
 
 			printPaginationSummary(respHeaders)
@@ -1258,7 +1278,8 @@ func buildRequestBody(c *cli.Context, bodyFields []bodyField) ([]byte, error) {
 	obj := make(map[string]interface{})
 	for _, bf := range bodyFields {
 		v := c.String(bf.flagName)
-		if v == "" {
+		// Only fields with an explicit clearing contract send an empty flag.
+		if v == "" && (!bf.allowEmpty || !c.IsSet(bf.flagName)) {
 			continue
 		}
 		valueType := bf.schema.Type

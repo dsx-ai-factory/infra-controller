@@ -230,10 +230,11 @@ func (s *Session) resolveRackFirmwareSelector(ctx context.Context, descriptor Ge
 	return byID[selected.ID], nil
 }
 
-// lookupValue preserves whitespace in firmware rack IDs. Configured
-// routing-profile names are also exact keys.
+// lookupValue preserves whitespace in firmware rack IDs, configured routing
+// profiles, and prefix names, where trimming can select a different resource.
 func (d GeneratedResourceDescriptor) lookupValue(value string) string {
-	if d.AllowUnlistedID || d.ResourceType == "site-routing-profile-definition" {
+	if d.AllowUnlistedID || d.ResourceType == "site-routing-profile-definition" ||
+		d.ResourceType == "ip-block" || d.ResourceType == "vpc-prefix" {
 		return value
 	}
 	return strings.TrimSpace(value)
