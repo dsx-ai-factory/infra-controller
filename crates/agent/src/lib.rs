@@ -1069,6 +1069,10 @@ pub fn pretty_cmd(c: &Command) -> String {
     output
 }
 
+fn command_timeout_message(command: &Command) -> String {
+    format!("timeout while running command: {:?}", pretty_cmd(command))
+}
+
 // fill_fake_dpu_info will take a pre-populated DiscoveryInfo
 // from enumerate_hardware (which also adds things like
 // discovered cores [from your local machine] and such),

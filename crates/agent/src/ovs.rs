@@ -37,8 +37,10 @@ pub(super) async fn set_vswitchd_yield() -> eyre::Result<()> {
         .arg(".")
         .arg("other_config:pmd-sleep-max=100")
         .kill_on_drop(true);
-    let cmd_str = super::pretty_cmd(cmd.as_std());
-    tracing::trace!(command = cmd_str.as_str(), "set_ovs_vswitchd_yield running");
+    tracing::trace!(
+        command = super::pretty_cmd(cmd.as_std()),
+        "set_ovs_vswitchd_yield running"
+    );
 
     // It takes less than 1s, so allow up to 5
     let out = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
@@ -47,7 +49,7 @@ pub(super) async fn set_vswitchd_yield() -> eyre::Result<()> {
         .wrap_err("error running command")?;
     if !out.status.success() {
         tracing::error!(
-            command = cmd_str.as_str(),
+            command = super::pretty_cmd(cmd.as_std()),
             stdout = %String::from_utf8_lossy(&out.stdout),
             stderr = %String::from_utf8_lossy(&out.stderr),
             "OVS command failed"

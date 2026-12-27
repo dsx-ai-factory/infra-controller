@@ -2467,23 +2467,22 @@ async fn tenant_vf_mac(vlan_fdb: &[Fdb]) -> eyre::Result<&str> {
     let mut cmd = TokioCommand::new("ip");
     cmd.kill_on_drop(true);
     let cmd = cmd.args(["-j", "address", "show", ovs_side.as_str()]);
-    let cmd_str = super::pretty_cmd(cmd.as_std());
 
     let cmd_res = timeout(Duration::from_secs(5), cmd.output())
         .await
-        .wrap_err_with(|| format!("timeout calling {cmd_str}"))?;
-    let ip_out = cmd_res.wrap_err_with(|| cmd_str)?;
+        .wrap_err_with(|| format!("timeout calling {}", super::pretty_cmd(cmd.as_std())))?;
+    let ip_out = cmd_res.wrap_err_with(|| super::pretty_cmd(cmd.as_std()))?;
 
     if !ip_out.status.success() {
+        let command = super::pretty_cmd(cmd.as_std());
         tracing::debug!(
-            command = %super::pretty_cmd(cmd.as_std()),
+            %command,
             stderr = %String::from_utf8_lossy(&ip_out.stderr),
             "STDERR"
         );
         return Err(eyre::eyre!(
-            "{} for cmd '{}'",
+            "{} for cmd '{command}'",
             ip_out.status, // includes the string "exit status"
-            super::pretty_cmd(cmd.as_std())
         ));
     }
 

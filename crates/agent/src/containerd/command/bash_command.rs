@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use eyre::WrapErr;
 
+use crate::command_timeout_message;
 use crate::containerd::command::Command;
-use crate::pretty_cmd;
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -55,11 +55,9 @@ impl Command for BashCommand {
         let fullcmd = cmd.args(&self.args);
         fullcmd.kill_on_drop(true);
 
-        let cmd_str = pretty_cmd(fullcmd.as_std());
-
         let output = tokio::time::timeout(COMMAND_TIMEOUT, fullcmd.output())
             .await
-            .wrap_err_with(|| format!("timeout while running command: {cmd_str:?}"))??;
+            .wrap_err_with(|| command_timeout_message(fullcmd.as_std()))??;
 
         let fout = String::from_utf8_lossy(&output.stdout).into_owned();
         Ok(fout)

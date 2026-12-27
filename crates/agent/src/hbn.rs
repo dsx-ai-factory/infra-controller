@@ -68,13 +68,16 @@ pub(super) async fn get_hbn_container_id() -> eyre::Result<String> {
     let mut crictl = TokioCommand::new("crictl");
     crictl.kill_on_drop(true);
     let cmd = crictl.args(["ps", "--name=doca-hbn", "-o=json"]);
-    let cmd_str = super::pretty_cmd(cmd.as_std());
     let cmd_res = timeout(TIMEOUT_GET_CONTAINER_ID, cmd.output())
         .await
-        .wrap_err_with(|| format!("timeout calling {cmd_str}"))?;
-    let out = cmd_res.wrap_err_with(|| cmd_str.clone())?;
+        .wrap_err_with(|| format!("timeout calling {}", super::pretty_cmd(cmd.as_std())))?;
+    let out = cmd_res.wrap_err_with(|| super::pretty_cmd(cmd.as_std()))?;
     if !out.status.success() {
-        return Err(eyre::eyre!("{} for cmd '{cmd_str}'", out.status,));
+        return Err(eyre::eyre!(
+            "{} for cmd '{}'",
+            out.status,
+            super::pretty_cmd(cmd.as_std())
+        ));
     }
 
     parse_container_id(&String::from_utf8_lossy(&out.stdout))
@@ -116,18 +119,21 @@ pub(super) async fn run_in_container(
 
     let cmd = crictl.args(args);
     cmd.kill_on_drop(true);
-    let cmd_str = super::pretty_cmd(cmd.as_std());
-    tracing::trace!(command = cmd_str.as_str(), "run_in_container");
+    tracing::trace!(
+        command = super::pretty_cmd(cmd.as_std()),
+        "run_in_container"
+    );
 
     let cmd_res = timeout(TIMEOUT_CONTAINER_CMD, cmd.output())
         .await
-        .wrap_err_with(|| format!("timeout calling {cmd_str}"))?;
-    let out = cmd_res.wrap_err_with(|| cmd_str.clone())?;
+        .wrap_err_with(|| format!("timeout calling {}", super::pretty_cmd(cmd.as_std())))?;
+    let out = cmd_res.wrap_err_with(|| super::pretty_cmd(cmd.as_std()))?;
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
 
     if need_success && !out.status.success() {
+        let cmd_str = super::pretty_cmd(cmd.as_std());
         tracing::debug!(
             command = cmd_str.as_str(),
             stderr = stderr.as_ref(),

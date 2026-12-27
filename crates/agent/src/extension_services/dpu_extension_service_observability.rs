@@ -145,9 +145,8 @@ pub fn build(
 // Validate the config
 pub async fn validate() -> eyre::Result<bool> {
     let mut cmd = tokio::process::Command::new(OTEL_CONTRIB_VALIDATE_BIN);
-    let cmd_str = super::super::pretty_cmd(cmd.as_std());
     tracing::debug!(
-        command = cmd_str.as_str(),
+        command = super::super::pretty_cmd(cmd.as_std()),
         "running otel validation commands"
     );
 
@@ -162,7 +161,7 @@ pub async fn validate() -> eyre::Result<bool> {
 
     if !out.status.success() {
         tracing::error!(
-            command = cmd_str.as_str(),
+            command = super::super::pretty_cmd(cmd.as_std()),
             stdout = %String::from_utf8_lossy(&out.stdout),
             stderr = %String::from_utf8_lossy(&out.stderr),
             "OTel validation command failed"
