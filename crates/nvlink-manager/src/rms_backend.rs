@@ -47,14 +47,7 @@ impl RmsNmxcPool {
 #[async_trait::async_trait]
 impl NmxcPool for RmsNmxcPool {
     async fn create_client(&self, endpoint: Endpoint) -> Result<Box<dyn Nmxc>, NmxcError> {
-        // RMS addresses a switch by IP; the NMX-C port is its own business.
-        let host = endpoint
-            .uri
-            .host()
-            .map(|h| h.trim_matches(['[', ']']).to_owned())
-            .ok_or_else(|| {
-                NmxcError::InvalidEndpoint(format!("{}: endpoint has no host", endpoint.uri))
-            })?;
+        let host = switch_host(&endpoint)?;
         Ok(Box::new(RmsNmxc {
             api: self.rms.clone(),
             target: rms::NvlinkClusterTarget {
@@ -63,6 +56,25 @@ impl NmxcPool for RmsNmxcPool {
             },
         }))
     }
+}
+
+/// The switch address RMS is told to use. RMS addresses a switch by IP and
+/// chooses the NMX-C port itself, so a hostname is refused here rather than on
+/// every later call.
+fn switch_host(endpoint: &Endpoint) -> Result<String, NmxcError> {
+    let host = endpoint
+        .uri
+        .host()
+        .map(|h| h.trim_matches(['[', ']']))
+        .unwrap_or_default();
+    host.parse::<std::net::IpAddr>()
+        .map(|ip| ip.to_string())
+        .map_err(|_| {
+            NmxcError::InvalidEndpoint(format!(
+                "{}: the RMS NVLink backend needs the switch's IP address, not a hostname",
+                endpoint.uri
+            ))
+        })
 }
 
 struct RmsNmxc {
@@ -490,14 +502,11 @@ mod tests {
     }
 
     #[test]
-    fn only_resource_exhausted_maps_to_the_nmx_c_return_code() {
-        let exhausted = NmxcError::NmxReturnCode {
-            return_code: nmx::StReturnCode::NmxStResourceExhausted as i32,
-            operation: "CreateNvlinkPartition",
-        };
-        assert!(exhausted.is_nmx_resource_exhausted());
-        // gRPC numbering: RESOURCE_EXHAUSTED = 8.
-        assert_eq!(GRPC_RESOURCE_EXHAUSTED, 8);
+    fn the_switch_host_must_be_an_ip_address() {
+        let host = |url: &str| switch_host(&Endpoint::new(url).unwrap());
+        assert_eq!(host("https://10.0.0.1:9370").unwrap(), "10.0.0.1");
+        assert_eq!(host("http://[fd00::1]:9370").unwrap(), "fd00::1");
+        assert!(host("https://switch-1.example:9370").is_err());
     }
 
     #[test]

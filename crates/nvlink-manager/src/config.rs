@@ -49,8 +49,11 @@ pub struct NvLinkConfig {
     )]
     pub monitor_run_interval: std::time::Duration,
 
-    /// How partitions are managed: `nmx_c` (direct, the default) or `rms`.
-    /// The `nmx_c_tls_*` settings apply to the direct backend only.
+    /// How the partition monitor reaches NMX-C: `nmx_c` (direct, the default) or `rms`.
+    ///
+    /// With `rms`, RMS owns the NMX-C connection: `nmx_c_tls_*`, `nmx_c_endpoint_port` and
+    /// `allow_insecure` do not apply to the monitor, RMS uses its own NMX-C port, and the
+    /// endpoint must resolve to a switch IP address. NMX-C browse always connects directly.
     #[serde(default)]
     pub backend: NvlinkBackend,
 

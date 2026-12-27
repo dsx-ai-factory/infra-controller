@@ -765,19 +765,10 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     {
         nmxc_builder = nmxc_builder.tls(tls);
     }
-    let shared_nmxc_pool: Arc<dyn libnmxc::NmxcPool> = match nvlink_config.backend {
-        carbide_nvlink_manager::config::NvlinkBackend::NmxC => Arc::new(
-            nmxc_builder
-                .build()
-                .map_err(|e| eyre::eyre!("failed to build NMX-C client pool: {e}"))?,
-        ),
-        carbide_nvlink_manager::config::NvlinkBackend::Rms => {
-            let rms = rms_client.clone().ok_or_else(|| {
-                eyre::eyre!("nvlink_config.backend = \"rms\" requires rms.api_url to be set")
-            })?;
-            Arc::new(carbide_nvlink_manager::rms_backend::RmsNmxcPool::new(rms))
-        }
-    };
+    let nmxc_client_pool = nmxc_builder
+        .build()
+        .map_err(|e| eyre::eyre!("failed to build NMX-C client pool: {e}"))?;
+    let shared_nmxc_pool: Arc<dyn libnmxc::NmxcPool> = Arc::new(nmxc_client_pool);
 
     // Node-auth (Scout / DPU-agent bearer JWT, #355) preflight. Run before any
     // DPF resource creation below, so a misconfiguration (the
@@ -2956,9 +2947,28 @@ async fn initialize_and_start_controllers<'a>(
     )
     .start(join_set, cancel_token.clone())?;
 
+    // The partition monitor goes through RMS when configured to. The pool on `Api`
+    // stays direct: NMX-C browse reads raw NMX-C data that RMS does not offer.
+    let nvlink_config = carbide_config.nvlink_config.clone().unwrap_or_default();
+    let nvlink_monitor_pool: Arc<dyn libnmxc::NmxcPool> = match nvlink_config.backend {
+        carbide_nvlink_manager::config::NvlinkBackend::NmxC => api_service.nmxc_client_pool.clone(),
+        carbide_nvlink_manager::config::NvlinkBackend::Rms => {
+            let rms = rms_client.clone().ok_or_else(|| {
+                eyre::eyre!("nvlink_config.backend = \"rms\" requires rms.api_url to be set")
+            })?;
+            if nvlink_config.nmx_c_endpoint_port.is_some() {
+                tracing::warn!(
+                    "nvlink_config.nmx_c_endpoint_port is ignored with the rms backend; RMS \
+                     chooses the NMX-C port"
+                );
+            }
+            Arc::new(carbide_nvlink_manager::rms_backend::RmsNmxcPool::new(rms))
+        }
+    };
+
     NvLinkManager::new(NvLinkManagerArgs {
         db_pool: db_pool.clone(),
-        nmxc_client_pool: api_service.nmxc_client_pool.clone(),
+        nmxc_client_pool: nvlink_monitor_pool,
         meter: meter.clone(),
         instrumentation: api_service.instrumentation.clone(),
         config: carbide_config.nvlink_config.clone().unwrap_or_default(),
