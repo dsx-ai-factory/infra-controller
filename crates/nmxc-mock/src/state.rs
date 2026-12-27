@@ -182,21 +182,12 @@ impl DomainState {
         Ok(id)
     }
 
-    /// Deleting an id that is not provisioned succeeds, as it does in the
-    /// in-memory double; deleting by an unknown name does not, since a name
-    /// is the only handle the caller has in that case.
+    /// Deleting a partition that is not provisioned fails: `IdNotInUse` for an
+    /// id, as on the real controller, and `NameNotInUse` for a name.
     pub(crate) fn delete(&mut self, target: PartitionRef) -> Result<u32, PartitionError> {
-        match target {
-            PartitionRef::Id(id) => {
-                self.partitions.remove(&id);
-                Ok(id)
-            }
-            PartitionRef::Name(name) => {
-                let id = self.id_by_name(&name)?;
-                self.partitions.remove(&id);
-                Ok(id)
-            }
-        }
+        let id = self.resolve(target)?;
+        self.partitions.remove(&id);
+        Ok(id)
     }
 
     /// Adds GPUs to the target partition and returns its ID.
@@ -412,7 +403,10 @@ mod tests {
         assert_eq!(domain.partition_of(0x12), Some(32766));
 
         assert_eq!(domain.delete(PartitionRef::Id(32766)), Ok(32766));
-        assert_eq!(domain.delete(PartitionRef::Id(32766)), Ok(32766));
+        assert_eq!(
+            domain.delete(PartitionRef::Id(32766)),
+            Err(PartitionError::IdNotInUse(32766))
+        );
         assert_eq!(
             domain.delete(PartitionRef::Name("Default".into())),
             Err(PartitionError::NameNotInUse("Default".into()))

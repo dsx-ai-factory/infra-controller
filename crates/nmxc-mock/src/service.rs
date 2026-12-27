@@ -327,8 +327,8 @@ nmx_controller_impl! {
         }
 
         /// Removes the partition named by ID or name. Deleting an ID that is not
-        /// provisioned succeeds, as on the real controller; deleting by an unknown
-        /// name returns `NameNotInUse`, since the name is the caller's only handle.
+        /// provisioned returns `PartitionIdNotInUse`, as on the real controller;
+        /// an unknown name returns `NameNotInUse`.
         async fn delete_partition(
             &self,
             request: Request<nmx::DeletePartitionRequest>,
