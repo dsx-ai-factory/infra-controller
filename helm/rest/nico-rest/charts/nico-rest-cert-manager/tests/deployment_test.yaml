@@ -26,7 +26,7 @@ tests:
           path: spec.template.spec.containers[0].env
           content:
             name: CERT_AUTH_MODE
-            value: AUDIT
+            value: ENFORCE
       - contains:
           path: spec.template.spec.containers[0].env
           content:
@@ -96,6 +96,18 @@ tests:
           content:
             name: CERT_AUTH_MODE
             value: ENFORCE
+
+  # The way back for a release upgrading from one that predates client
+  # authentication, and the mode its rollout verification runs in.
+  - it: still selects audit for a rollout that has not been verified
+    set:
+      authorization.mode: AUDIT
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CERT_AUTH_MODE
+            value: AUDIT
 
   - it: rejects invalid authorization mode
     set:

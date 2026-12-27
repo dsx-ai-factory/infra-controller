@@ -408,6 +408,55 @@ pub(crate) async fn patch_manager_attributes<B: Bmc>(
 }
 
 #[cfg(test)]
+const DELETE_JOB_QUEUE: &str = "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService/Actions/DellJobService.DeleteJobQueue";
+
+#[cfg(test)]
+pub(crate) fn idrac_with_job_service(system_lockdown: &str) -> crate::test_support::Fixture {
+    use serde_json::json;
+
+    const MANAGER: &str = "/redfish/v1/Managers/iDRAC.Embedded.1";
+    const ATTRIBUTES: &str =
+        "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellAttributes/iDRAC.Embedded.1";
+    const JOB_SERVICE: &str = "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService";
+    crate::test_support::Fixture::new(
+        "Dell",
+        "Integrated Dell Remote Access Controller",
+        "System.Embedded.1",
+        "iDRAC.Embedded.1",
+    )
+    .document(
+        MANAGER,
+        json!({
+            "@odata.id": MANAGER,
+            "Id": "iDRAC.Embedded.1",
+            "Name": "Manager",
+            "Links": {"Oem": {"Dell": {
+                "DellAttributes": [{"@odata.id": ATTRIBUTES}],
+                "DellJobService": {"@odata.id": JOB_SERVICE},
+            }}},
+        }),
+    )
+    .document(
+        ATTRIBUTES,
+        json!({
+            "@odata.id": ATTRIBUTES,
+            "Id": "iDRAC.Embedded.1",
+            "Name": "Manager Attributes",
+            "Attributes": {"Lockdown.1.SystemLockdown": system_lockdown},
+        }),
+    )
+    .document(
+        JOB_SERVICE,
+        json!({
+            "@odata.id": JOB_SERVICE,
+            "Id": "Job Service",
+            "Name": "DellJobService",
+            "Actions": {"#DellJobService.DeleteJobQueue": {"target": DELETE_JOB_QUEUE}},
+        }),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -496,51 +545,6 @@ mod tests {
         );
     }
 
-    const DELETE_JOB_QUEUE: &str = "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService/Actions/DellJobService.DeleteJobQueue";
-
-    fn idrac_with_job_service(system_lockdown: &str) -> Fixture {
-        const MANAGER: &str = "/redfish/v1/Managers/iDRAC.Embedded.1";
-        const ATTRIBUTES: &str =
-            "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellAttributes/iDRAC.Embedded.1";
-        const JOB_SERVICE: &str = "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService";
-        Fixture::new(
-            "Dell",
-            "Integrated Dell Remote Access Controller",
-            "System.Embedded.1",
-            "iDRAC.Embedded.1",
-        )
-        .document(
-            MANAGER,
-            json!({
-                "@odata.id": MANAGER,
-                "Id": "iDRAC.Embedded.1",
-                "Name": "Manager",
-                "Links": {"Oem": {"Dell": {
-                    "DellAttributes": [{"@odata.id": ATTRIBUTES}],
-                    "DellJobService": {"@odata.id": JOB_SERVICE},
-                }}},
-            }),
-        )
-        .document(
-            ATTRIBUTES,
-            json!({
-                "@odata.id": ATTRIBUTES,
-                "Id": "iDRAC.Embedded.1",
-                "Name": "Manager Attributes",
-                "Attributes": {"Lockdown.1.SystemLockdown": system_lockdown},
-            }),
-        )
-        .document(
-            JOB_SERVICE,
-            json!({
-                "@odata.id": JOB_SERVICE,
-                "Id": "Job Service",
-                "Name": "DellJobService",
-                "Actions": {"#DellJobService.DeleteJobQueue": {"target": DELETE_JOB_QUEUE}},
-            }),
-        )
-    }
-
     #[tokio::test]
     async fn job_queue_is_cleared_through_the_advertised_action_unless_locked_down() {
         for (system_lockdown, expected) in [
@@ -572,7 +576,9 @@ mod tests {
 
         use bmc_platform::ResetType;
 
-        use crate::test_support::{RecordingIpmi, path, power_with_restart_quirk};
+        use crate::test_support::{
+            RecordingIpmi, assert_writes_covered, path, power_with_restart_quirk,
+        };
 
         const SYSTEM: &str = "/redfish/v1/Systems/System.Embedded.1";
         const SETTINGS: &str = "/redfish/v1/Systems/System.Embedded.1/Bios/Settings";
@@ -619,6 +625,7 @@ mod tests {
                 body(&writes[1])["Attributes"]["PowerCycleRequest"],
                 "FullPowerCycle"
             );
+            assert_writes_covered(&writes, &power.reserved_bios_attributes(), state);
         }
     }
 }

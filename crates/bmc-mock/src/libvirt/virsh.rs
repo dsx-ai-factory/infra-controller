@@ -17,6 +17,7 @@
 
 use std::path::Path;
 use std::process::{Output, Stdio};
+use std::time::Duration;
 
 use eyre::WrapErr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,6 +32,8 @@ pub(super) struct Virsh<'a> {
     pub(super) path: &'a Path,
     pub(super) uri: &'a str,
     pub(super) domain: &'a str,
+    /// Deadline for a command that changes virtual media.
+    pub(super) media_timeout: Duration,
 }
 
 impl Virsh<'_> {
@@ -63,6 +66,7 @@ impl Virsh<'_> {
 
     pub(super) async fn execute(&self, command: VirshCommand) -> eyre::Result<Output> {
         let arguments = command.arguments(self.domain);
+        let timeout = self.deadline(&command);
         let input = match command {
             VirshCommand::Define { xml } => Some(xml.into_xml()),
             VirshCommand::AttachDevice { xml, .. } | VirshCommand::UpdateDevice { xml, .. } => {
@@ -70,7 +74,18 @@ impl Virsh<'_> {
             }
             _ => None,
         };
-        self.checked_output(&arguments, input.as_deref()).await
+        self.checked_output(&arguments, input.as_deref(), timeout)
+            .await
+    }
+
+    /// How long a command may run, including its I/O.
+    pub(super) fn deadline(&self, command: &VirshCommand) -> Duration {
+        match command {
+            VirshCommand::AttachDevice { .. } | VirshCommand::UpdateDevice { .. } => {
+                self.media_timeout
+            }
+            _ => VIRSH_COMMAND_TIMEOUT,
+        }
     }
 
     /// Runs caller-supplied arguments without input, as for a prepared command.
@@ -78,15 +93,17 @@ impl Virsh<'_> {
         &self,
         arguments: &[std::ffi::OsString],
     ) -> eyre::Result<Output> {
-        self.checked_output(arguments, None).await
+        self.checked_output(arguments, None, VIRSH_COMMAND_TIMEOUT)
+            .await
     }
 
     async fn checked_output(
         &self,
         arguments: &[std::ffi::OsString],
         input: Option<&str>,
+        timeout: Duration,
     ) -> eyre::Result<Output> {
-        let output = self.virsh_output(arguments, input).await?;
+        let output = self.virsh_output(arguments, input, timeout).await?;
         if output.status.success() {
             Ok(output)
         } else {
@@ -103,6 +120,7 @@ impl Virsh<'_> {
         &self,
         arguments: &[std::ffi::OsString],
         input: Option<&str>,
+        timeout: Duration,
     ) -> eyre::Result<Output> {
         let command = self.path.display().to_string();
         let mut child = Command::new(self.path)
@@ -127,7 +145,7 @@ impl Virsh<'_> {
         let mut stderr_bytes = Vec::new();
         // Write stdin and drain both output pipes concurrently with waiting so
         // no full pipe can deadlock the child. The deadline covers all I/O.
-        let completion = tokio::time::timeout(VIRSH_COMMAND_TIMEOUT, async {
+        let completion = tokio::time::timeout(timeout, async {
             tokio::try_join!(
                 async move {
                     if let Some(input) = input {
@@ -165,7 +183,7 @@ impl Virsh<'_> {
                     })?
                     .with_context(|| format!("could not reap {command}"))?;
                 Err(match failed {
-                    Err(_) => eyre::eyre!("{command} timed out after {VIRSH_COMMAND_TIMEOUT:?}"),
+                    Err(_) => eyre::eyre!("{command} timed out after {timeout:?}"),
                     Ok(Err(error)) => {
                         eyre::eyre!("could not complete {command} I/O: {error}")
                     }

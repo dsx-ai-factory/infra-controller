@@ -18,13 +18,13 @@
 //! Handler for RackState::Discovering.
 //!
 //! The rack waits in Discovering until its ready switch count reaches the
-//! profile minimum, then enters ingestion maintenance. Compute and power shelf
-//! counts do not gate this transition.
+//! profile minimum, then becomes Ready. Compute and power shelf counts do not
+//! gate this transition. Ingestion runs in the rack's NVLink Domain.
 
 use carbide_rack_controller::context::RackStateHandlerContextObjects;
 use carbide_uuid::rack::{RackId, RackProfileId};
-use db::{TransactionVending as _, rack as db_rack, switch as db_switch};
-use model::rack::{FirmwareUpgradeState, Rack, RackMaintenanceState, RackState};
+use db::{TransactionVending as _, switch as db_switch};
+use model::rack::{Rack, RackState};
 use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
@@ -33,11 +33,10 @@ use crate as carbide_rack_controller;
 
 const COMPONENT_READY_STATE: &str = "ready";
 
-/// Waits for discovery readiness, then atomically marks the ingestion cycle
-/// while entering maintenance.
+/// Waits for discovery readiness, then marks the rack Ready.
 pub async fn handle_discovering(
     id: &RackId,
-    state: &mut Rack,
+    _state: &mut Rack,
     rack_profile_id: Option<&RackProfileId>,
     ctx: &mut StateHandlerContext<'_, RackStateHandlerContextObjects>,
 ) -> Result<StateHandlerOutcome<RackState>, StateHandlerError> {
@@ -77,17 +76,7 @@ pub async fn handle_discovering(
 
     tracing::info!(
         rack_id = %id,
-        "Rack has enough ready switches, transitioning to Maintenance",
+        "Rack has enough ready switches, transitioning to Ready",
     );
-    // A new ingestion cycle must not reconcile against a previous cycle's job.
-    state.firmware_upgrade_job = None;
-    db_rack::update_firmware_upgrade_job(txn.as_mut(), id, None).await?;
-    state.config.ingestion_in_progress = true;
-    db_rack::update(txn.as_mut(), id, &state.config).await?;
-    Ok(StateHandlerOutcome::transition(RackState::Maintenance {
-        maintenance_state: RackMaintenanceState::FirmwareUpgrade {
-            rack_firmware_upgrade: FirmwareUpgradeState::Start,
-        },
-    })
-    .with_txn(txn))
+    Ok(StateHandlerOutcome::transition(RackState::Ready).with_txn(txn))
 }

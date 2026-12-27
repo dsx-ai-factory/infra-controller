@@ -106,12 +106,12 @@ pub fn server_config(cert_path: Option<impl AsRef<OsStr>>) -> Result<ServerConfi
     // Note: Axum has a simple RustlsConfig::from_pem we could use, but it constructs a rustls
     // ServerConfig without a default crypto provider. So we have to make our own rustls::ServerConfig
     // and pass that to RustlsConfig::from.
-    let certs = rustls_pemfile::certs(&mut tls_cert.to_vec().as_ref())
+    let certs = rustls_pemfile::certs(&mut tls_cert.as_slice())
         .collect::<Result<Vec<_>, _>>()
         .map_err(Error::CertPemFile)?;
 
     // Check the entire PEM file for the key in case it is not first section
-    let key = rustls_pemfile::read_all(&mut tls_key.to_vec().as_ref())
+    let key = rustls_pemfile::read_all(&mut tls_key.as_slice())
         .collect::<Result<Vec<_>, _>>()
         .map_err(Error::KeyPemFile)?
         .into_iter()

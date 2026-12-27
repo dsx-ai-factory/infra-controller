@@ -246,6 +246,12 @@ pub trait DpuServiceConfigurationRepository: Send + Sync {
 pub trait DpuServiceRepository: Send + Sync {
     async fn get(&self, name: &str, namespace: &str) -> Result<Option<DPUService>, DpfError>;
     async fn list(&self, namespace: &str) -> Result<Vec<DPUService>, DpfError>;
+    /// Lists only services matching the server-side label selector.
+    async fn list_by_selector(
+        &self,
+        namespace: &str,
+        selector: &str,
+    ) -> Result<Vec<DPUService>, DpfError>;
     async fn create(&self, service: &DPUService) -> Result<DPUService, DpfError>;
     /// Implementations must atomically apply the RFC 6902 patch and return the resulting
     /// DPUService.

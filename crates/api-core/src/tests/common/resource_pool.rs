@@ -35,7 +35,7 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use crate::cfg::resource_pool::ResourcePoolBackendConfig;
-use crate::resource_pool::ResourcePoolMonitor;
+use crate::resource_pool::{ResourcePoolMonitor, configured_providers};
 use crate::test_support::builder::TestApiBuilder;
 use crate::tests::common::api_fixtures::{
     TestEnv, TestEnvOverrides, create_test_env_with_overrides,
@@ -81,10 +81,10 @@ pub(in crate::tests) struct RemotePool {
     pub(in crate::tests) auto_assign: bool,
 }
 
-/// `RemotePoolFixture` injects a provider below the production selection gate.
-/// `start` binds independent integer pools and leaves mandatory Integrated
-/// pools unchanged, so startup tests exercise registration without changing
-/// VPC behavior. Consumer tests use `start_with` to move a pool they exercise.
+/// `RemotePoolFixture` runs a local gRPC provider alongside the test API.
+/// `start` prepares independent integer pools. `initialize` binds and registers
+/// them while leaving the mandatory Integrated pools in place. Consumer tests
+/// use `start_with` to select the pools they exercise.
 /// Build a test controller from the rebuilt API when exercising a remote pool.
 /// Controllers created with the original test environment still use its registry.
 pub(in crate::tests) struct RemotePoolFixture {
@@ -533,10 +533,45 @@ impl RemotePoolFixture {
         source: PoolDefinitionSource,
         initial_definitions: &HashMap<String, ResourcePoolDef>,
     ) -> eyre::Result<Vec<CapturedLog>> {
-        let mut monitor = ResourcePoolMonitor::new(
-            self.env.pool.clone(),
-            &self.env.config.resource_pool_backends,
-        )?;
+        let monitor = self
+            .cancel
+            .run_until_cancelled(async {
+                let bindings = db::resource_pool::binding::all(&self.env.pool).await?;
+                let monitor = ResourcePoolMonitor::prepare(
+                    self.env.pool.clone(),
+                    &self.env.config.resource_pool_backends,
+                    &self.selections,
+                    source,
+                    &bindings,
+                    configured_providers(&self.env.config.resource_pool_backends)?,
+                )
+                .await?;
+                if matches!(source, PoolDefinitionSource::SeedConfiguration) {
+                    monitor
+                        .preflight_new(
+                            &self.selections,
+                            &self.definitions,
+                            initial_definitions,
+                            &bindings,
+                        )
+                        .await?;
+                }
+                Ok::<_, eyre::Report>(monitor)
+            })
+            .await
+            .ok_or_else(|| eyre::eyre!("resource pool preparation cancelled"))??;
+        self.initialize_with_monitor(monitor, source, initial_definitions)
+            .await
+    }
+
+    /// `initialize_with_monitor` resolves bindings and registers pools using
+    /// supplied provider connections, without preparing configuration again.
+    pub(in crate::tests) async fn initialize_with_monitor(
+        &mut self,
+        mut monitor: ResourcePoolMonitor,
+        source: PoolDefinitionSource,
+        initial_definitions: &HashMap<String, ResourcePoolDef>,
+    ) -> eyre::Result<Vec<CapturedLog>> {
         let mut txn = self.env.pool.txn_begin().await?;
         let registry = monitor
             .resolve_registry(

@@ -115,28 +115,6 @@ func (o NVLinkLogicalPartitionStats) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *NVLinkLogicalPartitionStats) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"totalGpus",
-		"totalDistinctInstances",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varNVLinkLogicalPartitionStats := _NVLinkLogicalPartitionStats{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -149,6 +127,37 @@ func (o *NVLinkLogicalPartitionStats) UnmarshalJSON(data []byte) (err error) {
 	*o = NVLinkLogicalPartitionStats(varNVLinkLogicalPartitionStats)
 
 	return err
+}
+
+func (o *NVLinkLogicalPartitionStats) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"totalGpus",
+		"totalDistinctInstances",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into NVLinkLogicalPartitionStats")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varNVLinkLogicalPartitionStats := _NVLinkLogicalPartitionStats{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNVLinkLogicalPartitionStats)
+	if err != nil {
+		return err
+	}
+
+	*o = NVLinkLogicalPartitionStats(varNVLinkLogicalPartitionStats)
+	return nil
 }
 
 type NullableNVLinkLogicalPartitionStats struct {

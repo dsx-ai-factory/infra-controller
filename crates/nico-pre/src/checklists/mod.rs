@@ -22,12 +22,12 @@
 
 mod build;
 mod config;
-mod fabric;
+pub(crate) mod fabric;
 mod host;
-mod ingest;
+pub(crate) mod ingest;
 mod install;
 mod platform;
-mod stage;
+pub(crate) mod stage;
 
 use crate::check::Row;
 use crate::harness::{self, Check, Ctx};
@@ -89,7 +89,12 @@ impl Checklist {
 
     /// Runs the checklist's own checks through the harness. The gate has already passed.
     pub(crate) fn run(self, ctx: &Ctx, only: &[String], skip: &[String]) -> Vec<Row> {
-        harness::run(self.checks(), ctx, only, skip)
+        match self {
+            Checklist::Stage => stage::run(ctx, only, skip),
+            Checklist::Fabric => fabric::run(ctx, only, skip),
+            Checklist::Ingest => ingest::run(ctx, only, skip),
+            _ => harness::run(self.checks(), ctx, only, skip),
+        }
     }
 }
 

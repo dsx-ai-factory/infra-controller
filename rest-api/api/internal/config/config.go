@@ -21,6 +21,7 @@ import (
 	dpsclient "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/dps"
 	cauth "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/config"
 	cconfig "github.com/NVIDIA/infra-controller/rest-api/common/pkg/config"
+	csm "github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/sites"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -104,6 +105,15 @@ const (
 	ConfigSiteManagerEnabled = "siteManager.enabled"
 	// ConfigSiteManagerEndpoint is the service endpoint for site manager
 	ConfigSiteManagerEndpoint = "siteManager.svcEndpoint"
+	// ConfigSiteManagerCaPath specifies the path for the CA bundle that signs
+	// the site manager endpoint
+	ConfigSiteManagerCaPath = "siteManager.tls.caPath"
+	// ConfigSiteManagerCertPath specifies the path for the client cert this
+	// service presents to site manager
+	ConfigSiteManagerCertPath = "siteManager.tls.certPath"
+	// ConfigSiteManagerKeyPath specifies the path for the client key this
+	// service presents to site manager
+	ConfigSiteManagerKeyPath = "siteManager.tls.keyPath"
 
 	// ConfigSitePhoneHomeUrl is a phone home url from the site
 	ConfigSitePhoneHomeUrl = "site.phoneHomeUrl"
@@ -1029,6 +1039,15 @@ func (c *Config) SetSiteManagerEndpoint(value string) {
 // GetSiteManagerEndpoint gets the path for site manager service endpoint
 func (c *Config) GetSiteManagerEndpoint() string {
 	return c.v.GetString(ConfigSiteManagerEndpoint)
+}
+
+// GetSiteManagerClientOptions gets how this service reaches site manager.
+func (c *Config) GetSiteManagerClientOptions() csm.ClientOptions {
+	return csm.ClientOptions{
+		CAPath:         c.v.GetString(ConfigSiteManagerCaPath),
+		ClientCertPath: c.v.GetString(ConfigSiteManagerCertPath),
+		ClientKeyPath:  c.v.GetString(ConfigSiteManagerKeyPath),
+	}
 }
 
 // SetSitePhoneHomeUrl sets the url for PhoneHome

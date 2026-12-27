@@ -465,7 +465,7 @@ where
             let format_buffer: &mut Vec<u8> = &mut fbuf.borrow_mut();
             if write_event_data(event, format_buffer, &event_fields, span_id.as_deref()).is_ok() {
                 let mut writer = (self.make_writer)();
-                let _ = writer.write_all(format_buffer);
+                writer.write_all(format_buffer).ok();
             }
             clear_format_buffer(format_buffer);
         });
@@ -586,7 +586,7 @@ where
             let format_buffer: &mut Vec<u8> = &mut fbuf.borrow_mut();
             if let Ok(()) = write_span_data(span.metadata(), data, format_buffer, &event_fields) {
                 let mut writer = (self.make_writer)();
-                let _ = writer.write_all(format_buffer);
+                writer.write_all(format_buffer).ok();
             }
             clear_format_buffer(format_buffer);
         });

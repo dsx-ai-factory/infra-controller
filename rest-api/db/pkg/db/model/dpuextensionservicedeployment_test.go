@@ -15,7 +15,35 @@ import (
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
+	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
+
+// TestDpuExtensionServiceVpcIDs_ToProto checks VPC identities and empty-value presence survive a round trip so workflow and inventory conversions agree.
+func TestDpuExtensionServiceVpcIDs_ToProto(t *testing.T) {
+	id := uuid.NewString()
+	for _, tc := range []struct {
+		name string
+		ids  DpuExtensionServiceVpcIDs
+		want []*corev1.VpcId
+	}{
+		// An omitted selection must remain distinguishable from an explicitly empty list.
+		{name: "omitted"},
+		// An empty list must round trip without becoming an omitted list.
+		{name: "empty", ids: DpuExtensionServiceVpcIDs{}, want: []*corev1.VpcId{}},
+		// Mapping must forward the selected UUID without translating it.
+		{name: "selected", ids: DpuExtensionServiceVpcIDs{id}, want: []*corev1.VpcId{{Value: id}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Convert the selection to the Core request representation.
+			outgoing := tc.ids.ToProto()
+			assert.Equal(t, tc.want, outgoing)
+			// Overwrite a previous value to prove omitted inventory clears the receiver.
+			recovered := DpuExtensionServiceVpcIDs{uuid.NewString()}
+			recovered.FromProto(outgoing)
+			assert.Equal(t, tc.ids, recovered)
+		})
+	}
+}
 
 func TestDpuExtensionServiceDeploymentSQLDAO_GetByID(t *testing.T) {
 	type fields struct {
@@ -450,6 +478,7 @@ func TestDpuExtensionServiceDeploymentSQLDAO_GetAll(t *testing.T) {
 	}
 }
 
+// TestDpuExtensionServiceDeploymentSQLDAO_Create checks deployment selections persist so later PATCH requests retain them.
 func TestDpuExtensionServiceDeploymentSQLDAO_Create(t *testing.T) {
 	type fields struct {
 		dbSession *db.Session
@@ -519,6 +548,7 @@ func TestDpuExtensionServiceDeploymentSQLDAO_Create(t *testing.T) {
 					InstanceID:                      instance.ID,
 					DpuExtensionServiceID:           des.ID,
 					Version:                         "V1-T1761856992374052",
+					ServiceVpcIDs:                   DpuExtensionServiceVpcIDs{vpc.ID.String()}, // Persist the selected service VPC.
 					Status:                          DpuExtensionServiceDeploymentStatusPending,
 					CreatedBy:                       tnu.ID,
 				},
@@ -566,6 +596,12 @@ func TestDpuExtensionServiceDeploymentSQLDAO_Create(t *testing.T) {
 			assert.Equal(t, tt.args.input.DpuExtensionServiceID, got.DpuExtensionServiceID)
 			assert.Equal(t, tt.args.input.Version, got.Version)
 			assert.Equal(t, tt.args.input.Status, got.Status)
+			assert.Equal(t, tt.args.input.ServiceVpcIDs, got.ServiceVpcIDs)
+
+			// Read independently to prove the selection was stored.
+			persisted, readErr := desdsd.GetByID(tt.args.ctx, nil, got.ID, nil)
+			require.NoError(t, readErr)
+			assert.Equal(t, tt.args.input.ServiceVpcIDs, persisted.ServiceVpcIDs)
 
 			if tt.verifyChildSpanner {
 				span := otrace.SpanFromContext(ctx)
@@ -575,6 +611,7 @@ func TestDpuExtensionServiceDeploymentSQLDAO_Create(t *testing.T) {
 	}
 }
 
+// TestDpuExtensionServiceDeploymentSQLDAO_Update checks selection replacement, omission, and clearing for inventory updates.
 func TestDpuExtensionServiceDeploymentSQLDAO_Update(t *testing.T) {
 	type fields struct {
 		dbSession *db.Session
@@ -636,7 +673,7 @@ func TestDpuExtensionServiceDeploymentSQLDAO_Update(t *testing.T) {
 		verifyChildSpanner bool
 	}{
 		{
-			name: "update DpuExtensionServiceDeployment status returns success",
+			name: "update DpuExtensionServiceDeployment status and selection returns success",
 			fields: fields{
 				dbSession: dbSession,
 			},
@@ -645,6 +682,7 @@ func TestDpuExtensionServiceDeploymentSQLDAO_Update(t *testing.T) {
 				input: DpuExtensionServiceDeploymentUpdateInput{
 					DpuExtensionServiceDeploymentID: desd.ID,
 					Status:                          &newStatus,
+					ServiceVpcIDs:                   cutil.GetPtr(DpuExtensionServiceVpcIDs{vpc.ID.String()}),
 				},
 			},
 			wantErr: false,
@@ -667,6 +705,24 @@ func TestDpuExtensionServiceDeploymentSQLDAO_Update(t *testing.T) {
 			if tt.args.input.Status != nil {
 				assert.Equal(t, *tt.args.input.Status, got.Status)
 			}
+			// Read the stored selection independently of the update response.
+			persisted, readErr := desdsd.GetByID(tt.args.ctx, nil, got.ID, nil)
+			require.NoError(t, readErr)
+			assert.Equal(t, *tt.args.input.ServiceVpcIDs, persisted.ServiceVpcIDs)
+
+			// A status-only write must retain connectivity.
+			_, err = desdsd.Update(tt.args.ctx, nil, DpuExtensionServiceDeploymentUpdateInput{DpuExtensionServiceDeploymentID: got.ID, Status: &newStatus})
+			require.NoError(t, err)
+			persisted, readErr = desdsd.GetByID(tt.args.ctx, nil, got.ID, nil)
+			require.NoError(t, readErr)
+			assert.Equal(t, *tt.args.input.ServiceVpcIDs, persisted.ServiceVpcIDs)
+
+			// Explicit empty inventory selections must clear a recovered selection.
+			_, err = desdsd.Update(tt.args.ctx, nil, DpuExtensionServiceDeploymentUpdateInput{DpuExtensionServiceDeploymentID: got.ID, ServiceVpcIDs: cutil.GetPtr(DpuExtensionServiceVpcIDs{})})
+			require.NoError(t, err)
+			persisted, readErr = desdsd.GetByID(tt.args.ctx, nil, got.ID, nil)
+			require.NoError(t, readErr)
+			assert.Empty(t, persisted.ServiceVpcIDs)
 
 			if tt.verifyChildSpanner {
 				span := otrace.SpanFromContext(ctx)

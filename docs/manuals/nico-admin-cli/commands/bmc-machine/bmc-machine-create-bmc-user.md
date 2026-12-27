@@ -12,8 +12,8 @@ nico-admin-cli-bmc-machine-create-bmc-user
 nico-admin-cli bmc-machine create-bmc-user
 [-i|--ip-address] [--mac-address]
 [-m|--machine] <-u|--username>
-<-p|--password> [-r|--role-id] [--extended]
-[--sort-by] [-h|--help]
+<-p|--password> [-r|--role-id]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -53,24 +53,6 @@ Role of new BMC account (default: administrator)
 > - readonly
 >
 > - noaccess
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

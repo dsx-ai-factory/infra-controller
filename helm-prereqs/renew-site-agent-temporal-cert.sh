@@ -16,6 +16,14 @@ set -euo pipefail
 CONFIGMAP="nico-rest-site-agent-config"
 POD="nico-rest-site-agent-0"
 
+# Client identity for Site Manager's Site routes, issued by
+# nico-rest-site-manager.operatorCertificate.
+# Use SITE_MANAGER_CLIENT_NS when the nico-rest install is not in the Site
+# Agent's namespace. It holds both this Secret and Site Manager's Service, so it
+# is the namespace this script reads the identity from and port-forwards into.
+SITE_MANAGER_CLIENT_SECRET="${SITE_MANAGER_CLIENT_SECRET:-site-manager-operator-tls}"
+client_auth=()
+
 usage="Usage: $0 [--dry-run] [--yes]"
 dry_run=false
 assume_yes=false
@@ -35,13 +43,15 @@ json_field() { python3 -c 'import json, sys; print(json.load(sys.stdin).get(sys.
 registration() { k get secret "${registration_secret}" -o jsonpath="{.data.$1}" | base64 -d; }
 cert() { k get secret "${temporal_secret}" -o jsonpath='{.data.certificate}'; }
 site_manager() {
-    curl -sSf --cacert "${tmp}/ca.crt" --connect-to "${sm_hostport}:127.0.0.1:${local_port}" \
+    curl -sSf --cacert "${tmp}/ca.crt" ${client_auth[@]+"${client_auth[@]}"} \
+        --connect-to "${sm_hostport}:127.0.0.1:${local_port}" \
         "https://${sm_hostport}/v1/site$1" "${@:2}"
 }
 expiry() { base64 -d <<<"$1" | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 || echo unknown; }
 can_i() {
-    [[ "$(kubectl auth can-i -n "${REST_NS}" "$1" "$2" 2>/dev/null)" == yes ]] ||
-        die "the current context cannot $1 $2"
+    local ns="${3:-${REST_NS}}"
+    [[ "$(kubectl auth can-i -n "${ns}" "$1" "$2" 2>/dev/null)" == yes ]] ||
+        die "the current context cannot $1 $2 in ${ns}"
 }
 
 # The StatefulSet recreates the pod under the same name, so wait for a new UID.
@@ -62,6 +72,10 @@ REST_NS="${REST_NS:-$(kubectl get configmap -A --field-selector "metadata.name=$
     -o jsonpath='{.items[*].metadata.namespace}' 2>/dev/null || true)}"
 [[ -n "${REST_NS}" && "${REST_NS}" != *" "* ]] ||
     die "cannot tell which namespace runs the Site Agent (found '${REST_NS}'), set REST_NS"
+# Everything that talks to Site Manager happens in the nico-rest namespace, which
+# is the Site Agent's own unless the override says otherwise. Resolved here
+# because the permission checks below need it.
+client_ns="${SITE_MANAGER_CLIENT_NS:-${REST_NS}}"
 
 # Bootstrap reads the registration Secret mounted at /etc/sitereg, so renew through that one.
 registration_secret="$(k get pod "${POD}" \
@@ -77,7 +91,7 @@ temporal_secret="$(k get configmap "${CONFIGMAP}" -o jsonpath='{.data.TEMPORAL_C
 temporal_secret="${temporal_secret:-temporal-client-site-agent-certs}"
 can_i patch "secret/${registration_secret}"
 can_i delete "pod/${POD}"
-can_i create pods/portforward
+can_i create pods/portforward "${client_ns}"
 
 old_cert="$(cert)"
 log "Site ${site_id}, namespace ${REST_NS}, context $(kubectl config current-context)"
@@ -93,7 +107,21 @@ sm_hostport="${sm_hostport%%/*}"
 tmp="$(mktemp -d)"
 trap 'kill "${pf_pid:-}" 2>/dev/null || true; rm -rf "${tmp}"' EXIT
 registration cacert >"${tmp}/ca.crt"
-kubectl -n "${REST_NS}" port-forward "svc/${sm_hostport%%[.:]*}" ":${sm_hostport##*:}" \
+
+# The Site routes authenticate the caller via mTLS
+if kubectl -n "${client_ns}" get secret "${SITE_MANAGER_CLIENT_SECRET}" >/dev/null 2>&1; then
+    kubectl -n "${client_ns}" get secret "${SITE_MANAGER_CLIENT_SECRET}" \
+        -o jsonpath='{.data.tls\.crt}' | base64 -d >"${tmp}/client.crt"
+    kubectl -n "${client_ns}" get secret "${SITE_MANAGER_CLIENT_SECRET}" \
+        -o jsonpath='{.data.tls\.key}' | base64 -d >"${tmp}/client.key"
+    chmod 600 "${tmp}/client.key"
+    client_auth=(--cert "${tmp}/client.crt" --key "${tmp}/client.key")
+    log "Presenting the operator identity from ${client_ns}/${SITE_MANAGER_CLIENT_SECRET}"
+else
+    log "WARNING: no Secret ${SITE_MANAGER_CLIENT_SECRET} in ${client_ns}, calling Site Manager"
+    log "         unauthenticated, which may be rejected."
+fi
+kubectl -n "${client_ns}" port-forward "svc/${sm_hostport%%[.:]*}" ":${sm_hostport##*:}" \
     >"${tmp}/port-forward.log" 2>&1 &
 pf_pid=$!
 local_port=""

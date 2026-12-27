@@ -87,7 +87,7 @@ pub(crate) fn test_app_state() -> AppState {
             internal_api_url: "https://carbide-api.forge-system.svc.cluster.local:1079".to_string(),
             client_facing_api_url: "https://carbide-api.forge".to_string(),
             pxe_url: "http://carbide-pxe.forge".to_string(),
-            static_pxe_url: "http://carbide-pxe.forge".to_string(),
+            static_pxe_url: None,
             bootstrap_root_ca_path: String::new(),
             forge_root_ca_path: String::new(),
             server_cert_path: String::new(),

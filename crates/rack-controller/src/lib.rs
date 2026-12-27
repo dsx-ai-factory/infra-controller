@@ -18,13 +18,8 @@
 //! State Controller implementation for Racks.
 
 use carbide_uuid::rack::{RackId, RackProfileId};
-use db::db_read::DbReader;
-use db::machine;
-use model::machine::StableHostMachine;
-use model::machine::machine_search_config::MachineSearchConfig;
-use model::rack::Rack;
 use model::rack_type::{RackCapabilitiesSet, RackProfile};
-use state_controller::state_handler::{StateHandlerContext, StateHandlerError};
+use state_controller::state_handler::StateHandlerContext;
 
 use crate::context::RackStateHandlerContextObjects;
 
@@ -35,40 +30,13 @@ pub mod created;
 pub mod deleting;
 pub mod discovering;
 pub mod error_state;
-pub mod fabric_manager;
 mod firmware_health;
 pub mod firmware_object;
 pub mod handler;
 pub mod io;
-pub mod maintenance;
 pub mod metrics;
 pub mod ready;
-mod validating;
 pub mod write_ops;
-
-/// Loads all machines associated with the given rack via their `rack_id` FK.
-pub(crate) async fn get_machines_from_rack<DB>(
-    rack: &Rack,
-    db: &mut DB,
-) -> Result<Vec<StableHostMachine>, StateHandlerError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let search_cfg = MachineSearchConfig {
-        rack_id: Some(rack.id.clone()),
-        ..Default::default()
-    };
-
-    let machine_ids = machine::find_machine_ids(&mut *db, search_cfg).await?;
-    let machines = machine::find(
-        db,
-        db::ObjectFilter::List(&machine_ids),
-        MachineSearchConfig::default(),
-    )
-    .await?;
-
-    Ok(machines)
-}
 
 /// Resolves the `RackProfile` for a rack by looking up its `rack_profile_id`
 /// from the runtime config. Returns `None` with a log message if the rack has

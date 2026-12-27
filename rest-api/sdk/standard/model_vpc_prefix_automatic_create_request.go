@@ -79,9 +79,9 @@ func (o *VpcPrefixAutomaticCreateRequest) SetName(v string) {
 	o.Name = v
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *VpcPrefixAutomaticCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -194,7 +194,7 @@ func (o VpcPrefixAutomaticCreateRequest) MarshalJSON() ([]byte, error) {
 func (o VpcPrefixAutomaticCreateRequest) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["name"] = o.Name
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	toSerialize["vpcId"] = o.VpcId
@@ -204,30 +204,6 @@ func (o VpcPrefixAutomaticCreateRequest) ToMap() (map[string]interface{}, error)
 }
 
 func (o *VpcPrefixAutomaticCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"name",
-		"vpcId",
-		"ipBlockId",
-		"prefixLength",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varVpcPrefixAutomaticCreateRequest := _VpcPrefixAutomaticCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -240,6 +216,39 @@ func (o *VpcPrefixAutomaticCreateRequest) UnmarshalJSON(data []byte) (err error)
 	*o = VpcPrefixAutomaticCreateRequest(varVpcPrefixAutomaticCreateRequest)
 
 	return err
+}
+
+func (o *VpcPrefixAutomaticCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"name",
+		"vpcId",
+		"ipBlockId",
+		"prefixLength",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into VpcPrefixAutomaticCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varVpcPrefixAutomaticCreateRequest := _VpcPrefixAutomaticCreateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcPrefixAutomaticCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = VpcPrefixAutomaticCreateRequest(varVpcPrefixAutomaticCreateRequest)
+	return nil
 }
 
 type NullableVpcPrefixAutomaticCreateRequest struct {

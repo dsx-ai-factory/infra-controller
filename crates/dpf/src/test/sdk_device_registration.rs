@@ -262,6 +262,7 @@ async fn test_register_devices_node_and_force_delete() {
     let node_info = DpuNodeInfo {
         node_id: "host-001".to_string(),
         host_bmc_ip: "192.168.1.1".parse().unwrap(),
+        host_machine_id: "host-machine-001".to_string(),
         device_ids: vec!["dpu-1".to_string(), "dpu-2".to_string()],
         deployment_type: DpuDeploymentType::Bf3,
     };

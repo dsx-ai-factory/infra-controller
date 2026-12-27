@@ -34,6 +34,13 @@ type PowerController interface {
 	PowerControl(ctx context.Context, target common.Target, info operations.PowerControlTaskInfo) error //nolint
 }
 
+// PowerCredentialController is implemented by managers that forward device login overrides
+// to their power control backend.
+type PowerCredentialController interface {
+	PowerController
+	SupportsPowerCredentialOverrides()
+}
+
 // PowerStatusReader is implemented by component managers that can report power
 // state.
 //

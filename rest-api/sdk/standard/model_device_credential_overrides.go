@@ -20,7 +20,7 @@ import (
 // checks if the DeviceCredentialOverrides type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &DeviceCredentialOverrides{}
 
-// DeviceCredentialOverrides Device login overrides, separate from firmware file-download authentication. At least one non-null pair is required. Supplied pairs take precedence over stored credentials; authentication failures do not fall back. Omitted pairs retain configured lookup. Used for both dispatch and status polling. Values are write-only and never returned by task reads.
+// DeviceCredentialOverrides Device login overrides, separate from firmware file-download authentication. At least one non-null pair is required. Supplied pairs take precedence over stored credentials; authentication failures do not fall back. Omitted pairs retain configured lookup. Values are write-only and never returned by task reads.
 type DeviceCredentialOverrides struct {
 	// Compute or switch BMC, or power-shelf PMC login.
 	Bmc *DeviceLogin

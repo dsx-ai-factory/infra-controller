@@ -10,7 +10,7 @@ selections and the machine edit version
 ## SYNOPSIS
 
 ```text
-nico-admin-cli firmware nic machine show [OPTIONS] <HOST>
+nico-admin-cli firmware nic machine show <HOST>
 ```
 
 ## DESCRIPTION
@@ -33,29 +33,10 @@ plus one row per card in saved order; an empty machine profile cell
 means inherit. Card ordering has no selection significance.
 
 An unknown host fails. Output defaults to stdout; --output must name a
-new file and creates it before the read, even on failure. --sort-by and
---extended have no effect. No configuration, readiness, or hardware is
-changed.
+new file and creates it before the read, even on failure. No
+configuration, readiness, or hardware is changed.
 
 ## OPTIONS
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

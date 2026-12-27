@@ -49,7 +49,6 @@ type Rack struct {
 	SerialNumber string         `bun:"serial_number,nullzero,unique:rack_manufacturer_serial_idx"`
 	Description  map[string]any `bun:"description,type:jsonb,json_use_number"`
 	Location     map[string]any `bun:"location,type:jsonb"`
-	NVLDomainID  uuid.UUID      `bun:"nvldomain_id,type:uuid"`
 	// ExternalID is Core's operator-supplied stable rack identifier
 	// (ExpectedRack.rack_id, e.g. "a12") populated by the expected-inventory
 	// mirror. NULL on racks that the mirror has never adopted (e.g. legacy
@@ -64,7 +63,6 @@ type Rack struct {
 	IngestedAt    *time.Time          `bun:"ingested_at"`
 	DeletedAt     *time.Time          `bun:"deleted_at,soft_delete"`
 	Components    []Component         `bun:"rel:has-many,join:id=rack_id"`
-	NVLDomain     *NVLDomain          `bun:"rel:belongs-to,join:nvldomain_id=id"`
 }
 
 // RackPatch contains rack metadata fields selected by a patch operation.
@@ -384,25 +382,6 @@ func GetListOfRacks(
 	}
 
 	return racks, int32(q.TotalCount()), nil
-}
-
-func GetRacksForNVLDomain(
-	ctx context.Context,
-	idb bun.IDB,
-	nvlDomainID uuid.UUID,
-	withComponents bool,
-) ([]Rack, error) {
-	var racks []Rack
-	q := idb.NewSelect().Model(&racks).Where("nvldomain_id = ?", nvlDomainID)
-	if withComponents {
-		q = q.Relation("Components").Relation("Components.BMCs")
-	}
-
-	if err := q.Scan(ctx); err != nil {
-		return nil, err
-	}
-
-	return racks, nil
 }
 
 // GetRacksByIDs retrieves multiple racks by their UUIDs

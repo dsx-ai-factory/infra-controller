@@ -1,0 +1,348 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: Site route caller authorization
+templates:
+  - deployment.yaml
+release:
+  namespace: nico-rest
+set:
+  # Provided by the nico-rest parent chart at render time; set here so the
+  # subchart's deployment template renders standalone under helm-unittest.
+  global.image.repository: nvcr.io/nico
+  global.image.tag: latest
+  global.image.pullPolicy: IfNotPresent
+  global.imagePullSecrets:
+    - name: image-pull-secret
+tests:
+  # Every caller this chart ships is derived, so the default needs no
+  # configuration to be correct.
+  - it: rejects unknown callers of the Site routes by default
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_MODE
+            value: ENFORCE
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_ALLOWED_IDENTITIES
+            value: spiffe://nico.local/nico-rest/sa/nico-rest-api,spiffe://nico.local/nico-rest/sa/nico-rest-workflow,spiffe://nico.local/nico-rest/sa/nico-rest-site-agent-bootstrap,spiffe://nico.local/nico-rest/operator/site-roll
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_CLIENT_CA_FILE
+            value: /etc/tls/ca.crt
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: client-ca
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: client-ca
+            mountPath: /etc/client-ca
+            readOnly: true
+
+  - it: mounts a client CA Secret and points authorization at its bundle
+    set:
+      authorization.mode: AUDIT
+      authorization.clientCaSecretName: site-caller-ca
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_CLIENT_CA_FILE
+            value: /etc/client-ca/ca.crt
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: client-ca
+            mountPath: /etc/client-ca
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: client-ca
+            secret:
+              secretName: site-caller-ca
+              items:
+                - key: ca.crt
+                  path: ca.crt
+
+  # A bundle already present in another mount needs no Secret of its own.
+  - it: accepts a client CA path in an existing mount
+    set:
+      authorization.mode: AUDIT
+      authorization.clientCaFile: /etc/credsmgr-ca/ca.crt
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_CLIENT_CA_FILE
+            value: /etc/credsmgr-ca/ca.crt
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: client-ca
+
+  - it: joins the allowed identities into one variable
+    set:
+      # Off so the joined value holds only the identities this case names.
+      operatorCertificate:
+        enabled: false
+      authorization:
+        mode: ENFORCE
+        clientCaSecretName: site-caller-ca
+        allowedIdentities:
+          - spiffe://custom.test/nico-rest/sa/nico-rest-api
+          - spiffe://custom.test/nico-rest/sa/nico-rest-workflow
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_MODE
+            value: ENFORCE
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_ALLOWED_IDENTITIES
+            value: spiffe://custom.test/nico-rest/sa/nico-rest-api,spiffe://custom.test/nico-rest/sa/nico-rest-workflow
+
+  - it: rejects an invalid authorization mode
+    set:
+      authorization.mode: enforce
+    asserts:
+      - failedTemplate:
+          errorMessage: authorization.mode must be DISABLED, AUDIT or ENFORCE
+
+  # The callers share this chart's issuer, so the ca.crt beside the serving
+  # certificate verifies them without a Secret of its own.
+  - it: verifies callers against the issued CA by default
+    set:
+      authorization.mode: AUDIT
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_CLIENT_CA_FILE
+            value: /etc/tls/ca.crt
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: client-ca
+
+  # Forgetting the CA must not quietly leave the routes open, so the binary
+  # refuses to start and the chart says so before it is applied. Without an
+  # issued certificate the fallback is gone, since a Secret supplied from
+  # outside need not carry a ca.crt.
+  - it: rejects audit mode with no CA to fall back on
+    set:
+      authorization.mode: AUDIT
+      certificate.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: authorization.mode AUDIT needs authorization.clientCaSecretName
+
+  # Enforcing with no CA would reject every caller, since no certificate can
+  # be verified.
+  - it: rejects enforce mode with no CA to fall back on
+    set:
+      certificate.enabled: false
+      authorization:
+        mode: ENFORCE
+        allowedIdentities:
+          - spiffe://custom.test/nico-rest/sa/nico-rest-api
+    asserts:
+      - failedTemplate:
+          errorPattern: authorization.mode ENFORCE needs authorization.clientCaSecretName
+
+  # Either explicit value overrides the issued CA, for callers signed by a
+  # different issuer.
+  - it: prefers an explicit client CA path over the issued CA
+    set:
+      authorization:
+        mode: ENFORCE
+        clientCaFile: /etc/credsmgr-ca/ca.crt
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_CLIENT_CA_FILE
+            value: /etc/credsmgr-ca/ca.crt
+
+  - it: prefers an explicit client CA Secret over the issued CA
+    set:
+      authorization:
+        mode: ENFORCE
+        clientCaSecretName: site-caller-ca
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_CLIENT_CA_FILE
+            value: /etc/client-ca/ca.crt
+
+  # An empty allowlist cannot reach the binary: it derives the two callers
+  # instead, so enforce mode is usable without naming them. The parent chart
+  # checks that derivation against how those charts derive their own.
+  - it: derives the caller identities when the allowlist is empty
+    set:
+      authorization:
+        mode: ENFORCE
+        clientCaSecretName: site-caller-ca
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_ALLOWED_IDENTITIES
+            value: spiffe://nico.local/nico-rest/sa/nico-rest-api,spiffe://nico.local/nico-rest/sa/nico-rest-workflow,spiffe://nico.local/nico-rest/sa/nico-rest-site-agent-bootstrap,spiffe://nico.local/nico-rest/operator/site-roll
+
+  - it: uses an explicit allowlist verbatim
+    set:
+      # Off so nothing is appended to the explicit list.
+      operatorCertificate:
+        enabled: false
+      authorization:
+        mode: ENFORCE
+        clientCaSecretName: site-caller-ca
+        allowedIdentities:
+          - spiffe://nico.local/nico-rest/sa/other
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_ALLOWED_IDENTITIES
+            value: spiffe://nico.local/nico-rest/sa/other
+
+  - it: derives the allowlist from the trust domain
+    set:
+      global:
+        spiffe:
+          trustDomain: example.org
+      authorization:
+        mode: ENFORCE
+        clientCaSecretName: site-caller-ca
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_ALLOWED_IDENTITIES
+            value: spiffe://example.org/nico-rest/sa/nico-rest-api,spiffe://example.org/nico-rest/sa/nico-rest-workflow,spiffe://example.org/nico-rest/sa/nico-rest-site-agent-bootstrap,spiffe://example.org/nico-rest/operator/site-roll
+
+  # Callers this chart cannot place, such as a site-agent in another namespace.
+  - it: appends additional identities to the derived allowlist
+    set:
+      authorization:
+        mode: ENFORCE
+        clientCaSecretName: site-caller-ca
+        additionalIdentities:
+          - spiffe://nico.local/elsewhere/sa/nico-rest-site-agent-bootstrap
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_ALLOWED_IDENTITIES
+            value: spiffe://nico.local/nico-rest/sa/nico-rest-api,spiffe://nico.local/nico-rest/sa/nico-rest-workflow,spiffe://nico.local/nico-rest/sa/nico-rest-site-agent-bootstrap,spiffe://nico.local/nico-rest/operator/site-roll,spiffe://nico.local/elsewhere/sa/nico-rest-site-agent-bootstrap
+
+  # Site Manager refuses to start on a repeated identity, so naming a derived
+  # caller again must collapse rather than duplicate.
+  - it: does not repeat an identity that is already derived
+    set:
+      authorization:
+        mode: ENFORCE
+        clientCaSecretName: site-caller-ca
+        additionalIdentities:
+          - spiffe://nico.local/nico-rest/sa/nico-rest-site-agent-bootstrap
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_ALLOWED_IDENTITIES
+            value: spiffe://nico.local/nico-rest/sa/nico-rest-api,spiffe://nico.local/nico-rest/sa/nico-rest-workflow,spiffe://nico.local/nico-rest/sa/nico-rest-site-agent-bootstrap,spiffe://nico.local/nico-rest/operator/site-roll
+
+  - it: drops the bootstrap identity where no site-agent shares the namespace
+    set:
+      authorization:
+        mode: ENFORCE
+        clientCaSecretName: site-caller-ca
+        allowSiteAgentBootstrap: false
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_ALLOWED_IDENTITIES
+            value: spiffe://nico.local/nico-rest/sa/nico-rest-api,spiffe://nico.local/nico-rest/sa/nico-rest-workflow,spiffe://nico.local/nico-rest/operator/site-roll
+
+  - it: appends additional identities to an explicit allowlist
+    set:
+      authorization:
+        mode: ENFORCE
+        clientCaSecretName: site-caller-ca
+        allowedIdentities:
+          - spiffe://nico.local/nico-rest/sa/other
+        additionalIdentities:
+          - spiffe://nico.local/nico-rest/sa/nico-rest-site-agent-bootstrap
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_ALLOWED_IDENTITIES
+            value: spiffe://nico.local/nico-rest/sa/other,spiffe://nico.local/nico-rest/operator/site-roll,spiffe://nico.local/nico-rest/sa/nico-rest-site-agent-bootstrap
+
+  # Issuing the operator credential and allowing it are the same decision, since
+  # a certificate the allowlist rejects is useless.
+  - it: allows the operator identity when its certificate is issued
+    set:
+      operatorCertificate:
+        enabled: true
+      authorization:
+        mode: ENFORCE
+        clientCaSecretName: site-caller-ca
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_ALLOWED_IDENTITIES
+            value: spiffe://nico.local/nico-rest/sa/nico-rest-api,spiffe://nico.local/nico-rest/sa/nico-rest-workflow,spiffe://nico.local/nico-rest/sa/nico-rest-site-agent-bootstrap,spiffe://nico.local/nico-rest/operator/site-roll
+
+  - it: allows the operator identity alongside an explicit allowlist
+    set:
+      operatorCertificate:
+        enabled: true
+      authorization:
+        mode: ENFORCE
+        clientCaSecretName: site-caller-ca
+        allowedIdentities:
+          - spiffe://nico.local/nico-rest/sa/other
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SITE_AUTH_ALLOWED_IDENTITIES
+            value: spiffe://nico.local/nico-rest/sa/other,spiffe://nico.local/nico-rest/operator/site-roll
+
+  - it: rejects a client CA Secret and path together
+    set:
+      authorization:
+        mode: AUDIT
+        clientCaSecretName: site-caller-ca
+        clientCaFile: /etc/credsmgr-ca/ca.crt
+    asserts:
+      - failedTemplate:
+          errorMessage: authorization.clientCaSecretName and clientCaFile are mutually exclusive
+
+  - it: prevents extraEnv from bypassing authorization values
+    set:
+      extraEnv.SITE_AUTH_ALLOWED_IDENTITIES: spiffe://other.test/caller
+    asserts:
+      - failedTemplate:
+          errorPattern: configure SITE_AUTH_ALLOWED_IDENTITIES through authorization values
+
+  - it: prevents extraEnv from downgrading the authorization mode
+    set:
+      extraEnv.SITE_AUTH_MODE: DISABLED
+    asserts:
+      - failedTemplate:
+          errorPattern: configure SITE_AUTH_MODE through authorization values

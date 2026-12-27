@@ -29,10 +29,17 @@ pub const EXPECTED_BIOS_ATTRS: [BiosAttr; 13] = [
     BiosAttr::new_str("SriovSupport", "Enabled"), // sic! Enabled
     BiosAttr::new_str("VTdSupport", "Enable"),    // sic! Enable
     // HTTP/PXE:
-    BiosAttr::new_str("Ipv4Http", "Enabled"),
-    BiosAttr::new_str("Ipv4Pxe", "Disabled"),
-    BiosAttr::new_str("Ipv6Http", "Enabled"),
-    BiosAttr::new_str("Ipv6Pxe", "Disabled"),
+    IPV4_HTTP,
+    IPV4_PXE,
+    IPV6_HTTP,
+    IPV6_PXE,
     // Infinite boot:
     BiosAttr::new_str("NvidiaInfiniteboot", "Enable"), // sic! Enable
 ];
+
+pub(super) const IPV4_BOOT_ATTRS: [BiosAttr; 4] = [IPV4_HTTP, IPV4_PXE, IPV6_HTTP, IPV6_PXE];
+
+const IPV4_HTTP: BiosAttr = BiosAttr::new_str("Ipv4Http", "Enabled");
+const IPV4_PXE: BiosAttr = BiosAttr::new_str("Ipv4Pxe", "Disabled");
+const IPV6_HTTP: BiosAttr = BiosAttr::new_str("Ipv6Http", "Enabled");
+const IPV6_PXE: BiosAttr = BiosAttr::new_str("Ipv6Pxe", "Disabled");

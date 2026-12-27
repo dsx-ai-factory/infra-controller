@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Resolve frozen NIC lockdown policy only when delivering its committed action.
+//! Coordinate idle NIC maintenance and delivery of committed lockdown actions.
 //! Credentials stay out of controller state and reports; any Core replica can
 //! render the action from shared persistence without owning a Scout stream.
 
@@ -12,6 +12,8 @@ use std::time::Duration;
 use carbide_secrets::credentials::CredentialReader;
 use carbide_uuid::machine::HostMachineId;
 use config_version::ConfigVersion;
+use model::machine::ManagedHostStateSnapshot;
+use model::machine::nic_firmware::idle::idle_update_wait_reason;
 use model::machine::nic_firmware::{
     NicFirmwareLockdownPolicy, NicFirmwareLockdownStatus, NicFirmwareLockdownStep,
     NicFirmwareTarget,
@@ -23,6 +25,37 @@ use rpc::forge_agent_control_response::{
 
 use crate::dpa::lockdown::build_resolved_lockdown_key;
 use crate::{CarbideError, CarbideResult};
+
+/// Check maintenance that takes precedence over idle NIC work. When the DPF
+/// watcher inserts a pending service-sync action, its foreign key locks the
+/// host row. The caller's row lock keeps that insertion from committing
+/// between this check and the idle reservation.
+///
+/// # Arguments
+/// * `txn` - Preparation or admission transaction holding the host row for update.
+/// * `snapshot` - Host and DPU requests loaded under that lock.
+/// * `config` - Site settings that enable the corresponding Ready handlers.
+pub(crate) async fn locked_idle_wait_reason(
+    txn: &mut db::Transaction<'_>,
+    snapshot: &ManagedHostStateSnapshot,
+    config: &crate::cfg::file::CarbideConfig,
+) -> db::DatabaseResult<Option<&'static str>> {
+    if let Some(reason) = idle_update_wait_reason(
+        snapshot,
+        config.bom_validation.enabled,
+        config.power_manager_options.enabled,
+        config.dpf.enabled,
+    ) {
+        return Ok(Some(reason));
+    }
+    let pending = db::machine_pending_action::is_outstanding(
+        txn,
+        &snapshot.host_snapshot.id,
+        model::machine_pending_action::MachinePendingActionKind::DpuServiceSync,
+    )
+    .await?;
+    Ok(pending.then_some("waiting for DPF service synchronization"))
+}
 
 /// Build a status request or derive the original key for a committed change.
 /// The caller has checked the active phase, result, and permission for the change.

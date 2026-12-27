@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -297,6 +298,8 @@ pub(super) enum AuthMethod {
 pub(super) struct UFMConfig {
     pub(super) address: String,
     pub(super) auth: AuthMethod,
+    /// Limit for each connect, read, and write of a request.
+    pub(super) timeout: Duration,
 }
 
 pub(super) fn new_client(conf: UFMConfig) -> Result<Ufm, UFMError> {
@@ -317,6 +320,7 @@ pub(super) fn new_client(conf: UFMConfig) -> Result<Ufm, UFMError> {
         auth: conf.auth,
         base_path: base_path.to_string(),
         scheme: RestScheme::from(addr.scheme().to_string()),
+        timeout: conf.timeout,
     })?;
 
     Ok(Ufm { client: c })

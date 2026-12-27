@@ -143,19 +143,32 @@ func (o ExploredMachineSetupStatus) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExploredMachineSetupStatus) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varExploredMachineSetupStatus := _ExploredMachineSetupStatus{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExploredMachineSetupStatus)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredMachineSetupStatus(varExploredMachineSetupStatus)
+
+	return err
+}
+
+func (o *ExploredMachineSetupStatus) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"isDone",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredMachineSetupStatus")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -171,17 +184,13 @@ func (o *ExploredMachineSetupStatus) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varExploredMachineSetupStatus := _ExploredMachineSetupStatus{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varExploredMachineSetupStatus)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredMachineSetupStatus)
 	if err != nil {
 		return err
 	}
 
 	*o = ExploredMachineSetupStatus(varExploredMachineSetupStatus)
-
-	return err
+	return nil
 }
 
 type NullableExploredMachineSetupStatus struct {

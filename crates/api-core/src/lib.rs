@@ -85,7 +85,11 @@ mod vpc_peering_controller;
 
 #[cfg(any(test, feature = "test-support"))]
 // Dependents compile these fixtures with the `test-support` feature in ordinary library builds.
-#[allow(txn_held_across_await, txn_without_commit)]
+#[allow(
+    txn_held_across_await,
+    txn_without_commit,
+    reason = "test-support fixtures may hold or drop transactions across awaits"
+)]
 pub mod test_support;
 
 #[cfg(test)]
@@ -124,7 +128,7 @@ static TOOLS: OnceLock<Vec<ToolLink>> = OnceLock::new();
 /// Initialize the global tool list. Call once during startup before serving any
 /// web requests. Subsequent calls are ignored.
 pub(crate) fn init_tools(tools: Vec<ToolLink>) {
-    let _ = TOOLS.set(tools);
+    TOOLS.set(tools).ok();
 }
 
 /// The configured external tool links, for the admin UI's "Tools" sidebar.
@@ -143,7 +147,7 @@ static SITE_NAME: OnceLock<Option<String>> = OnceLock::new();
 /// once during startup before serving any web requests. Subsequent calls are
 /// ignored.
 pub(crate) fn init_site_name(site_name: Option<String>) {
-    let _ = SITE_NAME.set(site_name);
+    SITE_NAME.set(site_name).ok();
 }
 
 /// The configured site name, for the admin UI's sidebar header. `None` when
@@ -160,7 +164,7 @@ static LOGS_LINK_TEMPLATE: OnceLock<String> = OnceLock::new();
 /// Initialize the global logs link template. Call once during startup before
 /// serving any web requests. Subsequent calls are ignored.
 pub(crate) fn init_logs_link_template(template: String) {
-    let _ = LOGS_LINK_TEMPLATE.set(template);
+    LOGS_LINK_TEMPLATE.set(template).ok();
 }
 
 /// The configured URL template for the "Logs" link on machine and endpoint

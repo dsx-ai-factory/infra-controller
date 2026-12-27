@@ -291,6 +291,7 @@ async fn test_site_explorer_retries_machine_location_after_request_deadline(
                 endpoint_explorer.clone(),
                 Arc::new(env.api().runtime_config.get_firmware_config()),
             )),
+            env.api().test_bmc_credential_reconciler(),
             endpoint_explorer.clone(),
             Default::default(),
             env.api().common_pools().clone(),

@@ -22,7 +22,9 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use kube::core::ObjectMeta;
+use serde_json::{Value, json};
 
+use super::helpers::Collector;
 use crate::crds::dpunodemaintenances_generated::*;
 use crate::error::DpfError;
 use crate::repository::{
@@ -35,6 +37,7 @@ const TEST_NS: &str = "sdk-maintenance-ns";
 #[derive(Clone, Default)]
 struct MaintenanceHoldMock {
     maintenances: Arc<RwLock<BTreeMap<String, DPUNodeMaintenance>>>,
+    patches: Arc<Collector<Value>>,
 }
 
 impl MaintenanceHoldMock {
@@ -54,6 +57,7 @@ impl DpuNodeMaintenanceRepository for MaintenanceHoldMock {
         Ok(self.maintenances.read().unwrap().get(name).cloned())
     }
     async fn patch(&self, name: &str, _: &str, patch: serde_json::Value) -> Result<(), DpfError> {
+        self.patches.push(patch.clone());
         let mut store = self.maintenances.write().unwrap();
         let m = store.get_mut(name).ok_or_else(|| {
             DpfError::KubeError(kube::Error::Api(Box::new(
@@ -61,6 +65,21 @@ impl DpuNodeMaintenanceRepository for MaintenanceHoldMock {
                     .with_code(404),
             )))
         })?;
+        // Model a rejected metadata precondition. The API server chooses the
+        // validation error when a particular object or revision has changed.
+        for (field, current) in [
+            ("uid", m.metadata.uid.as_deref()),
+            ("resourceVersion", m.metadata.resource_version.as_deref()),
+        ] {
+            if let Some(expected) = patch["metadata"][field].as_str()
+                && current != Some(expected)
+            {
+                return Err(DpfError::KubeError(kube::Error::Api(Box::new(
+                    kube::core::Status::failure("changed maintenance hold", "Conflict")
+                        .with_code(409),
+                ))));
+            }
+        }
         if let Some(annos) = patch
             .pointer("/metadata/annotations")
             .and_then(|v| v.as_object())
@@ -141,19 +160,14 @@ impl DpfOperatorConfigRepository for MaintenanceHoldMock {
     }
 }
 
-#[tokio::test]
-async fn test_release_maintenance_hold_sets_annotation_false() {
-    let mock = MaintenanceHoldMock::default();
-    let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NS, String::new())
-        .build_without_resources()
-        .await
-        .unwrap();
-
-    // Pre-populate a DPUNodeMaintenance with hold annotation set to "true"
-    let maint = DPUNodeMaintenance {
+/// An operator-created hold at its first observed Kubernetes revision.
+fn held_maintenance() -> DPUNodeMaintenance {
+    DPUNodeMaintenance {
         metadata: ObjectMeta {
             name: Some("node-host-001-hold".into()),
             namespace: Some(TEST_NS.into()),
+            uid: Some("original".into()),
+            resource_version: Some("1".into()),
             annotations: Some(BTreeMap::from([(HOLD_ANNOTATION.into(), "true".into())])),
             ..Default::default()
         },
@@ -163,8 +177,17 @@ async fn test_release_maintenance_hold_sets_annotation_false() {
             requestor: None,
         },
         status: None,
-    };
-    mock.insert(&maint);
+    }
+}
+
+#[tokio::test]
+async fn test_release_maintenance_hold_sets_annotation_false() {
+    let mock = MaintenanceHoldMock::default();
+    let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NS, String::new())
+        .build_without_resources()
+        .await
+        .unwrap();
+    mock.insert(&held_maintenance());
 
     // Verify hold is true
     let m = mock.get("node-host-001-hold").unwrap();
@@ -192,6 +215,91 @@ async fn test_release_maintenance_hold_sets_annotation_false() {
             .map(String::as_str),
         Some("false")
     );
+    assert_eq!(
+        sdk.observe_maintenance_hold("node-host-001").await.unwrap(),
+        None
+    );
+    // Another provisioning poll of the open hold must issue no further PATCH.
+    sdk.release_maintenance_hold("node-host-001").await.unwrap();
+    assert_eq!(mock.patches.len(), 1);
+}
+
+/// Recreating the maintenance under the same node name invalidates the
+/// earlier release. A fresh observation is needed to release the replacement.
+#[tokio::test]
+async fn observed_release_cannot_open_a_replacement_maintenance_hold() {
+    let mock = MaintenanceHoldMock::default();
+    let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NS, String::new())
+        .build_without_resources()
+        .await
+        .unwrap();
+    let mut hold = held_maintenance();
+    mock.insert(&hold);
+    let original = sdk
+        .observe_maintenance_hold("node-host-001")
+        .await
+        .unwrap()
+        .unwrap();
+    hold.metadata.uid = Some("replacement".into());
+    hold.metadata.resource_version = Some("2".into());
+    mock.insert(&hold);
+
+    let error = sdk
+        .release_observed_maintenance_hold("node-host-001", &original)
+        .await
+        .unwrap_err();
+    assert!(error.is_already_exists_or_conflict());
+    assert_eq!(
+        mock.patches.all(),
+        [json!({"metadata": {
+            "uid": "original", "resourceVersion": "1", "annotations": {HOLD_ANNOTATION: "false"}
+        }})]
+    );
+    let replacement = sdk
+        .observe_maintenance_hold("node-host-001")
+        .await
+        .unwrap()
+        .unwrap();
+    sdk.release_observed_maintenance_hold("node-host-001", &replacement)
+        .await
+        .unwrap();
+    assert_eq!(
+        sdk.observe_maintenance_hold("node-host-001").await.unwrap(),
+        None
+    );
+}
+
+/// DPF installs a hold when it reconciles an object without the annotation.
+/// Provisioning must explicitly release that object at its observed revision.
+#[tokio::test]
+async fn releasing_an_unannotated_maintenance_requires_its_revision() {
+    let mock = MaintenanceHoldMock::default();
+    let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NS, String::new())
+        .build_without_resources()
+        .await
+        .unwrap();
+    let mut hold = held_maintenance();
+    hold.metadata.annotations = None;
+    hold.metadata.resource_version = None;
+    mock.insert(&hold);
+    let error = sdk
+        .observe_maintenance_hold("node-host-001")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, DpfError::InvalidState(message) if message.contains("resourceVersion"))
+    );
+
+    assert!(mock.patches.all().is_empty());
+    hold.metadata.resource_version = Some("2".into());
+    mock.insert(&hold);
+    sdk.release_maintenance_hold("node-host-001").await.unwrap();
+    assert_eq!(
+        mock.patches.all(),
+        [json!({"metadata": {
+            "uid": "original", "resourceVersion": "2", "annotations": {HOLD_ANNOTATION: "false"}
+        }})]
+    );
 }
 
 #[tokio::test]
@@ -202,10 +310,30 @@ async fn test_release_maintenance_hold_noop_when_cr_missing() {
         .await
         .unwrap();
 
-    // No DPUNodeMaintenance CR exists — release_maintenance_hold should succeed as a no-op
-    let result = sdk.release_maintenance_hold("node-nonexistent").await;
-    assert!(
-        result.is_ok(),
-        "expected Ok for missing CR, got: {result:?}"
+    // With no object to observe, even the first provisioning poll skips PATCH.
+    sdk.release_maintenance_hold("node-host-001").await.unwrap();
+    assert_eq!(mock.patches.len(), 0);
+
+    // Deletion after observation settles exactly one attempt for the original
+    // object. A retry by name could open a replacement.
+    mock.insert(&held_maintenance());
+    let observed = sdk
+        .observe_maintenance_hold("node-host-001")
+        .await
+        .unwrap()
+        .unwrap();
+    mock.maintenances
+        .write()
+        .unwrap()
+        .remove("node-host-001-hold")
+        .unwrap();
+    sdk.release_observed_maintenance_hold("node-host-001", &observed)
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.patches.all(),
+        [json!({"metadata": {
+            "uid": "original", "resourceVersion": "1", "annotations": {HOLD_ANNOTATION: "false"}
+        }})]
     );
 }

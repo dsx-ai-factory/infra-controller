@@ -15,10 +15,41 @@ import (
 
 func TestDeviceCredentialUnsupportedOperationPaths(t *testing.T) {
 	upgrade := &pb.UpgradeFirmwareRequest{DeviceCredentialOverrides: &pb.DeviceCredentialOverrides{Bmc: &pb.DeviceLogin{Username: "operator", Password: "device-value"}}}
+	reuse := &pb.UpgradeFirmwareRequest{ReuseCredentialsForTargetPower: true}
 	cases := []struct {
 		name string
 		run  func() error
 	}{
+		{"scheduled PowerOn", func() error {
+			_, _, _, _, err := ScheduledOperationFrom(&pb.ScheduledOperation{Operation: &pb.ScheduledOperation_PowerOn{
+				PowerOn: &pb.PowerOnRackRequest{DeviceCredentialOverrides: upgrade.DeviceCredentialOverrides},
+			}})
+			return err
+		}},
+		{"scheduled PowerOff", func() error {
+			_, _, _, _, err := ScheduledOperationFrom(&pb.ScheduledOperation{Operation: &pb.ScheduledOperation_PowerOff{
+				PowerOff: &pb.PowerOffRackRequest{DeviceCredentialOverrides: upgrade.DeviceCredentialOverrides},
+			}})
+			return err
+		}},
+		{"scheduled PowerReset", func() error {
+			_, _, _, _, err := ScheduledOperationFrom(&pb.ScheduledOperation{Operation: &pb.ScheduledOperation_PowerReset{
+				PowerReset: &pb.PowerResetRackRequest{DeviceCredentialOverrides: upgrade.DeviceCredentialOverrides},
+			}})
+			return err
+		}},
+		{"scheduled firmware reuse", func() error {
+			_, _, _, _, err := ScheduledOperationFrom(&pb.ScheduledOperation{Operation: &pb.ScheduledOperation_UpgradeFirmware{UpgradeFirmware: reuse}})
+			return err
+		}},
+		{"operation run firmware reuse", func() error {
+			_, err := upgradeFirmwareOperationFrom(reuse)
+			return err
+		}},
+		{"reusable firmware power credentials", func() error {
+			_, err := TaskOperationTo(&operations.FirmwareControlTaskInfo{Operation: operations.FirmwareOperationUpgrade, PostFirmwarePowerCredentials: &secret.EncryptedData{Version: 1}})
+			return err
+		}},
 		{"scheduled template", func() error {
 			_, _, _, _, err := ScheduledOperationFrom(&pb.ScheduledOperation{Operation: &pb.ScheduledOperation_UpgradeFirmware{UpgradeFirmware: upgrade}})
 			return err
@@ -32,7 +63,7 @@ func TestDeviceCredentialUnsupportedOperationPaths(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.run()
-			require.Error(t, err)
+			require.ErrorContains(t, err, "credential")
 			require.NotContains(t, err.Error(), "device-value")
 		})
 	}

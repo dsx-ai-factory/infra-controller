@@ -22,10 +22,10 @@ use std::time::Instant;
 use bmc_platform::{Capability, ManagerSettings};
 use nv_redfish::resource::ResetType;
 
-use super::{BMC_RESET, UEFI_PASSWORD};
+use super::{BMC_RESET, NTP, UEFI_PASSWORD};
 use crate::checks::apply::{
-    BIOS, BOOT_ORDER, CONSOLE, POWER_CYCLE, STORAGE_ERASE, STORAGE_VOLUME, enable_lockdown,
-    lift_lockdown,
+    BIOS, BOOT_ORDER, CONSOLE, POWER_CYCLE, RESTART_LOGGED, STORAGE_ERASE, STORAGE_VOLUME,
+    enable_lockdown, lift_lockdown,
 };
 use crate::checks::context::CheckCx;
 use crate::checks::errors::{describe, failed};
@@ -72,6 +72,7 @@ pub(super) fn setup() -> Vec<Sequenced> {
         Sequenced::new(BOOT_ORDER).after(&[BIOS]),
         Sequenced::new(CONSOLE).after(&[BIOS]),
         Sequenced::new(POWER_CYCLE).after(&[CONSOLE]),
+        Sequenced::new(RESTART_LOGGED).after(&[POWER_CYCLE, NTP]),
         Sequenced::new(SUPER_NIC_ENABLE).after(&[BMC_RESET]),
         Sequenced::new(AC_CYCLE).after(&[POWER_CYCLE]),
         Sequenced::new(SUPER_NIC_IN_EFFECT).after(&[SUPER_NIC_ENABLE, AC_CYCLE]),

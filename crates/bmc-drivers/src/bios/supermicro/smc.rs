@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
+    Bios, BiosAttributePattern, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::{Value, json};
@@ -47,6 +48,8 @@ const ENABLED_IN_BOARD_SPELLING: &[&str] =
 /// The UEFI administrator password's `PasswordName`, before any registry
 /// suffix.
 const UEFI_PASSWORD_NAME: &str = "AdministratorPassword";
+
+const PENDING_OPERATION: &str = "PendingOperation";
 
 /// The `PasswordName` the board takes among the BIOS `attributes` names: the
 /// attribute carrying the password, with the registry suffix some firmware
@@ -93,6 +96,17 @@ fn enabled_in_board_spelling(name: &str, reported: &Value) -> Result<Value, Plat
     }
 }
 
+fn reserved() -> FixedBiosSettings {
+    FixedBiosSettings::new(
+        ATTRIBUTES
+            .iter()
+            .map(|(prefix, _)| *prefix)
+            .chain(ENABLED_IN_BOARD_SPELLING.iter().copied())
+            .chain([UEFI_PASSWORD_NAME, PENDING_OPERATION])
+            .map(BiosAttributePattern::Prefix),
+    )
+}
+
 #[async_trait]
 impl<B: Bmc> Bios<B> for SmcBios
 where
@@ -102,6 +116,10 @@ where
         &StandardBios
     }
 
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        reserved()
+    }
+
     async fn apply(
         &self,
         cx: &OpCx<'_, B>,
@@ -109,8 +127,8 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<DriverOutcome, PlatformError> {
         let current = cx.current_bios_settings().await?;
-        cx.stage_bios_attributes(&with_profile(expected_settings(&current)?, profile).attributes)
-            .await
+        let expected = with_profile(expected_settings(&current)?, profile, &reserved());
+        cx.stage_bios_attributes(&expected.attributes).await
     }
 
     async fn status(
@@ -122,7 +140,7 @@ where
         let current = cx.current_bios_settings().await?;
         Ok(compare(
             &current,
-            &with_profile(expected_settings(&current)?, profile),
+            &with_profile(expected_settings(&current)?, profile, &reserved()),
         ))
     }
 
@@ -148,7 +166,7 @@ where
         let bios = cx.bios().await?;
         let operation = bios_attributes(&bios.raw())
             .into_keys()
-            .find(|key| key.starts_with("PendingOperation"))
+            .find(|key| key.starts_with(PENDING_OPERATION))
             .ok_or(PlatformError::Unsupported)?;
         let attributes = BTreeMap::from([(operation, json!("TPM Clear"))]);
         bios.update(&bios_update(&attributes)?)
@@ -269,6 +287,43 @@ mod tests {
                     message: "SecurityDeviceSupport_0123 reports \"Off\", which is neither spelling".to_string(),
                 }),
             }
+        );
+    }
+
+    #[test]
+    fn reserved_attributes_win_over_the_profile() {
+        let current: BiosSettings = serde_json::from_value(json!({"attributes": {
+            "IPv4HTTPSupport_009F": "Disabled",
+            "QuietBoot_0001": true,
+            "IntelVirtualizationTechnology_000E": "Disable",
+            "NumaNodesPerSocket_0010": "1",
+        }}))
+        .expect("current");
+        let profile: BiosSettings = serde_json::from_value(json!({"attributes": {
+            "IPv4HTTPSupport_009F": "Disabled",
+            "QuietBoot_0001": true,
+            "IntelVirtualizationTechnology_000E": "Disable",
+            "NumaNodesPerSocket_0010": "4",
+        }}))
+        .expect("profile");
+
+        let wanted = with_profile(
+            expected_settings(&current).expect("expected"),
+            &profile,
+            &reserved(),
+        );
+
+        assert_eq!(
+            wanted.attributes,
+            BTreeMap::from([
+                ("IPv4HTTPSupport_009F".to_string(), json!("Enabled")),
+                (
+                    "IntelVirtualizationTechnology_000E".to_string(),
+                    json!("Enable")
+                ),
+                ("NumaNodesPerSocket_0010".to_string(), json!("4")),
+                ("QuietBoot_0001".to_string(), json!(false)),
+            ])
         );
     }
 }

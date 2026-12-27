@@ -179,8 +179,11 @@ pub trait IpxeScriptRenderer {
 
 /// Renders iPXE scripts from built-in or supplied templates.
 ///
-/// Built-in host Scout scripts use the discovered PXE URL at boot. Without
+/// Built-in host Scout scripts use the discovered PXE URL for services. Without
 /// discovery, they use the last nonempty `pxe_uri` parameter or omit the argument.
+/// They use the last nonempty `newrootfs` parameter when provided, including
+/// `none`. Otherwise, with discovery they derive the rootfs URL from the
+/// supplied reserved `base_url` parameter.
 pub struct DefaultIpxeScriptRenderer {
     templates: HashMap<String, IpxeTemplate>,
 }
@@ -319,23 +322,38 @@ impl IpxeScriptRenderer for DefaultIpxeScriptRenderer {
         if matches!(
             template.name.as_str(),
             "discovery-scout-aarch64" | "discovery-scout-x86_64"
-        ) && template.template.contains("{{scout_pxe_fallback}}")
-        {
+        ) {
+            let has_pxe_fallback = template.template.contains("{{scout_pxe_fallback}}");
+            let has_rootfs_override = template.template.contains("{{scout_rootfs_override}}");
+
             // The updater expects at most one exact `pxe_uri` argument. Scout
-            // startup uses the last match it finds.
-            let mut fallback = None;
+            // startup and the rootfs loader use the last match they find.
+            let mut pxe_uri = None;
+            let mut newrootfs = None;
             for (idx, param) in ipxeos.parameters.iter().enumerate() {
-                if param.name == "pxe_uri" {
-                    consumed_param_indices.insert(idx);
-                    if !param.value.is_empty() {
-                        fallback = Some(&param.value);
-                    }
+                let selected = match param.name.as_str() {
+                    "pxe_uri" if has_pxe_fallback => &mut pxe_uri,
+                    "newrootfs" if has_rootfs_override => &mut newrootfs,
+                    _ => continue,
+                };
+                consumed_param_indices.insert(idx);
+                if !param.value.is_empty() {
+                    *selected = Some(&param.value);
                 }
             }
-            let fallback_command = fallback
-                .map(|url| format!("set scout-pxe-argument pxe_uri={url} ||"))
-                .unwrap_or_default();
-            consumption_map.insert("scout_pxe_fallback".to_string(), vec![fallback_command]);
+            if has_pxe_fallback {
+                let fallback_command = pxe_uri
+                    .map(|url| format!("set scout-pxe-argument pxe_uri={url} ||"))
+                    .unwrap_or_default();
+                consumption_map.insert("scout_pxe_fallback".to_string(), vec![fallback_command]);
+            }
+
+            if has_rootfs_override {
+                let rootfs_override = newrootfs
+                    .map(|rootfs| format!("set scout-rootfs-argument newrootfs={rootfs} ||"))
+                    .unwrap_or_default();
+                consumption_map.insert("scout_rootfs_override".to_string(), vec![rootfs_override]);
+            }
         }
 
         // Step 4: Replace placeholders in template (lowercase keys)
@@ -1387,8 +1405,106 @@ mod tests {
                 "{kernel}"
             );
             assert!(
-                kernel
-                    .ends_with("ExtraFlag=https://images.example/pxe_uri ${scout-pxe-argument} ||"),
+                kernel.ends_with("ExtraFlag=https://images.example/pxe_uri ${scout-rootfs-argument} ${scout-pxe-argument} ||"),
+                "{kernel}",
+            );
+        }
+    }
+
+    #[test]
+    fn discovery_scout_templates_render_one_rootfs_argument() {
+        let renderer = DefaultIpxeScriptRenderer::new();
+        for (arch, base_url, supplied, expected_override) in [
+            ("aarch64", "https://artifacts.example/blobs", &[][..], None),
+            ("x86_64", "${base-url}", &[""][..], None),
+            (
+                "aarch64",
+                "${base-url}",
+                &["https://images.example/custom.squashfs"][..],
+                Some(
+                    "set scout-rootfs-argument newrootfs=https://images.example/custom.squashfs ||",
+                ),
+            ),
+            (
+                "x86_64",
+                "${base-url}",
+                &["https://images.example/ignored.squashfs", "none", ""][..],
+                Some("set scout-rootfs-argument newrootfs=none ||"),
+            ),
+        ] {
+            let name = format!("discovery-scout-{arch}");
+            let template = renderer.get_template_by_name(&name).unwrap();
+            let mut definition = base_script(&template.id);
+            definition.parameters = [
+                ("mac", "02:00:00:00:00:01"),
+                ("cli_cmd", "auto-detect"),
+                ("machine_id", "machine"),
+                ("server_uri", "https://api.example:1079"),
+                ("backup_newrootfs", "https://images.example/backup.squashfs"),
+            ]
+            .into_iter()
+            .chain(supplied.iter().map(|&value| ("newrootfs", value)))
+            .chain((arch == "x86_64").then_some(("serial_console", "ttyS0")))
+            .map(|(name, value)| IpxeTemplateParameter {
+                name: name.to_string(),
+                value: value.to_string(),
+            })
+            .collect();
+            definition.hash = renderer.hash(&definition);
+
+            let reserved = template
+                .reserved_params
+                .iter()
+                .map(|name| IpxeTemplateParameter {
+                    name: name.clone(),
+                    value: match name.as_str() {
+                        "base_url" => base_url,
+                        "console" => "ttyS0,115200",
+                        _ => panic!("unexpected reserved parameter {name}"),
+                    }
+                    .to_string(),
+                })
+                .collect::<Vec<_>>();
+            let script = renderer.render(&definition, &reserved).unwrap();
+            let base_url_binding = format!("set base_url {base_url}");
+            let default = format!(
+                "isset ${{nico-discovered-pxe-url}} && set scout-rootfs-argument newrootfs=${{base_url}}/internal/{arch}/scout.squashfs ||"
+            );
+            let kernel = script
+                .lines()
+                .find(|line| line.starts_with("kernel "))
+                .unwrap();
+            let commands = script
+                .lines()
+                .filter(|line| {
+                    line.starts_with("set base_url ") || line.contains("scout-rootfs-argument")
+                })
+                .collect::<Vec<_>>();
+            let expected = [
+                Some(base_url_binding.as_str()),
+                Some("clear scout-rootfs-argument ||"),
+                Some(default.as_str()),
+                expected_override,
+                Some(kernel),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            assert_eq!(commands, expected, "{name} with {supplied:?}");
+            assert!(
+                kernel.starts_with(&format!("kernel ${{base_url}}/internal/{arch}/scout.efi ")),
+                "{kernel}"
+            );
+            assert_eq!(
+                kernel.matches("${scout-rootfs-argument}").count(),
+                1,
+                "{kernel}",
+            );
+            assert!(!kernel.contains(" newrootfs="), "{kernel}");
+            assert!(
+                kernel.ends_with(
+                    "backup_newrootfs=https://images.example/backup.squashfs ${scout-rootfs-argument} ${scout-pxe-argument} ||"
+                ),
                 "{kernel}",
             );
         }
@@ -1411,18 +1527,21 @@ mod tests {
             template.name.clone(),
             template,
         )]));
-        definition.parameters = [("pxe_uri", "http://configured.example")]
-            .into_iter()
-            .map(|(name, value)| IpxeTemplateParameter {
-                name: name.to_string(),
-                value: value.to_string(),
-            })
-            .collect();
+        definition.parameters = [
+            ("pxe_uri", "http://configured.example"),
+            ("newrootfs", "none"),
+        ]
+        .into_iter()
+        .map(|(name, value)| IpxeTemplateParameter {
+            name: name.to_string(),
+            value: value.to_string(),
+        })
+        .collect();
         definition.hash = renderer.hash(&definition);
 
         assert_eq!(
             renderer.render(&definition, &[]).unwrap(),
-            "#!ipxe\nkernel https://images.example/scout.efi pxe_uri=http://configured.example",
+            "#!ipxe\nkernel https://images.example/scout.efi pxe_uri=http://configured.example newrootfs=none",
         );
     }
 
@@ -1487,15 +1606,15 @@ mod tests {
                  time chain --autofree ${nico-pxe-base}/api/v0/pxe/whoami\n\
                  goto nico_menu" => true,
             }
-            "IPv4 runs first with fresh state and prefers the active interface's nonempty discovery" {
+            "IPv4 runs first and prefers a nonempty URL from global DHCP settings" {
                 ":configure_network\n\
                  clear nico-discovered-pxe-url\n\
                  clear http-source6\n\
                  ifclose ||\n\
                  ifconf -c dhcp || goto configure_ipv6\n\
                  set nico-pxe-base http://${next-server}\n\
-                 isset -- ${netX.dhcp/43.72:string} || goto ${nico-after-network}\n\
-                 set nico-discovered-pxe-url ${netX.dhcp/43.72:string}\n\
+                 isset -- ${43.72:string} || goto ${nico-after-network}\n\
+                 set nico-discovered-pxe-url ${43.72:string}\n\
                  set nico-pxe-base ${nico-discovered-pxe-url}\n\
                  goto ${nico-after-network}" => true,
             }

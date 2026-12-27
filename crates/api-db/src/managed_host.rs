@@ -32,21 +32,20 @@ use model::machine::{
 };
 use sqlx::PgConnection;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{DatabaseError, queries};
 
 #[cfg(test)]
 mod tests;
 
 /// Loads a ManagedHost snapshot from the database
-pub async fn load_snapshot<DB>(
+///
+/// See [`load_by_machine_ids`] for reader and snapshot consistency semantics.
+pub async fn load_snapshot<DB: AsDbReader>(
     txn: &mut DB,
     machine_id: &MachineId,
     options: LoadSnapshotOptions,
-) -> Result<Option<ManagedHostStateSnapshot>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<Option<ManagedHostStateSnapshot>, DatabaseError> {
     load_snapshot_with_hardware_info_scope(txn, machine_id, options, HardwareInfoScope::Full).await
 }
 
@@ -54,15 +53,14 @@ where
 /// parts of `hardware_info` that `hardware_info_scope` selects. The returned
 /// snapshot records that scope; lists outside it are empty, and a skipped
 /// `tpm_description` is `None`.
-pub async fn load_snapshot_with_hardware_info_scope<DB>(
+///
+/// See [`load_by_machine_ids`] for reader and snapshot consistency semantics.
+pub async fn load_snapshot_with_hardware_info_scope<DB: AsDbReader>(
     txn: &mut DB,
     machine_id: &MachineId,
     options: LoadSnapshotOptions,
     hardware_info_scope: HardwareInfoScope,
-) -> Result<Option<ManagedHostStateSnapshot>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<Option<ManagedHostStateSnapshot>, DatabaseError> {
     let mut snapshots = load_by_machine_ids_with_hardware_info_scope(
         txn,
         std::slice::from_ref(machine_id),
@@ -147,13 +145,16 @@ pub async fn find_assigned_hosts_in_rack(
 /// The method works for Host and DPU Machine IDs
 /// When used for DPU Machine IDs, the returned HashMap will contain an entry
 /// that maps from the DPU Machine ID to the ManagedHost snapshot
-pub async fn load_by_machine_ids<DB, ID>(
+///
+/// DPU IDs require an attachment lookup before the snapshot query. Each query
+/// borrows the supplied [`AsDbReader`]; this starts no transaction. A shared
+/// snapshot depends on the caller's handle and isolation level.
+pub async fn load_by_machine_ids<DB: AsDbReader, ID>(
     txn: &mut DB,
     requested_machine_ids: &[ID],
     options: LoadSnapshotOptions,
 ) -> Result<HashMap<ID, ManagedHostStateSnapshot>, DatabaseError>
 where
-    for<'db> &'db mut DB: DbReader<'db>,
     ID: MachineIdSubtypeTrait,
     DatabaseError: From<<ID as TryFrom<MachineId>>::Error>,
 {
@@ -166,14 +167,13 @@ where
     .await
 }
 
-async fn load_by_machine_ids_with_hardware_info_scope<DB, ID>(
+async fn load_by_machine_ids_with_hardware_info_scope<DB: AsDbReader, ID>(
     txn: &mut DB,
     requested_machine_ids: &[ID],
     options: LoadSnapshotOptions,
     hardware_info_scope: HardwareInfoScope,
 ) -> Result<HashMap<ID, ManagedHostStateSnapshot>, DatabaseError>
 where
-    for<'db> &'db mut DB: DbReader<'db>,
     ID: MachineIdSubtypeTrait,
     DatabaseError: From<<ID as TryFrom<MachineId>>::Error>,
 {
@@ -201,7 +201,7 @@ where
             .iter()
             .copied()
             .chain(
-                crate::machine::DpuHostAssociations::load(&mut *txn, &requested_dpu_ids)
+                crate::machine::DpuHostAssociations::load(txn.as_db_reader(), &requested_dpu_ids)
                     .await?
                     .host_machine_ids(),
             )
@@ -231,7 +231,7 @@ where
     // may be different from the managed_host ID.
     let mut snapshots_by_host_id: HashMap<HostMachineId, ManagedHostStateSnapshot> = query
         .build_query_as()
-        .fetch_all(txn)
+        .fetch_all(txn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::new("managed_host::load_by_machine_ids", e))?
         .into_iter()

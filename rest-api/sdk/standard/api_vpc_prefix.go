@@ -49,9 +49,13 @@ Create a VPC Prefix for the org.
 
 Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
 
-The VPC must be Ready and use FNN, and its Site must be Registered. `ipBlockId` must identify a Ready IP Block granted to the Tenant through an Allocation (`managed: true`) at the VPC's Site. Tenant-created roots (`managed: false`) are not supported; see https://github.com/dsx-ai-factory/infra-controller/issues/3900. The selected IP Block determines whether the VPC Prefix uses IPv4 or IPv6.
+The VPC must be Ready and use FNN, and its Site must be Registered. The selected IP Block must be Ready and belong to the Tenant at the VPC's Site.
 
-Specify exactly one allocation selector. `prefixLength` lets NICo IPAM choose an available CIDR. `prefix` requests an exact, network-aligned CIDR contained by the selected IP Block. Both modes share the same allocation state; an unavailable explicit CIDR is rejected rather than replaced. A prefix equal to its IP Block reserves the whole block.
+For a provider-allocated block (`managed: true`), supply either `prefixLength` for automatic allocation or `prefix` to reserve an exact, available CIDR. A prefix equal to the block reserves the whole block.
+
+For a tenant-created block (`managed: false`), supply an exact, network-aligned RFC1918 IPv4 `prefix` contained by the block. The Tenant needs Site access and the Site must enable `tenantSitePrefix`. Tenant-created prefixes use per-VPC accounting outside cloud IPAM.
+
+Only prefixes from tenant-created blocks can reuse an identical CIDR across distinct, isolated FNN VPCs. In addition to enabling `tenantSitePrefix`, the provider must set `tenant_prefix_overlap_enabled = true` in the Core configuration for the Site and `tenant_prefix_overlap_eligible = true` on the base routing profile of each VPC. Both Core settings default to `false`. If Core records a prefix as globally exclusive at creation, it continues to block reuse of its CIDR even after the configuration changes. The request returns 400 if routing or peerings make reuse unsafe, or if prefixes overlap within one VPC or nest. See [Tenant prefix overlap checks](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#tenant-prefix-overlap-checks) for the full isolation requirements.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -151,7 +155,40 @@ func (a *VPCPrefixAPIService) CreateVpcPrefixExecute(r ApiCreateVpcPrefixRequest
 			newErr.model = v
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
+		if localVarHTTPResponse.StatusCode == 404 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
 		if localVarHTTPResponse.StatusCode == 409 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 412 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 500 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {
@@ -193,6 +230,8 @@ DeleteVpcPrefix Delete VPC Prefix
 Delete a specific VPC Prefix by ID.
 
 Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
+
+Inventory finishes deletion after the Site stops reporting the VPC Prefix, including when its parent IP Block has already been retired.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -291,6 +330,17 @@ func (a *VPCPrefixAPIService) DeleteVpcPrefixExecute(r ApiDeleteVpcPrefixRequest
 			return localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 404 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 409 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {

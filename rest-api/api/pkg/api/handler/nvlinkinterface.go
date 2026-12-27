@@ -358,6 +358,7 @@ func (gaish GetAllNVLinkInterfaceHandler) Handle(c echo.Context) error {
 		InstanceIDs:               instanceIDs,
 		NVLinkLogicalPartitionIDs: nvlinkLogicalPartitionIDs,
 		NVLinkDomainIDs:           nvLinkDomainIDs,
+		TenantIDs:                 []uuid.UUID{tenant.ID},
 		Statuses:                  statuses,
 	}
 

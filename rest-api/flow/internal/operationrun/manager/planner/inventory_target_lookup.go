@@ -28,7 +28,6 @@ import (
 // this interface.
 type InventoryTargetSource interface {
 	GetRackByIdentifier(ctx context.Context, identifier identifier.Identifier, withComponents bool) (*rack.Rack, error)
-	GetRacksForNVLDomain(ctx context.Context, domainIdentifier identifier.Identifier, withComponents bool) ([]*rack.Rack, error)
 	GetListOfRacks(ctx context.Context, info dbquery.StringQueryInfo, manufacturerFilter *dbquery.StringQueryInfo, modelFilter *dbquery.StringQueryInfo, pagination *dbquery.Pagination, orderBy *dbquery.OrderBy, withComponents, withExternalIDOnly bool) ([]*rack.Rack, int32, error)
 	GetComponentByID(ctx context.Context, id uuid.UUID) (*inventorycomponent.Component, error)
 	GetComponentByBMCMAC(ctx context.Context, macAddress string) (*inventorycomponent.Component, error)
@@ -44,21 +43,25 @@ type OperationRunTargetSource interface {
 // InventoryTargetLookup resolves planner target scopes from inventory and
 // already-materialized operation-run target rows.
 type InventoryTargetLookup struct {
-	inventory    InventoryTargetSource
-	operationRun OperationRunTargetSource
+	inventory     InventoryTargetSource
+	nvLinkDomains inventoryresolver.NVLinkDomainReader
+	operationRun  OperationRunTargetSource
 }
 
 var _ TargetLookup = (*InventoryTargetLookup)(nil)
 
-// NewInventoryTargetLookup creates a TargetLookup backed by inventory and
-// operation-run target storage.
+// NewInventoryTargetLookup creates a TargetLookup backed by inventory, Core
+// NVLink Domains, and operation-run target storage. Nil nvLinkDomains rejects
+// Domain targets as unavailable.
 func NewInventoryTargetLookup(
 	inventory InventoryTargetSource,
+	nvLinkDomains inventoryresolver.NVLinkDomainReader,
 	operationRun OperationRunTargetSource,
 ) *InventoryTargetLookup {
 	return &InventoryTargetLookup{
-		inventory:    inventory,
-		operationRun: operationRun,
+		inventory:     inventory,
+		nvLinkDomains: nvLinkDomains,
+		operationRun:  operationRun,
 	}
 }
 
@@ -210,8 +213,9 @@ func (l *InventoryTargetLookup) targetsFromNVLDomainSpec(
 	ctx context.Context,
 	domainTargets []operation.NVLDomainTarget,
 ) ([]operation.RackExecutionTarget, error) {
-	rackTargets, err := inventoryresolver.ResolveNVLDomainRackTargets(
+	componentTargets, err := inventoryresolver.ResolveNVLDomainComponentTargets(
 		ctx,
+		l.nvLinkDomains,
 		l.inventory,
 		domainTargets,
 	)
@@ -219,24 +223,9 @@ func (l *InventoryTargetLookup) targetsFromNVLDomainSpec(
 		return nil, err
 	}
 
-	targets := make([]operation.RackExecutionTarget, 0)
-	for rackIndex, rackTarget := range rackTargets {
-		r, err := l.inventory.GetRackByIdentifier(
-			ctx,
-			rackTarget.Identifier,
-			true,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("NVLink domain rack target %d: %w", rackIndex, err)
-		}
-
-		target, ok := executionTargetFromRack(
-			r,
-			componentFilterFromTypes(rackTarget.ComponentTypes),
-		)
-		if ok {
-			targets = append(targets, target)
-		}
+	targets, err := l.targetsFromComponentSpec(ctx, componentTargets)
+	if err != nil {
+		return nil, err
 	}
 
 	normalized, err := executionTargets(targets).normalize()

@@ -30,7 +30,7 @@ type MachineUpdateRequest struct {
 	SetMaintenanceMode NullableBool `json:"setMaintenanceMode,omitempty"`
 	// Describes the reason for moving Machine into maintenance mode. Required when `setMaintenanceMode` is `true`. Omit or set to null when `setMaintenanceMode` is omitted, null, or `false`; a non-null message is rejected in those cases. Can be updated by Provider or privileged Tenant.
 	MaintenanceMessage NullableString `json:"maintenanceMessage,omitempty" validate:"regexp=[^ \\t\\n\\f\\r]"`
-	// Machine labels will be overwritten, include existing labels to preserve them. Can be updated by Provider or privileged Tenant.
+	// Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. If labels are omitted or `null`, provide another non-null update field. Only a Provider or privileged Tenant can update Machine labels.
 	Labels map[string]string `json:"labels,omitempty"`
 	// Request to enter/exit online repair
 	OnlineRepair *MachineOnlineRepair `json:"onlineRepair,omitempty"`
@@ -227,9 +227,9 @@ func (o *MachineUpdateRequest) UnsetMaintenanceMessage() {
 	o.MaintenanceMessage.Unset()
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineUpdateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -345,7 +345,7 @@ func (o MachineUpdateRequest) ToMap() (map[string]interface{}, error) {
 	if o.MaintenanceMessage.IsSet() {
 		toSerialize["maintenanceMessage"] = o.MaintenanceMessage.Get()
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	if !IsNil(o.OnlineRepair) {

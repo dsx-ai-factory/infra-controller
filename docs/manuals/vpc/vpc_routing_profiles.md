@@ -75,7 +75,8 @@ Even if a site has legacy objects that use `ETHERNET_VIRTUALIZER`, production op
 
 At a minimum, the API server should define every routing profile type that may be assigned to a tenant or used by a VPC.
 
-A representative TOML example is shown below:
+The following TOML shows the profile structure. The empty lists add no profile-specific route targets.
+For a worked service VIP policy, refer to [NICo service VIP reachability](#nico-service-vip-reachability).
 
 ```toml
 [fnn]
@@ -137,6 +138,89 @@ leak_tenant_host_routes_to_underlay = false
 
 The exact route-target values, leak settings, and `access_tier` values are site-specific, but the profile names must exist and must match the API values exactly. The `access_tier` values must be assigned consistently across all profiles to reflect the intended access hierarchy.
 
+## NICo Service VIP Reachability
+
+In an FNN deployment, the service VIP route target (RT) identifies the EVPN routes to the NICo control-plane service endpoints. The conventional number
+is `50100`, but the full target is `<controller-routes-asn>:<number>`. For example, `64513:50100` is `{ asn = 64513, vni = 50100 }` in Core API server
+TOML. The controller-side export policy defines this ASN. It can differ from the Core `datacenter_asn`. The `vni` field supplies the route target
+number and does not allocate a VXLAN VNI.
+
+### Advertise the VIP Routes
+
+In the site controller DPU reference design, the DPUs export IPv4 `/32` VIP routes within `forgeServiceVipPrefix` into EVPN with the service VIP
+RT. If the site controller nodes have no DPUs, configure the ToR switches that learn the VIP routes to export them with that target instead.
+For IPv6 service VIPs, configure and verify IPv6 route advertisement and return routing in your fabric.
+
+Configure each network-device VRF that needs to reach the VIPs, such as the fabric's managed-host Secure Management Network (SMN) VRF, to import
+the same full RT. Configure these imports on the network devices.
+
+### Configure Route Targets on Managed-Host DPUs
+
+In the Core API server TOML, choose the import scope:
+
+- **Site-wide:** Use `fnn.additional_route_target_imports` if every FNN VPC VRF on managed-host DPUs needs access, including an enabled admin VPC,
+  and the site does not require tenant prefix reuse. This adds to each VRF's other imports regardless of its routing profile.
+- **Per profile:** Omit the VIP RT from the site-wide list if only selected VRFs need access or if the site requires tenant prefix reuse. Add it to
+  `fnn.routing_profiles.<name>.route_target_imports` for each applicable tenant profile. For an enabled FNN admin VPC, use
+  `fnn.admin_vpc.routing_profile.route_target_imports`.
+
+Keep `fnn.additional_route_target_imports` empty on sites that use tenant prefix reuse. VPCs that reuse a tenant prefix must also have empty
+import and export route-target lists in their effective routing profiles. A policy that violates these requirements can prevent Core from
+starting if overlapping tenant prefixes already exist.
+
+To import the example VIP RT site-wide, use the following setting in the
+existing `[fnn]` table. If the list already exists, append the entry to it.
+
+```toml
+[fnn]
+additional_route_target_imports = [{ asn = 64513, vni = 50100 }]
+```
+
+Managed-host DPUs export admin and tenant routes for the return path. The `route_targets_on_exports` setting in each admin or tenant profile adds
+tags to those routes. Configure the controller-side VRF on the DPU or ToR to import the tags used by the admin and tenant networks that need
+NICo services. In the site controller DPU reference design, the admin import is built in. Add the tenant tags to `fnn.routeTargetsToImport` in
+the DPU site YAML.
+
+The controller-side VRF also needs a return path to the managed-host SMN and any other management networks that use NICo services. When the
+fabric carries those prefixes in EVPN, configure each management VRF to export its prefixes under the agreed target, then import that target in
+the controller-side VRF. The site controller DPU reference design imports the managed-host BMC target from `datacenterAsn` and
+`fnn.commonManagedNodeBmcRouteTarget`, conventionally `<datacenter-asn>:900`. On ToR-based sites, configure the equivalent import on the ToR.
+
+For example, with datacenter ASN `64512`, the following excerpts show profile-scoped VIP imports and separate internal tenant and admin export tags.
+Merge the entries into the existing tables and retain any other required tags. If you import the VIP RT site-wide, keep the return-path exports but
+omit the duplicate VIP import from the profiles.
+
+```toml
+[fnn.routing_profiles.INTERNAL]
+route_target_imports = [{ asn = 64513, vni = 50100 }]
+route_targets_on_exports = [{ asn = 64512, vni = 50200 }]
+
+[fnn.admin_vpc.routing_profile]
+route_target_imports = [{ asn = 64513, vni = 50100 }]
+route_targets_on_exports = [{ asn = 64512, vni = 50400 }]
+```
+
+An omitted or empty import or export list in the server TOML adds no entries from that field. An explicit per-VPC import or export list replaces
+the corresponding profile list, including when the override is empty. If a VPC needs the VIP route, retain the VIP RT in its import override
+unless the site-wide list supplies it. If the return path relies on an export tag from the profile, retain that tag in the export override and
+verify that the controller-side VRF imports it.
+
+### Use a Site-Specific VIP Route Target
+
+Reserve a dedicated service VIP route target. Choose a full `<asn>:<number>` pair that no other fabric policy or native VPC target uses. In the site
+controller DPU reference design, choose a number distinct from `fnn.commonAdminNetworkTarget` and `fnn.commonManagedNodeBmcRouteTarget`. The DPU
+template builds all three fixed import keys from `datacenterAsn`. If you change the ASN or number, coordinate the change to the controller-side
+export and every VRF import, including Core and the network devices.
+For the [site-controller DPU reference design](https://github.com/dsx-ai-factory/infra-controller/blob/main/scripts/control-plane-dpu/README.md#step-1--prepare-the-site-config),
+set `siteControllerRoutesAsn` and `fnn.commonSiteControllerRouteTarget` in the DPU site YAML. If `siteControllerRoutesAsn` differs from `datacenterAsn`,
+add the full controller RT to `fnn.routeTargetsToImport` in that YAML as well, because the built-in controller import uses `datacenterAsn`. For a ToR-based
+deployment, configure the new export on the ToR instead. For example, changing `64513:50100` to `64513:45100` requires `vni = 45100` in every Core entry
+that imports the VIP routes. In the DPU site YAML for this example, set `fnn.commonSiteControllerRouteTarget` to `45100` and add two keys to the
+`fnn.routeTargetsToImport` map. Use `64513:45100: {}` for the controller routes and `64512:50200: {}` for the internal tenant return path.
+Choose a target whose ASN and number do not both exceed `65535`.
+
+Verify that the intended VRFs learn the VIP routes and can reach the services, and that the controller-side VRF learns the routes needed for replies.
+
 ## How Tenant Routing Profiles Affect VPC Creation
 
 For a worked storage route-target policy and its return path, see
@@ -180,7 +264,9 @@ Fetch the VPC before updating it. Afterward, callers with the required capabilit
 
 See the [REST schemas and operation descriptions](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/openapi/spec.yaml) for the complete override fields, and the [profile resolver](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/file.rs) for inheritance behavior.
 
-## Changing a Tenant’s Routing Profile
+## Tenant’s Default Routing Profile
+
+When FNN is enabled, the API server assigns a default routing profile to each newly created tenant whose creation request does not supply one. This default is controlled by the `default_tenant_routing_profile_type` field in the API server configuration, and defaults to `EXTERNAL` if not set.
 
 A tenant's routing profile can only be changed if *the tenant has no active FNN VPCs*. Otherwise, the API server rejects the update.
 
@@ -190,20 +276,116 @@ This restriction exists because FNN VPC behavior depends on the tenant's permitt
 
 ### Process for Changing a Tenant's Routing Profile
 
-The following is a safe operational sequence for changing a tenant's routing profile:
+A Tenant's default routing profile can be changed via either the REST API (preferred route) or the [`nico-admin-cli`](#using-the-admin-cli). Follow this sequence for either method:
 
-1. Confirm that the destination routing profile is already defined in `fnn.routing_profiles` on the API server.
-2. Verify that the tenant has no active FNN VPCs.
-3. Update the tenant's `routing_profile_type`.
-4. Create new VPCs for that tenant using the updated profile policy.
+1. Confirm the tenant's current default routing profile.
+2. Confirm that the destination routing profile is already defined in `fnn.routing_profiles` on the API server.
+3. Verify that the tenant has no active FNN VPCs.
+4. Update the tenant's `routing_profile_type`.
+5. Verify that the tenant's default routing profile was successfully updated.
 
 If the tenant has active FNN VPCs, those VPCs must be deleted before the tenant profile can be changed. Non-FNN VPCs can remain active.
 
+### Using the REST API
+
+The REST API changes a Tenant's default routing profile at one Site, which must be Registered with native networking enabled. If the Tenant has active FNN VPCs, or the Tenant changes concurrently, the request fails with HTTP 412; REST does not retry it.
+
+A `PROVIDER_ADMIN` updates a Tenant by its REST Tenant ID. The Provider must own the Site, and the Tenant must have a Ready Tenant Account with that Provider. Replace the example host, organization, IDs, and bearer token with your deployment's values:
+
+```http
+PATCH /v2/org/example-provider/nico/tenant/12345678-1234-5678-90ab-cdef01234567/routing-profile HTTP/1.1
+Host: api.example.com
+Authorization: Bearer <access-token>
+Content-Type: application/json
+
+{
+  "siteId": "497f6eca-6276-4993-bfeb-53cbbbba6f08",
+  "defaultRoutingProfile": "internal"
+}
+```
+
+A `TENANT_ADMIN` whose Tenant has effective TargetedInstanceCreation at the Site can change its own default by sending the same body to `PATCH /v2/org/{org}/nico/tenant/current/routing-profile`, or to the Tenant ID path with its own ID. The Tenant can select only a profile whose access tier is numerically greater than or equal to that of its current default; otherwise, the request fails with HTTP 403. An unset access tier counts as zero. After a Tenant moves to a numerically higher tier, which grants narrower access, it cannot select a broader profile again; only the Provider can restore one. When a user with both `TENANT_ADMIN` and `PROVIDER_ADMIN` updates the org's own Tenant by ID, the Provider rules apply if the Provider owns the Site and has a Ready account with that Tenant; otherwise, the Tenant rules apply.
+
+REST translates `external`, `internal`, and `privileged-internal` to `EXTERNAL`, `INTERNAL`, and `PRIVILEGED_INTERNAL`; other configured names pass through unchanged. A Provider request for a profile that the Site does not define fails with HTTP 400. A Tenant request for such a profile fails with HTTP 403, because the profile is not among those the Tenant may select.
+
+HTTP 200 returns the new `defaultRoutingProfile` and the `permittedRoutingProfiles` the Tenant may select when creating a VPC. The list contains only the default unless the Tenant has effective TargetedInstanceCreation at the Site. If the update commits but the permitted profiles cannot be retrieved afterward, the request fails with the retrieval error, and its message states that the default was updated. If a submitted update fails with HTTP 500, 503, or 504, it may have committed. Before submitting another request, retrieve the Tenant's profiles by sending `GET` to the same path with the `siteId` query parameter.
+
+This is the recommended workflow for changing a Tenant's routing profile using the REST API. Replace the example host, organizations, IDs, and bearer token with your deployment's values.
+
+1. Review the Tenant's current routing profiles at the Site.
+
+   Request as a `PROVIDER_ADMIN` or `PROVIDER_VIEWER`:
+
+   ```http
+   GET /v2/org/example-provider/nico/tenant/12345678-1234-5678-90ab-cdef01234567/routing-profile?siteId=497f6eca-6276-4993-bfeb-53cbbbba6f08 HTTP/1.1
+   Host: api.example.com
+   Authorization: Bearer <access-token>
+   ```
+
+   Request as a `TENANT_ADMIN`:
+
+   ```http
+   GET /v2/org/example-tenant/nico/tenant/current/routing-profile?siteId=497f6eca-6276-4993-bfeb-53cbbbba6f08 HTTP/1.1
+   Host: api.example.com
+   Authorization: Bearer <access-token>
+   ```
+
+   In the response, `defaultRoutingProfile` is the Tenant's current default, and `permittedRoutingProfiles` lists the names of the profiles the Tenant may select at the Site. If the Tenant has effective TargetedInstanceCreation there, the list contains the default and every profile whose access tier is equal to or numerically higher than the default's; otherwise, it contains only the default. A Provider receives the same list, which describes the Tenant's choices rather than the profiles the Provider may assign. If the default is empty, a `PROVIDER_ADMIN` must set the initial profile through the Tenant ID endpoint before tenant self-service can be used.
+
+2. Confirm that the desired routing profile is defined at the Site and that the caller may assign it:
+
+   - A `PROVIDER_ADMIN` can assign any routing profile defined at the Site.
+   - A `TENANT_ADMIN` can change its own default only if its Tenant has effective TargetedInstanceCreation at the Site, and the desired profile must appear in the `permittedRoutingProfiles` returned in step 1. Otherwise, the update fails with HTTP 403.
+
+   To see full profile definitions rather than only their names, send the following request in the caller's own org. A `PROVIDER_ADMIN` or `PROVIDER_VIEWER` whose Provider owns the Site receives every profile. A `TENANT_ADMIN` whose Tenant has effective TargetedInstanceCreation at the Site sends the request to the Tenant's org, such as `example-tenant`, and receives only profiles whose access tier is equal to or numerically higher than that of its default:
+
+   ```http
+   GET /v2/org/example-provider/nico/site/routing-profile?siteId=497f6eca-6276-4993-bfeb-53cbbbba6f08 HTTP/1.1
+   Host: api.example.com
+   Authorization: Bearer <access-token>
+   ```
+
+   By default this request will return only 20 results at a time. Users can append the query parameters `pageSize=<value>` and `pageNumber=<value>` to the URL to control how many results are returned and which page of results they see. Ex: `GET /v2/org/example-provider/nico/site/routing-profile?siteId=497f6eca-6276-4993-bfeb-53cbbbba6f08&pageSize=50&pageNumber=2`.
+
+   Users may add the optional `internal` and `minimumAccessTier` query parameters to filter the list. Both Providers and privileged `TENANT_ADMIN` users can retrieve a single routing profile definition by name by making a call to `GET /v2/org/{org}/nico/site/routing-profile/{profileName}?siteId=<site-id>`. For Tenant users, retrieving a profile whose access tier is below the Tenant's default (treating a profile with an unset tier as zero) or setting `minimumAccessTier` below that default fails with HTTP 403.
+
+3. Confirm that the Tenant has no active FNN VPCs.
+
+4. Apply the update.
+
+   Request as a `PROVIDER_ADMIN`:
+
+   ```http
+   PATCH /v2/org/example-provider/nico/tenant/12345678-1234-5678-90ab-cdef01234567/routing-profile HTTP/1.1
+   Host: api.example.com
+   Authorization: Bearer <access-token>
+   Content-Type: application/json
+
+   {
+     "siteId": "497f6eca-6276-4993-bfeb-53cbbbba6f08",
+     "defaultRoutingProfile": "MAINTENANCE"
+   }
+   ```
+
+   Request as a `TENANT_ADMIN`, assuming the Tenant's current default is `INTERNAL`, so that `external`, whose access tier is numerically higher, is among its permitted profiles:
+
+   ```http
+   PATCH /v2/org/example-tenant/nico/tenant/current/routing-profile HTTP/1.1
+   Host: api.example.com
+   Authorization: Bearer <access-token>
+   Content-Type: application/json
+
+   {
+     "siteId": "497f6eca-6276-4993-bfeb-53cbbbba6f08",
+     "defaultRoutingProfile": "external"
+   }
+   ```
+
+5. Verify the update by repeating step 1.
+
 ### Using the admin-cli
 
-When FNN is enabled, the API server assigns newly created tenants a default routing profile. This default is controlled by the `default_tenant_routing_profile_type` field in the API server configuration, and defaults to `EXTERNAL` if not set.
-
-For deployments where this is insufficient, the gRPC admin-cli supports tenant profile updates through the `tenant update` command.
+The gRPC admin-cli supports tenant profile updates through the `tenant update` command.
 
 The tenant organization ID is required as a positional argument:
 
@@ -236,13 +418,19 @@ This is the recommended workflow for changing a tenant's routing profile using t
 
    `nico-admin-cli tenant show <tenant-org>`
 
-2. Confirm that the tenant has no active FNN VPCs.
+2. Confirm the existence of the desired new routing profile within the list of configured profiles:
 
-3. Apply the update:
+   `nico-admin-cli routing-profile show`
+
+3. Confirm that the tenant has no active FNN VPCs.
+
+4. Apply the update:
 
    ```bash
    nico-admin-cli tenant update <tenant-org> -p INTERNAL
    ```
+
+5. Verify the update by repeating step 1.
 
 The CLI also supports an optional version-match flag:
 
@@ -257,6 +445,29 @@ If the tenant still has active FNN VPCs, the command will fail. In this case, th
 ### Operational implication
 
 This means the tenant routing profile should be treated as a planning decision rather than a casual runtime toggle. It is possible to change while non-FNN VPCs remain active, but only when the tenant has no active FNN VPCs.
+
+## Conditional Export Route Targets
+
+Use `route_targets_on_exports_by_prefix` to add targets to selected routes already eligible for export from an FNN VPC. For example, tag only the IPv4 default route for a receiving gateway VRF:
+
+```toml
+[fnn.routing_profiles.EXTERNAL]
+route_targets_on_exports_by_prefix = [
+    { prefix = "0.0.0.0/0", match_type = "exact", route_targets = [{ asn = 64512, vni = 50000 }] },
+]
+```
+
+The native VPC target, unconditional `route_targets_on_exports`, and any common internal target remain part of the export policy. Every matching rule adds its targets cumulatively. Nonmatching routes keep their existing export attributes, and existing outbound suppression remains in effect. Configure receiving VRFs separately.
+
+The matching default is `ge`, so omitting `match_type` on `0.0.0.0/0` selects every eligible IPv4 prefix. Use `exact` to select only the default route. Both families support `le` with an optional inclusive `max_prefix_length`. Matches remain contained in the configured prefix and never include covering supernets. Each rule requires a nonempty `route_targets` array. Each effective profile accepts at most 256 prefix and route-target pairs across both families. Repeated configured pairs also count. Refer to the [complete configuration contract](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#conditional-export-targets) for validation, normalization, matching limits, final DPU size checks, and symbolic `vni_self` resolution.
+
+Site TOML and stored override JSON use arrays for this property. Core gRPC per-VPC overrides use an optional `PrefixRouteTargets` message: omission inherits, a present message replaces the inherited list with its `values`, and a present empty message clears it. In ProtoJSON, the clearing value is `{}` or `{"values": []}`. Conditional export targets do not authorize host announcements or originate missing routes. Existing host-announcement admission still applies, including the IPv4 `anycast_site_prefixes` fallback when the effective VPC profile has no IPv4 `allowed_anycast_prefixes`. The fallback takes precedence over an interface profile. IPv6 has no site-prefix fallback. Matching fallback-admitted routes can receive conditional export targets. A profile with nonempty rules cannot take part in exact tenant `VpcPrefix` reuse between VPCs, as described in [tenant prefix overlap checks](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#tenant-prefix-overlap-checks).
+
+Conditional rules add to the NVUE configuration that the DPU agent renders. On DPU OS deployments, the agent writes the NVUE startup file (the default `--hbn-config-mode=container-exec`), and the complete NVUE YAML, after supplemental merging, must fit within 10 MiB (10,485,760 bytes). Individually valid profiles can exceed this limit when combined with other VPCs or configuration. The agent rejects an oversized document with the error "NVUE configuration exceeds maximum size" before it changes any NVUE file, so any previously active NVUE configuration remains in place. One exception applies while the DPU uses the admin network (for example, after an instance is released). If the existing startup file is larger than 1 MiB (1,048,576 bytes), the agent replaces it without size checks or comparison with the old file, and the replacement can exceed 10 MiB. A tenant update does not use this exception and reads the existing startup file for comparison under the same 10 MiB limit. After a replacement larger than 10 MiB, tenant NVUE updates fail even when the proposed YAML fits within the limit, and the oversized admin startup file remains in place. DPF deployments submit configuration through the NVUE REST API (`--hbn-config-mode=nvue-rest`) and do not apply this byte-size check. In every deployment, the 256-pair limit per effective profile still applies, and NVUE can still reject a submitted configuration.
+
+Restart Core after changing site configuration. VPC override changes use normal DPU reconciliation. Upgrade Core and every affected DPU agent before enabling the property, because older binaries can ignore added protobuf fields. The REST API does not expose this property. A REST update that sends a `routingProfileOverrides` object, including `{}`, replaces the VPC's complete override definition without this property, so a conditional export override set through Core gRPC is removed and the VPC inherits the named profile's rules. Before downgrading, remove this property from configured profiles and replace persisted override definitions with the property omitted, preserving other needed overrides. Setting it to `[]` clears rules but retains the JSON field. Removing tags can withdraw the receiving VRF's reachability.
+
+Behavior depends on the Host-Based Networking (HBN), NVUE, and FRRouting (FRR) versions deployed on your DPUs. Before relying on this property, verify both families, cumulative overlapping and multiple targets, native and unconditional RT preservation, nonmatching exports, VPC scoping, rule changes and removal, and retained suppression against received advertisements. Record the tested HBN, NVUE, and FRR versions.
 
 ## Troubleshooting Example: External Routing Profile Not Found
 
@@ -348,7 +559,7 @@ There are several common causes, and distinguishing between them requires compar
 
 ### How to Resolve This Issue
 
-Contact the team that manages the network infrastructure. Provide the VPC's effective `route_target_imports` and `route_targets_on_exports`, including per-VPC overrides, its native RT, and `fnn.common_internal_route_target` when configured. See the [full export policy](vpc_network_virtualization.md#export-route-targets-and-return-path-reachability). Compare these values against the expected network deployment:
+Contact the team that manages the network infrastructure. Provide the VPC's effective `route_target_imports`, `route_targets_on_exports`, and `route_targets_on_exports_by_prefix`, including per-VPC overrides, its native RT, and `fnn.common_internal_route_target` when configured. The [full export policy](vpc_network_virtualization.md#export-route-targets-and-return-path-reachability) lists every route-target a VPC exports. Compare these values against the expected network deployment:
 
 - Is this profile expected to import a specific route-target that carries a default route? If so, is that entry present and correct?
 - Is this deployment relying on network injection via the VPC's native route-target? If so, is the network advertising the expected route?

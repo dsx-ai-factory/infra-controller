@@ -26,16 +26,16 @@ var _ MappedNullable = &TaskReportV1Step{}
 // TaskReportV1Step Execution state of one rule sequence step. Pairs 1:1 with the rule's ordered steps within the containing stage and shares its index. The remainder (`totalComponents - succeededComponents - failedComponents`) is not a running count. For BestEffort, it includes terminal `Unknown` and `Skipped` targets as well as unfinished targets; inspect `targets` for their outcomes. For Strict, it represents components without a reported success or failure, even if the step has failed or timed out.
 type TaskReportV1Step struct {
 	// Terminal per-target outcomes for BestEffort tasks, in admitted target order. Updated as action waves finish; unfinished targets are not included yet. Empty for Strict tasks and tasks without per-target reporting. Skipped means an earlier failure or unknown outcome excluded the target; error explains the cause.
-	Targets []TaskTargetResult `json:"targets"`
+	Targets []TaskTargetResult `json:"targets,omitempty"`
 	// Component class this step targets, e.g. `Compute`, `NVLSwitch`, `PowerShelf`.
 	ComponentType string             `json:"componentType"`
 	Status        TaskReportV1Status `json:"status"`
 	// Count of components of `componentType` this step targets, including zero for skipped steps.
-	TotalComponents int32 `json:"totalComponents"`
+	TotalComponents *int32 `json:"totalComponents,omitempty"`
 	// For BestEffort, the number of targets whose actions in this step all completed successfully, updated as action waves finish. For Strict, combines the latest successful poll of the current batch with outcomes from completed batches and may decrease if a component is absent from a later poll. Zero when no successful outcomes have been reported.
-	SucceededComponents int32 `json:"succeededComponents"`
+	SucceededComponents *int32 `json:"succeededComponents,omitempty"`
 	// Number of requested components reported as `Failed`, using the same counting rules as `succeededComponents`. BestEffort `Unknown` and `Skipped` outcomes are not counted here. Zero when no failed outcomes have been reported.
-	FailedComponents int32 `json:"failedComponents"`
+	FailedComponents *int32 `json:"failedComponents,omitempty"`
 	// Set when the step leaves `pending`. `skipped` steps carry no timestamp.
 	StartedAt *time.Time `json:"startedAt,omitempty"`
 	// Set when the step reaches a terminal state.
@@ -50,14 +50,10 @@ type _TaskReportV1Step TaskReportV1Step
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewTaskReportV1Step(targets []TaskTargetResult, componentType string, status TaskReportV1Status, totalComponents int32, succeededComponents int32, failedComponents int32) *TaskReportV1Step {
+func NewTaskReportV1Step(componentType string, status TaskReportV1Status) *TaskReportV1Step {
 	this := TaskReportV1Step{}
-	this.Targets = targets
 	this.ComponentType = componentType
 	this.Status = status
-	this.TotalComponents = totalComponents
-	this.SucceededComponents = succeededComponents
-	this.FailedComponents = failedComponents
 	return &this
 }
 
@@ -69,26 +65,34 @@ func NewTaskReportV1StepWithDefaults() *TaskReportV1Step {
 	return &this
 }
 
-// GetTargets returns the Targets field value
+// GetTargets returns the Targets field value if set, zero value otherwise.
 func (o *TaskReportV1Step) GetTargets() []TaskTargetResult {
-	if o == nil {
+	if o == nil || IsNil(o.Targets) {
 		var ret []TaskTargetResult
 		return ret
 	}
-
 	return o.Targets
 }
 
-// GetTargetsOk returns a tuple with the Targets field value
+// GetTargetsOk returns a tuple with the Targets field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *TaskReportV1Step) GetTargetsOk() ([]TaskTargetResult, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Targets) {
 		return nil, false
 	}
 	return o.Targets, true
 }
 
-// SetTargets sets field value
+// HasTargets returns a boolean if a field has been set.
+func (o *TaskReportV1Step) HasTargets() bool {
+	if o != nil && !IsNil(o.Targets) {
+		return true
+	}
+
+	return false
+}
+
+// SetTargets gets a reference to the given []TaskTargetResult and assigns it to the Targets field.
 func (o *TaskReportV1Step) SetTargets(v []TaskTargetResult) {
 	o.Targets = v
 }
@@ -141,76 +145,100 @@ func (o *TaskReportV1Step) SetStatus(v TaskReportV1Status) {
 	o.Status = v
 }
 
-// GetTotalComponents returns the TotalComponents field value
+// GetTotalComponents returns the TotalComponents field value if set, zero value otherwise.
 func (o *TaskReportV1Step) GetTotalComponents() int32 {
-	if o == nil {
+	if o == nil || IsNil(o.TotalComponents) {
 		var ret int32
 		return ret
 	}
-
-	return o.TotalComponents
+	return *o.TotalComponents
 }
 
-// GetTotalComponentsOk returns a tuple with the TotalComponents field value
+// GetTotalComponentsOk returns a tuple with the TotalComponents field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *TaskReportV1Step) GetTotalComponentsOk() (*int32, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.TotalComponents) {
 		return nil, false
 	}
-	return &o.TotalComponents, true
+	return o.TotalComponents, true
 }
 
-// SetTotalComponents sets field value
+// HasTotalComponents returns a boolean if a field has been set.
+func (o *TaskReportV1Step) HasTotalComponents() bool {
+	if o != nil && !IsNil(o.TotalComponents) {
+		return true
+	}
+
+	return false
+}
+
+// SetTotalComponents gets a reference to the given int32 and assigns it to the TotalComponents field.
 func (o *TaskReportV1Step) SetTotalComponents(v int32) {
-	o.TotalComponents = v
+	o.TotalComponents = &v
 }
 
-// GetSucceededComponents returns the SucceededComponents field value
+// GetSucceededComponents returns the SucceededComponents field value if set, zero value otherwise.
 func (o *TaskReportV1Step) GetSucceededComponents() int32 {
-	if o == nil {
+	if o == nil || IsNil(o.SucceededComponents) {
 		var ret int32
 		return ret
 	}
-
-	return o.SucceededComponents
+	return *o.SucceededComponents
 }
 
-// GetSucceededComponentsOk returns a tuple with the SucceededComponents field value
+// GetSucceededComponentsOk returns a tuple with the SucceededComponents field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *TaskReportV1Step) GetSucceededComponentsOk() (*int32, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.SucceededComponents) {
 		return nil, false
 	}
-	return &o.SucceededComponents, true
+	return o.SucceededComponents, true
 }
 
-// SetSucceededComponents sets field value
+// HasSucceededComponents returns a boolean if a field has been set.
+func (o *TaskReportV1Step) HasSucceededComponents() bool {
+	if o != nil && !IsNil(o.SucceededComponents) {
+		return true
+	}
+
+	return false
+}
+
+// SetSucceededComponents gets a reference to the given int32 and assigns it to the SucceededComponents field.
 func (o *TaskReportV1Step) SetSucceededComponents(v int32) {
-	o.SucceededComponents = v
+	o.SucceededComponents = &v
 }
 
-// GetFailedComponents returns the FailedComponents field value
+// GetFailedComponents returns the FailedComponents field value if set, zero value otherwise.
 func (o *TaskReportV1Step) GetFailedComponents() int32 {
-	if o == nil {
+	if o == nil || IsNil(o.FailedComponents) {
 		var ret int32
 		return ret
 	}
-
-	return o.FailedComponents
+	return *o.FailedComponents
 }
 
-// GetFailedComponentsOk returns a tuple with the FailedComponents field value
+// GetFailedComponentsOk returns a tuple with the FailedComponents field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *TaskReportV1Step) GetFailedComponentsOk() (*int32, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.FailedComponents) {
 		return nil, false
 	}
-	return &o.FailedComponents, true
+	return o.FailedComponents, true
 }
 
-// SetFailedComponents sets field value
+// HasFailedComponents returns a boolean if a field has been set.
+func (o *TaskReportV1Step) HasFailedComponents() bool {
+	if o != nil && !IsNil(o.FailedComponents) {
+		return true
+	}
+
+	return false
+}
+
+// SetFailedComponents gets a reference to the given int32 and assigns it to the FailedComponents field.
 func (o *TaskReportV1Step) SetFailedComponents(v int32) {
-	o.FailedComponents = v
+	o.FailedComponents = &v
 }
 
 // GetStartedAt returns the StartedAt field value if set, zero value otherwise.
@@ -319,12 +347,20 @@ func (o TaskReportV1Step) MarshalJSON() ([]byte, error) {
 
 func (o TaskReportV1Step) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	toSerialize["targets"] = o.Targets
+	if !IsNil(o.Targets) {
+		toSerialize["targets"] = o.Targets
+	}
 	toSerialize["componentType"] = o.ComponentType
 	toSerialize["status"] = o.Status
-	toSerialize["totalComponents"] = o.TotalComponents
-	toSerialize["succeededComponents"] = o.SucceededComponents
-	toSerialize["failedComponents"] = o.FailedComponents
+	if !IsNil(o.TotalComponents) {
+		toSerialize["totalComponents"] = o.TotalComponents
+	}
+	if !IsNil(o.SucceededComponents) {
+		toSerialize["succeededComponents"] = o.SucceededComponents
+	}
+	if !IsNil(o.FailedComponents) {
+		toSerialize["failedComponents"] = o.FailedComponents
+	}
 	if !IsNil(o.StartedAt) {
 		toSerialize["startedAt"] = o.StartedAt
 	}
@@ -338,32 +374,6 @@ func (o TaskReportV1Step) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *TaskReportV1Step) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"targets",
-		"componentType",
-		"status",
-		"totalComponents",
-		"succeededComponents",
-		"failedComponents",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varTaskReportV1Step := _TaskReportV1Step{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -376,6 +386,37 @@ func (o *TaskReportV1Step) UnmarshalJSON(data []byte) (err error) {
 	*o = TaskReportV1Step(varTaskReportV1Step)
 
 	return err
+}
+
+func (o *TaskReportV1Step) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"componentType",
+		"status",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into TaskReportV1Step")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varTaskReportV1Step := _TaskReportV1Step{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTaskReportV1Step)
+	if err != nil {
+		return err
+	}
+
+	*o = TaskReportV1Step(varTaskReportV1Step)
+	return nil
 }
 
 type NullableTaskReportV1Step struct {

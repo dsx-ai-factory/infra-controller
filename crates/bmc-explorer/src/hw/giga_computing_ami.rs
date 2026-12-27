@@ -49,11 +49,18 @@ pub const EXPECTED_BIOS_ATTRS: [BiosAttr; 16] = [
     BiosAttr::new_str("CPU005", "Enabled"), // CPU Virtualization
     BiosAttr::new_str("PCIS007", "Enabled"), // SR-IOV Support
     // HTTP/PXE:
-    BiosAttr::new_str("NWSK000", "Enabled"),  // Network Stack
-    BiosAttr::new_str("NWSK001", "Disabled"), // IPv4 PXE Support
-    BiosAttr::new_str("NWSK006", "Enabled"),  // IPv4 HTTP Support
-    BiosAttr::new_str("NWSK002", "Disabled"), // IPv6 PXE Support
-    BiosAttr::new_str("NWSK007", "Disabled"), // IPv6 HTTP Support
+    BiosAttr::new_str("NWSK000", "Enabled"), // Network Stack
+    IPV4_PXE,
+    IPV4_HTTP,
+    IPV6_PXE,
+    IPV6_HTTP,
     // Infinite boot ("Endless Retry Boot", vendor-coded instead of AMI's EndlessBoot):
     BiosAttr::new_str("GBT0183", "Enabled"),
 ];
+
+pub(super) const IPV4_BOOT_ATTRS: [BiosAttr; 4] = [IPV4_PXE, IPV4_HTTP, IPV6_PXE, IPV6_HTTP];
+
+const IPV4_PXE: BiosAttr = BiosAttr::new_str("NWSK001", "Disabled");
+const IPV4_HTTP: BiosAttr = BiosAttr::new_str("NWSK006", "Enabled");
+const IPV6_PXE: BiosAttr = BiosAttr::new_str("NWSK002", "Disabled");
+const IPV6_HTTP: BiosAttr = BiosAttr::new_str("NWSK007", "Disabled");

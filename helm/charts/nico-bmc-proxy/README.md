@@ -93,6 +93,13 @@ the background, reloading them when they changed, so a renewal needs no restart.
 
 ## Configuring ACLs
 
+The default policy includes NICo API, DPS, and the Fleet Intelligence OOB collector.
+The collector's client certificate uses the URI
+`spiffe://<trust-domain>/fleet-intelligence/sa/fleet-intelligence-oob-collector`.
+Its ACL permits Redfish GET requests and the SPDM signed-measurements POST action.
+Other write operations are not granted. A full `configFiles.nicoBmcProxyConfig`
+override must include the collector policy explicitly if it needs this access.
+
 The proxy authorizes requests with the `[auth.acls]` section in `nico-bmc-proxy.toml`.
 That section maps a caller principal such as `spiffe-service-id/nv-dps` to an ordered list
 of ACL entries.

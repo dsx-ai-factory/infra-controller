@@ -482,25 +482,25 @@ output.
 ## Core API handlers
 
 - Implementations of all gRPC functions exposed by the core service should reside in subdirectories of
-  `api/src/handlers`.
+  `crates/api-core/src/handlers`.
 - API handlers should inject the deserialized request arguments into the API logs by calling `log_request_data` to
   assist debugging. If the request contains sensitive data (e.g. credentials), the data however needs to be filtered
   before logging.
 
 ### Core API handler Errors
 
-Inside API handlers, the `NicoError` data type should be used to construct errors. It should then be converted into
-`tonic::Status` using `.into()`. All errors being derived from `NicoError` assures that the errors will look uniform
+Inside API handlers, the `CarbideError` data type should be used to construct errors. It should then be converted into
+`tonic::Status` using `.into()`. All errors being derived from `CarbideError` assures that the errors will look uniform
 to tenants.
 
-The `NicoError` variant that is used should be selected based on whether the error gets returned due to the user
+The `CarbideError` variant that is used should be selected based on whether the error gets returned due to the user
 passing invalid arguments or due to the system not being able to handle the request correctly. Error variants that
 should be used if the user passing invalid arguments can be `InvalidArgument`, `InvalidConfiguration`, `NotFoundError`
 or `ConcurrentModificationError` - these will map to "4xx-like" gRPC error codes. An example of a system-side error
-would be `NicoError::Internal`.
+would be `CarbideError::Internal`.
 
 ```rust
-// Avoid — constructing Status directly, bypassing `NicoError` error mapping
+// Avoid — constructing Status directly, bypassing `CarbideError` error mapping
 pub async fn create_resource(
     api: &Api,
     request: Request<rpc::Resource>,
@@ -511,7 +511,7 @@ pub async fn create_resource(
         .ok_or_else(|| Status::invalid_argument("id is required"))?;
 }
 
-// Prefer — uses `NicoError::InvalidArgument`
+// Prefer — uses `CarbideError::InvalidArgument`
 pub async fn create_resource(
     api: &Api,
     request: Request<rpc::Resource>,
@@ -519,7 +519,7 @@ pub async fn create_resource(
     let resource = request.into_inner();
     let id = resource
         .id
-        .ok_or(NicoError::InvalidArgument("id is required".into()))?;
+        .ok_or_else(|| CarbideError::InvalidArgument("id is required".into()))?;
 }
 ```
 
@@ -656,14 +656,24 @@ Treat a production lint finding as a design problem: finish the transaction befo
 that work outside the transaction. Do not add `#[allow(txn_held_across_await)]` merely to silence the lint.
 
 Test code is an exception to this rule, and so we allow these lints for test builds, since we don't have to worry about
-connection build-up like we do in production. Do not allow the lints individually for each test method and helper,
-instead allow the lints globally for test configurations, at the top of a crate's `lib.rs` or `main.rs`. For example:
+connection build-up like we do in production. Do not allow the lints individually for each test method and helper.
+Instead, allow the lints globally for unit tests at the top of a crate's `lib.rs` or `main.rs`. For the `test-support`
+feature, put the `#[allow(...)]` on `pub mod test_support;` so that `cargo carbide-lints --all-features` still checks
+production code.
+
+Outside the crate root, include a non-blank `reason = "..."` when you use `#[allow(...)]` for `txn_held_across_await`
+or `txn_without_commit`.
 
 ```rust
-#![cfg_attr(
-    any(test, feature = "test-support"),
-    allow(txn_held_across_await, txn_without_commit)
+#![cfg_attr(test, allow(txn_held_across_await, txn_without_commit))]
+
+#[cfg(any(test, feature = "test-support"))]
+#[allow(
+    txn_held_across_await,
+    txn_without_commit,
+    reason = "test-support fixtures may hold or drop transactions across awaits"
 )]
+pub mod test_support;
 ```
 
 ### Concurrent updates
@@ -1222,6 +1232,7 @@ discard errors. This is error-prone: if `foo()` is later refactored to become as
 silences the compiler warning that `.await` is missing. When intentionally discarding an error, prefer `.ok()` to
 convert it into a discardable `Option`; this makes such an async refactor fail to compile. The use of `.ok()` does not
 itself justify ignoring an operational failure.
+The workspace denies `clippy::let_underscore_must_use` to enforce this rule for `let _ = expr;` bindings.
 
 ```rust
 fn fails() -> std::io::Result<()> {
@@ -1249,7 +1260,7 @@ Best-effort paths should still make repeated operational failures observable. Fo
 Do not use a panicking operation — including `unwrap()`, `expect()`, `panic!`, `assert!`, or `unreachable!` — when
 failure can be caused by routine or malformed request data, persisted data, configuration, the network, hardware, or a
 recoverable dependency failure. Return a typed error with context so callers retain the option to apply appropriate
-logging, metrics, retry, and API error mapping. Do not leave `todo!` or `unimplemented!` on a reachable production path.
+logging, metrics, retry, and API error mapping. Do not leave `unimplemented!` on a reachable production path (`clippy::todo` is denied workspace-wide in CI).
 
 Tests may use panicking assertions and call `unwrap()` on known-good fixture values when a panic is the intended failure
 report. In production, a task- or process-terminating operation is acceptable only for a proven local invariant or an

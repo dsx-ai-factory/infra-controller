@@ -25,6 +25,13 @@ use super::command_builder::CommandSpec;
 #[cfg(target_os = "linux")]
 use super::supervisor_protocol::ToolOwnerExitBehavior;
 
+/// Maximum extra time to reap a dispatched tool and receive the supervisor's result.
+#[cfg(target_os = "linux")]
+pub(crate) const SETTLEMENT_TIMEOUT: Duration = super::supervisor_protocol::CLEANUP_TIMEOUT
+    .saturating_add(super::supervisor_protocol::RESULT_TIMEOUT);
+#[cfg(not(target_os = "linux"))]
+pub(crate) const SETTLEMENT_TIMEOUT: Duration = Duration::ZERO;
+
 /// `AttemptError` distinguishes a command that never started from an uncertain
 /// result after dispatch. No variant authorizes an automatic retry.
 #[derive(Debug, Error)]
@@ -236,8 +243,7 @@ mod linux {
 
     use super::*;
     use crate::runner::supervisor_protocol::{
-        CLEANUP_TIMEOUT, Failure, HELLO, OUTPUT_LIMIT, REQUEST_LIMIT, RESPONSE_LIMIT,
-        RESULT_TIMEOUT, Request, Response,
+        Failure, HELLO, OUTPUT_LIMIT, REQUEST_LIMIT, RESPONSE_LIMIT, Request, Response,
     };
 
     pub(super) async fn run(
@@ -366,7 +372,7 @@ mod linux {
                     // EOF permits accepted work to continue, so the caller's
                     // deadline needs an explicit cancellation byte. Keep both
                     // cancellation and result delivery inside the cleanup bound.
-                    let response = tokio::time::timeout(CLEANUP_TIMEOUT + RESULT_TIMEOUT, async {
+                    let response = tokio::time::timeout(SETTLEMENT_TIMEOUT, async {
                         tokio::pin!(cancellation);
                         tokio::select! {
                             response = &mut response => response,
@@ -379,7 +385,7 @@ mod linux {
                             io::ErrorKind::TimedOut,
                             format!(
                                 "firmware supervisor cleanup and result delivery exceeded {:?}",
-                                CLEANUP_TIMEOUT + RESULT_TIMEOUT
+                                SETTLEMENT_TIMEOUT
                             ),
                         ))
                     });
@@ -461,7 +467,7 @@ mod linux {
     ) -> AttemptError {
         // The control pipe has closed. Reaping the helper never proves its
         // children finished; only a valid completed response does that.
-        let wait = tokio::time::timeout(CLEANUP_TIMEOUT + RESULT_TIMEOUT, child.wait()).await;
+        let wait = tokio::time::timeout(SETTLEMENT_TIMEOUT, child.wait()).await;
         let mut cleanup_errors = vec![io::Error::other(
             "supervisor result unavailable; descendant cleanup is unconfirmed",
         )];
@@ -472,7 +478,7 @@ mod linux {
                 io::ErrorKind::TimedOut,
                 format!(
                     "firmware supervisor cleanup and result delivery exceeded {:?}",
-                    CLEANUP_TIMEOUT + RESULT_TIMEOUT
+                    SETTLEMENT_TIMEOUT
                 ),
             )),
         }

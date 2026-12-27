@@ -35,7 +35,9 @@ use rpc::forge as rpc;
 use tonic::Request;
 
 use crate::test_support::builder::TestApiBuilder;
-use crate::tests::common::api_fixtures::site_explorer::create_expected_switch;
+use crate::tests::common::api_fixtures::site_explorer::{
+    create_expected_switch, create_nvlink_domain_for_racks,
+};
 use crate::tests::common::api_fixtures::{TestEnv, create_test_env};
 
 #[crate::sqlx_test]
@@ -497,6 +499,180 @@ async fn switch_firmware_status_uses_only_current_cycle_persistence(
     Ok(())
 }
 
+/// A device request made through one rack of a multi-rack Domain queues
+/// firmware only on that rack.
+#[crate::sqlx_test]
+async fn rack_firmware_status_reports_request_only_on_requested_rack(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use carbide_uuid::machine::{HostMachineId, MachineId, MachineIdSource, MachineType};
+
+    let env = create_test_env(pool.clone()).await;
+    let rack_ids = [
+        RackId::new(uuid::Uuid::new_v4().to_string()),
+        RackId::new(uuid::Uuid::new_v4().to_string()),
+    ];
+    let mut txn = pool.txn_begin().await?;
+    for rack_id in &rack_ids {
+        db::rack::create(
+            txn.as_mut(),
+            rack_id,
+            Some(&RackProfileId::new("NVL72")),
+            &RackConfig::default(),
+            None,
+        )
+        .await?;
+    }
+    create_nvlink_domain_for_racks(
+        txn.as_mut(),
+        &rack_ids,
+        model::nvlink_domain::NvLinkDomainState::Ready,
+    )
+    .await?;
+    txn.commit().await?;
+
+    let host_id = HostMachineId::try_from(MachineId::new(
+        MachineIdSource::ProductBoardChassisSerial,
+        [7; 32],
+        MachineType::Host,
+    ))?;
+    let outcome =
+        component_manager::component_manager::request_rack_maintenance_via_state_controller(
+            &pool,
+            &rack_ids[0],
+            model::rack::MaintenanceScope {
+                machine_ids: vec![host_id],
+                activities: vec![MaintenanceActivity::FirmwareUpgrade {
+                    firmware_version: None,
+                    components: vec![],
+                    force_update: false,
+                }],
+                ..Default::default()
+            },
+            component_manager::component_manager::RackMaintenanceEligibility::RequireReady,
+            None,
+        )
+        .await?;
+    assert!(matches!(
+        outcome,
+        component_manager::component_manager::RackMaintenanceRequestOutcome::Scheduled
+    ));
+
+    let api = TestApiBuilder::new(
+        pool,
+        env.common_pools.clone(),
+        env.api.work_lock_manager_handle.clone(),
+    )
+    .build();
+    let states = crate::handlers::component_manager::get_component_firmware_status(
+        &api,
+        Request::new(rpc::GetComponentFirmwareStatusRequest {
+            credential_overrides: None,
+            target: Some(rpc::get_component_firmware_status_request::Target::RackIds(
+                rpc::RackIdList {
+                    rack_ids: rack_ids.to_vec(),
+                },
+            )),
+        }),
+    )
+    .await?
+    .into_inner()
+    .statuses
+    .into_iter()
+    .map(|status| status.state)
+    .collect::<Vec<_>>();
+
+    assert_eq!(
+        states,
+        [
+            rpc::FirmwareUpdateState::FwStateQueued as i32,
+            rpc::FirmwareUpdateState::FwStateUnknown as i32,
+        ]
+    );
+    Ok(())
+}
+
+/// The NVLink Domain owning `rack_id`'s maintenance.
+async fn rack_domain(
+    txn: &mut sqlx::PgConnection,
+    rack_id: &RackId,
+) -> Result<carbide_uuid::nvlink::NvLinkDomainId, db::DatabaseError> {
+    let ids = db::nvlink_domain::members::domain_ids_for_rack(&mut *txn, rack_id).await?;
+    let [id] = ids.as_slice() else {
+        panic!("rack {rack_id} must belong to exactly one Domain, found {ids:?}");
+    };
+    Ok(id.clone())
+}
+
+async fn load_rack_domain(
+    txn: &mut sqlx::PgConnection,
+    rack_id: &RackId,
+) -> Result<model::nvlink_domain::NvLinkDomainSnapshot, db::DatabaseError> {
+    let id = rack_domain(txn, rack_id).await?;
+    Ok(db::nvlink_domain::lifecycle::find_snapshot(&mut *txn, &id)
+        .await?
+        .expect("Domain exists"))
+}
+
+async fn set_domain_firmware_job(
+    txn: &mut sqlx::PgConnection,
+    rack_id: &RackId,
+    job: Option<&FirmwareUpgradeJob>,
+) -> Result<(), db::DatabaseError> {
+    let mut domain = load_rack_domain(txn, rack_id).await?;
+    match job {
+        Some(job) => domain
+            .firmware_upgrade_jobs
+            .insert(rack_id.clone(), job.clone()),
+        None => domain.firmware_upgrade_jobs.remove(rack_id),
+    };
+    db::nvlink_domain::lifecycle::update_firmware_upgrade_jobs(
+        txn,
+        &domain.domain.id,
+        &domain.firmware_upgrade_jobs,
+    )
+    .await
+}
+
+async fn set_domain_nvos_job(
+    txn: &mut sqlx::PgConnection,
+    rack_id: &RackId,
+    job: Option<&model::rack::NvosUpdateJob>,
+) -> Result<(), db::DatabaseError> {
+    let mut domain = load_rack_domain(txn, rack_id).await?;
+    match job {
+        Some(job) => domain.nvos_update_jobs.insert(rack_id.clone(), job.clone()),
+        None => domain.nvos_update_jobs.remove(rack_id),
+    };
+    db::nvlink_domain::lifecycle::update_nvos_update_jobs(
+        txn,
+        &domain.domain.id,
+        &domain.nvos_update_jobs,
+    )
+    .await
+}
+
+async fn domain_nvos_job(
+    txn: &mut sqlx::PgConnection,
+    rack_id: &RackId,
+) -> Result<Option<model::rack::NvosUpdateJob>, db::DatabaseError> {
+    Ok(load_rack_domain(txn, rack_id)
+        .await?
+        .nvos_update_jobs
+        .remove(rack_id))
+}
+
+async fn set_domain_request(
+    txn: &mut sqlx::PgConnection,
+    rack_id: &RackId,
+    mut scope: model::rack::MaintenanceScope,
+) -> Result<(), db::DatabaseError> {
+    let mut domain = load_rack_domain(txn, rack_id).await?;
+    scope.requested_rack_id = Some(rack_id.clone());
+    domain.config.maintenance_requested = Some(scope);
+    db::nvlink_domain::lifecycle::update_config(txn, &domain.domain.id, &domain.config).await
+}
+
 async fn create_terminal_rack_switch_firmware_failure(
     pool: sqlx::PgPool,
 ) -> Result<(TestEnv, RackId, SwitchId, MacAddress), Box<dyn std::error::Error>> {
@@ -512,6 +688,14 @@ async fn create_terminal_rack_switch_firmware_failure(
         Some(&RackProfileId::new("NVL72")),
         &RackConfig::default(),
         None,
+    )
+    .await?;
+
+    // Rack maintenance and its retained jobs belong to the rack's NVLink Domain.
+    create_nvlink_domain_for_racks(
+        txn.as_mut(),
+        std::slice::from_ref(&rack_id),
+        model::nvlink_domain::NvLinkDomainState::Ready,
     )
     .await?;
 
@@ -543,7 +727,7 @@ async fn create_terminal_rack_switch_firmware_failure(
     )
     .await?;
 
-    db::rack::update_firmware_upgrade_job(
+    set_domain_firmware_job(
         txn.as_mut(),
         &rack_id,
         Some(&FirmwareUpgradeJob {
@@ -785,7 +969,7 @@ async fn untracked_backend_switch_job_is_unknown_for_every_switch_target(
         create_terminal_rack_switch_firmware_failure(pool.clone()).await?;
     let mut txn = pool.txn_begin().await?;
 
-    db::rack::update_firmware_upgrade_job(txn.as_mut(), &rack_id, None).await?;
+    set_domain_firmware_job(txn.as_mut(), &rack_id, None).await?;
     db::switch::update_firmware_upgrade_status(txn.as_mut(), switch_id, None).await?;
     txn.commit().await?;
 
@@ -1714,29 +1898,26 @@ async fn switch_firmware_status_waits_for_nvos_during_rack_maintenance(
         create_terminal_rack_switch_firmware_failure(pool.clone()).await?;
     let accepted_at = chrono::Utc::now();
     let mut txn = pool.begin().await?;
-    let mut rack = db::rack::find_by(
+    set_domain_request(
         txn.as_mut(),
-        db::ObjectColumnFilter::One(db::rack::IdColumn, &rack_id),
+        &rack_id,
+        MaintenanceScope {
+            switch_ids: vec![switch_id],
+            requested_at: Some(accepted_at),
+            activities: vec![
+                MaintenanceActivity::FirmwareUpgrade {
+                    firmware_version: None,
+                    components: vec![],
+                    force_update: false,
+                },
+                MaintenanceActivity::NvosUpdate {
+                    config_json: "{}".into(),
+                },
+            ],
+            ..Default::default()
+        },
     )
-    .await?
-    .pop()
-    .expect("fixture rack exists");
-    rack.config.maintenance_requested = Some(MaintenanceScope {
-        switch_ids: vec![switch_id],
-        requested_at: Some(accepted_at),
-        activities: vec![
-            MaintenanceActivity::FirmwareUpgrade {
-                firmware_version: None,
-                components: vec![],
-                force_update: false,
-            },
-            MaintenanceActivity::NvosUpdate {
-                config_json: "{}".into(),
-            },
-        ],
-        ..Default::default()
-    });
-    db::rack::update(txn.as_mut(), &rack_id, &rack.config).await?;
+    .await?;
     db::switch::update_firmware_upgrade_status(
         txn.as_mut(),
         switch_id,
@@ -1852,7 +2033,7 @@ async fn retained_switch_status_includes_nvos_after_cleanup(
         },
     ] {
         let mut txn = pool.begin().await?;
-        db::rack::update_firmware_upgrade_job(
+        set_domain_firmware_job(
             txn.as_mut(),
             &rack_id,
             Some(&FirmwareUpgradeJob {
@@ -1891,7 +2072,7 @@ async fn retained_switch_status_includes_nvos_after_cleanup(
             ended_at: Some(at),
         });
         db::switch::update_nvos_update_status(txn.as_mut(), switch_id, nvos.as_ref()).await?;
-        db::rack::update_nvos_update_job(
+        set_domain_nvos_job(
             txn.as_mut(),
             &rack_id,
             Some(&NvosUpdateJob {
@@ -1927,17 +2108,10 @@ async fn retained_switch_status_includes_nvos_after_cleanup(
     );
     // A later compute-only rack job must not rename the retained switch result.
     let mut txn = pool.begin().await?;
-    let rack = db::rack::find_by(
-        txn.as_mut(),
-        db::ObjectColumnFilter::One(db::rack::IdColumn, &rack_id),
-    )
-    .await?
-    .pop()
-    .unwrap();
-    let mut nvos = rack.nvos_update_job.unwrap();
+    let mut nvos = domain_nvos_job(txn.as_mut(), &rack_id).await?.unwrap();
     nvos.request.as_mut().unwrap().firmware = true;
     nvos.request.as_mut().unwrap().target_version = Some("fw-42".into());
-    db::rack::update_nvos_update_job(txn.as_mut(), &rack_id, Some(&nvos)).await?;
+    set_domain_nvos_job(txn.as_mut(), &rack_id, Some(&nvos)).await?;
     db::switch::update_firmware_upgrade_status(
         txn.as_mut(),
         switch_id,
@@ -1949,7 +2123,7 @@ async fn retained_switch_status_includes_nvos_after_cleanup(
         }),
     )
     .await?;
-    db::rack::update_firmware_upgrade_job(
+    set_domain_firmware_job(
         txn.as_mut(),
         &rack_id,
         Some(&FirmwareUpgradeJob {
@@ -1970,10 +2144,13 @@ async fn retained_switch_status_includes_nvos_after_cleanup(
     assert_eq!(retained.target_version, "fw-42");
 
     let mut txn = pool.begin().await?;
+    let initiator = model::nvlink_domain::nvlink_domain_maintenance_initiator(
+        &rack_domain(txn.as_mut(), &rack_id).await?,
+    );
     db::switch::set_switch_reprovisioning_requested(
         txn.as_mut(),
         switch_id,
-        &format!("rack-{rack_id}"),
+        &initiator,
         vec![MaintenanceActivity::FirmwareUpgrade {
             firmware_version: None,
             components: vec![],
@@ -2008,23 +2185,20 @@ async fn retained_switch_status_includes_nvos_after_cleanup(
         }),
     )
     .await?;
-    let mut rack = db::rack::find_by(
+    set_domain_request(
         txn.as_mut(),
-        db::ObjectColumnFilter::One(db::rack::IdColumn, &rack_id),
+        &rack_id,
+        model::rack::MaintenanceScope {
+            switch_ids: vec![switch_id],
+            activities: vec![MaintenanceActivity::ConfigureNmxCluster],
+            requested_at: Some(now),
+            ..Default::default()
+        },
     )
-    .await?
-    .pop()
-    .unwrap();
-    rack.config.maintenance_requested = Some(model::rack::MaintenanceScope {
-        switch_ids: vec![switch_id],
-        activities: vec![MaintenanceActivity::ConfigureNmxCluster],
-        requested_at: Some(now),
-        ..Default::default()
-    });
-    db::rack::update(txn.as_mut(), &rack_id, &rack.config).await?;
-    let mut job = rack.nvos_update_job.unwrap();
+    .await?;
+    let mut job = domain_nvos_job(txn.as_mut(), &rack_id).await?.unwrap();
     job.completed_at = Some(now + chrono::Duration::seconds(1));
-    db::rack::update_nvos_update_job(txn.as_mut(), &rack_id, Some(&job)).await?;
+    set_domain_nvos_job(txn.as_mut(), &rack_id, Some(&job)).await?;
     txn.commit().await?;
     assert_eq!(
         get_switch_firmware_status(&env.api, switch_id).await?.state,

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"time"
 
+	ctemporal "github.com/NVIDIA/infra-controller/rest-api/common/pkg/temporal"
 	coregrpctypes "github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/datatypes/managertypes/coregrpc"
 	"github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/grpc/client"
 	"github.com/prometheus/client_golang/prometheus"
@@ -51,7 +52,8 @@ func makeGrpcClientMetrics() client.Metrics {
 }
 
 func (m *grpcClientMetrics) RecordRpcResponse(ctx context.Context, method, code string, duration time.Duration) {
-	event := ManagerAccess.Data.EB.Log.Debug()
+	logger := ctemporal.LoggerWithActivityExecution(ctx, ManagerAccess.Data.EB.Log)
+	event := logger.Debug()
 	// Tag the log with the RPC's trace id so an operator can thread this call back to the
 	// workflow that issued it. Omitted when the call carries no span (TraceIDFromContext is
 	// panic-safe and returns "" in that case).

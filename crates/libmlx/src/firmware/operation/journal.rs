@@ -1116,14 +1116,14 @@ mod tests {
             let directory = temporary.path().join("card");
             let mut journal = OperationJournal::open(&directory, CARD, BOOT).expect("open journal");
             journal.admit(request("operation")).expect("admit fixture");
-            let path = journal.path.clone();
+            let path = &journal.path;
             match case {
-                InvalidLedger::Malformed => fs::write(&path, b"{").expect("truncate JSON fixture"),
+                InvalidLedger::Malformed => fs::write(path, b"{").expect("truncate JSON fixture"),
                 InvalidLedger::UnsupportedSchema => {
                     let mut ledger = journal.ledger.clone();
                     ledger.schema_version += 1;
                     fs::write(
-                        &path,
+                        path,
                         serde_json::to_vec(&ledger).expect("encode new schema"),
                     )
                     .expect("write new schema fixture");
@@ -1132,13 +1132,13 @@ mod tests {
                     let mut value = serde_json::to_value(&journal.ledger).expect("encode ledger");
                     value["records"][0]["future_recovery"] = serde_json::json!(true);
                     fs::write(
-                        &path,
+                        path,
                         serde_json::to_vec(&value).expect("encode unknown field"),
                     )
                     .expect("write unknown field fixture");
                 }
                 InvalidLedger::Oversized => {
-                    fs::write(&path, vec![b' '; MAX_LEDGER_BYTES + 1]).unwrap();
+                    fs::write(path, vec![b' '; MAX_LEDGER_BYTES + 1]).unwrap();
                 }
                 InvalidLedger::DuplicateId | InvalidLedger::InconsistentBoot => {
                     let mut ledger = journal.ledger.clone();
@@ -1147,16 +1147,16 @@ mod tests {
                     } else {
                         ledger.records[0].boot_id = "another-boot".into();
                     }
-                    fs::write(&path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+                    fs::write(path, serde_json::to_vec(&ledger).unwrap()).unwrap();
                 }
                 InvalidLedger::Symlink => {
                     let target = temporary.path().join("other-card.json");
-                    fs::rename(&path, &target).expect("move fixture receipt");
-                    symlink(target, &path).expect("redirect fixture ledger");
+                    fs::rename(path, &target).expect("move fixture receipt");
+                    symlink(target, path).expect("redirect fixture ledger");
                 }
                 InvalidLedger::Directory => {
-                    fs::remove_file(&path).expect("remove fixture receipt");
-                    fs::create_dir(&path).expect("replace fixture with directory");
+                    fs::remove_file(path).expect("remove fixture receipt");
+                    fs::create_dir(path).expect("replace fixture with directory");
                 }
             }
             drop(journal);

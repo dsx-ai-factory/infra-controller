@@ -11,7 +11,7 @@ status
 
 ```text
 nico-admin-cli attestation spdm job list <--selector>
-[--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -41,16 +41,6 @@ Filter attestation jobs by status
 > - failed
 >
 > - passed
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

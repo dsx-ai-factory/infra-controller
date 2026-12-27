@@ -14,10 +14,9 @@ nico-admin-cli expected-switch update
 [-u|--bmc-username] [-p|--bmc-password]
 [-s|--switch-serial-number] [--nvos-interface]
 [--nvos-username] [--nvos-password] [--meta-name]
-[--extended] [--meta-description] [--label]
-[--rack_id] [--bmc-ip-address] [--nvos-ip-address]
-[--bmc-retain-credentials] [--sort-by]
-[-h|--help]
+[--meta-description] [--label] [--rack_id]
+[--bmc-ip-address] [--nvos-ip-address]
+[--bmc-retain-credentials] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -92,14 +91,6 @@ NVOS password of the expected switch
 
 Replace the metadata name. An empty or omitted value leaves it unchanged
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
 `--meta-description <META_DESCRIPTION>`
 
 Replace the metadata description. An empty or omitted value leaves it
@@ -141,16 +132,6 @@ factory-default credentials in Vault as-is
 > - true
 >
 > - false
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

@@ -357,6 +357,7 @@ func (o *NetworkSecurityGroup) SetAttachmentStats(v NetworkSecurityGroupStats) {
 }
 
 // GetLabels returns the Labels field value
+// If the value is explicit nil, the zero value for map[string]string will be returned
 func (o *NetworkSecurityGroup) GetLabels() map[string]string {
 	if o == nil {
 		var ret map[string]string
@@ -367,9 +368,9 @@ func (o *NetworkSecurityGroup) GetLabels() map[string]string {
 }
 
 // GetLabelsOk returns a tuple with the Labels field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *NetworkSecurityGroup) GetLabelsOk() (map[string]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Labels) {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
@@ -456,9 +457,21 @@ func (o NetworkSecurityGroup) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *NetworkSecurityGroup) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varNetworkSecurityGroup := _NetworkSecurityGroup{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varNetworkSecurityGroup)
+
+	if err != nil {
+		return err
+	}
+
+	*o = NetworkSecurityGroup(varNetworkSecurityGroup)
+
+	return err
+}
+
+func (o *NetworkSecurityGroup) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -469,17 +482,17 @@ func (o *NetworkSecurityGroup) UnmarshalJSON(data []byte) (err error) {
 		"statefulEgress",
 		"rules",
 		"ruleCount",
-		"labels",
 		"created",
 		"updated",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into NetworkSecurityGroup")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -493,19 +506,18 @@ func (o *NetworkSecurityGroup) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["attachmentStats"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "attachmentStats")
 	}
+	if _, exists := allProperties["labels"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "labels")
+	}
 
 	varNetworkSecurityGroup := _NetworkSecurityGroup{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varNetworkSecurityGroup)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNetworkSecurityGroup)
 	if err != nil {
 		return err
 	}
 
 	*o = NetworkSecurityGroup(varNetworkSecurityGroup)
-
-	return err
+	return nil
 }
 
 type NullableNetworkSecurityGroup struct {

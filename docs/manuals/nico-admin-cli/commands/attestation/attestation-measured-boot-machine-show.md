@@ -11,33 +11,20 @@ about a machine.
 
 ```text
 nico-admin-cli attestation measured-boot machine show
-[--extended] [--sort-by] [-h|--help]
-[MACHINE_ID]
+[--extended] [-h|--help] [MACHINE_ID]
 ```
 
 ## DESCRIPTION
 
-Get all info about a machine.
+Show one or all measured-boot machines. In JSON and YAML, --extended
+adds profile_id and bundle_id to the machine's journal entry when one
+exists.
 
 ## OPTIONS
 
 `--extended`
 
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+Include additional details in the output
 
 `-h, --help`
 

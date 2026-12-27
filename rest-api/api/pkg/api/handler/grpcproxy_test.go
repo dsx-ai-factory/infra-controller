@@ -19,6 +19,7 @@ import (
 
 	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/grpcproxy"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
+	flowv1 "github.com/NVIDIA/infra-controller/rest-api/proto/flow/gen/v1"
 )
 
 // testFlowProxyReply makes run resolve to msg the way the site's Flow proxy
@@ -120,7 +121,12 @@ func testFlowProxyRequestWithSecrets(t *testing.T, args mock.Arguments, secretKe
 		"authentication data must not be present in Temporal request JSON")
 	var readableRequest map[string]any
 	require.NoError(t, json.Unmarshal(proxyReq.RequestJSON, &readableRequest))
-	require.Equal(t, grpcproxy.RedactedPlaceholder, readableRequest["authenticationData"])
+	field := "authenticationData"
+	_, power := req.(*flowv1.PowerOnRackRequest)
+	if power {
+		field = "deviceCredentialOverrides"
+	}
+	require.Equal(t, grpcproxy.RedactedPlaceholder, readableRequest[field])
 	secretsJSON := cutil.DecryptData(proxyReq.EncryptedSecrets, secretKey)
 	restoredJSON, err := grpcproxy.MergeSecrets(proxyReq.RequestJSON, secretsJSON)
 	require.NoError(t, err)

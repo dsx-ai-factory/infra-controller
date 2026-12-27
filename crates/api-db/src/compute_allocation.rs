@@ -122,12 +122,12 @@ pub async fn find_ids(
     let mut builder =
         sqlx::QueryBuilder::new("SELECT id FROM compute_allocations WHERE deleted is NULL");
 
-    if name.is_some() {
+    if let Some(name) = name {
         builder.push(" AND name = ");
         builder.push_bind(name);
     }
 
-    if tenant_organization_id.is_some() {
+    if let Some(tenant_organization_id) = tenant_organization_id {
         builder.push(" AND tenant_organization_id = ");
         builder.push_bind(tenant_organization_id);
     }
@@ -175,7 +175,7 @@ pub async fn find_by_ids(
     builder.push_bind(compute_allocation_ids);
     builder.push(") ");
 
-    if tenant_organization_id.is_some() {
+    if let Some(tenant_organization_id) = tenant_organization_id {
         builder.push(" AND tenant_organization_id = ");
         builder.push_bind(tenant_organization_id);
     }
@@ -439,8 +439,24 @@ mod tests {
         expected.count = 11;
         expected.updated_by = Some("allocation updater".to_string());
         assert_eq!(updated, expected);
+        let other_tenant: TenantOrganizationId = "other-tenant".parse()?;
+        let current_name = expected.metadata.name.as_str();
+        let ids = std::slice::from_ref(&id);
+        for (name, tenant, matching_ids) in [
+            (current_name, &tenant.organization_id, ids),
+            ("projection allocation", &tenant.organization_id, &[]),
+            (current_name, &other_tenant, &[]),
+        ] {
+            let found = find_ids(&mut txn, Some(name), Some(tenant), None, false).await?;
+            assert_eq!(found, matching_ids, "name {name}, tenant {tenant}");
+        }
+        assert!(
+            find_by_ids(&mut txn, ids, Some(&other_tenant), true)
+                .await?
+                .is_empty()
+        );
         assert_eq!(
-            find_by_ids(&mut txn, &[id], Some(&tenant.organization_id), true).await?,
+            find_by_ids(&mut txn, ids, Some(&tenant.organization_id), true).await?,
             vec![expected]
         );
 

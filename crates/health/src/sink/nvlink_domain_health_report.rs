@@ -24,7 +24,7 @@
 use std::sync::Arc;
 
 use carbide_instrument::{Instrumentation, Outcome};
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use tokio_util::sync::CancellationToken;
 
 use super::dedup_queue::DedupQueue;
@@ -40,7 +40,7 @@ use crate::config::NvLinkDomainHealthReportSinkConfig;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct NvLinkDomainHealthReportKey {
-    id: NvLinkDomainId,
+    id: NvLinkFabricId,
     source: ReportSource,
 }
 
@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn queued_recovery_replaces_alert_for_the_same_domain_source() {
-        let domain_id = NvLinkDomainId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
+        let domain_id = NvLinkFabricId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
             .expect("valid NVLink domain ID");
 
         let queue = Arc::new(DedupQueue::new());

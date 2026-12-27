@@ -12,7 +12,10 @@ pub mod v1 {
     tonic::include_proto!("resource_pool.v1");
 }
 
+mod identity;
 mod value;
+
+pub use identity::validate_identifier;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;

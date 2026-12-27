@@ -47,12 +47,7 @@ impl DbSessionGuard {
         &mut self,
         statement_timeout: Duration,
     ) -> Result<(), DatabaseError> {
-        let timeout_ms = statement_timeout.as_millis();
-        if !(1..=i32::MAX as u128).contains(&timeout_ms) {
-            return Err(DatabaseError::InvalidArgument(
-                "statement timeout must be between 1 and 2147483647 milliseconds".into(),
-            ));
-        }
+        let timeout_ms = statement_timeout_millis(statement_timeout)?;
         // A cancelled BEGIN can have reached the server. Bare pool return must
         // discard this session until a consuming COMMIT establishes completion.
         self.retention_read_open = true;
@@ -61,16 +56,7 @@ impl DbSessionGuard {
             .execute(self.as_pgconn())
             .await
             .map_err(|error| DatabaseError::query(query, error))?;
-        // `current_setting` includes units such as `5s`; parse the interval to
-        // recover milliseconds without scanning `pg_settings` for the cap.
-        let query = "SELECT set_config('statement_timeout', \
-            LEAST(NULLIF((EXTRACT(EPOCH FROM pg_catalog.current_setting('statement_timeout')::interval) \
-                * 1000)::bigint, 0), $1::text::bigint)::text, true)";
-        sqlx::query(query)
-            .bind(timeout_ms.to_string())
-            .execute(self.as_pgconn())
-            .await
-            .map_err(|error| DatabaseError::query(query, error))?;
+        set_statement_timeout(self.as_pgconn(), timeout_ms).await?;
         // PostgreSQL 15 has the idle timer; newer servers may also expose a
         // transaction timer. Neither may expire while physical work continues.
         let query = "SELECT set_config(name, '0', true) FROM pg_settings WHERE name IN ('idle_in_transaction_session_timeout', 'transaction_timeout')";
@@ -86,6 +72,21 @@ impl DbSessionGuard {
         self.connection
             .as_deref_mut()
             .expect("owned database session")
+    }
+
+    /// Starts a transaction with a transaction-local statement timeout, preserving
+    /// a shorter nonzero operator limit. The cap is truncated to milliseconds and
+    /// must be in `1..=i32::MAX` milliseconds. It bounds each subsequent statement,
+    /// not the transaction lifetime or setup; the caller must bound total work.
+    /// Drop the guard on cancellation and return it only after commit or rollback.
+    pub async fn begin_with_statement_timeout(
+        &mut self,
+        statement_timeout: Duration,
+    ) -> Result<Transaction<'_>, DatabaseError> {
+        let timeout_ms = statement_timeout_millis(statement_timeout)?;
+        let mut txn = Transaction::begin_inner(self.as_pgconn()).await?;
+        set_statement_timeout(txn.as_pgconn(), timeout_ms).await?;
+        Ok(txn)
     }
 
     /// Consume this guard, commit its retention read and return the healthy
@@ -114,12 +115,7 @@ impl DbSessionGuard {
         &mut self,
         statement_timeout: Duration,
     ) -> Result<Transaction<'_>, DatabaseError> {
-        let timeout_ms = statement_timeout.as_millis();
-        if !(1..=i32::MAX as u128).contains(&timeout_ms) {
-            return Err(DatabaseError::InvalidArgument(
-                "statement timeout must be between 1 and 2147483647 milliseconds".into(),
-            ));
-        }
+        let timeout_ms = statement_timeout_millis(statement_timeout)?;
         let connection = self
             .connection
             .as_deref_mut()
@@ -127,19 +123,7 @@ impl DbSessionGuard {
         let mut txn = Transaction::begin_inner(connection).await?;
         crate::set_read_only_snapshot(&mut txn).await?;
 
-        // `current_setting` includes units such as `5s`; parse the interval to
-        // recover milliseconds without scanning `pg_settings` for the cap.
-        // `NULLIF` lets our cap replace a disabled timeout; `LEAST` preserves a
-        // shorter limit. The `true` argument limits the change to this transaction.
-        sqlx::query(
-            "SELECT set_config('statement_timeout', \
-                LEAST(NULLIF((EXTRACT(EPOCH FROM pg_catalog.current_setting('statement_timeout')::interval) \
-                    * 1000)::bigint, 0), $1::text::bigint)::text, true)",
-        )
-        .bind(timeout_ms.to_string())
-        .execute(txn.as_pgconn())
-        .await
-        .map_err(|error| DatabaseError::query("set read session statement timeout", error))?;
+        set_statement_timeout(txn.as_pgconn(), timeout_ms).await?;
         Ok(txn)
     }
 
@@ -155,6 +139,34 @@ impl DbSessionGuard {
             drop(self.connection.take());
         }
     }
+}
+
+/// Validate before BEGIN so an invalid cap never opens a transaction.
+fn statement_timeout_millis(timeout: Duration) -> Result<u128, DatabaseError> {
+    let millis = timeout.as_millis();
+    if !(1..=i32::MAX as u128).contains(&millis) {
+        return Err(DatabaseError::InvalidArgument(
+            "statement timeout must be between 1 and 2147483647 milliseconds".into(),
+        ));
+    }
+    Ok(millis)
+}
+
+/// Install a validated cap locally, preserving a shorter operator limit. Parse
+/// units such as `5s`; NULLIF lets our cap replace a disabled timeout.
+async fn set_statement_timeout(
+    connection: &mut sqlx::PgConnection,
+    timeout_ms: u128,
+) -> Result<(), DatabaseError> {
+    let query = "SELECT set_config('statement_timeout', \
+        LEAST(NULLIF((EXTRACT(EPOCH FROM pg_catalog.current_setting('statement_timeout')::interval) \
+            * 1000)::bigint, 0), $1::text::bigint)::text, true)";
+    sqlx::query(query)
+        .bind(timeout_ms.to_string())
+        .execute(connection)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(())
 }
 
 impl Drop for DbSessionGuard {
@@ -239,6 +251,19 @@ mod tests {
                 restored_ms, configured_ms,
                 "configured {configured_ms}ms, cap {cap:?}"
             );
+            let mut txn = connection.begin_with_statement_timeout(cap).await?;
+            let (write_cap, read_only): (i64, bool) = sqlx::query_as(
+                "SELECT (SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'), current_setting('transaction_read_only')::bool",
+            ).fetch_one(txn.as_pgconn()).await?;
+            assert_eq!(write_cap, expected_ms);
+            assert!(!read_only);
+            txn.rollback().await?;
+            let restored: i64 = sqlx::query_scalar(
+                "SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'",
+            )
+            .fetch_one(connection.as_pgconn())
+            .await?;
+            assert_eq!(restored, configured_ms);
         }
         connection.return_to_pool();
 
@@ -346,8 +371,14 @@ mod tests {
                 connection.begin_retention_read(cap).await,
                 Err(DatabaseError::InvalidArgument(_))
             ));
-            let result = connection.begin_read_only_snapshot(cap).await;
-            assert!(matches!(result, Err(DatabaseError::InvalidArgument(_))));
+            assert!(matches!(
+                connection.begin_read_only_snapshot(cap).await,
+                Err(DatabaseError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                connection.begin_with_statement_timeout(cap).await,
+                Err(DatabaseError::InvalidArgument(_))
+            ));
         }
 
         // The same guard remains usable after each argument validation failure.
@@ -358,5 +389,126 @@ mod tests {
             .await?;
         connection.return_to_pool();
         Ok(())
+    }
+    /// Delay the actual server BEGIN acknowledgement. Cancellation before SQLx
+    /// creates its Transaction must discard the session, even though PostgreSQL
+    /// has already opened the transaction. Later pool users get a fresh backend.
+    #[cfg(unix)]
+    #[crate::sqlx_test]
+    async fn cancelled_begin_discards_the_unacknowledged_transaction(pool: sqlx::PgPool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+        impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Stream for T {}
+
+        let options = pool.connect_options();
+        let directory = tempfile::tempdir().unwrap();
+        let socket_name = format!(".s.PGSQL.{}", options.get_port());
+        let listener = tokio::net::UnixListener::bind(directory.path().join(&socket_name)).unwrap();
+        let seen_begin = std::sync::Arc::new(tokio::sync::Notify::new());
+        let observed = seen_begin.clone();
+        let upstream = options.clone();
+        let mut proxy = tokio::task::JoinSet::new();
+        proxy.spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let server: Box<dyn Stream> = if let Some(socket) = upstream.get_socket() {
+                Box::new(
+                    tokio::net::UnixStream::connect(socket.join(socket_name))
+                        .await
+                        .unwrap(),
+                )
+            } else if upstream.get_host().starts_with('/') {
+                Box::new(
+                    tokio::net::UnixStream::connect(
+                        std::path::Path::new(upstream.get_host()).join(socket_name),
+                    )
+                    .await
+                    .unwrap(),
+                )
+            } else {
+                Box::new(
+                    tokio::net::TcpStream::connect((upstream.get_host(), upstream.get_port()))
+                        .await
+                        .unwrap(),
+                )
+            };
+            let (mut client_read, mut client_write) = tokio::io::split(client);
+            let (mut server_read, mut server_write) = tokio::io::split(server);
+            let relay_responses = async {
+                loop {
+                    let kind = server_read.read_u8().await.unwrap();
+                    let size = server_read.read_u32().await.unwrap();
+                    assert!((4..=1_048_576).contains(&size));
+                    let mut payload = vec![0; size as usize - 4];
+                    server_read.read_exact(&mut payload).await.unwrap();
+                    if kind == b'C' && payload == b"BEGIN\0" {
+                        observed.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    client_write.write_u8(kind).await.unwrap();
+                    client_write.write_u32(size).await.unwrap();
+                    client_write.write_all(&payload).await.unwrap();
+                }
+            };
+            // Closing the client also closes the upstream, even while its
+            // response is intentionally withheld. No detached proxy task remains.
+            tokio::select! {
+                result = tokio::io::copy(&mut client_read, &mut server_write) => { result.unwrap(); }
+                () = relay_responses => unreachable!(),
+            }
+        });
+        let limited = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy_with(
+                options
+                    .as_ref()
+                    .clone()
+                    .socket(directory.path())
+                    .ssl_mode(sqlx::postgres::PgSslMode::Disable),
+            );
+        let mut session = DbSessionGuard::acquire(&limited).await.unwrap();
+        let original: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(session.as_pgconn())
+            .await
+            .unwrap();
+        let mut work = Box::pin(async move {
+            let txn = session
+                .begin_with_statement_timeout(Duration::from_secs(30))
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+            session.return_to_pool();
+        });
+        tokio::select! {
+            () = &mut work => panic!("BEGIN acknowledgement was not gated"),
+            result = tokio::time::timeout(Duration::from_secs(15), seen_begin.notified()) => { result.unwrap(); }
+        }
+        let state: String = sqlx::query_scalar("SELECT state FROM pg_stat_activity WHERE pid = $1")
+            .bind(original)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(state, "idle in transaction");
+        drop(work);
+        assert_eq!(limited.size(), 0);
+        tokio::time::timeout(Duration::from_secs(15), proxy.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(proxy.is_empty());
+        limited.set_connect_options(options.as_ref().clone());
+        let replacement: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&limited)
+            .await
+            .unwrap();
+        assert_ne!(replacement, original);
+        let state: String = sqlx::query_scalar("SELECT state FROM pg_stat_activity WHERE pid = $1")
+            .bind(replacement)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(state, "idle");
+        limited.close().await;
     }
 }

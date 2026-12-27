@@ -381,6 +381,9 @@ pub async fn list_all_attestation_statuses(
         SpdmAttestationStatus::Failed => "failed",
         SpdmAttestationStatus::Waived => "waived",
         SpdmAttestationStatus::Passed => "passed",
+        // Never computed below, so these match no job.
+        SpdmAttestationStatus::NotAttested => "not_attested",
+        SpdmAttestationStatus::SpdmDisabled => "spdm_disabled",
     };
     let query = const_format::formatcp!(
         r#"
@@ -481,6 +484,9 @@ pub async fn find_machine_attestation_statuses(
         SpdmAttestationStatus::Failed => "failed",
         SpdmAttestationStatus::Waived => "waived",
         SpdmAttestationStatus::Passed => "passed",
+        // Never computed below, so these match no machine.
+        SpdmAttestationStatus::NotAttested => "not_attested",
+        SpdmAttestationStatus::SpdmDisabled => "spdm_disabled",
     });
     // Resolve the complete source job before aggregating, so obsolete devices
     // from earlier jobs cannot keep a machine failed. Aggregate within each machine
@@ -640,7 +646,7 @@ pub async fn list_device_ids_for_machine_id(
 ///
 /// The operator override travels with each row, normalised as every other
 /// status view normalises it, so a caller asking whether a device failed must
-/// ask [`SpdmDeviceAttestationDetails::failure_reason`] rather than read the
+/// ask [`SpdmDeviceAttestationDetails::failure`] rather than read the
 /// state: a waived failure still reads as `Failed`, and a device an operator
 /// failed still reads as `Passed`.
 ///
@@ -651,7 +657,7 @@ pub async fn get_newest_finished_attestations_for_machine_id(
 ) -> Result<Vec<SpdmDeviceAttestationDetails>, DatabaseError> {
     let query = r#"
         SELECT DISTINCT ON (device_id)
-            machine_id, device_id, job_id, state, started_at,
+            machine_id, device_id, job_id, state, failure_reason, started_at,
             cancelled_at AS cancellation_requested_at,
             CASE WHEN cancelled_at IS NOT NULL THEN COALESCE(cancellation_target, 'waive') END AS cancellation_target,
             completed_at
@@ -739,7 +745,7 @@ pub async fn get_latest_attestations_for_machine_id(
     // Match the status aggregate so historical failures cannot appear as current failures.
     let query = r#"
         SELECT DISTINCT ON (machine_id, device_id)
-            machine_id, device_id, job_id, ca_certificate, state, metadata, evidence, started_at,
+            machine_id, device_id, job_id, ca_certificate, state, failure_reason, metadata, evidence, started_at,
             cancelled_at AS cancellation_requested_at,
             CASE WHEN cancelled_at IS NOT NULL THEN COALESCE(cancellation_target, 'waive') END AS cancellation_target, completed_at
         FROM spdm_machine_devices_attestation
@@ -761,7 +767,7 @@ pub async fn get_attestations_for_job_id(
     job_id: &uuid::Uuid,
 ) -> Result<Vec<SpdmDeviceAttestationDetails>, DatabaseError> {
     let query = r#"
-        SELECT machine_id, device_id, job_id, ca_certificate, state, metadata, evidence, started_at,
+        SELECT machine_id, device_id, job_id, ca_certificate, state, failure_reason, metadata, evidence, started_at,
             cancelled_at AS cancellation_requested_at,
             CASE WHEN cancelled_at IS NOT NULL THEN COALESCE(cancellation_target, 'waive') END AS cancellation_target, completed_at
         FROM spdm_machine_devices_attestation
@@ -801,7 +807,7 @@ pub async fn load_snapshot_for_machine_and_device_id(
 ) -> Result<SpdmDeviceAttestation, DatabaseError> {
     let query = r#"
         SELECT
-            mda.machine_id, mda.device_id, mda.nonce, mda.state,
+            mda.machine_id, mda.device_id, mda.nonce, mda.state, mda.failure_reason,
             mda.metadata, mda.ca_certificate_link, mda.ca_certificate,
             mda.evidence_target, mda.evidence, mda.state_version,
             mda.state_outcome, mda.completed_at, mda.started_at,
@@ -878,8 +884,10 @@ pub async fn persist_outcome(
     Ok(())
 }
 
-/// `persist_controller_state` writes the state and supplied replacement version
-/// only when the device's state version matches `old_version`.
+/// `persist_controller_state` writes the state, its failure reason, and the supplied
+/// replacement version only when the device's state version matches `old_version`.
+/// A terminal state also sets `completed_at`, so the message recorded with it
+/// has the finish time.
 ///
 /// Returns `NotApplied(ControllerStateNotCurrent)` for a missing device or changed
 /// version; database failures remain errors. An accepted write stores
@@ -895,7 +903,8 @@ pub async fn persist_controller_state(
     let query = r#"
             UPDATE 
                 spdm_machine_devices_attestation
-            SET state= $1, state_version=$2
+            SET state= $1, state_version=$2, failure_reason = $7,
+                completed_at = CASE WHEN $8 THEN COALESCE(completed_at, now()) ELSE completed_at END
             WHERE machine_id = $3 AND device_id = $4 AND job_id = $5 AND state_version = $6
         "#;
     let rows_affected = sqlx::query(query)
@@ -905,6 +914,8 @@ pub async fn persist_controller_state(
         .bind(&object_id.1)
         .bind(object_id.2)
         .bind(old_version)
+        .bind(new_state.failure_reason().map(<&'static str>::from))
+        .bind(new_state.is_terminal())
         .execute(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?
@@ -939,9 +950,12 @@ pub async fn update_history(
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use carbide_test_support::Outcome::{FailsWith, Yields};
     use carbide_test_support::{Case, check_cases_async};
     use carbide_uuid::machine::{MachineIdSource, MachineType};
+    use model::attestation::spdm::{SpdmFailure, SpdmFailureReason};
 
     use super::*;
     use crate::TransactionVending as _;
@@ -972,7 +986,7 @@ mod tests {
             ("GPU_1", SpdmAttestationState::Passed, true, false),
             (
                 "GPU_2",
-                SpdmAttestationState::Failed("verification failed".into()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("verification failed")),
                 true,
                 false,
             ),
@@ -1058,6 +1072,147 @@ mod tests {
     }
 
     #[crate::sqlx_test]
+    async fn failure_reason_is_stored_beside_the_state(pool: sqlx::PgPool) -> eyre::Result<()> {
+        let machine_id = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [0x75; 32],
+            MachineType::Host,
+        );
+        let job_id = uuid::Uuid::new_v4();
+        let version = ConfigVersion::initial();
+        let mut txn = pool.txn_begin().await?;
+        sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}'::jsonb)")
+            .bind(machine_id)
+            .execute(&mut *txn)
+            .await?;
+        for device_id in ["GPU_0", "GPU_1"] {
+            sqlx::query(
+                "INSERT INTO spdm_machine_devices_attestation
+                 (machine_id, device_id, nonce, state, state_version, job_id, started_at)
+                 VALUES ($1, $2, gen_random_uuid(), $3, $4, $5, now())",
+            )
+            .bind(machine_id)
+            .bind(device_id)
+            .bind(sqlx::types::Json(SpdmAttestationState::FetchMetadata))
+            .bind(version)
+            .bind(job_id)
+            .execute(&mut *txn)
+            .await?;
+            let failed = SpdmAttestationState::Failed(SpdmFailure::new(
+                SpdmFailureReason::NonceMismatch,
+                "nonce mismatch",
+            ));
+            assert_eq!(
+                persist_controller_state(
+                    &mut txn,
+                    &SpdmObjectId(machine_id, device_id.into(), job_id),
+                    version,
+                    version.increment(),
+                    &failed,
+                )
+                .await?,
+                ConditionalWrite::Applied(())
+            );
+        }
+        // A newer build may store a reason this build does not know.
+        sqlx::query(
+            "UPDATE spdm_machine_devices_attestation SET failure_reason = 'NoSuchReason'
+             WHERE device_id = 'GPU_1'",
+        )
+        .execute(&mut *txn)
+        .await?;
+
+        let stored: Vec<(serde_json::Value, Option<String>)> = sqlx::query_as(
+            "SELECT state, failure_reason FROM spdm_machine_devices_attestation
+             WHERE job_id = $1 ORDER BY device_id",
+        )
+        .bind(job_id)
+        .fetch_all(&mut *txn)
+        .await?;
+        assert_eq!(
+            stored,
+            vec![
+                (
+                    serde_json::json!({"Failed": "nonce mismatch"}),
+                    Some("NonceMismatch".to_string())
+                ),
+                (
+                    serde_json::json!({"Failed": "nonce mismatch"}),
+                    Some("NoSuchReason".to_string())
+                ),
+            ],
+            "the state keeps the shape older readers parse"
+        );
+        let mut read = get_attestations_for_job_id(&mut txn, &job_id).await?;
+        read.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        assert_eq!(
+            read.into_iter().map(|details| details.state).collect_vec(),
+            vec![
+                SpdmAttestationState::Failed(SpdmFailure::new(
+                    SpdmFailureReason::NonceMismatch,
+                    "nonce mismatch"
+                )),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("nonce mismatch")),
+            ],
+            "an unknown reason reads as none"
+        );
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn a_terminal_state_is_completed_in_the_same_write(
+        pool: sqlx::PgPool,
+    ) -> eyre::Result<()> {
+        let machine_id = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [0x76; 32],
+            MachineType::Host,
+        );
+        let object_id = SpdmObjectId(machine_id, "GPU_0".into(), uuid::Uuid::new_v4());
+        let version = ConfigVersion::initial();
+        let mut txn = pool.txn_begin().await?;
+        sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}'::jsonb)")
+            .bind(machine_id)
+            .execute(&mut *txn)
+            .await?;
+        sqlx::query(
+            "INSERT INTO spdm_machine_devices_attestation
+             (machine_id, device_id, nonce, state, state_version, job_id, started_at)
+             VALUES ($1, $2, gen_random_uuid(), $3, $4, $5, now())",
+        )
+        .bind(machine_id)
+        .bind(&object_id.1)
+        .bind(sqlx::types::Json(SpdmAttestationState::FetchMetadata))
+        .bind(version)
+        .bind(object_id.2)
+        .execute(&mut *txn)
+        .await?;
+
+        let mut completed = Vec::new();
+        let mut current = version;
+        for state in [
+            SpdmAttestationState::FetchMetadata,
+            SpdmAttestationState::Passed,
+        ] {
+            let next = current.increment();
+            assert_eq!(
+                persist_controller_state(&mut txn, &object_id, current, next, &state).await?,
+                ConditionalWrite::Applied(())
+            );
+            current = next;
+            let completed_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+                "SELECT completed_at FROM spdm_machine_devices_attestation WHERE job_id = $1",
+            )
+            .bind(object_id.2)
+            .fetch_one(&mut *txn)
+            .await?;
+            completed.push(completed_at.is_some());
+        }
+        assert_eq!(completed, vec![false, true]);
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
     async fn cancellation_requests_wait_for_recovery_decisions(
         pool: sqlx::PgPool,
     ) -> eyre::Result<()> {
@@ -1079,7 +1234,7 @@ mod tests {
         )
         .bind(machine_id)
         .bind(sqlx::types::Json(SpdmAttestationState::Failed(
-            "verification failed".into(),
+            SpdmFailure::unknown("verification failed"),
         )))
         .bind(job_id)
         .execute(&mut *txn)
@@ -1188,7 +1343,7 @@ mod tests {
             ("GPU_0", SpdmAttestationState::Passed),
             (
                 "GPU_1",
-                SpdmAttestationState::Failed("verification failed".to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("verification failed")),
             ),
         ] {
             sqlx::query(
@@ -1289,7 +1444,9 @@ mod tests {
                 input: Input {
                     cancellation_target: None,
                     machine_seeds: &[2, 1],
-                    gpu_0_state: SpdmAttestationState::Failed("verification failed".to_string()),
+                    gpu_0_state: SpdmAttestationState::Failed(SpdmFailure::unknown(
+                        "verification failed",
+                    )),
                     expected_status: SpdmAttestationStatus::Failed,
                 },
                 expect: Yields(Observation {
@@ -1318,7 +1475,9 @@ mod tests {
                 scenario: "a completed failure can be waived without changing its evidence result",
                 input: Input {
                     machine_seeds: &[4],
-                    gpu_0_state: SpdmAttestationState::Failed("verification failed".into()),
+                    gpu_0_state: SpdmAttestationState::Failed(SpdmFailure::unknown(
+                        "verification failed",
+                    )),
                     expected_status: SpdmAttestationStatus::Waived,
                     cancellation_target: Some(SpdmCancellationTarget::Waive),
                 },
@@ -1517,7 +1676,7 @@ mod tests {
                 -2,
                 "removed",
                 true,
-                SpdmAttestationState::Failed("obsolete failure".to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("obsolete failure")),
             ),
             (
                 machines[0],
@@ -1533,7 +1692,7 @@ mod tests {
                 0,
                 "GPU_0",
                 false,
-                SpdmAttestationState::Failed("external failure".to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("external failure")),
             ),
             (
                 machines[1],
@@ -1643,7 +1802,7 @@ mod tests {
             .execute(&mut *txn)
             .await?;
 
-        let failed = SpdmAttestationState::Failed("bad measurement".to_string());
+        let failed = SpdmAttestationState::Failed(SpdmFailure::unknown("bad measurement"));
         let now = chrono::Utc::now();
         // The older attempt of each pair is the one an hour back.
         let attempts = [
@@ -1695,18 +1854,29 @@ mod tests {
 
         let newest = get_newest_finished_attestations_for_machine_id(&mut txn, &machine_id).await?;
 
-        let effective: Vec<(&str, Option<&str>)> = newest
+        let effective: Vec<(&str, Option<SpdmFailure>)> = newest
             .iter()
-            .map(|details| (details.device_id.as_str(), details.failure_reason()))
+            .map(|details| {
+                (
+                    details.device_id.as_str(),
+                    details.failure().map(Cow::into_owned),
+                )
+            })
             .collect();
         assert_eq!(
             effective,
             vec![
-                ("GPU_0", Some("bad measurement")),
+                ("GPU_0", Some(SpdmFailure::unknown("bad measurement"))),
                 ("GPU_1", None),
                 ("GPU_3", None),
                 ("GPU_4", None),
-                ("GPU_5", Some("Failed by operator")),
+                (
+                    "GPU_5",
+                    Some(SpdmFailure::new(
+                        SpdmFailureReason::FailedByOperator,
+                        "Failed by operator"
+                    ))
+                ),
             ],
             "a later unfinished attempt must not hide an earlier failure, a later \
              pass must replace it, a waiver must suppress a stored failure, an \
@@ -1748,7 +1918,7 @@ mod tests {
             .bind(machine_id)
             .bind("GPU_0")
             .bind(sqlx::types::Json(SpdmAttestationState::Failed(
-                "bad measurement".to_string(),
+                SpdmFailure::unknown("bad measurement"),
             )))
             .bind(failed_job)
             .bind(now - chrono::Duration::minutes(60))
@@ -1793,9 +1963,15 @@ mod tests {
         assert_eq!(
             newest
                 .iter()
-                .map(|details| (details.device_id.as_str(), details.failure_reason()))
+                .map(|details| (
+                    details.device_id.as_str(),
+                    details.failure().map(Cow::into_owned)
+                ))
                 .collect::<Vec<_>>(),
-            vec![("GPU_0", Some("bad measurement")), ("GPU_1", None)],
+            vec![
+                ("GPU_0", Some(SpdmFailure::unknown("bad measurement"))),
+                ("GPU_1", None)
+            ],
             "the failure a device is being retried for must survive later jobs \
              that leave the device out"
         );

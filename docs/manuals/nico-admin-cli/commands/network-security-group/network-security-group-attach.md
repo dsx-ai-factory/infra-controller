@@ -12,7 +12,7 @@ group to a VPC or instance
 ```text
 nico-admin-cli network-security-group attach <-n|--id>
 [-v|--vpc-id] [-i|--instance-id]
-[--extended] [--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -33,24 +33,6 @@ Optional, VPC ID that should have the network security group applied
 
 Optional, Instance ID that should have the network security group
 applied
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

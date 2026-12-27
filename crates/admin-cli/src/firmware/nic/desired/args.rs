@@ -45,8 +45,7 @@ No devices and empty device fields. An absent observation reads Not observed in 
 ASCII/CSV and null in JSON/YAML. Missing table values are blank.
 
 Output defaults to stdout. --output requires a path that does not exist; the \
-file is created before the operation, even if the operation later fails. \
---sort-by and --extended have no effect.",
+file is created before the operation, even if the operation later fails.",
     after_long_help = "\
 EXAMPLES:
 

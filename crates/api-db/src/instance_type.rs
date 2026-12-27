@@ -153,7 +153,6 @@ pub async fn find_by_ids(
 
     builder
         .build_query_as()
-        .bind(instance_type_ids)
         .fetch_all(txn)
         .await
         .map_err(|err| DatabaseError::query(builder.sql(), err))

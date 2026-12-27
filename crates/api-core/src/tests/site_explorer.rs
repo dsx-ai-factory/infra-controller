@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use carbide_instrument::testing::MetricsCapture;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
+use carbide_secrets::credentials::Credentials;
 use carbide_site_explorer::MachineCreator;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use common::api_fixtures::TestEnv;
@@ -1028,10 +1029,12 @@ async fn test_get_machine_position_info(pool: PgPool) -> Result<(), Box<dyn std:
     Ok(())
 }
 
-/// A host GPU reports the SKU of the GPU chassis with its serial in the host
-/// BMC's Site Explorer report; GPUs without such a chassis report none.
+/// A GB200 host reports the distinct SKUs of the GPU chassis in its BMC's Site
+/// Explorer report. A serial on two GPU chassis with different SKUs, as on real
+/// GB200 trays, gives its GPU no SKU, while a serial whose chassis agree gives
+/// its GPU that SKU.
 #[sqlx_test]
-async fn test_find_machines_by_ids_reports_gpu_sku_from_host_bmc_report(
+async fn test_find_machines_by_ids_reports_gpu_skus_from_host_bmc_report(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = api_fixtures::create_test_env(pool).await;
@@ -1052,12 +1055,23 @@ async fn test_find_machines_by_ids_reports_gpu_sku_from_host_bmc_report(
         .pop()
         .expect("host should have a Site Explorer report");
     let mut report = existing.report;
-    report.chassis.push(Chassis {
-        id: "HGX_GPU_0".to_string(),
-        serial_number: Some("1654422005699".to_string()),
-        sku: Some("0x6C070000".to_string()),
-        ..Default::default()
-    });
+    report.chassis.extend(
+        [
+            ("HGX_GPU_0", "1654422005699", "0xF1050000"),
+            ("HGX_GPU_1", "1654422005699", "0xF3050000"),
+            ("HGX_GPU_2", "1754422005699", "0xF1050000"),
+            ("HGX_GPU_3", "1754422005699", "0xF3050000"),
+            ("HGX_GPU_4", "1854422005699", "0xF1050000"),
+            ("HGX_GPU_5", "1854422005699", "0xF1050000"),
+        ]
+        .map(|(id, serial_number, sku)| Chassis {
+            id: id.to_string(),
+            model: Some("NVIDIA GB200".to_string()),
+            serial_number: Some(serial_number.to_string()),
+            sku: Some(sku.to_string()),
+            ..Default::default()
+        }),
+    );
     assert_eq!(
         db::explored_endpoints::try_update(
             bmc_ip,
@@ -1072,10 +1086,11 @@ async fn test_find_machines_by_ids_reports_gpu_sku_from_host_bmc_report(
     txn.commit().await?;
 
     let machine = host.rpc_machine().await;
-    let gpus = &machine
-        .status
+    let status = machine.status.as_ref().expect("host should have a status");
+    assert_eq!(status.gpu_skus, vec!["0xF1050000", "0xF3050000"]);
+    let gpus = &status
+        .discovery_info
         .as_ref()
-        .and_then(|status| status.discovery_info.as_ref())
         .expect("host should have discovery info")
         .gpus;
     assert_eq!(
@@ -1083,9 +1098,9 @@ async fn test_find_machines_by_ids_reports_gpu_sku_from_host_bmc_report(
             .map(|gpu| (gpu.serial.as_str(), gpu.sku.as_deref()))
             .collect::<Vec<_>>(),
         vec![
-            ("1654422005699", Some("0x6C070000")),
+            ("1654422005699", None),
             ("1754422005699", None),
-            ("1854422005699", None),
+            ("1854422005699", Some("0xF1050000")),
             ("1954422005699", None),
         ],
     );
@@ -1606,6 +1621,19 @@ async fn test_refresh_endpoint_report_rejects_duplicate_refresh(
     let env = common::api_fixtures::create_test_env(pool.clone()).await;
     let mh = common::api_fixtures::create_managed_host(&env).await;
     let bmc_ip = host_bmc_ip(&env, &mh).await?;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    env.endpoint_explorer.set_bmc_root_credential_loader({
+        let (started, release) = (started.clone(), release.clone());
+        move |_| {
+            let (started, release) = (started.clone(), release.clone());
+            Box::pin(async move {
+                started.notify_one();
+                release.notified().await;
+                Ok(Credentials::new("root", "test-root"))
+            })
+        }
+    });
     let blocker = env.endpoint_explorer.block_next_exploration();
     let api = env.api.clone();
     let first_refresh = tokio::spawn(async move {
@@ -1614,15 +1642,24 @@ async fn test_refresh_endpoint_report_rejects_duplicate_refresh(
         }))
         .await
     });
-    blocker.wait_until_started().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), started.notified()).await?;
+    env.endpoint_explorer.set_bmc_root_credential_loader(|_| {
+        panic!("a duplicate refresh must not start another credential lookup")
+    });
+    let duplicate = || {
+        env.api
+            .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+                ip_address: bmc_ip.to_string(),
+            }))
+    };
+    assert_eq!(
+        duplicate().await.unwrap_err().code(),
+        tonic::Code::AlreadyExists
+    );
+    release.notify_one();
 
-    let err = env
-        .api
-        .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
-            ip_address: bmc_ip.to_string(),
-        }))
-        .await
-        .unwrap_err();
+    blocker.wait_until_started().await;
+    let err = duplicate().await.unwrap_err();
 
     blocker.release();
     first_refresh.await??;
@@ -1633,6 +1670,78 @@ async fn test_refresh_endpoint_report_rejects_duplicate_refresh(
         "error should identify the locked endpoint"
     );
 
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_refresh_preserves_authentication_lockout_when_credentials_are_missing(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = common::api_fixtures::create_test_env(pool).await;
+    let mh = common::api_fixtures::create_managed_host(&env).await;
+    let bmc_ip = host_bmc_ip(&env, &mh).await?;
+    let refresh = || {
+        env.api
+            .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+                ip_address: bmc_ip.to_string(),
+            }))
+    };
+    let unauthorized = EndpointExplorationError::Unauthorized {
+        details: "rejected password".to_string(),
+        response_body: None,
+        response_code: Some(401),
+    };
+    env.endpoint_explorer
+        .insert_endpoint_result(bmc_ip, Err(unauthorized.clone()));
+    refresh().await?;
+    let calls = endpoint_explore_call_count(&env, bmc_ip);
+
+    for (previous, lookup) in [
+        (unauthorized, Ok(Credentials::new("root", "test-root"))),
+        (
+            EndpointExplorationError::AvoidLockout,
+            Err(EndpointExplorationError::SecretsEngineError {
+                cause: "test backend failure".to_string(),
+            }),
+        ),
+    ] {
+        let mut txn = env.pool.txn_begin().await?;
+        db::explored_endpoints::request_exploration_for_addresses(&[bmc_ip], txn.as_mut()).await?;
+        txn.commit().await?;
+        let before = explored_endpoint(&env, bmc_ip).await?;
+        assert_eq!(before.report.last_exploration_error, Some(previous));
+        assert!(before.exploration_requested);
+        env.endpoint_explorer.set_bmc_root_credential_loader(|_| {
+            Box::pin(async {
+                Err(EndpointExplorationError::MissingCredentials {
+                    key: "per-bmc".to_string(),
+                    cause: "missing credential".to_string(),
+                })
+            })
+        });
+        let error = refresh().await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("credential add-bmc"));
+        assert_eq!(explored_endpoint(&env, bmc_ip).await?, before);
+        assert_eq!(endpoint_explore_call_count(&env, bmc_ip), calls);
+
+        env.endpoint_explorer
+            .set_bmc_root_credential_loader(move |_| {
+                let lookup = lookup.clone();
+                Box::pin(async move { lookup })
+            });
+        refresh().await?;
+        let after = explored_endpoint(&env, bmc_ip).await?;
+        assert_eq!(
+            after.report_version.version_nr(),
+            before.report_version.version_nr() + 1
+        );
+        assert_eq!(
+            after.report.last_exploration_error,
+            Some(EndpointExplorationError::AvoidLockout)
+        );
+        assert_eq!(endpoint_explore_call_count(&env, bmc_ip), calls);
+    }
     Ok(())
 }
 
@@ -1772,14 +1881,56 @@ async fn test_refresh_endpoint_report_failure_persists_error_and_bumps_version(
         .await?,
         db::ConditionalWrite::Applied(())
     );
+    db::explored_endpoints::request_exploration_for_addresses(&[bmc_ip], txn.as_mut()).await?;
+    db::explored_endpoints::set_waiting_for_explorer_refresh(bmc_ip, txn.as_mut()).await?;
     txn.commit().await?;
-    let initial_version = explored_endpoint(&env, bmc_ip).await?.report_version;
-    env.endpoint_explorer.insert_endpoint_result(
-        bmc_ip,
-        Err(EndpointExplorationError::Unreachable {
-            details: Some("refresh failure".to_string()),
-        }),
+    let baseline = explored_endpoint(&env, bmc_ip).await?;
+    assert!(baseline.exploration_requested && baseline.waiting_for_explorer_refresh);
+    let backend_failure = EndpointExplorationError::SecretsEngineError {
+        cause: "test backend failure".to_string(),
+    };
+    env.endpoint_explorer.set_bmc_root_credential_loader({
+        let backend_failure = backend_failure.clone();
+        move |_| {
+            let backend_failure = backend_failure.clone();
+            Box::pin(async move { Err(backend_failure) })
+        }
+    });
+    let failure = env
+        .api
+        .explore(Request::new(rpc::forge::BmcEndpointRequest {
+            ip_address: bmc_ip.to_string(),
+            mac_address: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(failure.code(), tonic::Code::Internal);
+    assert!(failure.message().contains("test backend failure"));
+    env.api
+        .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+            ip_address: bmc_ip.to_string(),
+        }))
+        .await?;
+    let after_lookup_failure = explored_endpoint(&env, bmc_ip).await?;
+    assert_eq!(
+        after_lookup_failure.report.last_exploration_error.as_ref(),
+        Some(&backend_failure)
     );
+    assert_eq!(
+        after_lookup_failure.report_version.version_nr(),
+        baseline.report_version.version_nr() + 1
+    );
+    assert!(!after_lookup_failure.exploration_requested);
+    assert!(!after_lookup_failure.waiting_for_explorer_refresh);
+
+    env.endpoint_explorer.set_bmc_root_credential_loader(|_| {
+        Box::pin(async { Ok(Credentials::new("root", "test-root")) })
+    });
+    let probe_failure = EndpointExplorationError::Unreachable {
+        details: Some("refresh failure".to_string()),
+    };
+    env.endpoint_explorer
+        .insert_endpoint_result(bmc_ip, Err(probe_failure.clone()));
 
     env.api
         .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
@@ -1789,11 +1940,13 @@ async fn test_refresh_endpoint_report_failure_persists_error_and_bumps_version(
 
     let refreshed = explored_endpoint(&env, bmc_ip).await?;
     assert!(
-        refreshed.report_version.version_nr() > initial_version.version_nr(),
+        refreshed.report_version.version_nr() > after_lookup_failure.report_version.version_nr(),
         "failed refresh should still bump report version"
     );
-    assert!(
-        refreshed.report.last_exploration_error.is_some(),
+    assert!(!refreshed.exploration_requested);
+    assert_eq!(
+        refreshed.report.last_exploration_error,
+        Some(probe_failure),
         "failed refresh should persist the exploration error"
     );
     assert_eq!(

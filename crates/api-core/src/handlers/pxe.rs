@@ -27,6 +27,22 @@ use crate::handlers::client_resolution::{
 };
 use crate::ipxe::{PxeInstructionRequest, PxeInstructions, PxeInstructionsInput};
 
+/// Selects the `pxe_url_override` value returned to `nico-pxe`.
+///
+/// Returns `external_override` unchanged when it is `Some`, including
+/// `Some("")`. When `external_override` is `None`, returns
+/// `nico_pxe_service_url` if it is nonempty, or `None` so `nico-pxe` uses
+/// `CARBIDE_PXE_URL`.
+fn resolve_pxe_url_override(api: &Api, external_override: Option<String>) -> Option<String> {
+    external_override.or_else(|| {
+        api.runtime_config
+            .nico_pxe_service_url
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .map(str::to_owned)
+    })
+}
+
 // The carbide pxe server makes this RPC call
 pub(crate) async fn get_pxe_instructions(
     api: &Api,
@@ -86,7 +102,7 @@ pub(crate) async fn get_pxe_instructions(
     Ok(Response::new(rpc::PxeInstructions {
         pxe_script,
         api_url_override,
-        pxe_url_override,
+        pxe_url_override: resolve_pxe_url_override(api, pxe_url_override),
         static_pxe_url_override,
     }))
 }
@@ -110,13 +126,15 @@ pub(crate) async fn get_cloud_init_instructions(
     // dual stacking interfaces, none of that means much until DHCPv6 is working
     // to actually hand those addresses out.
 
-    // Keep address ownership, readiness, and response material in one
-    // transaction. Instance allocation takes ACCESS EXCLUSIVE on
-    // instance_addresses, so a second owner cannot appear while Core selects
-    // tenant data.
+    // Read address ownership, host state, and instance data from the same
+    // snapshot so the host-interface fallback cannot cross a reassignment.
     let mut txn = api.txn_begin().await?;
+    db::set_read_only_snapshot(&mut txn).await?;
     let instructions = resolve_cloud_init_instructions(api, txn.as_pgconn(), ip).await?;
     txn.commit().await?;
 
-    Ok(Response::new(instructions))
+    Ok(Response::new(rpc::CloudInitInstructions {
+        pxe_url_override: resolve_pxe_url_override(api, instructions.pxe_url_override),
+        ..instructions
+    }))
 }

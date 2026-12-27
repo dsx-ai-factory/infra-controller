@@ -25,7 +25,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
-use bmc_platform::{BiosStatus, ConsoleState, DriverOutcome, PlatformError};
+use bmc_platform::{BiosStatus, ConsoleState, DriverOutcome, IpAddressFamily, PlatformError};
 
 use crate::checks::context::CheckCx;
 use crate::checks::errors::failed;
@@ -62,7 +62,7 @@ pub(super) async fn bios_apply(cx: &CheckCx<'_>) -> Step {
     let boot_interface = cx.inputs().boot_interface();
     let boot_interface = boot_interface.as_ref();
     let status = bios
-        .status(profile, boot_interface)
+        .status_for_family(profile, boot_interface, IpAddressFamily::Ipv4)
         .await
         .and_then(|status| {
             if only_unreported_differ(&status) {
@@ -83,7 +83,7 @@ pub(super) async fn bios_apply(cx: &CheckCx<'_>) -> Step {
         cx,
         async || {
             let status = bios
-                .status(profile, boot_interface)
+                .status_for_family(profile, boot_interface, IpAddressFamily::Ipv4)
                 .await
                 .map_err(failed("status"))?;
             Ok((!status.is_applied).then(|| NotInEffect {
@@ -101,7 +101,7 @@ pub(super) async fn bios_apply(cx: &CheckCx<'_>) -> Step {
             }))
         },
         async || {
-            bios.apply(profile, boot_interface)
+            bios.apply_for_family(profile, boot_interface, IpAddressFamily::Ipv4)
                 .await
                 .map_err(failed("apply"))
         },
@@ -133,11 +133,23 @@ pub(super) async fn boot_order_configure(cx: &CheckCx<'_>) -> Step {
         cx,
         async || {
             let status = boot_order
-                .status(&selector)
+                .status_for_family(&selector, IpAddressFamily::Ipv4)
                 .await
                 .map_err(failed("status"))?;
-            Ok((!status.is_configured())
-                .then(|| NotInEffect::described(boot_order_summary(status))))
+            if status.is_configured() {
+                return Ok(None);
+            }
+            let first = match boot_order.current().await {
+                Ok(current) => current
+                    .entries
+                    .first()
+                    .map_or_else(|| "empty".to_string(), ToString::to_string),
+                Err(error) => format!("unreadable ({error})"),
+            };
+            Ok(Some(NotInEffect::described(format!(
+                "{}; first: {first}",
+                boot_order_summary(status)
+            ))))
         },
         // The BMC lists a boot option only once the host has booted with the
         // BIOS settings that create it, a while after they read back.
@@ -146,7 +158,10 @@ pub(super) async fn boot_order_configure(cx: &CheckCx<'_>) -> Step {
                 cx,
                 BOOT_OPTION_TIMEOUT,
                 SETTLE_POLL_INTERVAL,
-                async || match boot_order.configure(&selector).await {
+                async || match boot_order
+                    .configure_for_family(&selector, IpAddressFamily::Ipv4)
+                    .await
+                {
                     Ok(outcome) => Attempt::Done(outcome),
                     Err(PlatformError::MissingBootOption { description }) => {
                         Attempt::NotYet(format!("the BMC does not list {description} yet"))

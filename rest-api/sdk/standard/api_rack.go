@@ -700,7 +700,7 @@ Org must have an Infrastructure Provider entity. User must have authorization ro
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
-	@param id ID of the Rack
+	@param id External inventory Rack ID
 	@return ApiFirmwareUpdateRackRequest
 */
 func (a *RackAPIService) FirmwareUpdateRack(ctx context.Context, org string, id string) ApiFirmwareUpdateRackRequest {
@@ -1501,6 +1501,262 @@ func (a *RackAPIService) GetRackExecute(r ApiGetRackRequest) (*Rack, *http.Respo
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 404 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 504 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	err = a.client.decode(&localVarReturnValue, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+	if err != nil {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: err.Error(),
+		}
+		return localVarReturnValue, localVarHTTPResponse, newErr
+	}
+
+	return localVarReturnValue, localVarHTTPResponse, nil
+}
+
+type ApiGetRackFirmwareStateRequest struct {
+	ctx        context.Context
+	ApiService *RackAPIService
+	org        string
+	id         string
+	siteId     *string
+}
+
+// ID of the Site that owns the rack.
+func (r ApiGetRackFirmwareStateRequest) SiteId(siteId string) ApiGetRackFirmwareStateRequest {
+	r.siteId = &siteId
+	return r
+}
+
+func (r ApiGetRackFirmwareStateRequest) Execute() (*RackFirmwareState, *http.Response, error) {
+	return r.ApiService.GetRackFirmwareStateExecute(r)
+}
+
+/*
+GetRackFirmwareState Get Rack firmware state
+
+Read installed and expected firmware for every current rack inventory member, with recorded actions and outstanding firmware tasks. Accepts an external inventory rack ID, not a rack name or internal UUID. This request does not start an update.
+
+Org must have an Infrastructure Provider entity. User must have the Provider Admin role in that Org. The Site must belong to that Provider and have the `flow` capability enabled.
+
+Root `actual` and `desired` count collection availability independently. `reporting` includes empty collections and collections containing failed entries; `unsupported` counts unsupported inventory kinds or explicit unsupported backend reads; `unavailable` counts other missing collections. These categories sum to `total`. The counts do not summarize installed versions, update completion, or whether firmware matches its expectations. An empty rack has zero counts and an empty `components` list.
+
+Every current, non-deleted inventory member appears in `components`, including unlinked and unsupported types. Known types follow `Unknown`, `Compute`, `NVSwitch`, `PowerShelf`, `TORSwitch`, `UMS`, `CDU`, with deterministic inventory order within each type rather than external ID order. Future service types displayed as `Unknown` retain their service position. An unlinked component's position is not a stable identity across reads. Installed and expected firmware use the same fields as the tray endpoint.
+
+Each component keeps its own actions and action read errors. Root `operations.tasks` contains each outstanding firmware task once, ordered by creation time then task UUID. Component task references follow that root order and identify recorded selections, including unlinked or unsupported members. Firmware work on a shelf does not imply selection of other rack members. Task selections can include moved or removed members when retained inventory still resolves their identities. Target identities come from inventory at read time, including soft-deleted rows; they are not historical copies saved with the task. Unavailable identities set the task's `rackId` and `targets` to null with `targetsError`, preserving its other metadata. Internal inventory UUIDs never substitute for external IDs.
+
+Servers emit every response field they support, including explicit null values. Null indicates unavailable or inapplicable data as documented on each field. Successful empty lists are arrays with a null corresponding read error. Missing firmware and operation sections report `Unsupported`; missing coverage summaries have zero counts. Installed firmware, expectations, actions and tasks are read independently and can reflect different instants. A `Running` task does not prove hardware dispatch or correlate to an action. A component whose read fails or reaches its deadline reports that error; other components keep their collected results, and tasks remain independently available.
+
+The site service gives inventory and dependency reads a shared budget of at most 30 seconds. An inventory deadline fails the request with HTTP 504; a deadline in an independently collected section can instead appear as `DeadlineExceeded` in an HTTP 200 response. The HTTP wait is separate: a caller deadline or disconnect can stop the wait while the bounded site read continues, and a retry can join that read. An explicit response that the firmware state method is unimplemented returns HTTP 501; a site worker that cannot execute the request can instead time out.
+
+More than 256 outstanding firmware tasks across the rack reports `operations.tasksError: LimitExceeded`, also reflected in component task references. Context is collected only for firmware tasks waiting for admission, which have REST status `Pending`. Admitted pending tasks and running tasks have null `waitingContext`. The separate context limit is 256 nonterminal tasks of all types; exceeding it reports `waitingContext.error: LimitExceeded` while retaining firmware tasks. Flow limits the encoded proxy response to 1,991,680 bytes, independently of HTTP response size. It first replaces nonempty successful waiting-context lists with `LimitExceeded`, preserving empty contexts and existing errors. If the response still exceeds the allowance, the request fails with HTTP 429. Components, tasks, actions and complete target selections are never truncated to fit.
+
+	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
+	@param org Name of the Org
+	@param id External inventory Rack ID. The decoded ID must be valid UTF-8 without NUL characters. Preserve its exact spelling, including case, spaces and literal percent escapes.
+	@return ApiGetRackFirmwareStateRequest
+*/
+func (a *RackAPIService) GetRackFirmwareState(ctx context.Context, org string, id string) ApiGetRackFirmwareStateRequest {
+	return ApiGetRackFirmwareStateRequest{
+		ApiService: a,
+		ctx:        ctx,
+		org:        org,
+		id:         id,
+	}
+}
+
+// Execute executes the request
+//
+//	@return RackFirmwareState
+func (a *RackAPIService) GetRackFirmwareStateExecute(r ApiGetRackFirmwareStateRequest) (*RackFirmwareState, *http.Response, error) {
+	var (
+		localVarHTTPMethod  = http.MethodGet
+		localVarPostBody    interface{}
+		formFiles           []formFile
+		localVarReturnValue *RackFirmwareState
+	)
+
+	localBasePath, err := a.client.cfg.ServerURLWithContext(r.ctx, "RackAPIService.GetRackFirmwareState")
+	if err != nil {
+		return localVarReturnValue, nil, &GenericOpenAPIError{error: err.Error()}
+	}
+
+	localVarPath := localBasePath + "/v2/org/{org}/nico/rack/{id}/firmware"
+	localVarPath = strings.Replace(localVarPath, "{"+"org"+"}", url.PathEscape(parameterValueToString(r.org, "org")), -1)
+	localVarPath = strings.Replace(localVarPath, "{"+"id"+"}", url.PathEscape(parameterValueToString(r.id, "id")), -1)
+
+	localVarHeaderParams := make(map[string]string)
+	localVarQueryParams := url.Values{}
+	localVarFormParams := url.Values{}
+	if strlen(r.id) < 1 {
+		return localVarReturnValue, nil, reportError("id must have at least 1 elements")
+	}
+	if r.siteId == nil {
+		return localVarReturnValue, nil, reportError("siteId is required and must be specified")
+	}
+
+	parameterAddToHeaderOrQuery(localVarQueryParams, "siteId", r.siteId, "form", "")
+	// to determine the Content-Type header
+	localVarHTTPContentTypes := []string{}
+
+	// set Content-Type header
+	localVarHTTPContentType := selectHeaderContentType(localVarHTTPContentTypes)
+	if localVarHTTPContentType != "" {
+		localVarHeaderParams["Content-Type"] = localVarHTTPContentType
+	}
+
+	// to determine the Accept header
+	localVarHTTPHeaderAccepts := []string{"application/json"}
+
+	// set Accept header
+	localVarHTTPHeaderAccept := selectHeaderAccept(localVarHTTPHeaderAccepts)
+	if localVarHTTPHeaderAccept != "" {
+		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
+	}
+	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
+	if err != nil {
+		return localVarReturnValue, nil, err
+	}
+
+	localVarHTTPResponse, err := a.client.callAPI(req)
+	if err != nil || localVarHTTPResponse == nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	localVarBody, err := io.ReadAll(localVarHTTPResponse.Body)
+	localVarHTTPResponse.Body.Close()
+	localVarHTTPResponse.Body = io.NopCloser(bytes.NewBuffer(localVarBody))
+	if err != nil {
+		return localVarReturnValue, localVarHTTPResponse, err
+	}
+
+	if localVarHTTPResponse.StatusCode >= 300 {
+		newErr := &GenericOpenAPIError{
+			body:  localVarBody,
+			error: localVarHTTPResponse.Status,
+		}
+		if localVarHTTPResponse.StatusCode == 400 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 401 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 403 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 404 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 412 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 429 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 500 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 501 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 502 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 503 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {

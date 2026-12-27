@@ -264,6 +264,53 @@ async fn configure_switch_certificate_returns_a_usable_job() {
     );
 }
 
+/// The mTLS-disable RPC returns a durable parent job whose child tracks the
+/// requested switch through generic job-status polling.
+#[tokio::test]
+async fn disable_switch_mtls_returns_a_pollable_parent_and_child() {
+    use librms::protos::rack_manager as rms;
+
+    let url = serve_with(vec![a_switch()]).await;
+    let mut client = RackManagerClient::connect(url).await.unwrap();
+    let node_id = "02:00:11:11:22:22";
+    let response = client
+        .batch_disable_switch_mtls(rms::BatchDisableSwitchMtlsRequest {
+            nodes: Some(rms::NodeSet {
+                nodes: vec![node_info(node_id, node_id)],
+            }),
+            services: vec![rms::SwitchService::NvueApi as i32],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+
+    let batch = response.response.expect("mTLS disable returns a batch");
+    assert_eq!(batch.status, rms::ReturnCode::Success as i32);
+    assert!(!batch.job_id.is_empty());
+    assert_eq!(batch.node_results.len(), 1);
+    assert_eq!(batch.node_results[0].node_id, node_id);
+    assert_eq!(
+        batch.node_results[0].status,
+        rms::ReturnCode::Success as i32
+    );
+
+    let response = poll_parent(&mut client, &batch.job_id).await;
+    assert_eq!(response.job_states.len(), 2, "parent plus one child");
+    let parent = &response.job_states[0];
+    let child = &response.job_states[1];
+    assert_eq!(
+        parent.execution_state,
+        rms::JobExecutionState::Completed as i32
+    );
+    assert_eq!(
+        child.execution_state,
+        rms::JobExecutionState::Completed as i32
+    );
+    assert_eq!(parent.child_job_ids, vec![child.job_id.clone()]);
+    assert_eq!(child.parent_job_id.as_deref(), Some(batch.job_id.as_str()));
+    assert_eq!(child.node_id.as_deref(), Some(node_id));
+}
+
 /// Certificate jobs reach `completed`, spelled as the caller's vocabulary
 /// expects.
 #[tokio::test]

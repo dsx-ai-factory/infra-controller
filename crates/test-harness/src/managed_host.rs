@@ -23,7 +23,7 @@ use carbide_api_core::test_support::fixture_config::FixtureDefault as _;
 use carbide_site_explorer::test_support::TestSiteExplorer;
 use carbide_uuid::machine::PredictedHostMachineId;
 use chrono::Utc;
-use db::db_read::DbReader;
+use db::db_read::AsDbReader;
 use mac_address::MacAddress;
 use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
 use model::hardware_info::HardwareInfo;
@@ -50,11 +50,14 @@ pub struct TestManagedHost {
 }
 
 impl TestManagedHost {
-    /// Reloads this host and its instance using the caller's database reader.
-    pub async fn snapshot<DB>(&self, db: &mut DB) -> ManagedHostStateSnapshot
-    where
-        for<'db> &'db mut DB: DbReader<'db>,
-    {
+    /// Reloads this host, its DPUs, and any assigned instance using the caller's reader.
+    /// Pass a pool reader for committed data or an open transaction to include
+    /// that transaction's uncommitted changes. This method does not start a transaction.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the host is missing or the database read fails.
+    pub async fn snapshot<DB: AsDbReader>(&self, db: &mut DB) -> ManagedHostStateSnapshot {
         db::managed_host::load_snapshot(db, &self.host.id.into(), Default::default())
             .await
             .unwrap()

@@ -14,8 +14,8 @@ compute trays)
 nico-admin-cli component-manager component-power-control
 [--bmc-username] [--bmc-password] [--nvos-username]
 [--nvos-password] <--action>
-[--bypass-state-controller] [--extended] [--sort-by]
-[-h|--help] <subcommands>
+[--bypass-state-controller] [-h|--help]
+<subcommands>
 ```
 
 ## DESCRIPTION
@@ -79,24 +79,6 @@ Power control action to apply to the targeted components
 
 Bypass the state controller and dispatch directly to the component
 backend
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

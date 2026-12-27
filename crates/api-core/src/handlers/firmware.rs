@@ -22,7 +22,6 @@ use ::rpc::{Timestamp, forge as rpc};
 use carbide_firmware::FirmwareConfigSnapshot;
 use carbide_machine_controller::has_packaged_scout_script;
 use chrono::TimeZone;
-use itertools::Itertools;
 use model::firmware::{
     DesiredFirmwareVersions, FirmwareComponent, FirmwareComponentType, FirmwareEntry,
     FirmwareFileArtifact, HostFirmwareConfig, ScoutConfig,
@@ -143,26 +142,24 @@ pub(crate) async fn get_desired_firmware_versions(
 pub(super) async fn load_desired_firmware_version_entries(
     api: &Api,
 ) -> Result<Vec<rpc::DesiredFirmwareVersionEntry>, CarbideError> {
-    effective_host_firmware_snapshot(api)
-        .await?
+    let firmware = effective_host_firmware_snapshot(api).await?;
+    Ok(firmware
         .into_values()
         .map(|firmware| {
             let vendor = firmware.vendor;
             let model = firmware.model.clone();
             let component_versions = DesiredFirmwareVersions::from(firmware).versions;
 
-            Ok::<_, serde_json::Error>(rpc::DesiredFirmwareVersionEntry {
+            rpc::DesiredFirmwareVersionEntry {
                 vendor: vendor.to_string(),
                 model,
-                // Launder firmware.components through serde::value to convert FirmwareComponentType
-                // to String (serde is configured to lowercase it.)
-                component_versions: serde_json::from_value(serde_json::to_value(
-                    component_versions,
-                )?)?,
-            })
+                component_versions: component_versions
+                    .into_iter()
+                    .map(|(component, version)| (component.config_name().into_owned(), version))
+                    .collect(),
+            }
         })
-        .try_collect()
-        .map_err(CarbideError::from)
+        .collect())
 }
 
 pub(crate) async fn upsert_host_firmware_config(
@@ -205,7 +202,7 @@ pub(crate) async fn delete_host_firmware_config(
 
     let request = request.into_inner();
     let vendor = parse_vendor(&request.vendor)?.to_pascalcase();
-    let model = parse_host_firmware_config_model(&request.model)?;
+    let model = parse_model(&request.model)?;
 
     let mut txn = api.txn_begin().await?;
 
@@ -262,6 +259,7 @@ impl FirmwareComponentPatch {
         FirmwareComponent {
             current_version_reported_as: Some(self.current_version_reported_as),
             preingest_upgrade_when_below: self.preingest_upgrade_when_below,
+            version_format: None,
             known_firmware: self
                 .known_firmware
                 .into_iter()
@@ -295,7 +293,7 @@ impl HostFirmwareConfigPatch {
 
     fn from_request(request: &rpc::UpsertHostFirmwareConfigRequest) -> Result<Self, CarbideError> {
         let vendor = parse_vendor(&request.vendor)?;
-        let model = parse_host_firmware_config_model(&request.model)?;
+        let model = parse_model(&request.model)?;
 
         // Clients without component_ordering send the type-only ordering.
         #[allow(deprecated)]
@@ -584,7 +582,7 @@ fn validate_scout_installs(
     Ok(())
 }
 
-fn parse_host_firmware_config_model(model: &str) -> Result<String, CarbideError> {
+pub(super) fn parse_model(model: &str) -> Result<String, CarbideError> {
     let model = model.trim();
     if model.is_empty() {
         return Err(CarbideError::InvalidArgument(
@@ -594,7 +592,7 @@ fn parse_host_firmware_config_model(model: &str) -> Result<String, CarbideError>
     Ok(model.to_string())
 }
 
-fn parse_vendor(vendor: &str) -> Result<bmc_vendor::BMCVendor, CarbideError> {
+pub(super) fn parse_vendor(vendor: &str) -> Result<bmc_vendor::BMCVendor, CarbideError> {
     let vendor = vendor.trim();
     if vendor.is_empty() {
         return Err(CarbideError::InvalidArgument(
@@ -605,7 +603,7 @@ fn parse_vendor(vendor: &str) -> Result<bmc_vendor::BMCVendor, CarbideError> {
     let parsed = bmc_vendor::BMCVendor::from(vendor.to_ascii_lowercase().as_str());
     if parsed == bmc_vendor::BMCVendor::Unknown {
         return Err(CarbideError::InvalidArgument(format!(
-            "unknown host firmware vendor {vendor}"
+            "unknown BMC vendor {vendor}"
         )));
     }
     Ok(parsed)
@@ -1061,8 +1059,8 @@ mod tests {
     }
 
     #[test]
-    fn parse_host_firmware_config_model_trims_and_rejects_empty_values() {
-        scenarios!(run = |input| parse_host_firmware_config_model(input).map_err(drop);
+    fn parse_model_trims_and_rejects_empty_values() {
+        scenarios!(run = |input| parse_model(input).map_err(drop);
             "valid models" {
                 "DGXH100" => Yields("DGXH100".to_string()),
                 " dgxh100 " => Yields("dgxh100".to_string()),
@@ -1908,6 +1906,7 @@ mod tests {
         FirmwareComponent {
             current_version_reported_as: Some(Regex::new(regex).unwrap()),
             preingest_upgrade_when_below: None,
+            version_format: None,
             known_firmware,
         }
     }

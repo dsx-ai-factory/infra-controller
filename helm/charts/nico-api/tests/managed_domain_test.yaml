@@ -1,0 +1,26 @@
+suite: managed NVLink Domains
+templates:
+  - configmap.yaml
+tests:
+  - it: enables managed Domains by default
+    documentIndex: 0
+    asserts:
+      - matchRegex:
+          path: data["nico-api-config.toml"]
+          pattern: '(?m)^managed_domain = true$'
+
+  - it: renders the configured value
+    documentIndex: 0
+    set:
+      managedDomain: false
+    asserts:
+      - matchRegex:
+          path: data["nico-api-config.toml"]
+          pattern: '(?m)^managed_domain = false$'
+
+  - it: rejects a value that is not a boolean
+    set:
+      managedDomain: "false"
+    asserts:
+      - failedTemplate:
+          errorPattern: managedDomain must be true or false

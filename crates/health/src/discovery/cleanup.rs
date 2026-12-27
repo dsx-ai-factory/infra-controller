@@ -528,7 +528,7 @@ mod tests {
         stop_stale_switch_collectors(&mut ctx, std::slice::from_ref(&endpoint)).await;
         assert!(ctx.collectors.contains(CollectorKind::NvueRest, &key));
 
-        let expected_domain = carbide_uuid::nvlink::NvLinkDomainId::new();
+        let expected_domain = carbide_uuid::nvlink::NvLinkFabricId::new();
         let Some(EndpointMetadata::Switch(switch)) = Arc::make_mut(&mut endpoint).metadata.as_mut()
         else {
             panic!("test endpoint should contain switch metadata");
@@ -732,7 +732,7 @@ mod tests {
     #[tokio::test]
     async fn machine_domain_change_restarts_collectors_for_same_endpoint_key() {
         let mut ctx = context("machine_domain_change_restarts_collectors");
-        let initial_domain = carbide_uuid::nvlink::NvLinkDomainId::new();
+        let initial_domain = carbide_uuid::nvlink::NvLinkFabricId::new();
         let mut endpoint = test_endpoint(mac("00:11:22:33:44:55"));
 
         endpoint.metadata = Some(EndpointMetadata::Machine(MachineData {
@@ -758,7 +758,7 @@ mod tests {
 
         assert!(ctx.collectors.contains(CollectorKind::Sensor, &key));
 
-        let expected_domain = carbide_uuid::nvlink::NvLinkDomainId::new();
+        let expected_domain = carbide_uuid::nvlink::NvLinkFabricId::new();
 
         let Some(EndpointMetadata::Machine(machine)) =
             Arc::make_mut(&mut endpoint).metadata.as_mut()
@@ -806,7 +806,7 @@ mod tests {
             panic!("test duplicate should contain machine metadata");
         };
 
-        machine.nvlink_domain_uuid = Some(carbide_uuid::nvlink::NvLinkDomainId::new());
+        machine.nvlink_domain_uuid = Some(carbide_uuid::nvlink::NvLinkFabricId::new());
 
         stop_stale_machine_collectors(&mut ctx, &[first, duplicate]).await;
 
@@ -886,7 +886,7 @@ mod tests {
             panic!("test endpoint should contain switch metadata");
         };
 
-        switch.nvlink_domain_uuid = Some(carbide_uuid::nvlink::NvLinkDomainId::new());
+        switch.nvlink_domain_uuid = Some(carbide_uuid::nvlink::NvLinkFabricId::new());
         switch.serial = Some("MT2515600ZYB".to_string());
 
         let endpoints = [first, Arc::new(duplicate)];

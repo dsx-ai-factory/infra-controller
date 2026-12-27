@@ -17,6 +17,7 @@
 use bmc_explorer::nv_generate_exploration_report;
 use bmc_mock::injection::{Action, Rule, Selector};
 use bmc_mock::test_support;
+use carbide_network::ip::IpAddressFamily;
 use model::site_explorer::{EndpointExplorationReport, EndpointType};
 use serde_json::{Value, json};
 use tokio::test;
@@ -90,6 +91,7 @@ async fn dell_boot_order_uses_nic_description_when_related_item_is_absent() {
         first: &'static str,
         expected_diff: Option<(&'static str, &'static str)>,
         expected_bios_diff: Option<(&'static str, &'static str)>,
+        family: IpAddressFamily,
     }
 
     let correct = Case {
@@ -105,9 +107,23 @@ async fn dell_boot_order_uses_nic_description_when_related_item_is_absent() {
         first: "Boot0001",
         expected_diff: None,
         expected_bios_diff: None,
+        family: IpAddressFamily::Ipv4,
     };
     let cases = [
         correct,
+        // HttpDev1Interface identifies the NIC even when Explorer cannot
+        // check the requested family's boot order.
+        Case {
+            name: "IPv6 keeps the NIC selection mismatch",
+            family: IpAddressFamily::Ipv6,
+            bios_interface: "NIC.Slot.3-1-1",
+            expected_bios_diff: Some((FUNCTION_ID, "NIC.Slot.3-1-1")),
+            expected_diff: Some((
+                "IPv6 HTTP on 00:11:22:33:44:55",
+                "IPv6 HTTP boot verification is not supported",
+            )),
+            ..correct
+        },
         Case {
             name: "first of equivalent unlinked options still reports an independent BIOS conflict",
             display_name: "HTTP Device 1: NIC in Slot 2 Port 1 Partition 1",
@@ -272,6 +288,7 @@ async fn dell_boot_order_uses_nic_description_when_related_item_is_absent() {
         }
         let config = bmc_explorer::Config {
             boot_interface_mac: Some(MAC.parse().expect("boot interface MAC")),
+            boot_address_family: case.family,
             ..common::explorer_config()
         };
         let report = nv_generate_exploration_report(h.service_root, &config)

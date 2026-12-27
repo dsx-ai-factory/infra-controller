@@ -82,9 +82,10 @@ type FlowGrpcClientConfig struct {
 	ClientKeyPath string
 	// client metrics interface
 	ClientMetrics Metrics
-	// OnRPCFinish observes each completed RPC once, including stream termination.
-	// It must be safe for concurrent calls; nil disables the callback.
-	OnRPCFinish func(error) `json:"-"`
+	// OnRPCFinish observes each completed RPC once, including stream termination,
+	// with the context the RPC was issued under. It must be safe for concurrent
+	// calls; nil disables the callback.
+	OnRPCFinish func(context.Context, error) `json:"-"`
 }
 
 // NewFlowGrpcClient creates a new Flow gRPC client, this is called by Site Agent startup code and cert reload routine
@@ -186,18 +187,20 @@ func NewFlowGrpcClient(config *FlowGrpcClientConfig) (client *FlowGrpcClient, er
 		return nil, ErrFlowGrpcClientInvalidSecureOpts
 	}
 
-	if config.OnRPCFinish != nil {
-		client.dialOpts = append(client.dialOpts, grpc.WithDefaultCallOptions(grpc.OnFinish(config.OnRPCFinish)))
-	}
-
 	// Configure interceptors
 	var unaryInterceptors []grpc.UnaryClientInterceptor
 	if config.ClientMetrics != nil {
 		unaryInterceptors = append(unaryInterceptors, newGrpcUnaryMetricsInterceptor(config.ClientMetrics))
 	}
+	if config.OnRPCFinish != nil {
+		unaryInterceptors = append(unaryInterceptors, newRPCFinishUnaryInterceptor(config.OnRPCFinish))
+	}
 	var streamInterceptors []grpc.StreamClientInterceptor
 	if config.ClientMetrics != nil {
 		streamInterceptors = append(streamInterceptors, newGrpcStreamMetricsInterceptor(config.ClientMetrics))
+	}
+	if config.OnRPCFinish != nil {
+		streamInterceptors = append(streamInterceptors, newRPCFinishStreamInterceptor(config.OnRPCFinish))
 	}
 	if cotel.TransportEnabled() {
 		handler := otelgrpc.NewClientHandler(otelgrpc.WithPropagators(otel.GetTextMapPropagator()))

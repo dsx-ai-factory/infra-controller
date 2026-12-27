@@ -14,8 +14,7 @@ nico-admin-cli network-security-group update <-i|--id>
 <-t|--tenant-organization-id> [-n|--name]
 [-d|--description] [-l|--labels]
 [-s|--stateful-egress] [-r|--rules]
-[-v|--version] [--extended] [--sort-by]
-[-h|--help]
+[-v|--version] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -67,24 +66,6 @@ rules - will COMPLETELY overwrite any existing rules
 Optional, version to use for comparison when performing the update,
 which will be rejected if the actual version of the record does not
 match the value of this parameter
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

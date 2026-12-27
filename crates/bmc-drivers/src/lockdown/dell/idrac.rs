@@ -5,8 +5,8 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    DriverOutcome, Lockdown, LockdownDesiredState, LockdownScope, LockdownState, LockdownStatus,
-    OpCx, PlatformError,
+    BiosAttributePattern, DriverOutcome, FixedBiosSettings, Lockdown, LockdownDesiredState,
+    LockdownScope, LockdownState, LockdownStatus, OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::json;
@@ -23,6 +23,9 @@ use crate::resources::{RedfishResourcesExt as _, attribute_map, bios_update};
 /// always lifted on a full unlock; the aggregate follows the BMC, except that
 /// an unlock is done only once UEFI variable access is lifted too.
 pub(crate) struct IdracLockdown;
+
+const IN_BAND_MANAGEABILITY: &str = "InBandManageabilityInterface";
+const UEFI_VARIABLE_ACCESS: &str = "UefiVariableAccess";
 
 /// The aggregate of `bmc` and the UEFI variable restriction `uefi`. Locking
 /// leaves the host restrictions open, while a full unlock lifts them; only
@@ -52,11 +55,11 @@ where
         cx,
         &attribute_map([
             (
-                "InBandManageabilityInterface",
+                IN_BAND_MANAGEABILITY,
                 json!(if enabled { "Disabled" } else { "Enabled" }),
             ),
             (
-                "UefiVariableAccess",
+                UEFI_VARIABLE_ACCESS,
                 json!(if enabled { "Controlled" } else { "Standard" }),
             ),
         ]),
@@ -69,8 +72,8 @@ where
 /// is staged, since iDRAC refuses a second job while the first is queued.
 async fn unlock_bios<B: Bmc>(cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
     let attributes = attribute_map([
-        ("InBandManageabilityInterface", json!("Enabled")),
-        ("UefiVariableAccess", json!("Standard")),
+        (IN_BAND_MANAGEABILITY, json!("Enabled")),
+        (UEFI_VARIABLE_ACCESS, json!("Standard")),
     ]);
     if cx.unstaged_bios_attributes(&attributes).await?.is_empty() {
         return Ok(DriverOutcome::complete());
@@ -142,13 +145,19 @@ impl<B: Bmc> Lockdown<B> for IdracLockdown
 where
     B::Error: ActionError,
 {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        FixedBiosSettings::new(
+            [IN_BAND_MANAGEABILITY, UEFI_VARIABLE_ACCESS].map(BiosAttributePattern::Exact),
+        )
+    }
+
     async fn status(&self, cx: &OpCx<'_, B>) -> Result<LockdownStatus, PlatformError> {
         let bios = cx.bios().await?;
         let in_band = bios
-            .attribute("InBandManageabilityInterface")
+            .attribute(IN_BAND_MANAGEABILITY)
             .and_then(|value| value.str_value().map(str::to_owned));
         let uefi = bios
-            .attribute("UefiVariableAccess")
+            .attribute(UEFI_VARIABLE_ACCESS)
             .and_then(|value| value.str_value().map(str::to_owned));
         let uefi_restricted = signal(uefi.as_deref(), "Controlled", "Standard");
         let host = state_from_signals(&[

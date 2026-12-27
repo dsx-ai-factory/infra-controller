@@ -21,9 +21,16 @@ pub const EXPECTED_BIOS_ATTRS: [BiosAttr; 8] = [
     BiosAttr::new_str("PCIS007", "PCIS007Enabled"), // SR-IOV Support
     BiosAttr::new_int("LEM0001", 0),                // PXE retry count
     BiosAttr::new_str("NWSK000", "NWSK000Enabled"), // Network Stack
-    BiosAttr::new_str("NWSK001", "NWSK001Disabled"), // IPv4 PXE Support
-    BiosAttr::new_str("NWSK006", "NWSK006Enabled"), // IPv4 HTTP Support
-    BiosAttr::new_str("NWSK002", "NWSK002Disabled"), // IPv6 PXE Support
-    BiosAttr::new_str("NWSK007", "NWSK007Disabled"), // IPv6 HTTP Support
-    BiosAttr::new_int("LEM0003", 50),               // Infinite Boot
+    IPV4_PXE,
+    IPV4_HTTP,
+    IPV6_PXE,
+    IPV6_HTTP,
+    BiosAttr::new_int("LEM0003", 50), // Infinite Boot
 ];
+
+pub(super) const IPV4_BOOT_ATTRS: [BiosAttr; 4] = [IPV4_PXE, IPV4_HTTP, IPV6_PXE, IPV6_HTTP];
+
+const IPV4_PXE: BiosAttr = BiosAttr::new_str("NWSK001", "NWSK001Disabled");
+const IPV4_HTTP: BiosAttr = BiosAttr::new_str("NWSK006", "NWSK006Enabled");
+const IPV6_PXE: BiosAttr = BiosAttr::new_str("NWSK002", "NWSK002Disabled");
+const IPV6_HTTP: BiosAttr = BiosAttr::new_str("NWSK007", "NWSK007Disabled");

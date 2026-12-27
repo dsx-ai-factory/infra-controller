@@ -34,6 +34,8 @@ pub struct MockNvSwitchManager {
     certificate_batch_attempts: Option<Arc<AtomicUsize>>,
     certificate_services: Arc<Mutex<Vec<Vec<i32>>>>,
     certificate_job_status: Option<ConfigureSwitchCertificateJobStatus>,
+    certificate_submission_rejected: bool,
+    certificate_job_status_unavailable: bool,
     password_rotation_enabled: bool,
     password_rotation_start_result: Option<MockPasswordRotationStartResult>,
     password_rotation_job_status_result: Option<MockPasswordRotationJobStatusResult>,
@@ -93,6 +95,18 @@ impl MockNvSwitchManager {
         status: ConfigureSwitchCertificateJobStatus,
     ) -> Self {
         self.certificate_job_status = Some(status);
+        self
+    }
+
+    /// Fails every certificate job status lookup with a transport-style error.
+    pub fn with_certificate_job_status_unavailable(mut self) -> Self {
+        self.certificate_job_status_unavailable = true;
+        self
+    }
+
+    /// Rejects every individual switch certificate submission.
+    pub fn with_certificate_submission_rejected(mut self) -> Self {
+        self.certificate_submission_rejected = true;
         self
     }
 
@@ -312,6 +326,11 @@ impl NvSwitchManager for MockNvSwitchManager {
         _domain_name: Option<&str>,
         services: Option<&[i32]>,
     ) -> Result<String, ComponentManagerError> {
+        if self.certificate_submission_rejected {
+            return Err(ComponentManagerError::RejectedBeforeDispatch(
+                "mock certificate submission rejected".to_string(),
+            ));
+        }
         self.certificate_services
             .lock()
             .unwrap()
@@ -353,6 +372,11 @@ impl NvSwitchManager for MockNvSwitchManager {
         &self,
         _job_id: &str,
     ) -> Result<ConfigureSwitchCertificateJobStatus, ComponentManagerError> {
+        if self.certificate_job_status_unavailable {
+            return Err(ComponentManagerError::Unavailable(
+                "mock certificate status lookup failed".to_string(),
+            ));
+        }
         Ok(self
             .certificate_job_status
             .clone()

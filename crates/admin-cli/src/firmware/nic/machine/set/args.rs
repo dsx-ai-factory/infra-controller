@@ -38,8 +38,8 @@ readiness does not change.
 The command never refreshes a token or retries a mutation. After a connection \
 error, inspect machine show before another write: the change may have committed. \
 Keep the original token when repeating the same request. Success writes no \
-output; use machine show to read the new version. Global --format, --sort-by \
-and --extended have no effect. --output PATH before firmware still creates \
+output; use machine show to read the new version. Global --format has no effect. \
+--output PATH before firmware still creates \
 a new empty file before the operation, including when the operation fails.",
     after_long_help = "\
 EXAMPLES:

@@ -235,8 +235,19 @@ func TestGetTrayHandler_Handle(t *testing.T) {
 		queryParams        map[string]string
 		mockComponent      *flowv1.Component
 		expectedStatus     int
+		expectedMessage    string
 		wantErr            bool
 	}{
+		{
+			name:            "failure - malformed siteId",
+			reqOrg:          org,
+			user:            providerUser,
+			trayID:          trayID,
+			queryParams:     map[string]string{"siteId": "invalid-uuid"},
+			expectedStatus:  http.StatusBadRequest,
+			wantErr:         true,
+			expectedMessage: "Failed to validate Site specified in request: invalid ID",
+		},
 		{
 			name:   "success - get tray by ID",
 			reqOrg: org,
@@ -410,6 +421,11 @@ func TestGetTrayHandler_Handle(t *testing.T) {
 			}
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
+			if tt.expectedMessage != "" {
+				var response map[string]any
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				assert.Equal(t, tt.expectedMessage, response["message"])
+			}
 			if tt.expectedStatus != http.StatusOK {
 				return
 			}
@@ -494,16 +510,26 @@ func TestGetAllTrayHandler_Handle(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
-		name           string
-		reqOrg         string
-		user           *cdbm.User
-		queryParams    map[string]string
-		mockResponse   *flowv1.GetComponentsResponse
-		expectedStatus int
-		expectedCount  int
-		expectedTotal  *int
-		wantErr        bool
+		name            string
+		reqOrg          string
+		user            *cdbm.User
+		queryParams     map[string]string
+		mockResponse    *flowv1.GetComponentsResponse
+		expectedStatus  int
+		expectedMessage string
+		expectedCount   int
+		expectedTotal   *int
+		wantErr         bool
 	}{
+		{
+			name:            "failure - malformed siteId",
+			reqOrg:          org,
+			user:            providerUser,
+			queryParams:     map[string]string{"siteId": "invalid-uuid"},
+			expectedStatus:  http.StatusBadRequest,
+			wantErr:         true,
+			expectedMessage: "Failed to validate Site specified in request: invalid ID",
+		},
 		{
 			name:   "success - get all trays",
 			reqOrg: org,
@@ -765,6 +791,11 @@ func TestGetAllTrayHandler_Handle(t *testing.T) {
 			}
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
+			if tt.expectedMessage != "" {
+				var response map[string]any
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				assert.Equal(t, tt.expectedMessage, response["message"])
+			}
 			if tt.expectedStatus != http.StatusOK {
 				return
 			}
@@ -840,14 +871,24 @@ func TestValidateTrayHandler_Handle(t *testing.T) {
 	trayID := uuid.NewString()
 
 	tests := []struct {
-		name           string
-		reqOrg         string
-		user           *cdbm.User
-		trayID         string
-		queryParams    map[string]string
-		mockResponse   *flowv1.ValidateComponentsResponse
-		expectedStatus int
+		name            string
+		reqOrg          string
+		user            *cdbm.User
+		trayID          string
+		queryParams     map[string]string
+		mockResponse    *flowv1.ValidateComponentsResponse
+		expectedStatus  int
+		expectedMessage string
 	}{
+		{
+			name:            "failure - malformed siteId",
+			reqOrg:          org,
+			user:            providerUser,
+			trayID:          trayID,
+			queryParams:     map[string]string{"siteId": "invalid-uuid"},
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: "Failed to validate Site specified in request: invalid ID",
+		},
 		{
 			name:   "success - validate tray with no diffs",
 			reqOrg: org,
@@ -979,6 +1020,11 @@ func TestValidateTrayHandler_Handle(t *testing.T) {
 			}
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
+			if tt.expectedMessage != "" {
+				var response map[string]any
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				assert.Equal(t, tt.expectedMessage, response["message"])
+			}
 			if tt.expectedStatus != http.StatusOK {
 				return
 			}
@@ -1027,13 +1073,22 @@ func TestValidateTraysHandler_Handle(t *testing.T) {
 	rackID := uuid.NewString()
 
 	tests := []struct {
-		name           string
-		reqOrg         string
-		user           *cdbm.User
-		queryParams    map[string]string
-		mockResponse   *flowv1.ValidateComponentsResponse
-		expectedStatus int
+		name            string
+		reqOrg          string
+		user            *cdbm.User
+		queryParams     map[string]string
+		mockResponse    *flowv1.ValidateComponentsResponse
+		expectedStatus  int
+		expectedMessage string
 	}{
+		{
+			name:            "failure - malformed siteId",
+			reqOrg:          org,
+			user:            providerUser,
+			queryParams:     map[string]string{"siteId": "invalid-uuid"},
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: "Failed to validate Site specified in request: invalid ID",
+		},
 		{
 			name:   "success - validate all trays (no filter)",
 			reqOrg: org,
@@ -1260,6 +1315,11 @@ func TestValidateTraysHandler_Handle(t *testing.T) {
 			}
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
+			if tt.expectedMessage != "" {
+				var response map[string]any
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				assert.Equal(t, tt.expectedMessage, response["message"])
+			}
 			if tt.expectedStatus != http.StatusOK {
 				return
 			}
@@ -1422,6 +1482,7 @@ func TestUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
+		expectedDevice    bool
 		name              string
 		reqOrg            string
 		user              *cdbm.User
@@ -1433,7 +1494,36 @@ func TestUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 		mockTaskIDs       []*flowv1.UUID
 		mockResultErr     error
 		expectedStatus    int
+		expectedMessage   string
 	}{
+		{
+			name:           "success - forwards protected device credentials",
+			reqOrg:         org,
+			user:           providerUser,
+			trayID:         trayID,
+			body:           fmt.Sprintf(`{"siteId":"%s","state":"on","overrideReadinessCheck":true,"deviceCredentialOverrides":{"bmc":{"username":"operator","password":"device-secret"}}}`, site.ID.String()),
+			expectedDevice: true,
+			mockTaskIDs:    []*flowv1.UUID{{Id: uuid.NewString()}},
+			expectedStatus: http.StatusOK,
+		},
+		{
+			name:            "failure - unknown device login field",
+			reqOrg:          org,
+			user:            providerUser,
+			trayID:          trayID,
+			body:            fmt.Sprintf(`{"siteId":"%s","state":"on","deviceCredentialOverrides":{"bmc":{"token":"device-secret"}}}`, site.ID.String()),
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: `device login contains unknown field "token"`,
+		},
+		{
+			name:            "failure - malformed siteId",
+			reqOrg:          org,
+			user:            providerUser,
+			trayID:          trayID,
+			body:            `{"siteId":"invalid-uuid","state":"on"}`,
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: "Failed to validate Site specified in request: invalid ID",
+		},
 		{
 			name:           "failure - Flow rejects operation",
 			reqOrg:         org,
@@ -1562,6 +1652,13 @@ func TestUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 			var powerOnRequest flowv1.PowerOnRackRequest
 			mockTemporalClient.Mock.On("ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 				Run(func(args mock.Arguments) {
+					if tt.expectedDevice {
+						var power flowv1.PowerOnRackRequest
+						testFlowProxyRequestWithSecrets(t, args, site.ID.String(), "device-secret", &power)
+						require.Equal(t, "device-secret", power.GetDeviceCredentialOverrides().GetBmc().GetPassword())
+						require.True(t, power.GetOverrideReadinessCheck())
+						return
+					}
 					if tt.expectedTrayID != "" {
 						started = args.Get(1).(tClient.StartWorkflowOptions)
 						testFlowProxyRequest(t, args, &powerOnRequest)
@@ -1596,6 +1693,14 @@ func TestUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 			}
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
+			if tt.expectedDevice {
+				mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 1)
+			}
+			if tt.expectedMessage != "" {
+				var response map[string]any
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				assert.Equal(t, tt.expectedMessage, response["message"])
+			}
 			if tt.malformedEncoding {
 				var response map[string]any
 				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
@@ -1648,16 +1753,43 @@ func TestBatchUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 	rackID := uuid.NewString()
 
 	tests := []struct {
-		name           string
-		reqOrg         string
-		user           *cdbm.User
-		body           string
-		mockTaskIDs    []*flowv1.UUID
-		mockResultErr  error
-		lookupErr      error
-		noMatches      bool
-		expectedStatus int
+		expectedDevice  bool
+		name            string
+		reqOrg          string
+		user            *cdbm.User
+		body            string
+		mockTaskIDs     []*flowv1.UUID
+		mockResultErr   error
+		lookupErr       error
+		noMatches       bool
+		expectedStatus  int
+		expectedMessage string
 	}{
+		{
+			name:           "success - forwards protected device credentials",
+			reqOrg:         org,
+			user:           providerUser,
+			body:           fmt.Sprintf(`{"siteId":"%s","state":"on","overrideReadinessCheck":true,"deviceCredentialOverrides":{"bmc":{"username":"operator","password":"device-secret"}}}`, site.ID.String()),
+			expectedDevice: true,
+			mockTaskIDs:    []*flowv1.UUID{{Id: uuid.NewString()}},
+			expectedStatus: http.StatusOK,
+		},
+		{
+			name:            "failure - unknown device login field",
+			reqOrg:          org,
+			user:            providerUser,
+			body:            fmt.Sprintf(`{"siteId":"%s","state":"on","deviceCredentialOverrides":{"bmc":{"token":"device-secret"}}}`, site.ID.String()),
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: `device login contains unknown field "token"`,
+		},
+		{
+			name:            "failure - malformed siteId",
+			reqOrg:          org,
+			user:            providerUser,
+			body:            `{"siteId":"invalid-uuid","state":"on"}`,
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: "Failed to validate Site specified in request: invalid ID",
+		},
 		{
 			name:      "success - no matching trays",
 			reqOrg:    org,
@@ -1775,6 +1907,13 @@ func TestBatchUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 			}
 			mockTemporalClient.Mock.On("ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 				Run(func(args mock.Arguments) {
+					if tt.expectedDevice {
+						var power flowv1.PowerOnRackRequest
+						testFlowProxyRequestWithSecrets(t, args, site.ID.String(), "device-secret", &power)
+						require.Equal(t, "device-secret", power.GetDeviceCredentialOverrides().GetBmc().GetPassword())
+						require.True(t, power.GetOverrideReadinessCheck())
+						return
+					}
 					if lookupDeadline.IsZero() {
 						return
 					}
@@ -1809,6 +1948,14 @@ func TestBatchUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 			}
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
+			if tt.expectedDevice {
+				mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 2)
+			}
+			if tt.expectedMessage != "" {
+				var response map[string]any
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				assert.Equal(t, tt.expectedMessage, response["message"])
+			}
 			if tt.lookupErr != nil {
 				assertSingleFlowProxyErrorResponse(t, ec, rec, err, tt.lookupErr)
 				mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 1)
@@ -1867,18 +2014,28 @@ func TestUpdateTrayFirmwareHandler_Handle(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
-		name           string
-		reqOrg         string
-		user           *cdbm.User
-		trayID         string
-		body           string
-		mockTaskIDs    []*flowv1.UUID
-		mockResultErr  error
-		expectedDevice bool
-		expectedAuth   string
-		expectedError  string
-		expectedStatus int
+		name            string
+		reqOrg          string
+		user            *cdbm.User
+		trayID          string
+		body            string
+		mockTaskIDs     []*flowv1.UUID
+		mockResultErr   error
+		expectedDevice  bool
+		expectedAuth    string
+		expectedError   string
+		expectedStatus  int
+		expectedMessage string
 	}{
+		{
+			name:            "failure - malformed siteId",
+			reqOrg:          org,
+			user:            providerUser,
+			trayID:          trayID,
+			body:            `{"siteId":"invalid-uuid"}`,
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: "Failed to validate Site specified in request: invalid ID",
+		},
 		{
 			name:           "failure - Flow rejects operation",
 			reqOrg:         org,
@@ -1992,6 +2149,11 @@ func TestUpdateTrayFirmwareHandler_Handle(t *testing.T) {
 			}
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
+			if tt.expectedMessage != "" {
+				var response map[string]any
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				assert.Equal(t, tt.expectedMessage, response["message"])
+			}
 			if tt.mockResultErr != nil {
 				assertSingleFlowProxyErrorResponse(t, ec, rec, err, tt.mockResultErr)
 				mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 1)
@@ -2033,19 +2195,28 @@ func TestBatchUpdateTrayFirmwareHandler_Handle(t *testing.T) {
 	fwRackID := uuid.NewString()
 
 	tests := []struct {
-		name           string
-		reqOrg         string
-		user           *cdbm.User
-		body           string
-		mockTaskIDs    []*flowv1.UUID
-		mockResultErr  error
-		lookupErr      error
-		noMatches      bool
-		expectedDevice bool
-		expectedAuth   string
-		expectedError  string
-		expectedStatus int
+		name            string
+		reqOrg          string
+		user            *cdbm.User
+		body            string
+		mockTaskIDs     []*flowv1.UUID
+		mockResultErr   error
+		lookupErr       error
+		noMatches       bool
+		expectedDevice  bool
+		expectedAuth    string
+		expectedError   string
+		expectedStatus  int
+		expectedMessage string
 	}{
+		{
+			name:            "failure - malformed siteId",
+			reqOrg:          org,
+			user:            providerUser,
+			body:            `{"siteId":"invalid-uuid"}`,
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: "Failed to validate Site specified in request: invalid ID",
+		},
 		{
 			name:           "success - empty filter",
 			reqOrg:         org,
@@ -2244,6 +2415,11 @@ func TestBatchUpdateTrayFirmwareHandler_Handle(t *testing.T) {
 			}
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
+			if tt.expectedMessage != "" {
+				var response map[string]any
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+				assert.Equal(t, tt.expectedMessage, response["message"])
+			}
 			if tt.lookupErr != nil {
 				assertSingleFlowProxyErrorResponse(t, ec, rec, err, tt.lookupErr)
 				mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 1)

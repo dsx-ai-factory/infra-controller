@@ -302,30 +302,26 @@ pub async fn update(
     power_shelf: &ExpectedPowerShelf,
 ) -> DatabaseResult<()> {
     macro_rules! update_expected_power_shelf_query {
-        ($where_clause:literal) => {
-            concat!(
+        ($column:literal, $key:expr) => {{
+            let sql = concat!(
                 "UPDATE expected_power_shelves \
-                 SET bmc_username=$1, bmc_password=$2, serial_number=$3, bmc_ip_address=$4, \
-                     metadata_name=$5, metadata_description=$6, metadata_labels=$7, rack_id=$8, \
-                     bmc_retain_credentials=COALESCE($9, bmc_retain_credentials) \
+                 SET bmc_username=$2, bmc_password=$3, serial_number=$4, bmc_ip_address=$5, \
+                     metadata_name=$6, metadata_description=$7, metadata_labels=$8, rack_id=$9, \
+                     bmc_retain_credentials=COALESCE($10, bmc_retain_credentials) \
                  WHERE ",
-                $where_clause,
-            )
-        };
+                $column,
+                "=$1",
+            );
+            (sql, sqlx::query(sql).bind($key))
+        }};
     }
 
-    let (query, target_id) = match power_shelf.expected_power_shelf_id {
-        Some(id) => (
-            update_expected_power_shelf_query!("expected_power_shelf_id=$10::uuid"),
-            id.to_string(),
-        ),
-        None => (
-            update_expected_power_shelf_query!("bmc_mac_address=$10::macaddr"),
-            power_shelf.bmc_mac_address.to_string(),
-        ),
+    let (sql, query) = match power_shelf.expected_power_shelf_id {
+        Some(id) => update_expected_power_shelf_query!("expected_power_shelf_id", id),
+        None => update_expected_power_shelf_query!("bmc_mac_address", power_shelf.bmc_mac_address),
     };
 
-    let result = sqlx::query(query)
+    let result = query
         .bind(&power_shelf.bmc_username)
         .bind(&power_shelf.bmc_password)
         .bind(&power_shelf.serial_number)
@@ -335,15 +331,17 @@ pub async fn update(
         .bind(sqlx::types::Json(&power_shelf.metadata.labels))
         .bind(&power_shelf.rack_id)
         .bind(power_shelf.bmc_retain_credentials)
-        .bind(&target_id)
         .execute(&mut *txn)
         .await
-        .map_err(|err| DatabaseError::query(query, err))?;
+        .map_err(|err| DatabaseError::query(sql, err))?;
 
     if result.rows_affected() == 0 {
         return Err(DatabaseError::NotFoundError {
             kind: "expected_power_shelf",
-            id: target_id,
+            id: match power_shelf.expected_power_shelf_id {
+                Some(id) => id.to_string(),
+                None => power_shelf.bmc_mac_address.to_string(),
+            },
         });
     }
     Ok(())

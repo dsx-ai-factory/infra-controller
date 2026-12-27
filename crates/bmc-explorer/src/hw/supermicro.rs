@@ -36,13 +36,20 @@ pub const EXPECTED_BIOS_ATTRS_PREFIXES: [BiosAttr; 15] = [
     BiosAttr::new_str("SR-IOVSupport", "Enabled"),
     BiosAttr::new_str("SR_IOVSupport", "Enabled"),
     // UEFI NIC boot
-    BiosAttr::new_str("IPv4HTTPSupport", "Enabled"),
-    BiosAttr::new_str("IPv4PXESupport", "Disabled"),
-    BiosAttr::new_str("IPv6HTTPSupport", "Disabled"),
-    BiosAttr::new_str("IPv6PXESupport", "Disabled"),
+    IPV4_HTTP,
+    IPV4_PXE,
+    IPV6_HTTP,
+    IPV6_PXE,
     // TPM:
     BiosAttr::new_any_str("SecurityDeviceSupport", &["Enabled", "Enable"]),
 ];
+
+pub(super) const IPV4_BOOT_ATTRS: [BiosAttr; 4] = [IPV4_HTTP, IPV4_PXE, IPV6_HTTP, IPV6_PXE];
+
+const IPV4_HTTP: BiosAttr = BiosAttr::new_str("IPv4HTTPSupport", "Enabled");
+const IPV4_PXE: BiosAttr = BiosAttr::new_str("IPv4PXESupport", "Disabled");
+const IPV6_HTTP: BiosAttr = BiosAttr::new_str("IPv6HTTPSupport", "Disabled");
+const IPV6_PXE: BiosAttr = BiosAttr::new_str("IPv6PXESupport", "Disabled");
 
 /// Supermicro reports the BIOS version with its date, as
 /// "BIOS Date: 12/13/2024 Ver 2.0b". Returns the part after "Ver ", so that

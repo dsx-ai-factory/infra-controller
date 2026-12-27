@@ -498,6 +498,31 @@ class TestFullGeneration:
         assert 'For this resource' not in source
         assert 'id: "{{ resource_id }}"' in source
 
+    def test_current_sibling_path_is_optional_id_lookup(self, spec, tmp_path):
+        """A /{tenantId}/ sibling of a /current/ path is the optional id lookup.
+
+        Both tenant routing-profile paths share one group. Omitting id must
+        keep querying /tenant/current/routing-profile with site_id as the only
+        required argument; id selects /tenant/{tenantId}/routing-profile and
+        is documented as the Tenant ID, not the retrieved resource's ID.
+        """
+        generate(spec, str(tmp_path))
+
+        with open(os.path.join(str(tmp_path), 'tenant_routing_profile_info.py')) as f:
+            source = f.read()
+
+        config = eval(re.search(r'RESOURCE_CONFIG = (\{.*?\})\n\n', source, re.DOTALL).group(1))
+        arg_spec = eval(re.search(r'ARGUMENT_SPEC = (dict\(.*?\))\n\n', source, re.DOTALL).group(1))
+        assert config['resource_path'] == '/v2/org/{org}/nico/tenant/current/routing-profile'
+        assert config['resource_item_path'] == '/v2/org/{org}/nico/tenant/{tenantId}/routing-profile'
+        assert config['id_param'] == 'tenantId'
+        assert config['filter_fields'] == ['site_id']
+        assert config['item_filter_fields'] == ['site_id']
+        assert [key for key, entry in arg_spec.items() if entry.get('required')] == ['site_id']
+        assert 'tenant_id' not in arg_spec
+        assert 'ID of the Tenant. Omit it to query the current Tenant.' in source
+        assert 'id: "{{ tenant_id }}"' in source
+
     def test_instance_example_includes_conditional_create_fields(self, spec, tmp_path):
         generate(spec, str(tmp_path))
 

@@ -28,6 +28,7 @@ use carbide_dpf::{
     DpuDeploymentType, SERVICE_VPC_MTU, ServiceVpcSlots, dpu_cr_name, dpu_node_cr_name,
 };
 use carbide_machine_controller::handler::is_bf4_dmi_product;
+use carbide_machine_controller::health_report::has_dpu_firmware_update_marker;
 use carbide_network::virtualization::VpcVirtualizationType;
 use carbide_secrets::credentials::{BgpCredentialType, CredentialKey, Credentials};
 use carbide_utils::arch::CpuArchitecture;
@@ -54,7 +55,7 @@ use model::machine::{
     DpuMachine, HardwareInfoScope, InstanceState, LoadSnapshotOptions, ManagedHostState,
     ManagedHostStateSnapshot, ReprovisionState,
 };
-use model::machine_update_module::HOST_UPDATE_HEALTH_PROBE_ID;
+use model::machine_update_module::{HOST_UPDATE_HEALTH_PROBE_ID, HOST_UPDATE_HEALTH_REPORT_SOURCE};
 use model::network_segment::{NetworkSegmentControllerState, NetworkSegmentSearchConfig};
 use model::os::OperatingSystemVariant;
 use model::rack_type::select_dpu_nvconfig_profile;
@@ -2210,12 +2211,15 @@ fn validate_dpu_reprovisioning_request(
 async fn lock_attached_dpus(
     conn: &mut sqlx::PgConnection,
     snapshot: &ManagedHostStateSnapshot,
+    mode: rpc::dpu_reprovisioning_request::Mode,
 ) -> Result<(), CarbideError> {
-    let dpu_ids = snapshot
-        .dpu_snapshots
-        .iter()
-        .map(|dpu| dpu.id)
-        .collect::<Vec<_>>();
+    let ids = snapshot.dpu_snapshots.iter().map(|dpu| dpu.id);
+    let dpu_ids = if mode == rpc::dpu_reprovisioning_request::Mode::Restart {
+        // A restart targets each physical DPU once, even when it has several host data links.
+        ids.unique().collect_vec()
+    } else {
+        ids.collect_vec()
+    };
     let locked_dpus = db::machine::find(
         conn,
         db::ObjectFilter::List(&dpu_ids),
@@ -2270,7 +2274,10 @@ async fn load_dpu_reprovisioning_snapshot(
 /// segment locks open across the DPF Kubernetes read. This prevents Site
 /// Explorer from changing attachments between the authorizing snapshot and
 /// the request writes.
-#[allow(txn_held_across_await)]
+#[allow(
+    txn_held_across_await,
+    reason = "Set and Clear hold admin segment locks across the DPF Kubernetes read to prevent concurrent attachment changes"
+)]
 pub(crate) async fn trigger_dpu_reprovisioning(
     api: &Api,
     request: tonic::Request<rpc::DpuReprovisioningRequest>,
@@ -2331,7 +2338,7 @@ pub(crate) async fn trigger_dpu_reprovisioning(
     if matches!(mode, Mode::Set | Mode::Restart) || migration_node.is_some() {
         // Set replaces the request JSON, and migration validation depends on
         // the complete request set. Lock and reload before either can write or Restart can select it.
-        lock_attached_dpus(txn.as_mut(), &snapshot).await?;
+        lock_attached_dpus(txn.as_mut(), &snapshot, mode).await?;
         // Force deletion locks the host before DPUs, so do not wait for it while holding DPU locks.
         if matches!(mode, Mode::Set | Mode::Restart)
             && !db::machine::try_lock_by_id_for_update(
@@ -2347,6 +2354,25 @@ pub(crate) async fn trigger_dpu_reprovisioning(
             .into());
         }
         snapshot = load_dpu_reprovisioning_snapshot(api, txn.as_mut(), &machine_id).await?;
+        // The completed DPU window keeps its alert through the host reboot. A new
+        // Set needs a hold that will still authorize Clear after NIC preparation
+        // retires that alert. Recompute only this admission snapshot under the host lock.
+        if mode == Mode::Set
+            && has_dpu_firmware_update_marker(&snapshot.host_snapshot.health_reports)
+            && db::nic_firmware::initial::is_unsubmitted_combined_check(
+                txn.as_mut(),
+                snapshot.host_snapshot.id,
+                snapshot.host_snapshot.config.dpf.used_for_ingestion,
+            )
+            .await?
+        {
+            snapshot
+                .host_snapshot
+                .health_reports
+                .merges
+                .remove(HOST_UPDATE_HEALTH_REPORT_SOURCE);
+            snapshot.derive_aggregate_health(api.runtime_config.host_health);
+        }
         validate_dpu_reprovisioning_request(api, &snapshot, &machine_id, mode)?;
     }
 

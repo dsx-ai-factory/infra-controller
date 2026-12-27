@@ -29,6 +29,7 @@ use gtmpl_derive::Gtmpl;
 use ipnetwork::Ipv6Network;
 use mac_address::MacAddress;
 use serde::Deserialize;
+use version_compare::{Part, Version};
 
 pub const PATH: &str = "var/support/nvue_startup.yaml";
 pub const SAVE_PATH: &str = "etc/nvue.d/startup.yaml";
@@ -851,6 +852,22 @@ pub fn build(conf: NvueConfig) -> eyre::Result<String> {
         .iter()
         .any(|port| port.HasAdminIpv6OverlayContainment);
 
+    // TODO: Remove the version check when all supported FNN deployments (including
+    // standalone installs and DPF overrides) require HBN 3.6.0 or later.
+    let ipv6_stateful_acls_enabled = conf.stateful_acls_enabled
+        && conf
+            .hbn_version
+            .as_deref()
+            .and_then(Version::from)
+            .is_some_and(|version| {
+                // Compare the HBN release components independently of packaging metadata.
+                matches!(
+                    version.parts(),
+                    [Part::Number(major), Part::Number(minor), Part::Number(patch), ..]
+                        if (*major, *minor, *patch) >= (3, 6, 0)
+                )
+            });
+
     let params = TmplNvue {
         HasBgpLeafSessionPassword: conf.bgp_leaf_session_password.is_some(),
         BgpLeafSessionPassword: conf.bgp_leaf_session_password.unwrap_or_default(),
@@ -889,6 +906,7 @@ pub fn build(conf: NvueConfig) -> eyre::Result<String> {
         HasGlobalInterfaceAcls: has_global_interface_acls,
         VpcIsolationRouteDistance: FNN_VPC_ISOLATION_ROUTE_DISTANCE,
         StatefulAclsEnabled: conf.stateful_acls_enabled,
+        Ipv6StatefulAclsEnabled: ipv6_stateful_acls_enabled,
         HasIpv6RouterAdvertisements: has_ipv6_router_advertisements,
         HasAdminIpv6OverlayContainment: has_admin_ipv6_overlay_containment,
         UseVpcIsolation: conf.use_vpc_isolation,
@@ -1216,7 +1234,7 @@ pub async fn apply(hbn_root: &Path, config_path: &super::FPath) -> eyre::Result<
             // to remove any previous .error file in the process).
             let path_error = config_path.with_ext("error");
             if path_error.exists()
-                && let Err(e) = fs::remove_file(path_error.clone())
+                && let Err(e) = fs::remove_file(&path_error)
             {
                 tracing::warn!(
                     error_file_path = %path_error.display(),
@@ -1800,6 +1818,7 @@ struct TmplNvue {
     /// should perform any extra config to prepare
     /// for them.
     StatefulAclsEnabled: bool,
+    Ipv6StatefulAclsEnabled: bool,
 
     /// Whether this desired configuration contains validated tenant or admin RA.
     HasIpv6RouterAdvertisements: bool,
@@ -3324,6 +3343,98 @@ mod tests {
             // accidentally populated by another policy family.
             assert_eq!(yaml_mapping_keys(interface_acl), expected, "{scenario}");
         }
+    }
+
+    /// Verifies FNN renders IPv6 connection tracking only with HBN support and NSG opt-in,
+    /// preserving the default ingress deny and stateless behavior of other egress rules.
+    #[test]
+    fn test_build_fnn_ipv6_stateful_nsg() {
+        // An explicit destination port makes the IPv6 TCP permit eligible for tracking.
+        let permit = NetworkSecurityGroupRule::try_from(&rpc::ResolvedNetworkSecurityGroupRule {
+            rule: Some(rpc::NetworkSecurityGroupRuleAttributes {
+                direction: rpc::NetworkSecurityGroupRuleDirection::NsgRuleDirectionEgress.into(),
+                ipv6: true,
+                dst_port_start: Some(443),
+                dst_port_end: Some(443),
+                protocol: rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoTcp.into(),
+                action: rpc::NetworkSecurityGroupRuleAction::NsgRuleActionPermit.into(),
+                ..Default::default()
+            }),
+            src_prefixes: vec!["2001:db8::1/128".into()],
+            dst_prefixes: vec!["::/0".into()],
+        })
+        .expect("valid IPv6 egress permit");
+
+        // Keep a port-matched deny and a portless permit to exercise the exclusions.
+        let deny = NetworkSecurityGroupRule {
+            priority: 1,
+            action: "deny".into(),
+            ..permit.clone()
+        };
+        let portless = NetworkSecurityGroupRule {
+            priority: 2,
+            dst_port_start: None,
+            dst_port_end: None,
+            can_be_stateful: false,
+            ..permit.clone()
+        };
+        let stateful = serde_yaml::to_value(serde_json::json!([
+            {"new": {}, "established": {}},
+            {"action": {"permit": {}}, "match": {"ip": {"protocol": "tcp"}, "conntrack": {"established": {}}}},
+            {"action": {"permit": {}}, "match": {"ip": {"protocol": "udp"}, "conntrack": {"established": {}}}}
+        ]))
+        .expect("valid stateful ACL matches");
+        let stateless = serde_yaml::Value::Sequence(vec![serde_yaml::Value::Null; 3]);
+
+        value_scenarios!(run = |(version, site_enabled, stateful_egress): (Option<&str>, bool, bool)| {
+            // Attach one NSG to the FNN host representor with the requested stateful settings.
+            let mut conf = dual_stack_fnn_config();
+            conf.ct_port_configs[0].network_security_group_id = Some("tenant-nsg".into());
+            conf.hbn_version = version.map(str::to_owned);
+            conf.stateful_acls_enabled = site_enabled;
+            conf.network_security_groups = vec![NetworkSecurityGroup {
+                id: "tenant-nsg".into(),
+                stateful_egress,
+                rules: vec![permit.clone(), deny.clone(), portless.clone()],
+            }];
+
+            // Render the config that NVUE receives and inspect both host ACLs.
+            let output = build(conf).expect("FNN stateful NSG should render");
+            let documents: serde_yaml::Value =
+                serde_yaml::from_str(&output).expect("rendered NVUE YAML");
+            let acl = &documents[1]["set"]["acl"];
+            let egress = &acl["p0005_0_security_group_ipv6_host_egress"]["rule"];
+            let ingress = &acl["p0005_0_security_group_ipv6_host_ingress"]["rule"];
+
+            // Only the eligible permit may track connections, and unmatched ingress stays denied.
+            assert!(egress["2001"]["match"]["conntrack"].is_null());
+            assert!(egress["2002"]["match"]["conntrack"].is_null());
+            assert!(ingress["65535"]["action"]["deny"].is_mapping());
+            serde_yaml::Value::Sequence(vec![
+                egress["2000"]["match"]["conntrack"].clone(),
+                ingress["65532"].clone(),
+                ingress["65533"].clone(),
+            ])
+        };
+            // The first supported release also arrives as a container tag.
+            "minimum HBN container version" {
+                (Some("3.6.0-doca3.6.0"), true, true) => stateful.clone(),
+            }
+            // A different metadata suffix must leave the HBN release comparison intact.
+            "different HBN tag metadata" {
+                (Some("3.6.0+image.42"), true, true) => stateful.clone(),
+            }
+            // The NVUE build version has no DOCA suffix.
+            "supported NVUE build version" { (Some("3.6.1"), true, true) => stateful }
+            // Older DPUs can receive the same NSG without IPv6 conntrack.
+            "older HBN" { (Some("3.5.0-doca3.5.0"), true, true) => stateless.clone() }
+            // The renderer may be called without a version, such as from write nvue.
+            "missing HBN version" { (None, true, true) => stateless.clone() }
+            // A capable DPU cannot enable conntrack when the site disables stateful ACLs.
+            "site disables stateful ACLs" { (Some("3.6.1"), false, true) => stateless.clone() }
+            // A DPU with reflexive ACLs enabled still needs the NSG's opt-in.
+            "NSG disables stateful egress" { (Some("3.6.1"), true, false) => stateless }
+        );
     }
 
     /// Verifies the admin-only IPv6 containment policies deny only DHCPv6 and

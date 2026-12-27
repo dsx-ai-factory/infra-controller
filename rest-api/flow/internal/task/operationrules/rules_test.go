@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 )
 
@@ -509,6 +510,41 @@ func TestRetryPolicy_Validate(t *testing.T) {
 		}
 		assert.Error(t, policy.Validate())
 	})
+}
+
+func TestOperationRule_Validate(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		typ        common.TaskType
+		code       string
+		parameters map[string]any
+		wantError  bool
+	}{
+		{"firmware requires a power operation", common.TaskTypeFirmwareControl, SequenceUpgrade, nil, true},
+		{"firmware rejects a misspelled operation", common.TaskTypeFirmwareControl, SequenceUpgrade, map[string]any{ParamOperation: "restat"}, true},
+		{"firmware specifies restart", common.TaskTypeFirmwareControl, SequenceUpgrade, map[string]any{ParamOperation: "restart"}, false},
+		{"power inherits task operation", common.TaskTypePowerControl, SequencePowerOn, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			step := SequenceStep{
+				ComponentType: devicetypes.ComponentTypeCompute,
+				Stage:         1,
+				MainOperation: ActionConfig{Name: ActionPowerControl, Parameters: tc.parameters},
+			}
+			rule := OperationRule{
+				Name:           "test",
+				OperationType:  tc.typ,
+				OperationCode:  tc.code,
+				RuleDefinition: RuleDefinition{Steps: []SequenceStep{step}},
+			}
+			err := rule.Validate()
+			if tc.wantError {
+				require.ErrorContains(t, err, "PowerControl requires parameters.operation")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestRuleDefinition_Validate(t *testing.T) {

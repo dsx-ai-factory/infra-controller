@@ -41,18 +41,18 @@ pub(crate) fn decisions_section(
     let effective = crate::gate::effective_decisions_from(current, reg);
     for d in reg.stated() {
         let kind = if d.multiple { "any of" } else { "one of" };
-        let _ = writeln!(out, "  # {kind}: {}", d.option_names());
+        writeln!(out, "  # {kind}: {}", d.option_names()).ok();
         for o in &d.options {
             if let Some(line) = o.coverage_line() {
-                let _ = writeln!(out, "  #   {}: {line}", o.name);
+                writeln!(out, "  #   {}: {line}", o.name).ok();
             }
         }
         match (current.get(&d.id), effective.values.get(&d.id)) {
             (Some(v), _) => {
-                let _ = writeln!(out, "  {}: {}", d.id, v.render());
+                writeln!(out, "  {}: {}", d.id, v.render()).ok();
             }
             (None, Some(implied)) => {
-                let _ = writeln!(
+                writeln!(
                     out,
                     "  # {}: {}   # implied by {}; state it only to pin it",
                     d.id,
@@ -62,10 +62,11 @@ pub(crate) fn decisions_section(
                         .get(&d.id)
                         .map(String::as_str)
                         .unwrap_or("a rule")
-                );
+                )
+                .ok();
             }
             (None, None) => {
-                let _ = writeln!(out, "  {}: REQUIRED", d.id);
+                writeln!(out, "  {}: REQUIRED", d.id).ok();
             }
         }
         out.push('\n');
@@ -77,7 +78,7 @@ pub(crate) fn decisions_section(
     for d in reg.decisions.iter().filter(|d| !d.stated) {
         if d.section != section {
             section = &d.section;
-            let _ = writeln!(out, "  # -- {section}");
+            writeln!(out, "  # -- {section}").ok();
         }
         // The commented value is what silence means when the code has a default, else the
         // recommendation; the note says which.
@@ -104,18 +105,19 @@ pub(crate) fn decisions_section(
             "  # "
         };
         let kind = if d.multiple { "any of" } else { "one of" };
-        let _ = writeln!(
+        writeln!(
             out,
             "  # {kind}: {}; read from: {}",
             d.option_names(),
             brief(&d.source)
-        );
+        )
+        .ok();
         for o in &d.options {
             if let Some(line) = o.coverage_line() {
-                let _ = writeln!(out, "  #   {}: {line}", o.name);
+                writeln!(out, "  #   {}: {line}", o.name).ok();
             }
         }
-        let _ = writeln!(out, "{prefix}{}: {}", d.id, value);
+        writeln!(out, "{prefix}{}: {}", d.id, value).ok();
         out.push('\n');
     }
     out
@@ -140,16 +142,16 @@ pub(crate) fn register_table(reg: &Register) -> String {
     for d in &reg.decisions {
         if d.section != section {
             section = &d.section;
-            let _ = writeln!(out, "\n{section}");
+            writeln!(out, "\n{section}").ok();
         }
         let kind = if d.stated { "stated " } else { "derived" };
         let shape = if d.multiple { " (any of)" } else { "" };
-        let _ = writeln!(out, "  {:width$}  {kind}  {}{shape}", d.id, d.title);
+        writeln!(out, "  {:width$}  {kind}  {}{shape}", d.id, d.title).ok();
         if let Some(rec) = &d.recommended {
-            let _ = writeln!(out, "  {:width$}           recommended: {rec}", "");
+            writeln!(out, "  {:width$}           recommended: {rec}", "").ok();
         }
         if let Some(def) = &d.code_default {
-            let _ = writeln!(out, "  {:width$}           code default: {def}", "");
+            writeln!(out, "  {:width$}           code default: {def}", "").ok();
         }
         for o in &d.options {
             // The short name is what site-def.yaml states; show it even where the
@@ -159,13 +161,13 @@ pub(crate) fn register_table(reg: &Register) -> String {
             } else {
                 format!("{}: {}", o.name, o.text)
             };
-            let _ = writeln!(out, "  {:width$}           - {line}", "");
+            writeln!(out, "  {:width$}           - {line}", "").ok();
             if let Some(cov) = o.coverage_line() {
-                let _ = writeln!(out, "  {:width$}             {cov}", "");
+                writeln!(out, "  {:width$}             {cov}", "").ok();
             }
         }
         if let Some(check) = &d.check {
-            let _ = writeln!(out, "  {:width$}           check: {check}", "");
+            writeln!(out, "  {:width$}           check: {check}", "").ok();
         }
     }
     out

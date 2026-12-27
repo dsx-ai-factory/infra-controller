@@ -317,13 +317,15 @@ async fn site_selections_validate_compatibility_and_assignment_versions(pool: sq
             .site_selections
             .is_empty()
     );
+    let error = env
+        .api
+        .set_nic_firmware_site_selection(Request::new(request.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::NotFound);
     assert_eq!(
-        env.api
-            .set_nic_firmware_site_selection(Request::new(request.clone()))
-            .await
-            .unwrap_err()
-            .code(),
-        Code::NotFound
+        error.message(),
+        "NIC firmware site selection not found: MCX75310AAS-NEAT/MT_0000000838"
     );
     assert_eq!(
         env.api

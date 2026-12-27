@@ -28,7 +28,7 @@ func TestAPISite_OpenAPISchema(t *testing.T) {
 	schema, err := compiler.Compile("site-response.json#/components/schemas/Site")
 	require.NoError(t, err)
 
-	unset := NewAPISite(cdbm.Site{Name: "test-site", Status: cdbm.SiteStatusPending}, nil, nil)
+	unset := NewAPISite(cdbm.Site{Name: "test-site", Status: cdbm.SiteStatusPending}, nil, nil, false)
 	populated := unset
 	populated.Location = &APISiteLocation{City: "San Jose", State: "CA", Country: "USA"}
 	populated.Contact = &APISiteContact{Email: "contact@example.com"}
@@ -58,9 +58,10 @@ func TestAPISite_OpenAPISchema(t *testing.T) {
 
 func TestNewAPISite(t *testing.T) {
 	type args struct {
-		dbs   cdbm.Site
-		dbsds []cdbm.StatusDetail
-		ts    *cdbm.TenantSite
+		dbs                       cdbm.Site
+		dbsds                     []cdbm.StatusDetail
+		ts                        *cdbm.TenantSite
+		includeProviderSiteFields bool
 	}
 
 	ip := cdbm.InfrastructureProvider{
@@ -128,8 +129,9 @@ func TestNewAPISite(t *testing.T) {
 		{
 			name: "get new APISite by Provider",
 			args: args{
-				dbs:   dbs,
-				dbsds: dbsds,
+				includeProviderSiteFields: true,
+				dbs:                       dbs,
+				dbsds:                     dbsds,
 			},
 			want: APISite{
 				ID:                       dbs.ID.String(),
@@ -188,8 +190,6 @@ func TestNewAPISite(t *testing.T) {
 				},
 				SiteControllerVersion:         dbs.SiteControllerVersion,
 				SiteAgentVersion:              dbs.SiteAgentVersion,
-				RegistrationToken:             dbs.RegistrationToken,
-				RegistrationTokenExpiration:   dbs.RegistrationTokenExpiration,
 				SerialConsoleHostname:         dbs.SerialConsoleHostname,
 				IsSerialConsoleEnabled:        dbs.IsSerialConsoleEnabled,
 				SerialConsoleIdleTimeout:      dbs.SerialConsoleIdleTimeout,
@@ -213,10 +213,52 @@ func TestNewAPISite(t *testing.T) {
 				},
 			},
 		},
+		{
+			name: "get new APISite by Provider that is also a Tenant of the Site",
+			args: args{
+				includeProviderSiteFields: true,
+				dbs:                       dbs,
+				dbsds:                     dbsds,
+				ts:                        &ts,
+			},
+			want: APISite{
+				ID:                       dbs.ID.String(),
+				Name:                     dbs.Name,
+				Description:              dbs.Description,
+				Org:                      dbs.Org,
+				InfrastructureProviderID: dbs.InfrastructureProviderID.String(),
+				InfrastructureProvider: &APIInfrastructureProviderSummary{
+					Org:            ip.Org,
+					OrgDisplayName: ip.OrgDisplayName,
+				},
+				SiteControllerVersion:         dbs.SiteControllerVersion,
+				SiteAgentVersion:              dbs.SiteAgentVersion,
+				RegistrationToken:             dbs.RegistrationToken,
+				RegistrationTokenExpiration:   dbs.RegistrationTokenExpiration,
+				SerialConsoleHostname:         dbs.SerialConsoleHostname,
+				IsSerialConsoleEnabled:        dbs.IsSerialConsoleEnabled,
+				SerialConsoleIdleTimeout:      dbs.SerialConsoleIdleTimeout,
+				SerialConsoleMaxSessionLength: dbs.SerialConsoleMaxSessionLength,
+				IsSerialConsoleSSHKeysEnabled: cutil.GetPtr(ts.EnableSerialConsole),
+				Capabilities:                  siteConfigToAPISiteCapabilities(dbs.Config),
+				IsOnline:                      true,
+				Status:                        dbs.Status,
+				StatusHistory: []APIStatusDetail{
+					{
+						Status:  dbsds[0].Status,
+						Message: dbsds[0].Message,
+						Created: dbsds[0].Created,
+						Updated: dbsds[0].Updated,
+					},
+				},
+				Created: dbs.Created,
+				Updated: dbs.Updated,
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := NewAPISite(tt.args.dbs, tt.args.dbsds, tt.args.ts)
+			got := NewAPISite(tt.args.dbs, tt.args.dbsds, tt.args.ts, tt.args.includeProviderSiteFields)
 			assert.Equal(t, tt.want.ID, got.ID)
 			assert.Equal(t, tt.want.Name, got.Name)
 			assert.Equal(t, tt.want.Description, got.Description)
@@ -225,10 +267,8 @@ func TestNewAPISite(t *testing.T) {
 			assert.Equal(t, tt.want.InfrastructureProvider, got.InfrastructureProvider)
 			assert.Equal(t, tt.want.SiteControllerVersion, got.SiteControllerVersion)
 			assert.Equal(t, tt.want.SiteAgentVersion, got.SiteAgentVersion)
-			if tt.args.ts == nil {
-				assert.Equal(t, tt.want.RegistrationToken, got.RegistrationToken)
-				assert.Equal(t, tt.want.RegistrationTokenExpiration, got.RegistrationTokenExpiration)
-			}
+			assert.Equal(t, tt.want.RegistrationToken, got.RegistrationToken)
+			assert.Equal(t, tt.want.RegistrationTokenExpiration, got.RegistrationTokenExpiration)
 			assert.Equal(t, *tt.want.SerialConsoleHostname, *got.SerialConsoleHostname)
 			assert.Equal(t, tt.want.IsSerialConsoleEnabled, got.IsSerialConsoleEnabled)
 			assert.Equal(t, *tt.want.SerialConsoleIdleTimeout, *got.SerialConsoleIdleTimeout)

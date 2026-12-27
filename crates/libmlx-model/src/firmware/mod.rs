@@ -19,6 +19,11 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Default delay between verification attempts after a card reset.
+pub const DEFAULT_POST_RESET_VERIFY_RETRY_INTERVAL_SECONDS: u32 = 10;
+/// Default time budget for all verification after a card reset.
+pub const DEFAULT_POST_RESET_VERIFY_TIMEOUT_SECONDS: u32 = 30 * 60;
+
 pub mod operation;
 pub mod result;
 

@@ -68,6 +68,8 @@ fn dpf_left_operator_provisioning_substates(host: &ManagedHostState) -> bool {
 fn expect_provisioning(mock: &mut MockDpfOperations) {
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_deployment_type_for_dpu()
         .returning(move |__, _| Ok(DpuDeploymentType::Bf3));
@@ -208,6 +210,7 @@ async fn test_waiting_for_ready_preserves_failure_diagnostics(pool: sqlx::PgPool
         .return_once(move |_, _| {
             Ok(DpuPhaseObservation {
                 phase: DpuPhase::Error,
+                latest_condition: None,
                 failure: Some(failure),
             })
         });
@@ -286,6 +289,7 @@ async fn assert_peer_failure_before_shared_actions(
                 failure.dpu_device_name = dpu_device_cr_name(device_name);
                 Ok(DpuPhaseObservation {
                     phase: DpuPhase::Error,
+                    latest_condition: None,
                     failure: Some(failure),
                 })
             });
@@ -306,6 +310,7 @@ async fn assert_peer_failure_before_shared_actions(
                     failed_device.clone(),
                     DpuPhaseObservation {
                         phase: DpuPhase::Error,
+                        latest_condition: None,
                         failure: Some(failure),
                     },
                 );
@@ -479,9 +484,19 @@ async fn test_waiting_for_ready_no_reboot(pool: sqlx::PgPool) {
             if dr.load(Ordering::SeqCst) {
                 Ok(phase_observation(DpuPhase::Ready))
             } else {
-                Ok(phase_observation(DpuPhase::Provisioning(
-                    "OsInstalling".into(),
-                )))
+                Ok(DpuPhaseObservation {
+                    latest_condition: Some(
+                        serde_json::from_value(serde_json::json!({
+                            "type": "DPUClusterReady",
+                            "status": "False",
+                            "reason": "CheckFwVersionError",
+                            "message": "DPU UEFI version 4.9.0 was not updated, expected 4.13.0",
+                            "lastTransitionTime": "2026-01-01T10:40:00Z",
+                        }))
+                        .expect("condition fixture deserializes"),
+                    ),
+                    ..phase_observation(DpuPhase::Provisioning("OsInstalling".into()))
+                })
             }
         });
     mock.expect_release_maintenance_hold()
@@ -544,11 +559,18 @@ async fn test_waiting_for_ready_no_reboot(pool: sqlx::PgPool) {
     env.run_machine_state_controller_iteration().await;
     let host = mh.host().db_machine(&env.pool).await;
     assert_eq!(host.state.version, version_before_wait);
+    // The reason an operator reads names the DPU and what DPF last reported about it.
+    let expected_reason = format!(
+        "Waiting for DPU {} to reach Ready phase; latest DPF condition DPUClusterReady=False, \
+         reason CheckFwVersionError, \
+         message \"DPU UEFI version 4.9.0 was not updated, expected 4.13.0\"",
+        mh.dpu_ids[0]
+    );
     assert!(
         matches!(
             &host.controller_state_outcome,
             Some(PersistentStateHandlerOutcome::Wait { reason, .. })
-                if reason == "Waiting for DPU to reach Ready phase"
+                if *reason == expected_reason
         ),
         "unexpected outcome: {:?}",
         host.controller_state_outcome

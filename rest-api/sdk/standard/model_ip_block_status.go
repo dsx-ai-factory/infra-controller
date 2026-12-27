@@ -45,15 +45,8 @@ func (v *IpBlockStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := IpBlockStatus(value)
-	for _, existing := range AllowedIpBlockStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid IpBlockStatus", value)
+	*v = IpBlockStatus(value)
+	return nil
 }
 
 // NewIpBlockStatusFromValue returns a pointer to a valid IpBlockStatus

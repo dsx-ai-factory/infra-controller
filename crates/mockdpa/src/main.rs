@@ -72,16 +72,13 @@ async fn handle_host_message(mystate: &mut InterfaceState, message: SetVni, topi
         Local::now().format("%Y-%m-%d %H:%M:%S")
     );
 
-    let tokens: Vec<&str> = topic.split("/").collect();
-    if tokens.len() < 3 {
+    let Some(macaddr) = topic.split('/').nth(2) else {
         println!(
             "[{}] ERROR: unusable topic: {topic}",
             Local::now().format("%Y-%m-%d %H:%M:%S")
         );
         return;
-    }
-
-    let macaddr = tokens[2];
+    };
 
     let topic = format!("dpa/ack/{macaddr}/SetVni");
 

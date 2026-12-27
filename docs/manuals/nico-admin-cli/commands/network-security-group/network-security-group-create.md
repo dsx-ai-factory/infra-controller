@@ -14,7 +14,7 @@ nico-admin-cli network-security-group create [-i|--id]
 <-t|--tenant-organization-id> [-n|--name]
 [-d|--description] [-l|--labels]
 [-s|--stateful-egress] [-r|--rules]
-[--extended] [--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -53,24 +53,6 @@ stateful ACL support is disabled
 
 Optional, JSON array containing a defined set of network security group
 rules
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

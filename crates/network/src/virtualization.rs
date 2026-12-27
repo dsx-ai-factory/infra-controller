@@ -148,7 +148,7 @@ mod sqlx_tests {
 
     fn encode_to_string(v: VpcVirtualizationType) -> String {
         let mut buf = PgArgumentBuffer::default();
-        let _ = v.encode_by_ref(&mut buf).unwrap();
+        let _is_null = v.encode_by_ref(&mut buf).unwrap();
         String::from_utf8(buf.to_vec()).unwrap()
     }
 

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 
-use crate::resource_pool::ResourcePool;
+use crate::resource_pool::{ResourcePool, ValueType};
 
 /// IPv4 DPU loopback IP pool.
 pub const LOOPBACK_IP: &str = "lo-ip";
@@ -44,6 +44,17 @@ pub const VPC_DPU_LOOPBACK: &str = "vpc-dpu-lo";
 
 // DPA VNI pool: VNI for the DPA
 pub const DPA_VNI: &str = "dpa-vni";
+
+/// Returns the descriptor type of a built-in Ethernet pool. The two `IpAddr`
+/// handles use the historical IPv4 tag and accept either address family.
+pub fn ethernet_pool_value_type(name: &str) -> Option<ValueType> {
+    match name {
+        LOOPBACK_IP | VPC_DPU_LOOPBACK => Some(ValueType::Ipv4),
+        LOOPBACK_IP_V6 => Some(ValueType::Ipv6),
+        VLANID | VNI | VPC_VNI | EXTERNAL_VPC_VNI | FNN_ASN | DPA_VNI => Some(ValueType::Integer),
+        _ => None,
+    }
+}
 
 /// Returns the name of the resource pool used for a certain IB fabric
 pub fn ib_pkey_pool_name(fabric: &str) -> String {

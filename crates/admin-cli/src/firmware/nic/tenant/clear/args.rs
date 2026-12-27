@@ -33,7 +33,7 @@ the firmware subcommand. JSON/YAML returns one object with tenant_org_id, a \
 null profile_id, and the new config_version. Table/CSV returns Tenant Org ID, Tenant \
 Version, and Profile ID, with an empty profile cell. Output defaults to stdout. \
 --output requires a path that does not exist and creates it before the clear, \
-even if the clear fails. --sort-by and --extended have no effect.",
+even if the clear fails.",
     after_long_help = "\
 EXAMPLES:
 

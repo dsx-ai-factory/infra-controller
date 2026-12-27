@@ -79,7 +79,7 @@ func dpuExtensionServiceFromStandard(api standard.DpuExtensionService) DpuExtens
 		ID:             api.Id,
 		Name:           api.Name,
 		ServiceType:    api.ServiceType,
-		DeploymentType: string(api.DeploymentType),
+		DeploymentType: string(api.GetDeploymentType()),
 		ActiveVersions: api.ActiveVersions,
 		Status:         string(api.Status),
 		Created:        api.Created,

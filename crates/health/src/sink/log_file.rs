@@ -281,7 +281,7 @@ mod tests {
     use std::borrow::Cow;
     use std::str::FromStr;
 
-    use carbide_uuid::nvlink::NvLinkDomainId;
+    use carbide_uuid::nvlink::NvLinkFabricId;
     use carbide_uuid::rack::RackId;
     use mac_address::MacAddress;
 
@@ -323,7 +323,7 @@ mod tests {
                 system_uuid: Some(uuid::uuid!("4c4c4544-0044-4710-8052-cac04f4b4632")).into(),
                 slot_number: None,
                 tray_index: None,
-                nvlink_domain_uuid: Some(NvLinkDomainId::nil()),
+                nvlink_domain_uuid: Some(NvLinkFabricId::nil()),
                 driver_version: Some("570.82".to_string()),
             })),
             ..test_context()
@@ -567,7 +567,7 @@ mod tests {
 
         let sink = LogFileSink::new(&config).expect("sink");
 
-        let nvlink_domain_uuid = NvLinkDomainId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
+        let nvlink_domain_uuid = NvLinkFabricId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
             .expect("valid NVLink domain UUID");
 
         let mut ctx = test_context();

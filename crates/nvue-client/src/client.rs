@@ -523,6 +523,7 @@ fn decode_mac_table_entries(
     response_body: BTreeMap<String, JsonValue>,
 ) -> Vec<crate::types::MacTableEntry> {
     let mut skipped = 0usize;
+    let mut example = None;
     let entries: Vec<_> = response_body
         .into_iter()
         .filter_map(|(entry_id, value)| {
@@ -530,14 +531,20 @@ fn decode_mac_table_entries(
                 Ok(entry) => Some(entry),
                 Err(error) => {
                     skipped += 1;
-                    tracing::warn!(%entry_id, %error, "skipping undecodable NVUE MAC-table entry");
+                    example.get_or_insert((entry_id, error));
                     None
                 }
             }
         })
         .collect();
-    if skipped > 0 {
-        tracing::warn!(skipped, "skipped undecodable NVUE MAC-table entries");
+    // The agent reads the table on every loop: log once per read, with one example.
+    if let Some((entry_id, error)) = example {
+        tracing::warn!(
+            skipped,
+            example_entry_id = %entry_id,
+            example_error = %error,
+            "skipped undecodable NVUE MAC-table entries"
+        );
     }
     entries
 }
@@ -1106,6 +1113,9 @@ mod tests {
                             },
                             "3": {
                                 "interface": "pf0hpf_if"
+                            },
+                            "4": {
+                                "mac": "02:00:00:00:00:04"
                             }
                         }),
                     )
@@ -1118,13 +1128,25 @@ mod tests {
         )
         .expect("client should be created");
 
-        let entries = client
-            .bridge_mac_table("br_default")
-            .await
-            .expect("MAC table request should succeed");
+        let (entries, logs) =
+            carbide_instrument::testing::capture_logs_async(client.bridge_mac_table("br_default"))
+                .await;
+        let entries = entries.expect("MAC table request should succeed");
 
-        // Entry "3" has no `mac` and is skipped; the other two decode.
+        // Entries "3" (no `mac`) and "4" (no `interface`) are skipped; the other
+        // two decode. The read logs one warning for both, not one per entry.
         assert_eq!(entries.len(), 2);
+        let warnings: Vec<_> = logs
+            .iter()
+            .filter(|log| log.level == tracing::Level::WARN)
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected one warning per read: {warnings:?}"
+        );
+        assert_eq!(warnings[0].field("skipped"), Some("2"));
+        assert_eq!(warnings[0].field("example_entry_id"), Some("3"));
         let learned = entries
             .iter()
             .find(|entry| entry.mac == "66:d0:c4:dc:8f:b9")

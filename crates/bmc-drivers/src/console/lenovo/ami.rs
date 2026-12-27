@@ -4,11 +4,13 @@
  */
 
 use async_trait::async_trait;
-use bmc_platform::{Console, ConsoleSpec, ConsoleStatus, DriverOutcome, OpCx, PlatformError};
+use bmc_platform::{
+    Console, ConsoleSpec, ConsoleStatus, DriverOutcome, FixedBiosSettings, OpCx, PlatformError,
+};
 use nv_redfish::core::Bmc;
 
 use crate::console::ami::megarac::ATTRS as MEGARAC_ATTRS;
-use crate::console::support::{RedfishConsoleExt as _, SSH_PORT, attr_status};
+use crate::console::support::{RedfishConsoleExt as _, SSH_PORT, attr_status, fixed_settings};
 use crate::resources::RedfishResourcesExt as _;
 
 /// Lenovo AMI: the AMI BIOS serial redirection attributes, with SSH login
@@ -17,6 +19,10 @@ pub(crate) struct LenovoAmiConsole;
 
 #[async_trait]
 impl<B: Bmc> Console<B> for LenovoAmiConsole {
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        fixed_settings(MEGARAC_ATTRS)
+    }
+
     async fn setup(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
         cx.setup_console_bios_attributes(MEGARAC_ATTRS).await
     }

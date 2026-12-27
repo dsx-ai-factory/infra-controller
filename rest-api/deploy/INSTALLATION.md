@@ -211,7 +211,7 @@ Users of NICo can also bring their own OpenID/OAuth JWT Provider, see [Auth docs
 
 | File | Contents |
 |---|---|
-| `base/keycloak/deployment.yaml` | Deployment `keycloak` — `quay.io/keycloak/keycloak:24.0` |
+| `base/keycloak/deployment.yaml` | Deployment `keycloak` — `quay.io/keycloak/keycloak:26.8.3` |
 | `base/keycloak/realm-configmap.yaml` | ConfigMap `keycloak-realm` — `nico-dev` realm JSON |
 | `base/keycloak/service.yaml` | ClusterIP Service on port 8082 — DNS: `keycloak.nico-rest` |
 
@@ -231,15 +231,53 @@ The `nico-dev` realm includes:
 
 ### Configuration to change for production
 
-- Replace `start-dev` in `deployment.yaml` args with `start` and configure proper TLS
+- Replace `start-dev` in `deployment.yaml` args with `start` and configure proper TLS. The [management interface](https://www.keycloak.org/server/management-interface) on port `9000` inherits the server's TLS settings, so set `scheme: HTTPS` on the probes as well
 - Remove or change the pre-seeded user passwords
 - Update the `keycloak-client-secret` in `base/common/keycloak-client-secret.yaml` — must match the `secret` field in the realm JSON
 
 ### Apply
 
+On a cluster whose `keycloak` database holds a realm created on Keycloak `24.0`, the command below starts `26.8.3`, which migrates that database one way. Before running it:
+
+- Dump the `keycloak` database. Keycloak does not support `24.0` on a migrated database, so the dump is the only way back.
+- Record the `kc.org.domain` of each identity provider in the realm, then set it again after the rollout. The upgrade removes that entry, so email login fails without it. [Identity Providers](../../docs/manuals/upgrade.md#identity-providers) has both commands. Pass `-r nico-dev` in place of `-r nico`.
+
+A new deployment needs neither step.
+
+The client scope script below and the admin login in [Opening an Admin Session](../../docs/configuration/tenant-management-keycloak.md#opening-an-admin-session) reach Keycloak at `http://localhost:8080` inside the pod, which a Keycloak that serves only HTTPS refuses:
+
+- To export and restore identity provider domains over HTTPS, pass a Keycloak HTTPS URL that the pod can reach to `kcadm.sh config credentials --server` instead of `http://localhost:8080` and configure `kcadm.sh` to trust the server certificate. Sign in before exporting on `24.0`, then sign in again in the replacement pod before restoring on `26.8.3`.
+- To assign client scopes without HTTP, open each client's **Client scopes** tab in the Admin Console instead of running the script below: assign `service_account` as a default scope on every client with service accounts enabled, then `kc-admin-api` as an optional scope on `nico-api`.
+
 ```bash
 kubectl apply -k deploy/kustomize/base/keycloak -n nico-rest
 ```
+
+`--import-realm` skips a realm that already exists. If the `keycloak` database holds a `nico-dev` realm created on Keycloak `24.0`, assign the client scopes that `26.8.3` reads once the rollout finishes. Run this in a Bash shell from `rest-api/`. The `script=` and `test` lines stop the command when the script cannot be read. Without them, the pod runs an empty command, which succeeds:
+
+```bash
+kubectl rollout status deployment/keycloak -n nico-rest &&
+  script=$(cat ../helm-prereqs/keycloak/reconcile-client-scopes.sh) &&
+  test -n "$script" &&
+  kubectl exec -n nico-rest deployment/keycloak -- \
+    bash -c "$script" reconcile-client-scopes nico-dev nico-api
+```
+
+Without this step, the Keycloak Admin API answers `nico-rest-api` with `401`. Keycloak also leaves the `client_id` claim out of the token of a service account client that requested no token before the upgrade. A `nico-dev` realm that `26.8.3` imports from `base/keycloak/realm-configmap.yaml` needs no extra step.
+
+A realm file of your own must list the client scopes that file lists, because a client that sets `defaultClientScopes` gets only those. The script does not assign `basic`. A token without it has no `sub` claim, so `nico-rest-api` answers `401`. [A Realm File of Your Own](../../docs/manuals/upgrade.md#a-realm-file-of-your-own) says which client needs which scope.
+
+The script logs in with `KC_BOOTSTRAP_ADMIN_PASSWORD` from the pod. If the `master` admin password no longer matches that value, the script fails at login and assigns no scope. In that case, send the current password on stdin from a file that only your user can read:
+
+```bash
+script=$(cat ../helm-prereqs/keycloak/reconcile-client-scopes.sh) &&
+  test -n "$script" &&
+  kubectl exec -i -n nico-rest deployment/keycloak -- \
+    bash -c "$script" reconcile-client-scopes nico-dev nico-api \
+    --password-stdin < /path/to/keycloak-admin-password
+```
+
+Add `--admin-user <name>` before `--password-stdin` when the admin user is not the one in the Deployment.
 
 ---
 
@@ -618,11 +656,13 @@ REST Cert Manager (`nico-rest-cert-manager`) checks the client certificate and
 exact SPIFFE URI of callers to `POST /v1/pki/cloud-cert`. Its mode determines
 whether a failed check blocks issuance:
 
-- `AUDIT`, the binary and deployment default, logs callers it would reject but
-  still issues their certificates. It supports mixed-version upgrades but
-  **does not protect the endpoint**.
-- `ENFORCE` returns HTTP 401 for missing or invalid client credentials and
-  HTTP 403 for a trusted certificate whose URI is outside the allowlist.
+- `ENFORCE`, the Helm and Kustomize default, returns HTTP 401 for missing or
+  invalid client credentials and HTTP 403 for a trusted certificate whose URI
+  is outside the allowlist.
+- `AUDIT`, the binary default, logs callers it would reject but still issues
+  their certificates. It supports mixed-version upgrades but **does not protect
+  the endpoint**. Upgrading from a release that predates client authentication
+  goes through it; see [Turn on enforcement](#turn-on-enforcement).
 
 The CA endpoints (`/v1/pki/ca` and `/v1/pki/ca/pem`) and health checks do not
 require a client certificate. Both modes apply the certificate lifetime bounds
@@ -637,10 +677,18 @@ CA trust changes still require a restart.
 
 #### Turn on enforcement
 
-1. Deploy or upgrade with authorization in `AUDIT`. The umbrella chart rolls
-   both services without ordering guarantees. Wait for the client certificate
-   and both deployments to become ready. For an externally managed client
-   certificate, provision its Secret before upgrading.
+A fresh install needs none of this. It starts in `ENFORCE`, and the same
+release issues Site Manager's client certificate and allowlists the identity
+it carries, so there is no earlier state to verify against.
+
+Upgrading a release that predates client authentication does need `AUDIT` in
+between. The two deployments roll without ordering guarantees, and a Site
+Manager that has not restarted yet presents no client certificate at all.
+
+1. Upgrade with authorization held in `AUDIT`: `CERT_AUTH_MODE=AUDIT`, or
+   Helm's `nico-rest-cert-manager.authorization.mode: AUDIT`. Wait for the
+   client certificate and both deployments to become ready. For an externally
+   managed client certificate, provision its Secret before upgrading.
 2. Complete a Site Agent credential handshake using a valid, unexpired OTP
    (`POST /v1/sitecreds`). Creating or registering a Site alone does not request
    a certificate. Inspect issuance logs from every REST Cert Manager replica
@@ -655,10 +703,9 @@ CA trust changes still require a restart.
    `authorized caller` entry with Site Manager's configured `service_identity`;
    no matching log lines is not evidence of success. Investigate every
    `rejected caller` entry and any unexpected authorized identity before continuing.
-3. Set `CERT_AUTH_MODE=ENFORCE`, or Helm's
-   `nico-rest-cert-manager.authorization.mode: ENFORCE`, and roll out REST Cert
-   Manager again. Enabling it during the initial upgrade rejects older Site
-   Manager pods and can interrupt Site Agent handshakes.
+3. Drop the `AUDIT` override to return to the `ENFORCE` default, and roll out
+   REST Cert Manager again. Enforcing during the initial upgrade rejects older
+   Site Manager pods and can interrupt Site Agent handshakes.
 
 Before rolling back to a release without client authentication, return to
 `AUDIT` and wait for REST Cert Manager's rollout. This avoids rejecting older
@@ -673,7 +720,7 @@ keys in `extraEnv`; use the dedicated values instead.
 
 | Environment variable (CLI flag) | Helm value | Default and behavior |
 |---|---|---|
-| `CERT_AUTH_MODE` (`--authorization-mode`) | `nico-rest-cert-manager.authorization.mode` | `AUDIT`. Set `ENFORCE` to reject unauthorized callers. |
+| `CERT_AUTH_MODE` (`--authorization-mode`) | `nico-rest-cert-manager.authorization.mode` | `ENFORCE` in Helm and Kustomize, `AUDIT` in the binary. Set `AUDIT` to log unauthorized callers and issue for them anyway. |
 | `CERT_AUTH_ALLOWED_IDENTITIES` (`--allowed-identities`) | `nico-rest-cert-manager.authorization.allowedIdentities` | Site Manager's ID in Helm and Kustomize, empty in the binary. `ENFORCE` won't start with an empty list. |
 | `CERT_AUTH_CLIENT_CA_FILE` (`--client-ca-file`) | `nico-rest-cert-manager.authorization.clientCaSecretName` or `nico-rest-cert-manager.authorization.clientCaFile` | Empty trusts the effective signing CA. The Secret option mounts `ca.crt` at `/etc/pki/client-ca/ca.crt`; the path option reads an existing mount. Set only one. |
 | `CREDS_MANAGER_CLIENT_CERT_PATH` / `CREDS_MANAGER_CLIENT_KEY_PATH` (`--creds-manager-client-cert-path` / `--creds-manager-client-key-path`) | `nico-rest-site-manager.clientCertificate.secretName` | Helm and Kustomize mount `/etc/credsmgr-client/tls.crt` and `/etc/credsmgr-client/tls.key` from `site-manager-client-tls`. The binary defaults to neither, which only works with `AUDIT` or an older REST Cert Manager. |
@@ -994,6 +1041,46 @@ Each agent pod also reports its own bootstrap, Temporal, and Core gRPC state as 
 | `TEMPORAL_INVENTORY_SCHEDULE` | `@every 3m` | How often the agent reports hardware inventory, as an `@every <duration>` schedule. The agent reports this interval to Cloud as staleness window. A schedule slower than `5m`, or in any other format, is rejected at startup |
 | `TEMPORAL_CERT_PATH` | `/etc/temporal-certs` | Path to mounted Temporal TLS certs |
 | `BOOTSTRAP_SECRET_NAME` | `site-registration` | Name of the registration Secret mounted at `/etc/sitereg`. When Cloud rotates the Temporal certificate, the Site Agent writes the new OTP to this Secret's `otp` key. The binary falls back to `bootstrap-info` when it is unset |
+
+### Optional environment variables
+
+The base ConfigMap does not set the variables in this table, so the Site Agent uses its built-in defaults. To change one, add it to the `nico-rest-site-agent-config` ConfigMap. The `nico-rest-site-agent` Helm chart sets none of them either. With the chart, set `envConfig.<NAME>`, which the chart renders into that ConfigMap.
+
+Each setting applies to one Site Agent pod. The Site Agent reads the settings at startup. A Helm upgrade that changes the rendered ConfigMap restarts the pods. Editing the ConfigMap directly, including with the Kustomize base, takes effect after the pods restart. Refer to [Site Agent resources and sizing](#site-agent-resources-and-sizing).
+
+An unset or empty variable uses the default. A flag overrides a parsed environment value. The Site Agent checks the range of the resulting value after parsing flags. Zero is outside every range, and values are never clamped.
+
+- A malformed environment value stops startup before flag parsing. The log contains `error loading config, <NAME> "<value>" is not a valid integer`.
+- A malformed flag value reports `invalid value "<value>" for flag -<flag>: parse error`, followed by flag usage.
+- A final `TEMPORAL_WORKER_*` value outside its range reports `error loading config, <NAME> (flag -<flag>) <value> must be between <minimum> and <maximum>`.
+- A final `INVENTORY_CLOUD_PAGE_SIZE` value outside its range reports `error loading config, INVENTORY_CLOUD_PAGE_SIZE <value> must be at least 1` or `error loading config, INVENTORY_CLOUD_PAGE_SIZE <value> exceeds the 100 maximum`.
+
+| Variable | Binary default | Range | Description |
+|---|---|---|---|
+| `INVENTORY_CLOUD_PAGE_SIZE` | `25` | `1` to `100` | Starting item count per Cloud inventory page. Flag `-inventoryCloudPageSize`. |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_POLLERS` | `10` | `1` to `20` | Maximum activity task pollers. Each holds one long poll to Temporal. Flag `-temporalWorkerMaxConcurrentActivityPollers`. |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS` | `10` | `2` to `20` | Maximum workflow task pollers. Each holds one long poll to Temporal. The SDK rejects `1`. Flag `-temporalWorkerMaxConcurrentWorkflowTaskPollers`. |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE` | `128` | `1` to `1000` | Maximum concurrent activities per pod. This caps concurrency and does not bound memory. Flag `-temporalWorkerMaxConcurrentActivityExecutionSize`. |
+
+The Site Agent lowers the starting page size when it can split a page to fit the Temporal payload budget. A single item or a page carrying the site-wide ID list can still exceed the budget. `INVENTORY_CLOUD_PAGE_SIZE` applies to every paged inventory except five. Expected Machine, Expected Switch, and Expected Power Shelf start at up to 100 items per page. Expected Rack and Expected Rack Group keep a fixed size of 25. Site configuration inventory uses one unpaged message.
+
+Cloud fetches SSH Key Group recovery details in batches of up to 25 IDs. If Core's `max_find_by_ids` is lower than 25, set `INVENTORY_CLOUD_PAGE_SIZE` at or below that limit to keep recovery requests within it.
+
+The Cloud activity timeout was sized for 25 items per page. It is 60 seconds for most inventories and 5 minutes for SSH Key Group. Larger pages can exceed that timeout, particularly for Instance Type, Machine, and Instance database work or SSH Key Group calls back to the Site. Cloud retries a timed-out page once. If the retry also times out, Cloud does not finish applying that page in that cycle.
+
+### Site Agent resources and sizing
+
+The `nico-rest-site-agent` Helm chart defaults each Site Agent pod to requests of `100m` CPU and `128Mi` memory and limits of `1000m` CPU and `1Gi` memory, under `resources`. At startup, the Go runtime reads `GOMEMLIMIT` as a soft memory limit. The chart derives it from 85 percent of `resources.limits.memory`, rounded down to whole MiB. At the default limit, it sets `870MiB`. The chart omits the derived value when the memory limit is absent, its format differs from a whole number of `Mi` or `Gi` with at most nine digits, or the result is below 1 MiB.
+
+Set `envConfig.GOMEMLIMIT` to a quoted string to override the derived value. For example, use `"1500MiB"` or use `"off"` or `""` to disable the soft limit. A `null` value uses the derived value. Other non-string values fail to render with `envConfig.GOMEMLIMIT must be a quoted string, for example "1500MiB" or "off"`.
+
+The chart passes strings to the Go runtime without validating their format. Go accepts a nonnegative integer byte count with an optional `B`, `KiB`, `MiB`, `GiB`, or `TiB` suffix, plus the special values `off` and the empty string. A value such as `1Gi` stops the Site Agent at startup.
+
+A change to `resources`, including a chart upgrade that changes these defaults, changes the pod template, so the pods restart. The pod template also carries a `checksum/config` annotation, the checksum of the rendered Site Agent ConfigMap. A `helm upgrade` that changes the rendered ConfigMap changes the annotation, so the pods restart. Examples are a change to `envConfig.GOMEMLIMIT`, `envConfig.INVENTORY_CLOUD_PAGE_SIZE`, or an `envConfig.TEMPORAL_WORKER_*` value. The checksum covers the ConfigMap labels, which include the chart version, so an upgrade to another chart version also restarts the pods. The StatefulSet does not replace a pod that is not Ready. Delete that pod to apply the change, as in [Configuring a site for bootstrap](#configuring-a-site-for-bootstrap). A change made to the ConfigMap directly, such as with `kubectl patch`, does not change the annotation and does not restart the pods.
+
+The Kustomize base in `base/site-agent/statefulset.yaml` keeps limits of `500m` CPU and `512Mi` memory and sets no `GOMEMLIMIT`. To use the chart defaults with Kustomize, set the limits and `GOMEMLIMIT` in an overlay.
+
+Site Agent CPU and memory use at the default limits was not measured.
 
 ### Secrets mounted at runtime
 

@@ -36,7 +36,7 @@ use sqlx::{
 /// For database functions that directly execute exactly one SQL query, or which delegate to exactly
 /// one function that does the same, your function can accept a simple `impl DbReader<'_>`:
 ///
-/// ```
+/// ```rust
 /// use db::db_read::DbReader;
 /// async fn simple_db_func(db: impl DbReader<'_>) -> sqlx::Result<String> {
 ///     sqlx::query_scalar("SELECT 'test'").fetch_one(db).await
@@ -48,33 +48,25 @@ use sqlx::{
 ///
 /// # More complex: Functions that run multiple queries or delegate to other functions
 ///
-/// An issue with using `impl DbReader<'_>` is that passing it anywhere will move it out, and you
-/// cannot use it again. If you need to pass a DbReader to more than one query, you'll need to use a
-/// `&mut` reference, and make your function generic, with
-/// [HRTB](https://doc.rust-lang.org/nomicon/hrtb.html), and use `&mut *db` to avoid moving the
-/// value:
+/// Each query takes its reader by value. When the callees take `DbReader`, one option is to
+/// accept `&mut impl AsDbReader` and borrow a reader for each call:
 ///
-/// ```
-/// use db::db_read::DbReader;
-/// async fn two_db_calls<DB>(db: &mut DB) -> sqlx::Result<()>
-/// where
-///     for<'db> &'db mut DB: DbReader<'db>,
-/// {
-///     // Use `&mut *db` to avoid moving
+/// ```rust
+/// use db::db_read::AsDbReader;
+/// async fn two_db_calls(db: &mut impl AsDbReader) -> sqlx::Result<()> {
 ///     sqlx::query_scalar::<_, String>("SELECT 'test'")
-///         .fetch_one(&mut *db)
+///         .fetch_one(db.as_db_reader())
 ///         .await?;
 ///     sqlx::query_scalar::<_, String>("SELECT 'test'")
-///         .fetch_one(db)
+///         .fetch_one(db.as_db_reader())
 ///         .await?;
 ///     Ok(())
 /// }
 /// ```
 ///
-/// The `for<'db> &'db mut DB: DbReader<'db>` tells rust "I'm taking a `&mut` reference to
-/// something, and the type of that something needs to be such that any `&mut` reference to it
-/// implements the `DbReader` trait." This is because it's reference itself that implements
-/// `DbReader`, not the thing it points to.
+/// Helpers using `for<'db> &'db mut DB: DbReader<'db>` can pass `&mut *db` to a query
+/// or pass `db` directly to an [`AsDbReader`] helper. The reverse isn't guaranteed: if a
+/// callee still needs the explicit bound, keep it on the caller too.
 ///
 /// # Calling DbReader functions from writer functions
 ///
@@ -83,8 +75,7 @@ use sqlx::{
 ///
 /// - [`&mut crate::Transaction`] A crate::Transaction can be passed via `.as_mut()` to turn it into a
 ///   `&mut PgConnection` first, which implements DbReader.
-/// - [`&mut PgConnection`] This can be passed unaltered to a function expecting a DbReader, as
-///   PgConnection implements the trait directly.
+/// - [`&mut PgConnection`] implements `DbReader` directly.
 ///
 /// # Calling DbReader functions with PgPoolReader or a PgPool
 ///
@@ -93,12 +84,12 @@ use sqlx::{
 /// generic `&DB`. But the former is usable by crate::Transaction, PgConnection, and PgPoolReader, but a
 /// `&DB` is only usable by PgPool.
 ///
-/// So the guidance is to always accept a `&mut DB`, and if you want to call it from a PgPool, wrap
-/// the PgPool in a PgPoolReader first.
+/// A single-query helper can take `&PgPool` as its reader. To call a helper that needs repeated
+/// mutable borrows, wrap the pool in a [`PgPoolReader`] first.
 ///
 /// # Complete example
 ///
-/// ```
+/// ```rust
 /// use db::db_read::PgPoolReader;
 ///
 /// mod db_funcs {
@@ -111,13 +102,14 @@ use sqlx::{
 ///         sqlx::query_scalar("SELECT 'test'").fetch_one(db).await
 ///     }
 ///
-///     // This is callable from any `&mut` type: PgConnection, crate::Transaction, and PgPoolReader. But
-///     // the downside is that you have to type out the generics and HRTB lines:
-///     pub async fn callable_from_all_but_pgpool<DB>(db: &mut DB) -> sqlx::Result<String>
+///     // The explicit bound lets us pass a new mutable borrow to each query.
+///     pub async fn callable_from_all_but_pgpool<DB>(db: &mut DB) -> sqlx::Result<(String, String)>
 ///     where
 ///         for<'db> &'db mut DB: DbReader<'db>,
 ///     {
-///         sqlx::query_scalar("SELECT 'test'").fetch_one(db).await
+///         let first = callable_from_everything(&mut *db).await?;
+///         let second = callable_from_everything(db).await?;
+///         Ok((first, second))
 ///     }
 ///
 ///     /// This is a not-recommended example: It's callable by PgPool, but not crate::Transaction,
@@ -133,8 +125,7 @@ use sqlx::{
 /// async fn has_a_transaction(txn: &mut db::Transaction<'_>) -> sqlx::Result<()> {
 ///     // Use `.as_mut()` to borrow the transaction's underlying PgConnection.
 ///     db_funcs::callable_from_everything(txn.as_mut()).await?;
-///     db_funcs::callable_from_all_but_pgpool(txn.as_mut()).await?;
-///     db_funcs::callable_from_all_but_pgpool(txn.as_mut()).await?;
+///     db_funcs::callable_from_all_but_pgpool(txn).await?;
 ///     Ok(())
 /// }
 ///
@@ -142,8 +133,7 @@ use sqlx::{
 ///     // Passing to `impl DbReader<'_>` functions means doing `&mut *` to avoid moving
 ///     db_funcs::callable_from_everything(&mut *conn).await?;
 ///
-///     // When passing to functions taking `&mut DB` with HRTB, you can just pass the reference
-///     // as-is, and don't need to re-borrow.
+///     // Functions taking `&mut impl AsDbReader` can use the connection directly.
 ///     db_funcs::callable_from_all_but_pgpool(conn).await?;
 ///     db_funcs::callable_from_all_but_pgpool(conn).await?;
 ///     Ok(())
@@ -153,8 +143,7 @@ use sqlx::{
 ///     // Passing to `impl DbReader<'_>` functions means doing `&mut *` to avoid moving
 ///     db_funcs::callable_from_everything(&mut *pool).await?;
 ///
-///     // When passing to functions taking `&mut DB` with HRTB, you can just pass the reference
-///     // as-is, and don't need to re-borrow.
+///     // Functions taking `&mut impl AsDbReader` can use the pool reader directly.
 ///     db_funcs::callable_from_all_but_pgpool(pool).await?;
 ///     db_funcs::callable_from_all_but_pgpool(pool).await?;
 ///     Ok(())
@@ -204,14 +193,29 @@ use sqlx::{
 /// it's worse, because if you do take a `&mut` reference, then you *don't* support PgPool, since
 /// PgPool only implements Executor if it's an *immutable* reference.
 ///
-/// In addition, the DbReader trait gives us the control to separate read-only functions from
-/// writable ones. This allows cases where we intentionally don't want to be able to write to the
-/// database, by only putting a PgPoolReader in scope instead of a PgPool, preventing any code paths
-/// from writing to the database at all.
+/// `DbReader` expresses read-only intent. A [`PgPoolReader`] cannot be passed to helpers that
+/// require a connection or transaction; it does not enforce read-only SQL.
 pub trait DbReader<'txn>: PgExecutor<'txn> {}
 
-/// A database handle that can only be sent to database functions accepting a `DbReader` trait. It
-/// cannot be passed to functions expecting a PgConnection or crate::Transaction.
+/// A handle that can lend a [`DbReader`] to each of a helper's queries.
+/// Borrowing does not start a transaction or turn separate pool reads into a snapshot.
+pub trait AsDbReader {
+    /// Borrows this handle as a reader for one query.
+    fn as_db_reader(&mut self) -> impl DbReader<'_>;
+}
+
+impl<DB> AsDbReader for DB
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    fn as_db_reader(&mut self) -> impl DbReader<'_> {
+        self
+    }
+}
+
+/// A pool handle for read-only helpers. `&mut PgPoolReader` implements [`DbReader`], so the
+/// handle also implements [`AsDbReader`] for helpers that borrow it more than once.
+/// It cannot be passed to functions that require a [`PgConnection`] or [`crate::Transaction`].
 #[derive(Debug, Clone)]
 pub struct PgPoolReader {
     inner: PgPool,

@@ -23,10 +23,11 @@ use uuid::Uuid;
 
 use super::{
     PreparedRegistration, RegistrationError, accepted, define, latest_accepted, prepare,
-    read_accepted_definition, resume,
+    read_accepted_definition, resume, verify_provider_identity,
 };
 use crate::grpc::test_server::{Fault, FaultProvider, Gate, TestServer, bounded, pool, provider};
-use crate::grpc::{GrpcResourcePoolBackend, GrpcResourcePoolError, MAX_MESSAGE_BYTES};
+use crate::grpc::{GrpcResourcePoolBackend, GrpcResourcePoolError};
+use crate::provider::{MAX_MESSAGE_BYTES, ResourcePoolProvider};
 use crate::transaction::DATABASE_WAIT_TIMEOUT;
 use crate::value::ResourcePoolEligibility;
 
@@ -38,7 +39,7 @@ struct Harness {
     database: PgPool,
     binding: ResourcePoolBinding,
     server: TestServer,
-    backend: GrpcResourcePoolBackend,
+    backend: ResourcePoolProvider,
     provider: FaultProvider,
 }
 
@@ -287,15 +288,18 @@ async fn initial_registration_reuses_the_winner_after_describe(database: PgPool)
     Ok(())
 }
 
-/// An ambiguous Define stays unavailable to allocation callers until a restarted
-/// client receives and saves acknowledgement. The database keeps the original
-/// request bytes, including the removed site field. Decoding and sending that
-/// request again omits the site field from the wire message.
+/// An ambiguous in-process Define stays unavailable to allocation callers until
+/// a gRPC replay receives and saves acknowledgement. Crossing transports keeps
+/// the original database request bytes, including the removed site field.
+/// Decoding and sending that request again omits the site field from the wire message.
 #[carbide_macros::sqlx_test]
 async fn lost_define_reply_resumes_saved_bytes_after_client_restart(
     database: PgPool,
 ) -> TestResult {
     let mut harness = Harness::new(database, Fault::DefineReplyUnavailableOnce).await;
+    // Lose the in-process reply, then replay the saved request over gRPC below.
+    harness.backend =
+        ResourcePoolProvider::in_process(harness.binding.backend_kind, harness.provider.clone())?;
     let eligibility = eligibility();
     let error = bounded(define(
         &harness.database,
@@ -334,11 +338,24 @@ async fn lost_define_reply_resumes_saved_bytes_after_client_restart(
 
     // Stats resolves a saved provider definition, proving the lost reply
     // happened after acceptance rather than before the provider applied it.
-    bounded(harness.backend.stats(v1::StatsRequest {
+    let stats = bounded(harness.backend.stats(v1::StatsRequest {
         pool: request.pool.clone(),
         eligibility_revision: request.eligibility_revision.clone(),
     }))
-    .await?;
+    .await?
+    .stats
+    .expect("provider reports accepted eligibility");
+    assert_eq!(
+        stats,
+        v1::PoolStats {
+            used: 0,
+            free: 4,
+            auto_assign_used: 0,
+            auto_assign_free: 3,
+            non_auto_assign_used: 0,
+            non_auto_assign_free: 1,
+        }
+    );
     assert_eq!(
         accepted(&harness.database, &harness.binding, 1).await?,
         None
@@ -360,6 +377,28 @@ async fn lost_define_reply_resumes_saved_bytes_after_client_restart(
         Err(RegistrationError::Conflict)
     ));
     assert_eq!(harness.latest().await, pending);
+
+    // A pending request rejects a different provider kind before Describe or Define.
+    let mismatched_provider = FaultProvider::new(provider(), Fault::None);
+    let mismatched = ResourcePoolProvider::in_process(
+        ResourcePoolBackendKind::Postgres,
+        mismatched_provider.clone(),
+    )?;
+    assert!(matches!(
+        resume(&harness.database, &mismatched, &harness.binding, 1).await,
+        Err(RegistrationError::Invalid(
+            "provider backend differs from the saved binding"
+        ))
+    ));
+    assert_eq!(harness.latest().await, pending);
+    assert_eq!(mismatched_provider.describe_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        mismatched_provider
+            .define_requests
+            .lock()
+            .expect("definition requests lock")
+            .is_empty()
+    );
 
     harness.backend = GrpcResourcePoolBackend::new(harness.server.endpoint.clone(), None)?;
     assert_eq!(
@@ -825,7 +864,20 @@ async fn invalid_registration_input_never_saves_or_defines(database: PgPool) -> 
             check: |error| {
                 matches!(
                     error,
-                    RegistrationError::Invalid("registration requires a named gRPC pool binding")
+                    RegistrationError::Invalid(
+                        "registration requires a named provider pool binding"
+                    )
+                )
+            },
+            ..defaults.clone()
+        },
+        Case {
+            name: "provider-backend-kind",
+            backend_kind: ResourcePoolBackendKind::Postgres,
+            check: |error| {
+                matches!(
+                    error,
+                    RegistrationError::Invalid("provider backend differs from the saved binding")
                 )
             },
             ..defaults.clone()
@@ -958,15 +1010,15 @@ fn preparation_obeys_the_encoded_message_limit() {
                 assert!(!saved.accepted);
             }
             Err(RegistrationError::Invalid(reason)) if size > MAX_MESSAGE_BYTES => {
-                assert_eq!(reason, "definition exceeds the gRPC message size limit");
+                assert_eq!(reason, "definition exceeds the provider message size limit");
             }
             _ => panic!("unexpected preparation outcome for an encoded length of {size}"),
         }
     }
 }
 
-/// Recovery rejects both undecodable bytes and a decoded request belonging to
-/// another binding without altering the corrupt evidence or calling the provider.
+/// Startup verification and replay reject undecodable bytes and a request for
+/// another binding before contacting the provider or changing the saved row.
 #[carbide_macros::sqlx_test]
 async fn corrupt_saved_requests_are_not_replayed(database: PgPool) -> TestResult {
     let harness = Harness::new(database, Fault::None).await;
@@ -1009,6 +1061,22 @@ async fn corrupt_saved_requests_are_not_replayed(database: PgPool) -> TestResult
         sqlx::query("UPDATE resource_pool_registration SET request = $1 WHERE binding_id = $2 AND revision = 1")
             .bind(&case.request).bind(harness.binding.binding_id)
             .execute(&harness.database).await?;
+        let saved = harness.latest().await;
+        let describes = harness.provider.describe_calls.load(Ordering::SeqCst);
+        let error = bounded(verify_provider_identity(
+            &harness.backend,
+            &harness.binding,
+            Some(&saved),
+        ))
+        .await
+        .expect_err(case.name);
+        assert!((case.check)(&error), "{}: {error:?}", case.name);
+        assert_eq!(
+            harness.provider.describe_calls.load(Ordering::SeqCst),
+            describes,
+            "{}",
+            case.name
+        );
         let error = bounded(resume(
             &harness.database,
             &harness.backend,

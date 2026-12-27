@@ -51,7 +51,7 @@ struct TestServer {
 
 impl TestServer {
     async fn shutdown(self) {
-        let _ = self.shutdown.send(());
+        self.shutdown.send(()).ok();
         self.task.await.unwrap();
     }
 }

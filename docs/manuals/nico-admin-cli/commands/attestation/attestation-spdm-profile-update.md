@@ -12,8 +12,7 @@ of a stored attestation profile
 ```text
 nico-admin-cli attestation spdm profile update <--mode>
 [--exact] [--prefix] [--if-version-match]
-[--force] [--sort-by] [-h|--help]
-<HARDWARE_CLASS>
+[--force] [-h|--help] <HARDWARE_CLASS>
 ```
 
 ## DESCRIPTION
@@ -55,16 +54,6 @@ whatever is stored now
 
 Required to switch the 'any' fallback to mode none, which stops
 attesting every class without a profile of its own
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

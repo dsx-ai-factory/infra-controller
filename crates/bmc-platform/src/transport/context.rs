@@ -18,7 +18,7 @@
 use std::collections::BTreeSet;
 
 use nv_redfish::computer_system::ComputerSystem;
-use nv_redfish::core::Action;
+use nv_redfish::core::{Action, ModificationResponse};
 use nv_redfish::manager::Manager;
 use nv_redfish::{Bmc, Error as RedfishError, ServiceRoot};
 use serde::{Deserialize, Serialize};
@@ -200,10 +200,25 @@ impl<'a, B: Bmc> OpCx<'a, B> {
         T: Serialize + Send + Sync,
         R: for<'de> Deserialize<'de> + Send + Sync,
     {
+        self.action_response(action, params)
+            .await
+            .map(DriverOutcome::from)
+    }
+
+    /// Runs an advertised Redfish action with `params`, as [`Self::action`]
+    /// does, and returns the response with any body decoded as `R`.
+    pub async fn action_response<T, R>(
+        &self,
+        action: &Action<T, R>,
+        params: &T,
+    ) -> Result<ModificationResponse<R>, PlatformError>
+    where
+        T: Serialize + Send + Sync,
+        R: for<'de> Deserialize<'de> + Send + Sync,
+    {
         action
             .run(self.bmc, params)
             .await
-            .map(DriverOutcome::from)
             .map_err(|error| self.map_bmc_error(error))
     }
 }

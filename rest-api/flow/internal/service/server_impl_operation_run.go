@@ -32,7 +32,7 @@ func (rs *FlowServerImpl) CreateOperationRun(
 		upgrade.GetSubTargets(),
 	)
 	if err != nil {
-		return nil, firmwareAuthenticationStatusError(err)
+		return nil, protectedAuthenticationStatusError(err)
 	}
 
 	run, err := protobuf.OperationRunFromWithFirmwareAuthentication(

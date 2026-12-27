@@ -486,6 +486,7 @@ enum Blocker {
     DpuReprovisionStarted,
     Maintenance,
     HealthAlert,
+    DpuNetworkConfigNotApplied,
 }
 
 fn allocation_request(
@@ -506,27 +507,16 @@ fn allocation_request(
 
 /// Commits the selected allocation condition so compact host-state reads and public allocation
 /// compare the same stored Machine and Instance state.
-async fn block_allocation(
-    env: &TestEnv,
-    host: &TestManagedHost,
-    segment_id: NetworkSegmentId,
-    blocker: Blocker,
-) {
+/// `PendingInstance` instead reuses the Instance committed by the earlier `None` row.
+async fn block_allocation(env: &TestEnv, host: &TestManagedHost, blocker: Blocker) {
     let host_id = HostMachineId::from(&host.id);
     let mut txn = env.pool.txn_begin().await.unwrap();
     match blocker {
-        Blocker::None => {}
+        Blocker::None | Blocker::PendingInstance => {}
         Blocker::NotReady => {
             db::machine::update_state(&mut txn, &host_id, &ManagedHostState::ForceDeletion)
                 .await
                 .unwrap()
-        }
-        // Allocation stores the instance before the state machine sees it.
-        Blocker::PendingInstance => {
-            env.api
-                .allocate_instance(Request::new(allocation_request(host, segment_id)))
-                .await
-                .unwrap();
         }
         Blocker::PendingDecommission => db::machine::set_decommission_requested(&mut txn, host_id)
             .await
@@ -570,6 +560,19 @@ async fn block_allocation(
                 .unwrap();
         }
         Blocker::HealthAlert => insert_alert(env, host.id.into(), "host alert").await,
+        // Republishing the configuration advances its version past the one the DPU acknowledged.
+        Blocker::DpuNetworkConfigNotApplied => {
+            let machine_id = host_id.as_machine_id();
+            let (config, version) = db::machine::get_network_config(&mut *txn, machine_id)
+                .await
+                .unwrap()
+                .take();
+            let write =
+                db::machine::try_update_network_config(&mut txn, machine_id, version, &config)
+                    .await
+                    .unwrap();
+            assert_eq!(write, ConditionalWrite::Applied(()));
+        }
     }
     txn.commit().await.unwrap();
 }
@@ -582,9 +585,8 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
     let segment_id = env.create_vpc_and_tenant_segment().await;
 
     // Host creation drives the shared controllers, so finish ingestion before
-    // applying blockers. Allocations that create instances keep separate hosts.
+    // applying blockers.
     let allocation_host = create_managed_host(&env).await;
-    let pending_instance_host = create_managed_host(&env).await;
     // Keep durable force-delete intent off the host reused by later cases.
     let pending_force_delete_host = create_managed_host(&env).await;
     let reusable_host = create_managed_host(&env).await;
@@ -603,6 +605,8 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
     for (blocker, expect) in [
         (Blocker::None, None),
         (Blocker::NotReady, Some("invalid_state")),
+        // Reuse the Instance stored by `None`; no controller iteration has moved
+        // the allocation host out of `Ready` between these rows.
         (Blocker::PendingInstance, Some("pending_instance_creation")),
         (Blocker::PendingDecommission, Some("pending_decommission")),
         // Recorded intent must block reuse even though the Machine remains Ready and has no Instance.
@@ -616,6 +620,10 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
         ),
         (Blocker::Maintenance, Some("maintenance_mode")),
         (Blocker::HealthAlert, Some("health_alert")),
+        (
+            Blocker::DpuNetworkConfigNotApplied,
+            Some("dpu_network_config_not_applied"),
+        ),
         // Keep the pending boot generation on the final row instead of resetting it.
         (
             Blocker::PendingBootConfiguration,
@@ -623,27 +631,30 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
         ),
     ] {
         let host = match blocker {
-            Blocker::None => &allocation_host,
-            Blocker::PendingInstance => &pending_instance_host,
+            Blocker::None | Blocker::PendingInstance => &allocation_host,
             Blocker::PendingForceDeletion => &pending_force_delete_host,
             _ => &reusable_host,
         };
-        block_allocation(&env, host, segment_id, blocker).await;
+        block_allocation(&env, host, blocker).await;
 
         let allocation = host_state(&env, host.id.into()).await.allocation.unwrap();
         assert_eq!(allocation.blocking_reason.as_deref(), expect);
         assert_eq!(allocation.allocatable, expect.is_none(), "{expect:?}");
 
         // Allocation fails with the error for the same reason, or succeeds.
-        let reason = db::managed_host::load_snapshot(
+        let snapshot = db::managed_host::load_snapshot(
             &mut env.db_reader(),
             &host.id.into(),
             LoadSnapshotOptions::default().with_host_health(env.config.host_health),
         )
         .await
         .unwrap()
-        .unwrap()
-        .is_usable_as_instance(false);
+        .unwrap();
+        if matches!(blocker, Blocker::PendingInstance) {
+            assert_eq!(snapshot.managed_state, ManagedHostState::Ready);
+            assert!(snapshot.instance.is_some());
+        }
+        let reason = snapshot.is_usable_as_instance(false);
         let attempt = env
             .api
             .allocate_instance(Request::new(allocation_request(host, segment_id)))
@@ -692,6 +703,11 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
                     NotAllocatableReason::HealthAlert(_) => {
                         (tonic::Code::FailedPrecondition, "health probe alert", false)
                     }
+                    NotAllocatableReason::DpuNetworkConfigNotApplied => (
+                        tonic::Code::FailedPrecondition,
+                        "has not applied the current network configuration",
+                        true,
+                    ),
                 };
                 assert_eq!(error.code(), code, "{expect:?}: {}", error.message());
                 assert!(
@@ -710,7 +726,8 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
         }
 
         match blocker {
-            // Retain allocations and pending requests on hosts that no later case reuses.
+            // Keep the successful allocation for `PendingInstance`; leave pending
+            // requests on their dedicated hosts or the final row.
             Blocker::None
             | Blocker::PendingInstance
             | Blocker::PendingForceDeletion
@@ -747,6 +764,33 @@ async fn allocation_attempt_agrees_per_reason(pool: sqlx::PgPool) {
             Blocker::HealthAlert => {
                 remove_health_report_entry(&env, &host.id, "compact-read-fixture".to_string())
                     .await;
+            }
+            // Each DPU acknowledges the republished configuration. A status report would also
+            // replace the DPU's health report, so the acknowledgement is stored directly.
+            Blocker::DpuNetworkConfigNotApplied => {
+                let blocked = db::managed_host::load_snapshot(
+                    &mut env.db_reader(),
+                    &reusable_host_id,
+                    LoadSnapshotOptions::default().with_host_health(env.config.host_health),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let mut txn = env.pool.txn_begin().await.unwrap();
+                for dpu in &blocked.dpu_snapshots {
+                    let mut observation = dpu.network_status_observation.clone().unwrap();
+                    observation.network_config_version =
+                        Some(blocked.host_snapshot.network_config.version);
+                    let write = db::machine::update_network_status_observation(
+                        &mut txn,
+                        &dpu.id,
+                        &observation,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(write, ConditionalWrite::Applied(()));
+                }
+                txn.commit().await.unwrap();
             }
         }
         let restored = db::managed_host::load_snapshot(

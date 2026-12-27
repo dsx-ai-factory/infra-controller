@@ -11,8 +11,7 @@ registry
 
 ```text
 nico-admin-cli credential registry set <--registry>
-<--username> <--password-stdin> [--extended]
-[--sort-by] [-h|--help]
+<--username> <--password-stdin> [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -33,24 +32,6 @@ Registry username
 
 Read the registry password or API key from standard input; it is never
 accepted in command arguments
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

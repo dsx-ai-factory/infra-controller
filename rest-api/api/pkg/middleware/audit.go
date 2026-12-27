@@ -157,11 +157,17 @@ func AuditBody(dbSession *cdb.Session) echo.MiddlewareFunc {
 			}
 			// save status message
 			if c.Response().Status >= 400 {
-				responseError := ResponseError{}
-				if err := json.Unmarshal(resBody, &responseError); err != nil {
-					log.Error().Err(err).Msgf("failed to unmarshall error response %s for audit entry %s", resBody, auditEntryID)
+				message, ok := c.Get(cutil.APIErrorMessageContextKey).(string)
+				if ok {
+					updateInput.StatusMessage = &message
 				} else {
-					updateInput.StatusMessage = cutil.GetPtr(responseError.Message)
+					responseError := ResponseError{}
+					err := json.Unmarshal(resBody, &responseError)
+					if err != nil {
+						log.Error().Err(err).Msgf("failed to unmarshall error response %s for audit entry %s", resBody, auditEntryID)
+					} else {
+						updateInput.StatusMessage = cutil.GetPtr(responseError.Message)
+					}
 				}
 			}
 			// save request body

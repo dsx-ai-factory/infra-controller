@@ -111,7 +111,7 @@ func TestAPITrayPowerState_FromProto(t *testing.T) {
 				assert.Equal(t, cutil.GetPtr(time.Date(2026, 10, 7, 17, 55, 0, 0, time.UTC)), task.Created)
 				assert.Equal(t, cutil.GetPtr(time.Date(2026, 10, 7, 17, 56, 0, 0, time.UTC)), task.Updated)
 				assert.Nil(t, task.Started)
-				assert.Equal(t, []APIPowerTaskTargetGroup{
+				assert.Equal(t, []APITaskTargetGroup{
 					{Type: "CDU", ComponentIDs: []string{"cdu-inventory-id"}},
 					{Type: "NVSwitch", ComponentIDs: []string{"z-switch", "a-switch", "a-switch"}},
 					{Type: "PowerShelf", ComponentIDs: []string{"z-switch"}},
@@ -256,7 +256,7 @@ func TestAPITrayPowerState_FromProto(t *testing.T) {
 				assert.Equal(t, cutil.GetPtr(APIPowerReadError("NotLinked")), failed.TargetsError)
 				assert.Equal(t, "458746fb-4124-465a-b522-ff2a9eb99d39", healthy.ID)
 				assert.Equal(t, cutil.GetPtr("rack-inventory-id"), healthy.RackID)
-				assert.Equal(t, []APIPowerTaskTargetGroup{{Type: "Compute", ComponentIDs: []string{"managed-compute"}}}, healthy.Targets)
+				assert.Equal(t, []APITaskTargetGroup{{Type: "Compute", ComponentIDs: []string{"managed-compute"}}}, healthy.Targets)
 				assert.Nil(t, healthy.TargetsError)
 				assert.NotContains(t, encoded, "partial-rack-id")
 				assert.NotContains(t, encoded, "partial-switch-id")
@@ -398,7 +398,7 @@ func TestAPIPowerTask_FromProto(t *testing.T) {
 			check: func(t *testing.T, got APIPowerTask) {
 				assert.Equal(t, &APIPowerTaskWaitingContext{ActiveConflicts: []APITaskSummary{}, EarlierWaiting: []APITaskSummary{}}, got.WaitingContext)
 				assert.Equal(t, cutil.GetPtr("rack-inventory-id"), got.RackID)
-				assert.Equal(t, []APIPowerTaskTargetGroup{}, got.Targets)
+				assert.Equal(t, []APITaskTargetGroup{}, got.Targets)
 			},
 		},
 		{
@@ -594,22 +594,46 @@ func TestAPIPowerTaskWaitingContext_FromProto(t *testing.T) {
 	}
 }
 
-// TestTrayPowerState_UnmarshalJSON keeps SDK nullability separate from requiredness.
+// TestTrayPowerState_UnmarshalJSON verifies that OpenAPI keeps nullability
+// separate from requiredness while lenient SDK decoding keeps omitted keys unset.
 func TestTrayPowerState_UnmarshalJSON(t *testing.T) {
+	schema := testComponentSchema(t, "TrayPowerState")
 	details := APITrayPowerState{}
 	details.FromProto(testTrayPowerState())
 	encoded, err := json.Marshal(details)
 	require.NoError(t, err)
+	var validPayload map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &validPayload))
+	require.NoError(t, schema.Validate(validPayload))
+	var valid standard.TrayPowerState
+	require.NoError(t, valid.UnmarshalJSON(encoded))
+	_, idSet := valid.GetIdOk()
+	require.True(t, idSet)
 
 	for _, tc := range []struct {
 		name   string
 		field  string
 		remove bool
+		check  func(*testing.T, standard.TrayPowerState)
 	}{
-		// Nullable identity still needs a key so absence cannot imply old API support.
-		{name: "missing nullable identity", field: "id", remove: true},
-		// A non-nullable field must retain its stronger value requirement.
-		{name: "null component type", field: "type"},
+		// OpenAPI requires id; omitting it leaves the SDK wrapper unset.
+		{
+			name:   "missing nullable identity",
+			field:  "id",
+			remove: true,
+			check: func(t *testing.T, got standard.TrayPowerState) {
+				_, set := got.GetIdOk()
+				assert.False(t, set)
+			},
+		},
+		// OpenAPI rejects null for non-nullable type while lenient SDK decoding yields empty string.
+		{
+			name:  "null component type",
+			field: "type",
+			check: func(t *testing.T, got standard.TrayPowerState) {
+				assert.Empty(t, got.GetType())
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var fields map[string]any
@@ -619,22 +643,33 @@ func TestTrayPowerState_UnmarshalJSON(t *testing.T) {
 			} else {
 				fields[tc.field] = nil
 			}
+			require.Error(t, schema.Validate(fields))
 			invalid, err := json.Marshal(fields)
 			require.NoError(t, err)
 
 			var decoded standard.TrayPowerState
-			assert.ErrorContains(t, decoded.UnmarshalJSON(invalid), "required property "+tc.field)
+			err = decoded.UnmarshalJSON(invalid)
+			require.NoError(t, err)
+			tc.check(t, decoded)
 		})
 	}
 }
 
-// TestPowerTask_UnmarshalJSON requires the SDK to distinguish an omitted error
-// field from the explicit null returned by a successful identity lookup.
+// TestPowerTask_UnmarshalJSON verifies that OpenAPI requires targetsError and
+// the SDK distinguishes an omitted key from an explicit null.
 func TestPowerTask_UnmarshalJSON(t *testing.T) {
+	schema := testComponentSchema(t, "PowerTask")
 	task := APIPowerTask{}
 	task.FromProto(testTrayPowerState().Operations.Tasks.Entries[0])
 	encoded, err := json.Marshal(task)
 	require.NoError(t, err)
+	var validPayload map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &validPayload))
+	require.NoError(t, schema.Validate(validPayload))
+	var valid standard.PowerTask
+	require.NoError(t, valid.UnmarshalJSON(encoded))
+	_, validSet := valid.GetTargetsErrorOk()
+	require.True(t, validSet)
 
 	for _, tc := range []struct {
 		name  string
@@ -646,11 +681,15 @@ func TestPowerTask_UnmarshalJSON(t *testing.T) {
 			var fields map[string]any
 			require.NoError(t, json.Unmarshal(encoded, &fields))
 			delete(fields, tc.field)
+			require.Error(t, schema.Validate(fields))
 			invalid, err := json.Marshal(fields)
 			require.NoError(t, err)
 
 			var decoded standard.PowerTask
-			assert.ErrorContains(t, decoded.UnmarshalJSON(invalid), "required property "+tc.field)
+			err = decoded.UnmarshalJSON(invalid)
+			require.NoError(t, err)
+			_, set := decoded.GetTargetsErrorOk()
+			assert.False(t, set)
 		})
 	}
 }

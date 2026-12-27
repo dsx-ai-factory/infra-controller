@@ -36,7 +36,7 @@ func UnmarshalPolicy(data json.RawMessage) (eventrule.Policy, error) {
 			return eventrule.Policy{}, err
 		}
 	default:
-		return eventrule.Policy{}, fmt.Errorf("unknown event policy version %d", version)
+		return eventrule.Policy{}, &UnsupportedVersionError{Format: "event policy", Version: version}
 	}
 
 	if err := policy.Validate(); err != nil {

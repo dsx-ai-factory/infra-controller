@@ -15,9 +15,27 @@
  * limitations under the License.
  */
 
+use color_eyre::eyre::WrapErr;
+use rpc::forge::ExpectedMachineList;
+
 use crate::rpc::ApiClient;
 
-pub(super) async fn erase(api_client: &ApiClient) -> color_eyre::Result<()> {
-    api_client.0.delete_all_expected_machines().await?;
+pub(super) async fn erase(api_client: &ApiClient, allow_delete: bool) -> color_eyre::Result<()> {
+    if allow_delete {
+        api_client
+            .0
+            .replace_all_expected_machines(ExpectedMachineList {
+                expected_machines: Vec::new(),
+                allow_delete_with_actual_inventory: true,
+            })
+            .await
+            .wrap_err("erase expected machines with the actual inventory override")?;
+    } else {
+        api_client
+            .0
+            .delete_all_expected_machines()
+            .await
+            .wrap_err("erase expected machines")?;
+    }
     Ok(())
 }

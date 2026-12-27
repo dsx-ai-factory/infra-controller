@@ -21,8 +21,10 @@ import (
 	temporalEnums "go.temporal.io/api/enums/v1"
 	tclient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
+	tp "go.temporal.io/sdk/temporal"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
@@ -32,6 +34,7 @@ import (
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	flowv1 "github.com/NVIDIA/infra-controller/rest-api/proto/flow/gen/v1"
+	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 )
 
 func TestGetNVLinkDomainHandler_Handle(t *testing.T) {
@@ -45,17 +48,13 @@ func TestGetAllNVLinkDomainHandler_Handle(t *testing.T) {
 func testNVLinkDomainRead(t *testing.T, list bool) {
 	t.Helper()
 	fixture := newNVLinkDomainHandlerTestFixture(t)
-	workflowIDs := map[bool]string{}
 	for _, tc := range []struct {
-		name                               string
-		tenant, empty                      bool
-		noUser, foreignSite, disabled      bool
-		status                             int
-		includeComponents, emptyComponents bool
+		name                          string
+		tenant, empty                 bool
+		noUser, foreignSite, disabled bool
+		status                        int
 	}{
 		{name: "inventory", status: http.StatusOK},
-		{name: "include components", includeComponents: true, status: http.StatusOK},
-		{name: "no components", includeComponents: true, emptyComponents: true, status: http.StatusOK},
 		{name: "empty", empty: true, status: http.StatusOK},
 		{name: "tenant forbidden", tenant: true, status: http.StatusForbidden},
 		{name: "missing user", noUser: true, status: http.StatusInternalServerError},
@@ -95,9 +94,10 @@ func testNVLinkDomainRead(t *testing.T, list bool) {
 				})
 			}
 			topology := "GB200_NVL72R1_C2G4"
-			r := &flowv1.NVLinkDomain{Id: "rack-01", Name: "nvl5", Topology: &topology}
-			if !tc.emptyComponents {
-				r.Components = []*flowv1.Component{{Info: &flowv1.DeviceInfo{Name: "tray-01"}}}
+			hostID := "host-1"
+			r := &flowv1.NVLinkDomain{
+				Id: "rack-01", Name: "nvl5", Topology: &topology,
+				Members: []*flowv1.NVLinkDomainMember{{SlotIndex: 1, ComponentType: "Compute", ComponentId: &hostID}},
 			}
 			if tc.empty {
 				r = nil
@@ -117,9 +117,6 @@ func testNVLinkDomainRead(t *testing.T, list bool) {
 				captured = fixture.installFlowRun(t, run)
 			}
 			path := "/?siteId=" + siteID
-			if tc.includeComponents {
-				path += "&includeComponents=true"
-			}
 			if list {
 				path += "&pageNumber=1&pageSize=20&orderBy=NAME_DESC&name=domain-a&name=domain-b"
 			}
@@ -144,7 +141,6 @@ func testNVLinkDomainRead(t *testing.T, list bool) {
 				assert.Equal(t, flowv1.Flow_GetListOfNVLinkDomains_FullMethodName, captured.request.FullMethod)
 				var req flowv1.GetListOfNVLinkDomainsRequest
 				require.NoError(t, protojson.Unmarshal(captured.request.RequestJSON, &req))
-				assert.Equal(t, tc.includeComponents, req.GetWithComponents())
 				assert.Equal(t, "NAME_DESC", req.GetOrderBy())
 				assert.Equal(t, []string{"domain-a", "domain-b"}, req.GetInfo().GetPatterns())
 				assert.True(t, req.GetInfo().GetUseOr())
@@ -164,24 +160,65 @@ func testNVLinkDomainRead(t *testing.T, list bool) {
 				var req flowv1.GetNVLinkDomainRequest
 				require.NoError(t, protojson.Unmarshal(captured.request.RequestJSON, &req))
 				assert.Equal(t, "rack-01", req.GetId())
-				assert.Equal(t, tc.includeComponents, req.GetWithComponents())
 			}
 			if !tc.empty {
 				assert.Contains(t, rec.Body.String(), "GB200_NVL72R1_C2G4")
-				if !tc.includeComponents {
-					assert.Contains(t, rec.Body.String(), `"components":null`)
-				} else if tc.emptyComponents {
-					assert.Contains(t, rec.Body.String(), `"components":[]`)
-				} else {
-					assert.Contains(t, rec.Body.String(), "tray-01")
-				}
-				workflowIDs[tc.includeComponents] = captured.options.ID
+				assert.Contains(t, rec.Body.String(), `"componentId":"host-1"`)
 			}
 		})
 	}
-	assert.NotEmpty(t, workflowIDs[false])
-	assert.NotEmpty(t, workflowIDs[true])
-	assert.NotEqual(t, workflowIDs[false], workflowIDs[true])
+}
+
+func TestDeleteNVLinkDomainHandler_Handle(t *testing.T) {
+	fixture := newNVLinkDomainHandlerTestFixture(t)
+	// A Core-managed Domain's ID is its rack group ID.
+	domainID := "group-01"
+	for _, tc := range []struct {
+		name      string
+		id        string
+		tenant    bool
+		flowError error
+		status    int
+	}{
+		{name: "accepted", id: domainID, status: http.StatusAccepted},
+		{name: "blank ID", id: " ", status: http.StatusBadRequest},
+		{name: "tenant forbidden", id: domainID, tenant: true, status: http.StatusForbidden},
+		{
+			name: "Core not found", id: domainID, status: http.StatusNotFound,
+			flowError: tp.NewNonRetryableApplicationError("domain not found", swe.ErrTypeNICoObjectNotFound, nil),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := fixture.providerUser
+			if tc.tenant {
+				user = fixture.tenantUser
+			}
+			var captured *capturedNVLinkDomainProxyCall
+			switch {
+			case tc.flowError != nil:
+				captured = fixture.installFlowError(t, tc.flowError)
+			case tc.status == http.StatusAccepted:
+				run := &tmocks.WorkflowRun{}
+				testFlowProxyReply(t, run, &emptypb.Empty{})
+				captured = fixture.installFlowRun(t, run)
+			}
+			c, rec := fixture.echoContext(t, "/?siteId="+fixture.site.ID.String(), "", user, tc.id)
+			c.Request().Method = http.MethodDelete
+
+			require.NoError(t, NewDeleteNVLinkDomainHandler(fixture.dbSession, fixture.scp).Handle(c))
+			require.Equal(t, tc.status, rec.Code, rec.Body.String())
+			if captured == nil {
+				return
+			}
+			assert.Equal(t, flowv1.Flow_DeleteNVLinkDomain_FullMethodName, captured.request.FullMethod)
+			var req flowv1.DeleteNVLinkDomainRequest
+			require.NoError(t, protojson.Unmarshal(captured.request.RequestJSON, &req))
+			assert.Equal(t, domainID, req.GetId())
+			if tc.status == http.StatusAccepted {
+				assert.JSONEq(t, `{"message":"`+model.DeletionRequestAcceptedMessage+`"}`, rec.Body.String())
+			}
+		})
+	}
 }
 
 type nvLinkDomainHandlerTestFixture struct {

@@ -1043,7 +1043,7 @@ mod tests {
                 while let Ok(Some(_)) = requests.message().await {}
 
                 active_requests.fetch_sub(1, Ordering::SeqCst);
-                let _ = completed.send(());
+                completed.send(()).ok();
                 drop(keepalive);
             });
 
@@ -1059,7 +1059,7 @@ mod tests {
                     ..Default::default()
                 };
 
-                let _ = updates.send(Ok(initial)).await;
+                updates.send(Ok(initial)).await.ok();
 
                 tokio::spawn(async move {
                     let mut interval = tokio::time::interval(Duration::from_millis(20));
@@ -2604,7 +2604,9 @@ mod tests {
 
     #[tokio::test]
     async fn subscriptions_release_transport_and_recover_from_stream_failures() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .ok();
 
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
             .expect("test certificate");
@@ -2641,7 +2643,7 @@ mod tests {
             .expect("server TLS")
             .add_service(proto::g_nmi_server::GNmiServer::new(service.clone()))
             .serve_with_incoming_shutdown(incoming, async move {
-                let _ = shutdown_receiver.await;
+                shutdown_receiver.await.ok();
             });
 
         let server_task = tokio::spawn(server);

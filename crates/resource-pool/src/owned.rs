@@ -375,7 +375,7 @@ impl ResourcePoolRegistry {
                     ConditionalWrite::Applied(()) | ConditionalWrite::NotApplied(_) => Ok(()),
                 }
             }
-            ResourcePoolBackend::Grpc(_) => {
+            ResourcePoolBackend::Provider(_) => {
                 let owned = self
                     .find_owned(pool, txn, owner_type, ids.entity_id, slot)
                     .await?;
@@ -451,7 +451,7 @@ impl ResourcePoolRegistry {
                     cleanup: AllocationCleanup::for_request(owner_type, owner_id, slot, None),
                 }))
             }
-            ResourcePoolBackend::Grpc(remote) => {
+            ResourcePoolBackend::Provider(remote) => {
                 let Some(allocation) = db::resource_pool::remote::attached_for_owner_slot(
                     txn,
                     pool.name(),

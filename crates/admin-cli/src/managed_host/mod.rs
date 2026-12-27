@@ -42,6 +42,7 @@ use crate::cfg::dispatch::Dispatch;
 #[derive(Parser, Debug, Dispatch)]
 pub(crate) enum Cmd {
     #[clap(about = "Display managed host information")]
+    #[command(defer = crate::cfg::cli_options::show_sort_by)]
     Show(show::Args),
     #[clap(
         about = "Switch a machine in/out of maintenance mode",

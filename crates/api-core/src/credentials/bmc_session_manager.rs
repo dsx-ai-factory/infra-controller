@@ -1594,7 +1594,7 @@ mod tests {
             let manager = manager.clone();
             let spiffe = format!("svc-{i}");
             handles.push(tokio::spawn(async move {
-                let _ = manager.mint_session(&spiffe, bmc_mac, bmc_addr).await;
+                manager.mint_session(&spiffe, bmc_mac, bmc_addr).await.ok();
             }));
         }
         for h in handles {

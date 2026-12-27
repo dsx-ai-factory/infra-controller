@@ -47,15 +47,8 @@ func (v *InfiniBandPartitionStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := InfiniBandPartitionStatus(value)
-	for _, existing := range AllowedInfiniBandPartitionStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid InfiniBandPartitionStatus", value)
+	*v = InfiniBandPartitionStatus(value)
+	return nil
 }
 
 // NewInfiniBandPartitionStatusFromValue returns a pointer to a valid InfiniBandPartitionStatus

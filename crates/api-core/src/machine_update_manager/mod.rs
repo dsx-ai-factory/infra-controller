@@ -50,21 +50,21 @@ use self::metrics::MachineUpdateManagerMetrics;
 use crate::cfg::file::{CarbideConfig, MaxConcurrentUpdates};
 use crate::{CarbideError, CarbideResult};
 
-/// The MachineUpdateManager periodically runs [modules](machine_update_module::MachineUpdateModule) to initiate upgrades of machine components.
-/// On each iteration the MachineUpdateManager will:
-/// 1. collect the number of outstanding updates from all modules.
-/// 2. if there are less than the max allowed updates each module will be told to start updates until
-///    the number of updates reaches the maximum allowed.
+/// `MachineUpdateManager` periodically starts upgrades of machine components.
+/// Each iteration counts outstanding updates and runs the
+/// [modules](machine_update_module::MachineUpdateModule), then prepares and starts
+/// NIC updates. Both use the shared automatic-update capacity limit.
 ///
 /// Config from [CarbideConfig]:
-/// * `max_concurrent_machine_updates` the maximum number of updates allowed across all modules
-/// * `machine_update_run_interval` how often the manager calls the modules to start updates
+/// * `max_concurrent_machine_updates` limits automatic updates across modules and NICs.
+/// * `machine_update_run_interval` controls how often the manager runs these passes.
 pub(crate) struct MachineUpdateManager {
     instrumentation: carbide_instrument::Instrumentation,
     database_connection: PgPool,
     max_concurrent_machine_updates: MaxConcurrentUpdates,
     run_interval: Duration,
     update_modules: Vec<Box<dyn MachineUpdateModule>>,
+    config: Arc<CarbideConfig>,
     metrics: Option<MachineUpdateManagerMetrics>,
     host_health: HostHealthConfig,
     work_lock_manager_handle: WorkLockManagerHandle,
@@ -92,6 +92,7 @@ impl MachineUpdateManager {
             metrics: None,
             host_health: config.host_health,
             work_lock_manager_handle,
+            config,
         }
     }
 
@@ -123,7 +124,6 @@ impl MachineUpdateManager {
         ) {
             update_modules.push(Box::new(host_firmware));
         }
-        update_modules.push(Box::new(nic_firmware::NicFirmwareUpdate));
 
         MachineUpdateManager {
             instrumentation,
@@ -134,6 +134,7 @@ impl MachineUpdateManager {
             metrics: Some(machine_update_metrics),
             host_health: config.host_health,
             work_lock_manager_handle,
+            config,
         }
     }
 
@@ -142,20 +143,17 @@ impl MachineUpdateManager {
         self.run_interval
     }
 
-    /// Start the MachineUpdateManager and return a [sending channel](tokio::sync::oneshot::Sender) that will stop the MachineUpdateManager when dropped.
+    /// Spawn the update loop in the supplied task set. The cancellation token
+    /// requests shutdown after the current pass finishes.
     pub(crate) fn start(
         self,
         join_set: &mut JoinSet<()>,
         cancel_token: CancellationToken,
     ) -> io::Result<()> {
-        if !self.update_modules.is_empty() {
-            join_set
-                .build_task()
-                .name("machine_update_manager")
-                .spawn(async move { self.run(cancel_token).await })?;
-        } else {
-            tracing::info!("No modules configured.  Machine updates disabled");
-        }
+        join_set
+            .build_task()
+            .name("machine_update_manager")
+            .spawn(async move { self.run(cancel_token).await })?;
         Ok(())
     }
 
@@ -246,13 +244,13 @@ impl MachineUpdateManager {
 
         let mut txn = self.database_connection.txn_begin().await?;
 
-        // current host machines in maintenance
-        let mut current_updating_machines = HashSet::<HostMachineId>::new();
-
+        let mut current_updating_machines = HashSet::new();
         for update_module in self.update_modules.iter() {
             current_updating_machines
                 .extend(update_module.get_updates_in_progress(&mut txn).await?);
         }
+        // An existing NIC operation owns a slot even if new starts are disabled.
+        current_updating_machines.extend(nic_firmware::in_progress(&mut txn).await?);
 
         let snapshots = self.get_all_snapshots(&mut txn).await?;
 
@@ -294,6 +292,27 @@ impl MachineUpdateManager {
                 .union(&updates_started)
                 .copied()
                 .collect();
+        }
+        // Pending idle NIC work remains allocatable and reserves no slot.
+        // An idle read timeout must not prevent prepared initial/release work
+        // from using its existing reservation path.
+        if self.config.firmware_global.nic_firmware_updates_enabled {
+            let occupied_at_limit = (current_updating_machines.len()
+                >= max_concurrent_updates.max(0) as usize)
+                .then_some(&current_updating_machines);
+            let idle_candidates = self
+                .prepare_idle_nic_updates(&work_lock, &snapshots, occupied_at_limit)
+                .await?
+                .unwrap_or_default();
+            updates_started_count += self
+                .start_nic_updates(
+                    &work_lock,
+                    max_concurrent_updates,
+                    &mut current_updating_machines,
+                    &snapshots,
+                    idle_candidates,
+                )
+                .await?;
         }
         let current_updating_count = current_updating_machines.len();
 
@@ -367,6 +386,18 @@ async fn update_transaction(
     .map_err(|error| db::DatabaseError::query("set machine update statement timeout", error))?;
     work_lock.fence_transaction(&mut txn).await?;
     Ok(txn)
+}
+
+/// Find additional hosts with a started idle NIC reservation since the manager's earlier count.
+/// Automatic admission uses the claims committed at this read. Manual DPU work
+/// can still start later, including when the automatic limit is full.
+async fn newly_reserved_idle_hosts(
+    db: impl db::db_read::DbReader<'_>,
+    already_counted: &HashSet<HostMachineId>,
+) -> db::DatabaseResult<HashSet<HostMachineId>> {
+    let mut reserved = db::nic_firmware::idle::in_progress(db).await?;
+    reserved.retain(|host| !already_counted.contains(host));
+    Ok(reserved)
 }
 
 /// Whether `host_disable_autoupdate` lists the host. The list holds host IDs.

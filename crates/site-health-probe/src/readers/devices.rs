@@ -2812,6 +2812,8 @@ mod tests {
         ));
         site.add_host(fake::host(3, "Failed/MachineValidation", &[3]));
         site.add_host(fake::host(4, "Maintenance(PowerCycle)", &[4]));
+        // Updating a host NIC does not undo an attached DPU's completed setup.
+        site.add_host(fake::host(5, "NicFirmwareUpdating/UpdatingFirmware", &[5]));
         let h = harness(site);
         h.sweep().await.expect("complete sweep");
         let dpu = |i| h.unit(Family::Dpu, &fake::dpu_id(i).to_string());
@@ -2828,6 +2830,11 @@ mod tests {
         );
         assert!(!dpu(3).done);
         assert!(dpu(4).done, "maintenance comes after DPU setup");
+        assert_eq!(
+            (dpu(5).state.as_str(), dpu(5).done),
+            ("NicFirmwareUpdating", true)
+        );
+        assert!(!h.unit(Family::Host, &fake::host_id(5).to_string()).done);
         assert_eq!(
             dpu(1).dpu.unwrap().host_id,
             Some(fake::host_id(1).to_string())

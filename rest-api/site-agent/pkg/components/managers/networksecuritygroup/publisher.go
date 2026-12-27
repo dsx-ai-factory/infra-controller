@@ -4,8 +4,7 @@
 package networksecuritygroup
 
 import (
-	"github.com/google/uuid"
-
+	wfmgr "github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/workflow"
 	swa "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/activity"
 	sww "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/workflow"
 )
@@ -19,14 +18,7 @@ func (api *API) RegisterPublisher() error {
 	ManagerAccess.Data.EB.Log.Info().Msg("NetworkSecurityGroup: Successfully registered DiscoverNetworkSecurityGroupInventory workflow")
 
 	// Register DiscoverNetworkSecurityGroupInventory activity
-	inventoryManager := swa.NewManageNetworkSecurityGroupInventory(swa.ManageInventoryConfig{
-		SiteID:                uuid.MustParse(ManagerAccess.Conf.EB.Temporal.ClusterID),
-		CoreGrpcAtomicClient:  ManagerAccess.Data.EB.Managers.CoreGrpc.Client,
-		TemporalPublishClient: ManagerAccess.Data.EB.Managers.Workflow.Temporal.Publisher,
-		TemporalPublishQueue:  ManagerAccess.Conf.EB.Temporal.TemporalPublishQueue,
-		SitePageSize:          InventoryCarbidePageSize,
-		CloudPageSize:         InventoryCloudPageSize,
-	})
+	inventoryManager := swa.NewManageNetworkSecurityGroupInventory(wfmgr.InventoryConfig(InventoryCarbidePageSize))
 
 	ManagerAccess.Data.EB.Managers.Workflow.Temporal.Worker.RegisterActivity(inventoryManager.DiscoverNetworkSecurityGroupInventory)
 	ManagerAccess.Data.EB.Log.Info().Msg("NetworkSecurityGroup: Successfully registered DiscoverNetworkSecurityGroupInventory activity")

@@ -49,8 +49,7 @@ row with Tenant Org ID, Tenant Version, and Profile ID columns; an unset \
 profile has an empty cell. Put --format ascii-table (default), csv, json, or \
 yaml and --output PATH before the firmware subcommand. Output defaults to \
 stdout. --output requires a path that does not exist and creates it before \
-the operation, even if the operation fails. --sort-by and --extended have no \
-effect.",
+the operation, even if the operation fails.",
     after_long_help = "\
 EXAMPLES:
 

@@ -14,6 +14,7 @@ import (
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 	validationis "github.com/go-ozzo/ozzo-validation/v4/is"
 	k8scorev1 "k8s.io/api/core/v1"
+	k8svalidation "k8s.io/apimachinery/pkg/api/validate/content"
 	intstr "k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/yaml"
 
@@ -80,6 +81,7 @@ type dpfHelmChartData struct {
 	ChartName        string                        `json:"chartName"`
 	ChartVersion     string                        `json:"chartVersion"`
 	ServiceID        *string                       `json:"serviceID,omitempty"`
+	Namespace        *string                       `json:"namespace,omitempty"`
 	DeployInCluster  *bool                         `json:"deployInCluster,omitempty"`
 	Security         *dpfHelmChartSecurity         `json:"security"`
 	Values           map[string]any                `json:"values,omitempty"`
@@ -113,9 +115,8 @@ type dpfDaemonSetRollingUpdate struct {
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 }
 
-// ValidateDpfHelmChartData checks the REST-facing shape of a DPF Helm chart
-// data and rejects the known NICo-owned placement override. Kubernetes
-// and DPF semantic validation is canonical in Core before persistence.
+// ValidateDpfHelmChartData checks the REST-facing Helm chart data, including
+// the optional namespace, before Core validates and persists the registration.
 func ValidateDpfHelmChartData(jsonData []byte) error {
 	var chart dpfHelmChartData
 	if err := json.Unmarshal(jsonData, &chart); err != nil {
@@ -142,6 +143,10 @@ func ValidateDpfHelmChartData(jsonData []byte) error {
 		return errors.New("serviceID must not be empty")
 	}
 
+	if chart.Namespace != nil && len(k8svalidation.IsDNS1123Label(*chart.Namespace)) > 0 {
+		return errors.New("namespace must be at most 63 lowercase letters, digits, or hyphens, beginning and ending with a letter or digit")
+	}
+
 	if chart.DeployInCluster == nil || *chart.DeployInCluster {
 		return errors.New("deployInCluster must be explicitly set to false for DpfHelmChart services")
 	}
@@ -159,6 +164,45 @@ func ValidateDpfHelmChartData(jsonData []byte) error {
 	return nil
 }
 
+// APIServiceVpcInterfaceRequirement declares the IP family of a service-facing interface.
+type APIServiceVpcInterfaceRequirement struct {
+	// AddressFamily is the IPv4 or IPv6 family required by this interface.
+	AddressFamily cdbm.ServiceVpcAddressFamily `json:"addressFamily"`
+}
+
+// Validate rejects missing and unsupported IP families before requests reach Core.
+func (requirement APIServiceVpcInterfaceRequirement) Validate() error {
+	return validation.ValidateStruct(&requirement,
+		validation.Field(&requirement.AddressFamily, validation.Required,
+			validation.In(cdbm.ServiceVpcAddressFamilyIPv4, cdbm.ServiceVpcAddressFamilyIPv6).Error(fmt.Sprintf("must be `IPv4` or `IPv6`, got %q", requirement.AddressFamily))),
+	)
+}
+
+// APIServiceVpcInterfaceRequirements preserves interface ordinals when replacing a service network.
+type APIServiceVpcInterfaceRequirements []APIServiceVpcInterfaceRequirement
+
+// Validate limits service networks to one interface and validates its address family.
+func (interfaces APIServiceVpcInterfaceRequirements) Validate() error {
+	return validation.Validate([]APIServiceVpcInterfaceRequirement(interfaces), validation.Length(0, 1))
+}
+
+// ToDBModel returns the complete interface requirements in attachment ordinal order.
+func (interfaces APIServiceVpcInterfaceRequirements) ToDBModel() cdbm.ServiceVpcInterfaceRequirements {
+	requirements := make(cdbm.ServiceVpcInterfaceRequirements, 0, len(interfaces))
+	for _, requirement := range interfaces {
+		requirements = append(requirements, cdbm.ServiceVpcInterfaceRequirement(requirement))
+	}
+	return requirements
+}
+
+// FromDBModel populates an array even for empty requirements so responses preserve the field.
+func (interfaces *APIServiceVpcInterfaceRequirements) FromDBModel(requirements cdbm.ServiceVpcInterfaceRequirements) {
+	*interfaces = make(APIServiceVpcInterfaceRequirements, 0, len(requirements))
+	for _, requirement := range requirements {
+		*interfaces = append(*interfaces, APIServiceVpcInterfaceRequirement(requirement))
+	}
+}
+
 // APIDpuExtensionServiceCreateRequest is the data structure to capture user request to create a new DpuExtensionService
 type APIDpuExtensionServiceCreateRequest struct {
 	// Name is the name of the DpuExtensionService
@@ -171,6 +215,8 @@ type APIDpuExtensionServiceCreateRequest struct {
 	DeploymentType *string `json:"deploymentType"`
 	// DpuTarget selects DPUs for a demand-driven Helm service; absent for baseline and Pod services.
 	DpuTarget *string `json:"dpuTarget"`
+	// ServiceVpcInterfaces declares service-facing interfaces in attachment ordinal order.
+	ServiceVpcInterfaces APIServiceVpcInterfaceRequirements `json:"serviceVpcInterfaces"`
 	// SiteID is the ID of the Site
 	SiteID string `json:"siteId"`
 	// Data is the deployment spec for the DPU Extension Service
@@ -197,6 +243,10 @@ func (descr *APIDpuExtensionServiceCreateRequest) Validate() error {
 		validation.Field(&descr.DeploymentType,
 			validation.When(descr.DeploymentType != nil, validation.Required),
 			validation.In(cdbm.DpuExtensionServiceDeploymentTypeDemandDriven, cdbm.DpuExtensionServiceDeploymentTypeBaseline).Error("must be `DemandDriven` or `Baseline`")),
+		validation.Field(&descr.ServiceVpcInterfaces,
+			validation.Empty.When(len(descr.ServiceVpcInterfaces) > 0 &&
+				(descr.ServiceType != DpuExtensionServiceTypeDpfHelmChart ||
+					(descr.DeploymentType != nil && *descr.DeploymentType == cdbm.DpuExtensionServiceDeploymentTypeBaseline))).Error("supported only for `DemandDriven` `DpfHelmChart` services")),
 		validation.Field(&descr.SiteID,
 			validation.Required.Error(validationErrorValueRequired),
 			validationis.UUID.Error(validationErrorInvalidUUID)),
@@ -280,6 +330,9 @@ type APIDpuExtensionServiceUpdateRequest struct {
 	Name *string `json:"name"`
 	// Description is the description of the DpuExtensionService
 	Description *string `json:"description"`
+	// ServiceVpcInterfaces replaces the complete list; an empty list removes the service network.
+	// Omission or null preserves the stored requirements.
+	ServiceVpcInterfaces APIServiceVpcInterfaceRequirements `json:"serviceVpcInterfaces"`
 	// Data is the deployment spec for the DPU Extension Service
 	Data *string `json:"data"`
 	// Credentials are the credentials to download resources
@@ -295,6 +348,7 @@ func (desur *APIDpuExtensionServiceUpdateRequest) Validate() error {
 			validation.When(desur.Name != nil, validation.Required.Error(validationErrorStringLength)),
 			validation.When(desur.Name != nil, validation.By(util.ValidateNameCharacters)),
 			validation.When(desur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
+		validation.Field(&desur.ServiceVpcInterfaces),
 		validation.Field(&desur.Data,
 			validation.When(desur.Data != nil, validation.Length(0, DpuExtensionServiceMaxDataBytes).Error(fmt.Sprintf("must not exceed %d bytes", DpuExtensionServiceMaxDataBytes)))),
 	)
@@ -384,6 +438,7 @@ func (descr *APIDpuExtensionServiceCreateRequest) ToProto(serviceID, tenantOrg s
 		Data:                 descr.Data,
 		Credential:           descr.Credentials.ToProto(),
 		Observability:        descr.Observability.ToProto(),
+		ServiceVpcInterfaces: descr.ServiceVpcInterfaces.ToDBModel().ToProto(),
 	}
 	if descr.DeploymentType != nil && *descr.DeploymentType == cdbm.DpuExtensionServiceDeploymentTypeBaseline {
 		req.DeploymentType = corev1.DpuExtensionServiceDeploymentType_DPU_EXTENSION_SERVICE_DEPLOYMENT_TYPE_BASELINE
@@ -419,6 +474,12 @@ func (desur *APIDpuExtensionServiceUpdateRequest) ToProto(serviceID string) *cor
 		Credential:    desur.Credentials.ToProto(),
 		Observability: desur.Observability.ToProto(),
 	}
+	// Leave omitted requirements for the handler to fill from the stored service.
+	if desur.ServiceVpcInterfaces != nil {
+		req.ServiceVpcInterfaces = &corev1.ServiceVpcInterfaceRequirements{
+			Interfaces: desur.ServiceVpcInterfaces.ToDBModel().ToProto(),
+		}
+	}
 	if desur.Data != nil {
 		req.Data = *desur.Data
 	}
@@ -439,6 +500,8 @@ type APIDpuExtensionService struct {
 	DeploymentType string `json:"deploymentType"`
 	// DpuTarget selects DPUs for a demand-driven Helm service; absent for baseline and Pod services.
 	DpuTarget *string `json:"dpuTarget"`
+	// ServiceVpcInterfaces declares service-facing interfaces in attachment ordinal order.
+	ServiceVpcInterfaces APIServiceVpcInterfaceRequirements `json:"serviceVpcInterfaces"`
 	// SiteID is the ID of the Site
 	SiteID string `json:"siteId"`
 	// Site is the summary of the site
@@ -482,6 +545,8 @@ func NewAPIDpuExtensionService(dbdes *cdbm.DpuExtensionService, dbdesds []cdbm.S
 		Updated:        dbdes.Updated,
 	}
 
+	apiDpuExtensionService.ServiceVpcInterfaces.FromDBModel(dbdes.ServiceVpcInterfaces)
+
 	if dbdes.VersionInfo != nil {
 		apiDpuExtensionService.VersionInfo = NewAPIDpuExtensionServiceVersionInfo(dbdes.VersionInfo)
 	}
@@ -514,6 +579,8 @@ type APIDpuExtensionServiceSummary struct {
 	DeploymentType string `json:"deploymentType"`
 	// DpuTarget selects DPUs for a demand-driven Helm service; absent for baseline and Pod services.
 	DpuTarget *string `json:"dpuTarget"`
+	// ServiceVpcInterfaces declares service-facing interfaces in attachment ordinal order.
+	ServiceVpcInterfaces APIServiceVpcInterfaceRequirements `json:"serviceVpcInterfaces"`
 	// LatestVersion is the latest version of the DPU Extension Service
 	LatestVersion *string `json:"latestVersion"`
 	// Status is the status of the DpuExtensionService
@@ -522,14 +589,17 @@ type APIDpuExtensionServiceSummary struct {
 
 // NewAPIDpuExtensionServiceSummary creates and returns a new APIDpuExtensionServiceSummary object
 func NewAPIDpuExtensionServiceSummary(dbdes *cdbm.DpuExtensionService) *APIDpuExtensionServiceSummary {
+	var serviceVpcInterfaces APIServiceVpcInterfaceRequirements
+	serviceVpcInterfaces.FromDBModel(dbdes.ServiceVpcInterfaces)
 	return &APIDpuExtensionServiceSummary{
-		ID:             dbdes.ID.String(),
-		Name:           dbdes.Name,
-		ServiceType:    dbdes.ServiceType,
-		DeploymentType: dbdes.DeploymentType,
-		DpuTarget:      dbdes.DpuTarget,
-		LatestVersion:  dbdes.Version,
-		Status:         dbdes.Status,
+		ID:                   dbdes.ID.String(),
+		Name:                 dbdes.Name,
+		ServiceType:          dbdes.ServiceType,
+		DeploymentType:       dbdes.DeploymentType,
+		DpuTarget:            dbdes.DpuTarget,
+		ServiceVpcInterfaces: serviceVpcInterfaces,
+		LatestVersion:        dbdes.Version,
+		Status:               dbdes.Status,
 	}
 }
 

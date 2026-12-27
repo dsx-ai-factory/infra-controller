@@ -30,7 +30,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::DatabaseError;
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 
 pub async fn create(
     txn: &mut PgConnection,
@@ -187,18 +187,37 @@ pub async fn update_controller_state_outcome(
 /// Finds hosts that can still use either endpoint's permissions. Instance
 /// search includes current, old, and requested network configurations and
 /// retained address reservations, including deleting Instances.
-pub async fn find_receivers<DB>(
+///
+/// # Examples
+///
+/// Use one handle for the receivers and [`get_prefixes_by_vpcs`]. If the
+/// caller holds locks in a transaction, pass that transaction; a pool-backed
+/// handle does not guarantee a shared snapshot.
+///
+/// ```rust,no_run
+/// use db::db_read::AsDbReader;
+/// use db::vpc_peering::{find_receivers, get_prefixes_by_vpcs};
+/// use model::vpc::VpcPeering;
+///
+/// async fn peering_summary(
+///     db: &mut impl AsDbReader,
+///     peering: &VpcPeering,
+/// ) -> db::DatabaseResult<(usize, Vec<String>)> {
+///     let receivers = find_receivers(db, peering).await?;
+///     let endpoints = vec![peering.vpc_id, peering.peer_vpc_id];
+///     let prefixes = get_prefixes_by_vpcs(db, &endpoints).await?;
+///     Ok((receivers.len(), prefixes))
+/// }
+/// ```
+pub async fn find_receivers<DB: AsDbReader>(
     conn: &mut DB,
     peering: &VpcPeering,
-) -> Result<Vec<ManagedHostStateSnapshot>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<Vec<ManagedHostStateSnapshot>, DatabaseError> {
     let mut instance_ids = Vec::new();
     for vpc_id in [peering.vpc_id, peering.peer_vpc_id] {
         instance_ids.extend(
             crate::instance::find_ids(
-                &mut *conn,
+                conn.as_db_reader(),
                 InstanceSearchFilter {
                     vpc_id: Some(vpc_id.to_string()),
                     ..Default::default()
@@ -210,7 +229,7 @@ where
     instance_ids.sort_unstable();
     instance_ids.dedup();
     let mut hosts = crate::managed_host::load_by_instance_ids(
-        conn,
+        conn.as_db_reader(),
         &instance_ids,
         LoadSnapshotOptions::default(),
     )
@@ -298,18 +317,20 @@ async fn get_peer_vnis(
     Ok(peer_vpc_vnis)
 }
 
-pub async fn get_prefixes_by_vpcs<DB>(
+/// Return CIDR strings for the supplied VPCs. Non-deleted VPC prefixes come
+/// first, sorted by prefix, followed by segment prefixes without a VPC prefix
+/// parent, sorted by segment creation time. Ties have no guaranteed order.
+/// Each query borrows the caller's handle. For admission checks that also
+/// need deleting VPC prefixes, use [`get_retained_prefixes_by_vpcs`].
+pub async fn get_prefixes_by_vpcs<DB: AsDbReader>(
     conn: &mut DB,
     vpcs: &Vec<VpcId>,
-) -> Result<Vec<String>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let vpc_prefixes = crate::vpc_prefix::find_by_vpcs(&mut *conn, vpcs)
+) -> Result<Vec<String>, DatabaseError> {
+    let vpc_prefixes = crate::vpc_prefix::find_by_vpcs(conn.as_db_reader(), vpcs)
         .await?
         .into_iter()
         .map(|vpc_prefix| vpc_prefix.config.prefix.to_string());
-    let vpc_segment_prefixes = crate::network_prefix::find_by_vpcs(conn, vpcs)
+    let vpc_segment_prefixes = crate::network_prefix::find_by_vpcs(conn.as_db_reader(), vpcs)
         .await?
         .into_iter()
         .map(|segment_prefix| segment_prefix.prefix.to_string());

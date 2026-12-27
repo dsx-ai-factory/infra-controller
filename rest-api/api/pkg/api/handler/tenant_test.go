@@ -420,7 +420,8 @@ func TestGetCurrentTenantStatsHandler_Handle(t *testing.T) {
 	scp := sc.NewClientPool(tcfg)
 	scp.IDClientMap[st.ID.String()] = tsc
 
-	subnet := testCreateSubnet(t, dbSession, scp, ipamStorage, tnu1, tnOrg1, parentIpbBody)
+	subnet, err := testCreateSubnet(ctx, t, dbSession, scp, ipamStorage, tnu1, tnOrg1, parentIpbBody)
+	require.NoError(t, err)
 	assert.NotNil(t, subnet)
 
 	// Create Instance

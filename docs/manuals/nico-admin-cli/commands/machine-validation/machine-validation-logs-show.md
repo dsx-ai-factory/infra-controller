@@ -10,7 +10,7 @@ validation attempt
 ## SYNOPSIS
 
 ```text
-nico-admin-cli machine-validation logs show [--extended] [--sort-by <SORT_BY>] [--stdout-only | --stderr-only] [--raw] [-h|--help] (--attempt-id <ATTEMPT_ID> | --validation-id <VALIDATION_ID> --test-id <TEST_ID>)
+nico-admin-cli machine-validation logs show [--stdout-only | --stderr-only] [--raw] [-h|--help] (--attempt-id <ATTEMPT_ID> | --validation-id <VALIDATION_ID> --test-id <TEST_ID>)
 ```
 
 ## DESCRIPTION
@@ -43,24 +43,6 @@ Print stderr chunks only
 `--raw`
 
 Print chunk content without timestamp, stream, or sequence
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

@@ -149,6 +149,13 @@ pub(super) struct ServiceAddresses {
     pub(super) nameservers: Vec<IpAddr>,
 }
 
+/// The PXE address families a DHCP config cannot be built without.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RequiredPxeFamilies {
+    pub(super) ipv4: bool,
+    pub(super) ipv6: bool,
+}
+
 /// Split a dual-stack address list into its IPv4 and IPv6 members.
 fn split_addresses_by_family(addresses: &[IpAddr]) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
     addresses
@@ -175,34 +182,39 @@ fn dhcpv6_server_preference(
         .wrap_err("DHCPv6 server preference must be between 0 and 255")
 }
 
-/// Resolve site-configured DHCPv4 NTP and DNS-discovered DHCPv6 NTP options.
+/// Resolve DHCP NTP options, letting each valid site-configured family replace its service-discovered fallback.
 fn build_dhcp_ntp_servers(
     nc: &rpc::ManagedHostNetworkConfigResponse,
     service_addrs: &ServiceAddresses,
 ) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
     // Start with the NTP servers from the service addresses, which is read from carbide-ntp.forge.
-    let (mut ntpservers_v4, ntpservers_v6) = split_addresses_by_family(&service_addrs.ntpservers);
+    let (mut ntpservers_v4, mut ntpservers_v6) =
+        split_addresses_by_family(&service_addrs.ntpservers);
 
-    // The site configuration contract is IPv4-only, so it replaces option 42
-    // without suppressing the DNS-derived DHCPv6 option 56 fallback.
+    // Site-configured addresses replace service-discovered addresses only for the same family.
     if !nc.ntp_servers.is_empty() {
-        let site_v4 = nc
+        let site_addrs: Vec<IpAddr> = nc
             .ntp_servers
             .iter()
-            .filter_map(|server| match Ipv4Addr::from_str(server) {
+            .filter_map(|server| match server.parse::<IpAddr>() {
                 Ok(address) => Some(address),
                 Err(error) => {
                     tracing::debug!(
                         ntp_server = %server,
                         error = %error,
-                        "Invalid IPv4 NTP server from ManagedHostNetworkConfigResponse, ignoring"
+                        "Invalid NTP server from ManagedHostNetworkConfigResponse, ignoring"
                     );
                     None
                 }
             })
-            .collect::<Vec<_>>();
+            .collect();
+        let (site_v4, site_v6) = split_addresses_by_family(&site_addrs);
+
         if !site_v4.is_empty() {
             ntpservers_v4 = site_v4;
+        }
+        if !site_v6.is_empty() {
+            ntpservers_v6 = site_v6;
         }
     }
 
@@ -555,15 +567,15 @@ pub(super) fn tenant_vrf_loopback_ip(interface: &FlatInterfaceConfig) -> Option<
         .or(interface.tenant_vrf_loopback_ip.as_deref())
 }
 
-struct NvuePlatform<F> {
-    hostname: F,
-    hbn_version: String,
-    device_names: HBNDeviceNames,
-    is_dpu_os: bool,
+pub(super) struct NvuePlatform<F> {
+    pub(super) hostname: F,
+    pub(super) hbn_version: String,
+    pub(super) device_names: HBNDeviceNames,
+    pub(super) is_dpu_os: bool,
 }
 
 #[allow(deprecated)]
-fn render_nvue(
+pub(super) fn render_nvue(
     vpc_virtualization_type: VpcVirtualizationType,
     nc: &rpc::ManagedHostNetworkConfigResponse,
     service_addrs: &ServiceAddresses,
@@ -1007,9 +1019,12 @@ pub(super) async fn update_nvue(
             // Write the extra ACL config
             let path_acl = FPath(hbn_root.join(nvue::PATH_ACL));
             path_acl.cleanup();
-            let mut rules = NVUED_BLOCK_RULE.to_string();
-            rules.push_str(acl_rules::ARP_SUPPRESSION_RULE);
-            match write(rules, &path_acl, "NVUE ACL", MAX_DHCP_ACL_SIZE, false) {
+            let acl_write = {
+                let mut rules = NVUED_BLOCK_RULE.to_string();
+                rules.push_str(acl_rules::ARP_SUPPRESSION_RULE);
+                write(&rules, &path_acl, "NVUE ACL", MAX_DHCP_ACL_SIZE, false)
+            };
+            match acl_write {
                 Ok(true) => {
                     if !skip_post {
                         let cmd = acl_rules::RELOAD_CMD;
@@ -1045,8 +1060,9 @@ pub(super) async fn update_nvue(
             // Write the config we're going to apply
             let path = FPath(startup_path);
             path.cleanup();
-            let file_changed = write(next_contents, &path, "NVUE", MAX_EXPECTED_SIZE, force)
+            let file_changed = write(&next_contents, &path, "NVUE", MAX_EXPECTED_SIZE, force)
                 .wrap_err_with(|| format!("NVUE config at {path}"))?;
+            drop(next_contents);
 
             if !skip_post {
                 // The agent can restart after saving the file but before
@@ -1229,6 +1245,49 @@ pub(super) fn managed_host_ipv4_loopback(
     }
 }
 
+/// The PXE address families `build_dhcp_server_config` requires for this config. A managed
+/// host with an IPv4 loopback needs an IPv4 address for DHCPv4. A host with an IPv6 loopback
+/// has no DHCPv4, so it needs an IPv6 address when host DHCP generates a boot URL.
+pub(super) fn dhcp_required_pxe_families(
+    network_config: &rpc::ManagedHostNetworkConfigResponse,
+) -> RequiredPxeFamilies {
+    match network_config
+        .managed_host_config
+        .as_ref()
+        .map(managed_host_ipv4_loopback)
+    {
+        Some(Ok(Some(_))) => RequiredPxeFamilies {
+            ipv4: true,
+            ipv6: false,
+        },
+        Some(Ok(None)) => RequiredPxeFamilies {
+            ipv4: false,
+            ipv6: host_dhcp_generates_boot_url(network_config),
+        },
+        // Without a usable loopback the DHCP config fails before it reads a PXE address.
+        None | Some(Err(_)) => RequiredPxeFamilies::default(),
+    }
+}
+
+/// Whether host DHCP generates a boot URL from the PXE address for any interface. Host DHCP
+/// is off on a secondary DPU on the admin network, so its service listeners do not depend on
+/// `admin_interface.booturl`. Explicit interface boot URLs do not use the discovered PXE
+/// address, an explicitly empty URL disables boot URL generation, and an interface with
+/// tenant DHCP options never generates one.
+fn host_dhcp_generates_boot_url(network_config: &rpc::ManagedHostNetworkConfigResponse) -> bool {
+    if network_config.use_admin_network && !network_config.is_primary_dpu {
+        return false;
+    }
+    let interfaces = if network_config.use_admin_network {
+        network_config.admin_interface.as_slice()
+    } else {
+        network_config.tenant_interfaces.as_slice()
+    };
+    interfaces
+        .iter()
+        .any(|interface| interface.booturl.is_none() && interface.tenant_dhcp_options.is_none())
+}
+
 /// Build the same DHCP options for file and gRPC delivery.
 fn build_dhcp_server_config(
     network_config: &rpc::ManagedHostNetworkConfigResponse,
@@ -1270,30 +1329,11 @@ fn build_dhcp_server_config(
             IpAddr::V4(_) => None,
         });
 
-    // Check interface boot URLs only when host DHCP is enabled so secondary-admin service
-    // listeners do not depend on `admin_interface.booturl`.
-    if (!network_config.use_admin_network || network_config.is_primary_dpu)
-        && pxe_ip_v4.is_none()
-        && pxe_ip_v6.is_none()
-    {
-        let interfaces = if network_config.use_admin_network {
-            network_config.admin_interface.as_slice()
-        } else {
-            network_config.tenant_interfaces.as_slice()
-        };
-        // Explicit interface boot URLs do not use the discovered PXE address;
-        // an explicitly empty URL disables boot URL generation, and an interface with tenant
-        // DHCP options never generates one.
-        // Keep requiring one if any interface still needs a generated URL.
-        if interfaces
-            .iter()
-            .any(|interface| interface.booturl.is_none() && interface.tenant_dhcp_options.is_none())
-        {
-            eyre::bail!(
-                "PXE/UEFI HTTP boot server has no address usable by this DPU; resolved addresses: {:?}",
-                service_addrs.pxe_ips
-            );
-        }
+    if pxe_ip_v4.is_none() && pxe_ip_v6.is_none() && host_dhcp_generates_boot_url(network_config) {
+        eyre::bail!(
+            "PXE/UEFI HTTP boot server has no address usable by this DPU; resolved addresses: {:?}",
+            service_addrs.pxe_ips
+        );
     }
 
     let mut dhcp_config = DhcpConfig::from_forge_dhcp_config(
@@ -1492,16 +1532,26 @@ fn build_dhcp_service_config(
 
 /// Carries one complete DHCP control replacement after host and service listeners have been
 /// translated and deduplicated from the same accepted network response.
-struct PreparedDhcpUpdate {
+pub(super) struct PreparedDhcpUpdate {
     dhcp_config: DhcpConfig,
     host_config: Option<HostConfig>,
     service_config: Option<ServiceConfig>,
     interfaces: Vec<String>,
 }
 
+impl PreparedDhcpUpdate {
+    pub(super) fn host_address(&self, interface_name: &str) -> Option<Ipv4Addr> {
+        self.host_config
+            .as_ref()?
+            .host_ip_addresses
+            .get(interface_name)?
+            .address
+    }
+}
+
 /// Builds one complete DHCP control replacement or selects the explicit stop operation when no
 /// known host or fixed service listener should remain active.
-fn prepare_dhcp_grpc_update(
+pub(super) fn prepare_dhcp_grpc_update(
     network_config: &rpc::ManagedHostNetworkConfigResponse,
     service_addrs: &ServiceAddresses,
     hbn_device_names: HBNDeviceNames,
@@ -1896,7 +1946,7 @@ pub(super) async fn interfaces(
 }
 
 #[allow(deprecated)]
-async fn build_interface_observations<F>(
+pub(super) async fn build_interface_observations<F>(
     network_config: &rpc::ManagedHostNetworkConfigResponse,
     factory_mac_address: MacAddress,
     virtual_mac: impl Fn(u32) -> F,
@@ -1997,7 +2047,7 @@ pub(super) async fn reset(hbn_root: &Path, skip_post: bool) {
     let mut post_actions = vec![];
     let dhcp_relay_path = FPath(hbn_root.join(dhcp::RELAY_PATH));
     match write(
-        dhcp::blank(),
+        &dhcp::blank(),
         &dhcp_relay_path,
         "DHCP relay",
         MAX_DHCP_ACL_SIZE,
@@ -2011,7 +2061,7 @@ pub(super) async fn reset(hbn_root: &Path, skip_post: bool) {
     }
     let dhcp_server_path = FPath(hbn_root.join(dhcp::SERVER_PATH));
     match write(
-        dhcp::blank(),
+        &dhcp::blank(),
         &dhcp_server_path,
         "DHCP server",
         MAX_DHCP_ACL_SIZE,
@@ -2236,7 +2286,7 @@ impl DhcpFileUpdate {
         match contents {
             Some(contents) => {
                 write(
-                    contents.to_owned(),
+                    contents,
                     &self.path,
                     "DHCP configuration",
                     MAX_DHCP_ACL_SIZE,
@@ -2259,7 +2309,7 @@ impl DhcpFileUpdate {
 // Returns true if the file has changes, false otherwise.
 fn write(
     // What to write into the file
-    next_contents: String,
+    next_contents: &str,
     // The file to write to
     path: &FPath,
     // Human readable description of the file, for error messages
@@ -2269,7 +2319,7 @@ fn write(
     force: bool,
 ) -> eyre::Result<bool> {
     let path_tmp = path.temp();
-    fs::write(&path_tmp, next_contents.clone())
+    fs::write(&path_tmp, next_contents)
         .wrap_err_with(|| format!("fs::write {}", path_tmp.display()))?;
 
     if !force {
@@ -2504,11 +2554,22 @@ fn hostname() -> eyre::Result<Hostname> {
     })
 }
 
-struct Hostname {
+pub(super) struct Hostname {
     hostname: String,
     search_domain: String,
     #[cfg(test)]
     fqdn: String,
+}
+
+impl Hostname {
+    pub(super) fn unqualified(hostname: String) -> Self {
+        Self {
+            #[cfg(test)]
+            fqdn: hostname.clone(),
+            hostname,
+            search_domain: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2811,7 +2872,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
-                    let _ = shutdown_received.await;
+                    shutdown_received.await.ok();
                 })
                 .await
                 .expect("NVUE server should stop cleanly");
@@ -3895,7 +3956,7 @@ mod tests {
         )
         .await;
         server.abort();
-        let _ = server.await;
+        server.await.ok();
         assert!(submitted?, "secondary admin DPU must submit service DHCP");
 
         // Decode the request to distinguish omitted `host_config` from a present empty host
@@ -4115,7 +4176,7 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
         server.abort();
-        let _ = server.await;
+        server.await.ok();
         Ok(())
     }
 
@@ -4302,6 +4363,96 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    /// An IPv6-primary tenant config whose one interface has the given boot URL.
+    fn ipv6_primary_netconf(booturl: Option<&str>) -> rpc::ManagedHostNetworkConfigResponse {
+        let mut config = netconf(
+            VpcVirtualizationType::EthernetVirtualizer,
+            32,
+            24,
+            false,
+            None,
+            true,
+            false,
+        );
+        config.managed_host_config.as_mut().unwrap().loopback_ip = "2001:db8::1".to_string();
+        config.tenant_interfaces.truncate(1);
+        config.tenant_interfaces[0].booturl = booturl.map(str::to_string);
+        config.tenant_interfaces[0].tenant_dhcp_options = None;
+        config
+    }
+
+    #[test]
+    fn dhcp_requires_the_pxe_family_it_builds_with() {
+        let ipv4 = RequiredPxeFamilies {
+            ipv4: true,
+            ipv6: false,
+        };
+        let ipv6 = RequiredPxeFamilies {
+            ipv4: false,
+            ipv6: true,
+        };
+        let neither = RequiredPxeFamilies::default();
+
+        let ipv4_primary = netconf(
+            VpcVirtualizationType::EthernetVirtualizer,
+            32,
+            24,
+            false,
+            None,
+            true,
+            false,
+        );
+        let mut secondary_admin = ipv6_primary_netconf(None);
+        secondary_admin.use_admin_network = true;
+        secondary_admin.is_primary_dpu = false;
+        secondary_admin.admin_interface.as_mut().unwrap().booturl = None;
+        let mut no_loopback = ipv6_primary_netconf(None);
+        no_loopback.managed_host_config = None;
+
+        for (scenario, config, expected) in [
+            ("IPv4 loopback", ipv4_primary, ipv4),
+            (
+                "IPv6 loopback with a generated boot URL",
+                ipv6_primary_netconf(None),
+                ipv6,
+            ),
+            (
+                "IPv6 loopback with an explicit boot URL",
+                ipv6_primary_netconf(Some("http://[2001:db8::80]/boot.efi")),
+                neither,
+            ),
+            (
+                "secondary DPU on the admin network",
+                secondary_admin,
+                neither,
+            ),
+            ("no managed host config", no_loopback, neither),
+        ] {
+            assert_eq!(dhcp_required_pxe_families(&config), expected, "{scenario}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dhcp_gets_the_ipv6_pxe_address_found_after_an_ipv4_only_answer() -> eyre::Result<()> {
+        let v4: IpAddr = "192.0.2.80".parse()?;
+        let v6: Ipv6Addr = "2001:db8::80".parse()?;
+        let config = ipv6_primary_netconf(None);
+        let mut addrs = test_service_addresses();
+        addrs.pxe_ips = vec![v4];
+
+        let error = build_dhcp_server_config(&config, &addrs).expect_err("no IPv6 PXE address");
+        assert!(format!("{error:#}").contains("no address usable by this DPU"));
+
+        addrs
+            .retry_unresolved_pxe_with(dhcp_required_pxe_families(&config), || async move {
+                Ok(vec![v4, IpAddr::V6(v6)])
+            })
+            .await;
+        let dhcp = build_dhcp_server_config(&config, &addrs)?;
+        assert_eq!(dhcp.carbide_provisioning_server_ipv6, Some(v6));
         Ok(())
     }
 
@@ -4860,7 +5011,7 @@ esac
         );
     }
 
-    /// Verifies IPv4 site NTP overrides do not suppress DNS-derived DHCPv6 NTP.
+    /// Verifies site NTP overrides replace service fallbacks per family independently.
     #[test]
     fn test_build_dhcp_ntp_servers() {
         use carbide_test_support::value_scenarios;
@@ -4887,6 +5038,16 @@ esac
                     vec![Ipv4Addr::from([198, 51, 100, 1])],
                     vec!["2001:db8::20".parse::<Ipv6Addr>().unwrap()],
                 ),
+                // The site IPv6 value replaces only its DHCPv6 fallback.
+                vec!["2001:db8::99".to_string()] => (
+                    vec![Ipv4Addr::from([192, 0, 2, 20])],
+                    vec!["2001:db8::99".parse::<Ipv6Addr>().unwrap()],
+                ),
+                // Both site families override their respective fallbacks.
+                vec!["198.51.100.1".to_string(), "2001:db8::99".to_string()] => (
+                    vec![Ipv4Addr::from([198, 51, 100, 1])],
+                    vec!["2001:db8::99".parse::<Ipv6Addr>().unwrap()],
+                ),
             }
             "empty configuration fallback" {
                 // With no site values, both service-provided families survive.
@@ -4896,7 +5057,7 @@ esac
                 ),
             }
             "invalid-address fallback" {
-                // An invalid site IPv4 value retains both service-provided families.
+                // An invalid site value retains both service-provided families.
                 vec!["not-an-ip".to_string()] => (
                     vec![Ipv4Addr::from([192, 0, 2, 20])],
                     vec!["2001:db8::20".parse::<Ipv6Addr>().unwrap()],

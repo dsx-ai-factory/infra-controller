@@ -31,6 +31,8 @@ type DpuExtensionServiceUpdateRequest struct {
 	Credentials *DpuExtensionServiceCredentials `json:"credentials,omitempty"`
 	// Observability configuration for the DPU Extension Service version; unsupported for DpfHelmChart
 	Observability *DpuExtensionServiceObservability `json:"observability,omitempty"`
+	// Complete desired service-facing interface requirements in attachment ordinal order. Send an empty array to remove the service network. Omission or null preserves the list stored by REST, including for metadata-only updates. A nonempty array is supported only for DemandDriven DpfHelmChart services. Changing this list requires a complete valid Helm configuration string in `data`. Core rejects changes while active or terminating instance attachments reference the service and applies its service lifecycle update rules otherwise. Using service VPCs requires versions of both the Site Agent and Core that support service VPCs.
+	ServiceVpcInterfaces []ServiceVpcInterfaceRequirement `json:"serviceVpcInterfaces,omitempty"`
 }
 
 // NewDpuExtensionServiceUpdateRequest instantiates a new DpuExtensionServiceUpdateRequest object
@@ -243,6 +245,38 @@ func (o *DpuExtensionServiceUpdateRequest) SetObservability(v DpuExtensionServic
 	o.Observability = &v
 }
 
+// GetServiceVpcInterfaces returns the ServiceVpcInterfaces field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *DpuExtensionServiceUpdateRequest) GetServiceVpcInterfaces() []ServiceVpcInterfaceRequirement {
+	if o == nil {
+		var ret []ServiceVpcInterfaceRequirement
+		return ret
+	}
+	return o.ServiceVpcInterfaces
+}
+
+// GetServiceVpcInterfacesOk returns a tuple with the ServiceVpcInterfaces field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *DpuExtensionServiceUpdateRequest) GetServiceVpcInterfacesOk() ([]ServiceVpcInterfaceRequirement, bool) {
+	if o == nil || IsNil(o.ServiceVpcInterfaces) {
+		return nil, false
+	}
+	return o.ServiceVpcInterfaces, true
+}
+
+// HasServiceVpcInterfaces returns a boolean if a field has been set.
+func (o *DpuExtensionServiceUpdateRequest) HasServiceVpcInterfaces() bool {
+	if o != nil && !IsNil(o.ServiceVpcInterfaces) {
+		return true
+	}
+
+	return false
+}
+
+// SetServiceVpcInterfaces gets a reference to the given []ServiceVpcInterfaceRequirement and assigns it to the ServiceVpcInterfaces field.
+func (o *DpuExtensionServiceUpdateRequest) SetServiceVpcInterfaces(v []ServiceVpcInterfaceRequirement) {
+	o.ServiceVpcInterfaces = v
+}
+
 func (o DpuExtensionServiceUpdateRequest) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
@@ -267,6 +301,9 @@ func (o DpuExtensionServiceUpdateRequest) ToMap() (map[string]interface{}, error
 	}
 	if !IsNil(o.Observability) {
 		toSerialize["observability"] = o.Observability
+	}
+	if o.ServiceVpcInterfaces != nil {
+		toSerialize["serviceVpcInterfaces"] = o.ServiceVpcInterfaces
 	}
 	return toSerialize, nil
 }

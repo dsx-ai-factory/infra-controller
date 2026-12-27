@@ -177,32 +177,7 @@ pub(crate) struct Hosts {
     pub(crate) build_host: Option<Host>,
     #[serde(default)]
     pub(crate) registry_host: Option<RegistryHost>,
-    /// A host in the BMC segment that can run the probe container.
-    #[serde(default)]
-    pub(crate) bmc_probe_host: Option<IpAddr>,
-    /// Vantage points for the fabric checks on the segments no utility host sits on,
-    /// before the site controllers are up.
-    #[serde(default)]
-    pub(crate) probe_hosts: Option<ProbeHosts>,
     pub(crate) site_controllers: Vec<SiteController>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct ProbeHosts {
-    /// A host on the admin segment.
-    #[serde(default)]
-    pub(crate) admin: Option<IpAddr>,
-    /// One host per `hostInband` segment, by the segment's `name`.
-    #[serde(default)]
-    pub(crate) host_inband: Vec<NamedProbe>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct NamedProbe {
-    pub(crate) name: String,
-    pub(crate) address: IpAddr,
 }
 
 #[derive(Debug, Deserialize)]
@@ -253,7 +228,7 @@ pub(crate) struct SiteController {
     #[serde(default)]
     pub(crate) tor_peers: Option<Vec<BgpPeer>>,
     /// SSH to the control-plane DPU's OS, for the fabric checks that read FRR and
-    /// LLDP on it. Without it those checks run only from media on the controller.
+    /// LLDP on it. Without it those checks report that DPU as deferred.
     #[serde(default)]
     pub(crate) dpu_ssh: Option<SshTarget>,
     /// The ToR each uplink is cabled to, as LLDP should report it.
@@ -386,11 +361,30 @@ pub(crate) struct AsnLayout {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Segments {
     pub(crate) admin: Segment,
-    pub(crate) control_plane_oob: Segment,
+    pub(crate) control_plane_oob: Vec<Segment>,
     #[serde(default)]
     pub(crate) managed_host_bmc: Vec<SwitchSegment>,
     #[serde(default)]
     pub(crate) host_inband: Vec<NamedSegment>,
+}
+
+impl Segments {
+    /// Each control-plane OOB segment with the suffix that names it in a row: empty for the
+    /// only one, `[<prefix>]` when there are several, so a site with one keeps its names.
+    pub(crate) fn control_plane_oob_labelled(&self) -> Vec<(String, &Segment)> {
+        let several = self.control_plane_oob.len() > 1;
+        self.control_plane_oob
+            .iter()
+            .map(|s| {
+                let suffix = if several {
+                    format!("[{}]", s.prefix)
+                } else {
+                    String::new()
+                };
+                (suffix, s)
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -726,6 +720,12 @@ pub(crate) fn decisions_of(value: &serde_yaml::Value) -> Result<IndexMap<String,
 pub(crate) fn parse(text: &str) -> Result<SiteDef> {
     // A template's placeholders are named before the parser trips over their type.
     let unfilled = crate::sitedef_template::unfilled(text);
+    // A placeholder under a key this version no longer has is a migration, not a value to fill.
+    if let Some((line, key)) = unfilled.iter().find(|(_, key)| {
+        key.starts_with("hosts.probeHosts") || key.starts_with("hosts.bmcProbeHost")
+    }) {
+        eyre::bail!("{key} (line {line}): {REMOVED_PROBE_KEYS}");
+    }
     if let [(line, key), rest @ ..] = unfilled.as_slice() {
         eyre::bail!(
             "{key} still {} (line {line}){}",
@@ -741,13 +741,29 @@ pub(crate) fn parse(text: &str) -> Result<SiteDef> {
     // decisions, `setup.env`, the route targets), where the tree refuses them naming the key
     // and the place. A key written twice is a file its author did not mean.
     serde_yaml::from_str::<serde_yaml::Value>(text)?;
-    let sd: SiteDef = serde_yaml::from_str(text)?;
+    let sd: SiteDef = serde_yaml::from_str(text).map_err(removed_keys_hint)?;
     eyre::ensure!(
         sd.schema_version == SCHEMA_VERSION,
         "schemaVersion {} is not supported; this nico-pre reads schemaVersion {SCHEMA_VERSION}",
         sd.schema_version
     );
     Ok(sd)
+}
+
+/// What to tell the operator whose site definition still has the removed probe-host keys.
+const REMOVED_PROBE_KEYS: &str = "`hosts.probeHosts` and `hosts.bmcProbeHost` were removed from the site definition; delete them. The checks that needed a host inside a managed segment are `nico-pre ingest` checks, which take the host to test with `--host` (planned)";
+
+/// The error of reading a site definition, with what to do when it names a key this version no
+/// longer has: `hosts.probeHosts` and `hosts.bmcProbeHost` were vantage points for checks that
+/// now run from a site controller or are `ingest` checks.
+fn removed_keys_hint(error: serde_yaml::Error) -> eyre::Report {
+    let message = error.to_string();
+    if message.contains("unknown field `probeHosts`")
+        || message.contains("unknown field `bmcProbeHost`")
+    {
+        return eyre::eyre!("{message}: {REMOVED_PROBE_KEYS}");
+    }
+    error.into()
 }
 
 impl SiteDef {
@@ -763,6 +779,66 @@ mod tests {
     use super::*;
 
     pub(crate) const SAMPLE: &str = include_str!("../examples/site-def.yaml");
+
+    /// `controlPlaneOob` is a list of segments, one or several; the single mapping it used to
+    /// be, a scalar and a misspelt key in an entry are refused.
+    #[test]
+    fn control_plane_oob_is_a_list_of_segments() {
+        let single =
+            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]";
+        let two = "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }, { prefix: 10.10.249.48/28, gateway: 10.10.249.62, mtu: 1500 }]";
+        let prefixes = |text: &str| -> Result<Vec<String>> {
+            Ok(parse(text)?
+                .network
+                .segments
+                .control_plane_oob
+                .iter()
+                .map(|s| s.prefix.to_string())
+                .collect())
+        };
+        let with = |to: &str| SAMPLE.replacen(single, to, 1);
+        assert_eq!(prefixes(SAMPLE).unwrap(), ["10.10.248.48/28"]);
+        assert_eq!(
+            prefixes(&with(two)).unwrap(),
+            ["10.10.248.48/28", "10.10.249.48/28"]
+        );
+        for (name, to, said) in [
+            (
+                "a scalar",
+                "controlPlaneOob: 10.10.248.48/28",
+                "expected a sequence",
+            ),
+            (
+                "the single mapping of earlier versions",
+                "controlPlaneOob: { prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }",
+                "controlPlaneOob: invalid type: map, expected a sequence",
+            ),
+            (
+                "a misspelt key in an entry",
+                "controlPlaneOob: [{ prefix: 10.10.248.48/28, gatway: 10.10.248.62, mtu: 1500 }]",
+                "gatway",
+            ),
+        ] {
+            let err = format!("{:#}", prefixes(&with(to)).unwrap_err());
+            assert!(err.contains(said), "{name}: {err}");
+        }
+    }
+
+    /// A YAML tag on the list or on an entry is ignored, as a tag on any other mapping of the
+    /// site definition is.
+    #[test]
+    fn a_tag_on_control_plane_oob_is_ignored() {
+        let single =
+            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]";
+        for to in [
+            "controlPlaneOob: !oob [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]",
+            "controlPlaneOob: [!oob { prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]",
+        ] {
+            let sd =
+                parse(&SAMPLE.replacen(single, to, 1)).unwrap_or_else(|e| panic!("{to}: {e:#}"));
+            assert_eq!(sd.network.segments.control_plane_oob.len(), 1, "{to}");
+        }
+    }
 
     /// `uuidSource` takes `setup`, a bare UUID, or the older quoted `fixed: <uuid>`; anything
     /// else is refused naming the key.
@@ -838,10 +914,6 @@ mod tests {
         assert_eq!(
             sd.hosts.site_controllers[0].uplinks.as_ref().map(Vec::len),
             Some(2)
-        );
-        assert_eq!(
-            sd.hosts.probe_hosts.as_ref().map(|p| p.host_inband.len()),
-            Some(1)
         );
         assert!(matches!(
             sd.setup.env.get("REGISTRY_PULL_SECRET"),
@@ -945,5 +1017,37 @@ mod tests {
         );
         let v6: AddressPool = serde_yaml::from_str("prefix: 'fd00:10::/120'").unwrap();
         assert_eq!(v6.capacity(), 256);
+    }
+
+    /// The keys that were removed are refused with what to do, not with a bare unknown field.
+    #[test]
+    fn a_removed_key_says_it_was_removed() {
+        for key in [
+            "bmcProbeHost: 10.10.250.20",
+            "probeHosts: { admin: 10.10.60.250 }",
+        ] {
+            let text = SAMPLE.replacen(
+                "  stagingHost: { address: 10.10.0.5, sshUser: nico }\n",
+                &format!("  stagingHost: {{ address: 10.10.0.5, sshUser: nico }}\n  {key}\n"),
+                1,
+            );
+            let err = parse(&text).unwrap_err().to_string();
+            assert!(
+                err.contains("were removed from the site definition"),
+                "{key}: {err}"
+            );
+            assert!(err.contains("`--host` (planned)"), "{err}");
+        }
+        // Another unknown key keeps its plain message.
+        let text = SAMPLE.replacen(
+            "  stagingHost: { address: 10.10.0.5, sshUser: nico }\n",
+            "  stagingHost: { address: 10.10.0.5, sshUser: nico }\n  nonsense: 1\n",
+            1,
+        );
+        let err = parse(&text).unwrap_err().to_string();
+        assert!(
+            err.contains("unknown field `nonsense`") && !err.contains("removed"),
+            "{err}"
+        );
     }
 }

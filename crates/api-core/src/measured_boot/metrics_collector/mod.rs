@@ -122,7 +122,7 @@ impl MeasuredBootMetricsCollector {
             // `run_single_iteration` emits a failure before returning it, so
             // this loop can discard the result and keep scheduling later
             // passes.
-            let _ = self.run_single_iteration().await;
+            self.run_single_iteration().await.ok();
 
             tokio::select! {
                 _ = tokio::time::sleep(self.config.run_interval) => {},

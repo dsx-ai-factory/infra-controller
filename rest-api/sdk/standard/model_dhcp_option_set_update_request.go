@@ -30,7 +30,7 @@ type DhcpOptionSetUpdateRequest struct {
 	Ipv4 *DhcpOptions `json:"ipv4,omitempty"`
 	// DHCPv6 values to change; within it, an empty `bootUrl` or `dnsServers` clears that value
 	Ipv6 *DhcpOptions `json:"ipv6,omitempty"`
-	// User-defined key-value labels; replaces all existing labels
+	// Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
@@ -201,9 +201,9 @@ func (o *DhcpOptionSetUpdateRequest) SetIpv6(v DhcpOptions) {
 	o.Ipv6 = &v
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *DhcpOptionSetUpdateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -255,7 +255,7 @@ func (o DhcpOptionSetUpdateRequest) ToMap() (map[string]interface{}, error) {
 	if !IsNil(o.Ipv6) {
 		toSerialize["ipv6"] = o.Ipv6
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	return toSerialize, nil

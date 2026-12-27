@@ -60,7 +60,9 @@ impl ReloadableTls {
         // Other workspace crates link the `ring` provider next to `aws-lc-rs`, so rustls cannot
         // pick a process default on its own. Installing is a no-op when a provider is already
         // installed.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .ok();
         let pair = read_pair(&paths).await?;
         let config = RustlsConfig::from_pem(pair.cert.clone(), pair.key.clone()).await?;
         Ok(Self {

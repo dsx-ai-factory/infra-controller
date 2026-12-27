@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+{{/*
+The configmap and the Deployment have to agree on where Site Manager's trust
+anchor and this service's identity are read, and neither can see what the
+other resolved. Checking here keeps the rule in one place and renders nothing.
+*/}}
+{{- include "nico-rest-api.validateSiteManagerTLS" . -}}

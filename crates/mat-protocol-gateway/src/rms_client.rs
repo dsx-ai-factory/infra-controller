@@ -102,7 +102,9 @@ impl BackendConnector {
 /// Other workspace crates link the `ring` provider next to `aws-lc-rs`, so rustls cannot pick a
 /// default on its own; installing is a no-op once one is installed.
 fn crypto_provider() -> Arc<CryptoProvider> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .ok();
     CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))

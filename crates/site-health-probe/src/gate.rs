@@ -160,7 +160,7 @@ impl CallGate {
     /// Counts every call from now on in `calls`, by API, call and result.
     pub(crate) fn count_calls(&self, calls: Counter<u64>) {
         // A second registration keeps the first counter.
-        let _ = self.calls.set(calls);
+        self.calls.set(calls).ok();
     }
 
     /// Adds one call to `calls` with this result, if a counter is registered.

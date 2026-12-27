@@ -10,8 +10,7 @@ nico-admin-cli-bmc-machine-admin-power-control - Redfish Power Control
 
 ```text
 nico-admin-cli bmc-machine admin-power-control <--machine>
-<--action> [--extended] [--sort-by]
-[-h|--help]
+<--action> [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -41,24 +40,6 @@ Power control action
 > - force-restart
 >
 > - ac-powercycle
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

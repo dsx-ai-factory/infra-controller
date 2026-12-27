@@ -9,8 +9,8 @@ nico-admin-cli-vpc-peering-delete - Delete VPC peering.
 ## SYNOPSIS
 
 ```text
-nico-admin-cli vpc-peering delete <--id> [--extended]
-[--sort-by] [-h|--help]
+nico-admin-cli vpc-peering delete <--id>
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -22,24 +22,6 @@ Delete VPC peering.
 `--id <ID>`
 
 The ID of the VPC peering to delete
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

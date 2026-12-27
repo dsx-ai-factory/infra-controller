@@ -11,13 +11,15 @@ profile with a given config.
 
 ```text
 nico-admin-cli attestation measured-boot profile create
-[--extra-attrs] [--extended] [--sort-by]
-[-h|--help] <NAME> <VENDOR> <PRODUCT>
+[--extra-attrs] [--extended] [-h|--help]
+<NAME> <VENDOR> <PRODUCT>
 ```
 
 ## DESCRIPTION
 
-Create a new profile with a given config.
+Create a measurement system profile. In JSON and YAML, --extended adds
+attribute_id, profile_id, and the creation timestamp (ts) to each
+profile attribute.
 
 ## OPTIONS
 
@@ -27,21 +29,7 @@ A comma-separated list of additional k:v,k:v,... attributes to set.
 
 `--extended`
 
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+Include additional details in the output
 
 `-h, --help`
 

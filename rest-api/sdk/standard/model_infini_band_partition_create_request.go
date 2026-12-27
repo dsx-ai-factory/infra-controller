@@ -30,7 +30,7 @@ type InfiniBandPartitionCreateRequest struct {
 	Description NullableString `json:"description,omitempty"`
 	// ID of the Site the Partition should belong to
 	SiteId string `json:"siteId"`
-	// String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified
+	// String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
@@ -146,9 +146,9 @@ func (o *InfiniBandPartitionCreateRequest) SetSiteId(v string) {
 	o.SiteId = v
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *InfiniBandPartitionCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -193,35 +193,13 @@ func (o InfiniBandPartitionCreateRequest) ToMap() (map[string]interface{}, error
 		toSerialize["description"] = o.Description.Get()
 	}
 	toSerialize["siteId"] = o.SiteId
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	return toSerialize, nil
 }
 
 func (o *InfiniBandPartitionCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"name",
-		"siteId",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varInfiniBandPartitionCreateRequest := _InfiniBandPartitionCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -234,6 +212,37 @@ func (o *InfiniBandPartitionCreateRequest) UnmarshalJSON(data []byte) (err error
 	*o = InfiniBandPartitionCreateRequest(varInfiniBandPartitionCreateRequest)
 
 	return err
+}
+
+func (o *InfiniBandPartitionCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"name",
+		"siteId",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into InfiniBandPartitionCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varInfiniBandPartitionCreateRequest := _InfiniBandPartitionCreateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInfiniBandPartitionCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = InfiniBandPartitionCreateRequest(varInfiniBandPartitionCreateRequest)
+	return nil
 }
 
 type NullableInfiniBandPartitionCreateRequest struct {

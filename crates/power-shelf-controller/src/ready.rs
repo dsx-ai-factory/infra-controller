@@ -21,6 +21,7 @@ use carbide_uuid::power_shelf::PowerShelfId;
 use component_manager::component_common::{PowerStatePollOutcome, interpret_power_state_poll};
 use db::{TransactionVending as _, power_shelf as db_power_shelf};
 use model::machine::PowerState;
+use model::nvlink_domain::is_rack_firmware_initiator;
 use model::power_shelf::{
     PowerShelf, PowerShelfControllerState, PowerShelfDecommissioningState,
     PowerShelfRackReprovisioningSkip, PowerShelfStatus,
@@ -119,7 +120,7 @@ pub async fn handle_ready(
             return Ok(StateHandlerOutcome::do_nothing().with_txn(txn));
         }
 
-        if !req.initiator.starts_with("rack-") {
+        if !is_rack_firmware_initiator(&req.initiator) {
             tracing::warn!(
                 initiator = %req.initiator,
                 "Unknown initiator for power shelf reprovisioning request",

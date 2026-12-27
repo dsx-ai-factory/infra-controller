@@ -18,6 +18,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/executor/temporalworkflow/common"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/task"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 )
 
 // Canonical Temporal activity names. These constants are the single source of
@@ -30,6 +31,7 @@ const (
 	NameUpdateTaskStatus                 = "UpdateTaskStatus"
 	NameUpdateTaskReport                 = "UpdateTaskReport"
 	NameFirmwareControl                  = "FirmwareControl"
+	NamePowerControlWithCredentials      = "PowerControlWithCredentials"
 	NameFirmwareControlWithCredentials   = "FirmwareControlWithCredentials"
 	NameGetFirmwareStatus                = "GetFirmwareStatus"
 	NameGetFirmwareStatusWithCredentials = "GetFirmwareStatusWithCredentials"
@@ -77,6 +79,23 @@ func (a *Activities) PowerControl(
 	controller, err := requirePowerController(a.registry, target)
 	if err != nil {
 		return err
+	}
+
+	if info.DeviceCredentials != nil {
+		if !info.OverrideReadinessCheck {
+			return temporal.NewNonRetryableApplicationError("device credential overrides require override_readiness_check", "UnsupportedPowerControlOptions", nil)
+		}
+		_, supportsOverrides := controller.(componentmanager.PowerCredentialController)
+		if !supportsOverrides {
+			return temporal.NewNonRetryableApplicationError("manager does not support power credential overrides", "UnsupportedPowerControlOptions", nil)
+		}
+		info.CredentialOverrides, err = firmwareauth.DecryptPowerDeviceCredentials(a.dataCipher, info.DeviceCredentials)
+		if err != nil {
+			return temporal.NewNonRetryableApplicationError("cannot open power credential overrides", "InvalidPowerCredentials", nil)
+		}
+		if info.CredentialOverrides.GetNvos() != nil && target.Type != devicetypes.ComponentTypeNVSwitch {
+			return temporal.NewNonRetryableApplicationError("NVOS credentials require an NVSwitch target", "UnsupportedPowerControlOptions", nil)
+		}
 	}
 
 	return controller.PowerControl(ctx, target, info)

@@ -217,7 +217,7 @@ mod tests {
             body: "Test notification".to_string(),
             severity: LogSeverity::Info,
             attributes: vec![
-                (Cow::Borrowed("gentime"), "2026-07-05 12:34:56".to_string()),
+                (Cow::Borrowed("gentime"), "2026-07-05T12:34:56Z".to_string()),
                 (Cow::Borrowed("user"), "admin".to_string()),
                 (
                     Cow::Borrowed(LogRecord::DECODED_PROTOBUF_PAYLOAD_ATTRIBUTE),
@@ -236,7 +236,7 @@ mod tests {
 
         assert_eq!(
             log.field("attributes"),
-            Some(r#"[("gentime", "2026-07-05 12:34:56"), ("user", "admin")]"#)
+            Some(r#"[("gentime", "2026-07-05T12:34:56Z"), ("user", "admin")]"#)
         );
     }
 

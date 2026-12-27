@@ -23,7 +23,7 @@ use std::str::FromStr;
 
 use base64::prelude::*;
 use carbide_utils::arch::CpuArchitecture;
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use itertools::Itertools;
 use mac_address::{MacAddress, MacParseError};
 use serde::{Deserialize, Serialize};
@@ -561,7 +561,7 @@ impl Display for MachineInventorySoftwareComponent {
 
 #[derive(Debug, Default, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MachineNvLinkInfo {
-    pub domain_uuid: NvLinkDomainId,
+    pub domain_uuid: NvLinkFabricId,
     /// Chassis serial from the first GPU `GpuPlatformInfo` at discovery (or operator RPC).
     #[serde(default)]
     pub chassis_serial: String,
@@ -620,7 +620,7 @@ mod tests {
     /// Pre-NMX-C rows stored `nvlink_info` without `chassis_serial` (and GPUs carried `nmx_m_id`).
     #[test]
     fn machine_nvlink_info_deserializes_legacy_json_without_chassis_serial() {
-        let domain_uuid: NvLinkDomainId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".parse().unwrap();
+        let domain_uuid: NvLinkFabricId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".parse().unwrap();
         let legacy_json = r#"{
             "domain_uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
             "gpus": [{

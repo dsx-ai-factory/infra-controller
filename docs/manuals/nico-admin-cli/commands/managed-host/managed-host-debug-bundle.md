@@ -12,8 +12,8 @@ logs for a specific host
 ```text
 nico-admin-cli managed-host debug-bundle <--start-time>
 [--end-time] [--utc] [--output-path]
-[--grafana-url] [--batch-size] [--extended]
-[--sort-by] [-h|--help] <HOST_ID>
+[--grafana-url] [--batch-size] [-h|--help]
+<HOST_ID>
 ```
 
 ## DESCRIPTION
@@ -49,24 +49,6 @@ log collection is skipped.
 `--batch-size <BATCH_SIZE> [default: 5000]`
 
 Batch size for log collection (default: 5000, max: 5000)
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

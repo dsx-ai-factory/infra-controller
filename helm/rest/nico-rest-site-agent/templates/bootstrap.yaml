@@ -14,6 +14,33 @@ metadata:
     helm.sh/hook: pre-install,pre-upgrade
     helm.sh/hook-weight: "-5"
     helm.sh/hook-delete-policy: before-hook-creation
+{{- if .Values.bootstrap.clientCertificate.enabled }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ .Values.bootstrap.clientCertificate.secretName }}
+  namespace: {{ include "nico-rest-site-agent.namespace" . }}
+  labels:
+    {{- include "nico-rest-site-agent.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  secretName: {{ .Values.bootstrap.clientCertificate.secretName }}
+  duration: {{ .Values.bootstrap.clientCertificate.duration }}
+  renewBefore: {{ .Values.bootstrap.clientCertificate.renewBefore }}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  usages:
+    - client auth
+  uris:
+    - {{ include "nico-rest-site-agent.bootstrapIdentity" . | quote }}
+  issuerRef:
+    {{- toYaml .Values.bootstrap.clientCertificate.issuerRef | nindent 4 }}
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -110,8 +137,39 @@ spec:
               fi
               echo "$CACERT" > /tmp/site-manager-ca.crt
 
+              # Unquoted below so that an empty value adds no argument at all.
+              CLIENT_AUTH=""
+{{- if .Values.bootstrap.clientCertificate.enabled }}
+              # cert-manager issues this certificate from the same pre-install
+              # batch as this hook and Helm does not wait for it, so the Secret
+              # can land after the hook has already started.
+              echo "Waiting for client certificate {{ .Values.bootstrap.clientCertificate.secretName }} (up to 3 min)..."
+              CLIENT_CRT=""
+              CLIENT_KEY=""
+              for i in $(seq 1 36); do
+                CLIENT_CRT=$(kubectl get secret {{ .Values.bootstrap.clientCertificate.secretName }} \
+                  -n "$NAMESPACE" -o jsonpath='{.data.tls\.crt}' 2>/dev/null | base64 -d || true)
+                CLIENT_KEY=$(kubectl get secret {{ .Values.bootstrap.clientCertificate.secretName }} \
+                  -n "$NAMESPACE" -o jsonpath='{.data.tls\.key}' 2>/dev/null | base64 -d || true)
+                if [ -n "$CLIENT_CRT" ] && [ -n "$CLIENT_KEY" ]; then
+                  echo "Client certificate acquired"
+                  break
+                fi
+                echo "Waiting for client certificate ($i/36)..."
+                sleep 5
+              done
+              if [ -z "$CLIENT_CRT" ] || [ -z "$CLIENT_KEY" ]; then
+                echo "ERROR: Timed out waiting for secret {{ .Values.bootstrap.clientCertificate.secretName }}"
+                exit 1
+              fi
+              echo "$CLIENT_CRT" > /tmp/bootstrap-client.crt
+              echo "$CLIENT_KEY" > /tmp/bootstrap-client.key
+              chmod 600 /tmp/bootstrap-client.key
+              CLIENT_AUTH="--cert /tmp/bootstrap-client.crt --key /tmp/bootstrap-client.key"
+{{- end }}
+
               echo "Creating site via site-manager (uuid=$SITE_UUID)..."
-              HTTP_CODE=$(curl -s --connect-timeout 10 --max-time 30 --cacert /tmp/site-manager-ca.crt -X POST "$SITE_MANAGER_URL/v1/site" \
+              HTTP_CODE=$(curl -s --connect-timeout 10 --max-time 30 --cacert /tmp/site-manager-ca.crt $CLIENT_AUTH -X POST "$SITE_MANAGER_URL/v1/site" \
                 -H "Content-Type: application/json" \
                 -d "{\"siteuuid\":\"$SITE_UUID\"}" \
                 -o /dev/null -w "%{http_code}")

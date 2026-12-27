@@ -1,6 +1,6 @@
 # Build. Base images are digest-pinned so rebuilds are reproducible; bump the
 # tag AND digest together (docker buildx imagetools inspect <ref> | head -1).
-FROM golang:1.27.3@sha256:f20d83a83e18dbd2a4714b8ffd4b30b287b6243962dd75608e86abcc63ba4efc AS build
+FROM golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb AS build
 WORKDIR /src
 COPY go.mod go.sum* ./
 RUN go mod download

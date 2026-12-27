@@ -10,7 +10,7 @@ installation and return its task ID without waiting
 ## SYNOPSIS
 
 ```text
-nico-admin-cli redfish --address <ADDRESS> simple-update [OPTIONS] --image-uri <IMAGE_URI> --target <TARGET>
+nico-admin-cli redfish --address <ADDRESS> simple-update --image-uri <IMAGE_URI> --target <TARGET>
 ```
 
 ## DESCRIPTION
@@ -34,24 +34,6 @@ Image URI for the BMC to retrieve
 `--target <TARGET>`
 
 Firmware inventory URI to update; repeat for multiple targets
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

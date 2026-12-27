@@ -50,15 +50,8 @@ func (v *ExecutionMode) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := ExecutionMode(value)
-	for _, existing := range AllowedExecutionModeEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid ExecutionMode", value)
+	*v = ExecutionMode(value)
+	return nil
 }
 
 // NewExecutionModeFromValue returns a pointer to a valid ExecutionMode

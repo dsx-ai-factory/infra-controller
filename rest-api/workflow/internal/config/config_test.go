@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	csm "github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/sites"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 )
@@ -54,6 +55,48 @@ func TestConfig_GetTracingServiceName(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+// TestConfig_GetSiteManagerClientOptions proves the three TLS paths reach the
+// Site Manager client. A partially configured deployment has to reach
+// ConfigureClient intact, because that is where the combination is rejected.
+func TestConfig_GetSiteManagerClientOptions(t *testing.T) {
+	tcs := []struct {
+		descr    string
+		settings map[string]string
+		want     csm.ClientOptions
+	}{
+		{descr: "unconfigured deployment"},
+		{
+			descr: "verified endpoint with an identity",
+			settings: map[string]string{
+				ConfigSiteManagerCaPath:   "/etc/site-manager-ca/ca.crt",
+				ConfigSiteManagerCertPath: "/etc/site-manager-client/tls.crt",
+				ConfigSiteManagerKeyPath:  "/etc/site-manager-client/tls.key",
+			},
+			want: csm.ClientOptions{
+				CAPath:         "/etc/site-manager-ca/ca.crt",
+				ClientCertPath: "/etc/site-manager-client/tls.crt",
+				ClientKeyPath:  "/etc/site-manager-client/tls.key",
+			},
+		},
+		{
+			descr:    "CA only, for an endpoint that asks for no identity",
+			settings: map[string]string{ConfigSiteManagerCaPath: "/etc/site-manager-ca/ca.crt"},
+			want:     csm.ClientOptions{CAPath: "/etc/site-manager-ca/ca.crt"},
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.descr, func(t *testing.T) {
+			v := viper.New()
+			for key, value := range tc.settings {
+				v.Set(key, value)
+			}
+			cfg := &Config{v: v}
+			assert.Equal(t, tc.want, cfg.GetSiteManagerClientOptions())
+		})
+	}
+}
 
 func TestConfig_Validate(t *testing.T) {
 	tests := []struct {

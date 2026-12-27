@@ -55,7 +55,7 @@ async function authorizePush({ github, owner, repo, prNumber, commentId, expecte
   if (mirror.object.sha !== sha) {
     throw new Error("The PR mirror is stale; request /ok to test " + sha + " first");
   }
-  return { ref, sha };
+  return { ref, sha, baseRef: pr.base.ref };
 }
 
 module.exports = { authorizePush };

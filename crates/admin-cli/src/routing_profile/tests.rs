@@ -93,11 +93,6 @@ fn help_omits_unused_output_flags() {
     );
     // Hiding inherited options must not break parsing existing invocations.
     assert!(parse(&["show", "--extended", "--sort-by", "state"]).is_ok());
-    let other_help = CliOptions::try_parse_from(["nico-admin-cli", "machine", "show", "--help"])
-        .unwrap_err()
-        .to_string();
-    assert!(other_help.contains("--extended"));
-    assert!(other_help.contains("--sort-by"));
 }
 
 fn fixture_profiles() -> Vec<NamedRoutingProfile> {
@@ -132,6 +127,7 @@ async fn dispatch_routing_profile_request(
     };
     let mut captured = CapturedOutput::new();
     let ctx = RuntimeContext {
+        color_output: false,
         api_client: ApiClient(CarbideApiClient::new(
             &ApiConfig::new(&format!("http://{address}"), &client_config),
             carbide_instrument::Instrumentation::noop(),

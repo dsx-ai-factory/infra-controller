@@ -104,7 +104,7 @@ func (r *redis) CreatePrefix(ctx context.Context, prefix Prefix, namespace strin
 		namespace = defaultNamespace
 	}
 
-	r.CreateNamespace(ctx, namespace)
+	_ = r.CreateNamespace(ctx, namespace)
 
 	r.lock.Lock()
 	defer r.lock.Unlock()

@@ -161,41 +161,10 @@ func (csh CreateSubnetHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "The Site where the Subnet is being created must be in Registered state in order to proceed", nil)
 	}
 
-	// Validate the Ready, tenant-allocated IPv4 IP block for this Subnet.
-	// Model validation ensures IPv4BlockID is non-nil.
-	ipBlockFilter := cdbm.IPBlockFilterInput{}
-	ipBlockFilter.TenantAllocated(tenant.ID)
-	ipBlockFilter.Statuses = []string{cdbm.IPBlockStatusReady}
-	ipv4Block, err := common.GetIPBlockFromIDString(ctx, nil, *apiRequest.IPv4BlockID, ipBlockFilter, csh.dbSession)
-	if err != nil {
-		logger.Warn().Err(err).Msg("error getting IPv4 IPBlock in request")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Could not find a Ready, tenant-allocated IPv4 IP block specified by ipv4BlockId", nil)
-	}
-	if ipv4Block.ProtocolVersion != cdbm.IPBlockProtocolVersionV4 {
-		logger.Warn().Msg("ipv4BlockId must reference an IPv4 IP block for Subnet creation")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "ipv4BlockId must reference an IPv4 IP block for Subnet creation", nil)
-	}
-	if vpc.SiteID != ipv4Block.SiteID {
-		logger.Warn().Msg("IPv4 Block specified in request and VPC do not belong to the same Site")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "IPv4 Block specified in request and VPC do not belong to the same Site", nil)
-	}
-	// A REST Subnet uses one IPv4 block, so its routing type comes from that block.
-	routingType := ipv4Block.RoutingType
+	// Validate has checked the ID; mutable block state is checked under the lock.
+	ipv4BlockID := uuid.MustParse(*apiRequest.IPv4BlockID)
 
-	// Check for name uniqueness for the tenant, ie, Tenant cannot have another Subnet with same name at the Site
-	// TODO consider doing this with an advisory lock for correctness
 	sDAO := cdbm.NewSubnetDAO(csh.dbSession)
-	sbs, tot, err := sDAO.GetAll(ctx, nil, cdbm.SubnetFilterInput{Names: []string{apiRequest.Name}, SiteIDs: []uuid.UUID{vpc.SiteID}, TenantIDs: []uuid.UUID{tenant.ID}}, paginator.PageInput{}, []string{})
-	if err != nil {
-		logger.Error().Err(err).Msg("db error checking for name uniqueness of tenant subnet")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to create Subnet due to DB error", nil)
-	}
-	if tot > 0 {
-		logger.Warn().Str("tenantId", tenant.ID.String()).Str("name", apiRequest.Name).Msg("subnet with same name already exists for tenant")
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "A Subnet with specified name already exists for Tenant at this Site", validation.Errors{
-			"id": errors.New(sbs[0].ID.String()),
-		})
-	}
 
 	sdDAO := cdbm.NewStatusDetailDAO(csh.dbSession)
 
@@ -210,12 +179,47 @@ func (csh CreateSubnetHandler) Handle(c echo.Context) error {
 	err = cdb.WithTx(ctx, csh.dbSession, func(tx *cdb.Tx) error {
 		// acquire an advisory lock on the parent IP block ID on which there could be contention
 		// this lock is released when the transaction commits or rollsback
-		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenant.ID, ipv4Block.ID)), nil)
+		derr := tx.TryAcquireAdvisoryLock(ctx, cdbm.TenantIPBlockLockID(tenant.ID, ipv4BlockID), nil)
 		if derr != nil {
 			// TODO add a retry here
 			logger.Error().Err(derr).Msg("Failed to acquire advisory lock on ipblock")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Error creating Subnet, detected multiple parallel request on IP Block by Tenant", nil)
 		}
+
+		// Reload after taking the shared lock so allocation deletion, resize, or a full grant
+		// cannot leave this request using an obsolete IP Block.
+		ipBlockFilter := cdbm.IPBlockFilterInput{}
+		ipBlockFilter.TenantAllocated(tenant.ID)
+		ipBlockFilter.Statuses = []string{cdbm.IPBlockStatusReady}
+		ipv4Block, derr := cdbm.NewIPBlockDAO(csh.dbSession).GetOne(ctx, tx, ipv4BlockID, ipBlockFilter, nil)
+		if derr != nil {
+			logger.Warn().Err(derr).Msg("error getting IPv4 IPBlock in request")
+			return cutil.NewAPIError(http.StatusBadRequest, "Could not find a Ready, tenant-allocated IPv4 IP block specified by ipv4BlockId", nil)
+		}
+		if ipv4Block.ProtocolVersion != cdbm.IPBlockProtocolVersionV4 {
+			logger.Warn().Msg("ipv4BlockId must reference an IPv4 IP block for Subnet creation")
+			return cutil.NewAPIError(http.StatusBadRequest, "ipv4BlockId must reference an IPv4 IP block for Subnet creation", nil)
+		}
+		if vpc.SiteID != ipv4Block.SiteID {
+			logger.Warn().Msg("IPv4 Block specified in request and VPC do not belong to the same Site")
+			return cutil.NewAPIError(http.StatusBadRequest, "IPv4 Block specified in request and VPC do not belong to the same Site", nil)
+		}
+		// Preserve block-validation precedence before reporting a duplicate name.
+		// The block lock does not enforce name uniqueness across different blocks.
+		sbs, tot, err := sDAO.GetAll(ctx, tx, cdbm.SubnetFilterInput{Names: []string{apiRequest.Name}, SiteIDs: []uuid.UUID{vpc.SiteID}, TenantIDs: []uuid.UUID{tenant.ID}}, paginator.PageInput{}, []string{})
+		if err != nil {
+			logger.Error().Err(err).Msg("db error checking for name uniqueness of tenant subnet")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Subnet due to DB error", nil)
+		}
+		if tot > 0 {
+			logger.Warn().Str("tenantId", tenant.ID.String()).Str("name", apiRequest.Name).Msg("subnet with same name already exists for tenant")
+			return cutil.NewAPIError(http.StatusConflict, "A Subnet with specified name already exists for Tenant at this Site", validation.Errors{
+				"id": errors.New(sbs[0].ID.String()),
+			})
+		}
+
+		// A REST Subnet uses one IPv4 block, so its routing type comes from that block.
+		routingType := ipv4Block.RoutingType
 
 		// create an IPAM allocation for the subnet
 		// allocate a child prefix in ipam
@@ -1050,7 +1054,7 @@ func (dsh DeleteSubnetHandler) Handle(c echo.Context) error {
 	err = cdb.WithTx(ctx, dsh.dbSession, func(tx *cdb.Tx) error {
 		// acquire an advisory lock on the parent IP block ID on which there could be contention
 		// this lock is released when the transaction commits or rollsback
-		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", subnet.TenantID, *subnet.IPv4BlockID)), nil)
+		derr := tx.TryAcquireAdvisoryLock(ctx, cdbm.TenantIPBlockLockID(subnet.TenantID, *subnet.IPv4BlockID), nil)
 		if derr != nil {
 			// TODO: Add a retry here
 			logger.Error().Err(derr).Msg("Failed to acquire advisory lock on ipblock")

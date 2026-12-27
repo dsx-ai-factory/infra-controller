@@ -34,8 +34,8 @@ use model::resource_pool::common::{
 };
 use model::resource_pool::define::{ResourcePoolDef, ResourcePoolType};
 use model::resource_pool::{
-    OwnerType, ResourcePool, ResourcePoolBackendKind, ResourcePoolBinding, ResourcePoolEntry,
-    ResourcePoolEntryState, ResourcePoolError, ResourcePoolSnapshot, ResourcePoolStats, ValueType,
+    OwnerType, ResourcePool, ResourcePoolEntry, ResourcePoolEntryState, ResourcePoolError,
+    ResourcePoolSnapshot, ResourcePoolStats, ValueType,
 };
 use sqlx::{PgConnection, Row};
 
@@ -1184,9 +1184,23 @@ pub async fn pool_has_rows(conn: impl DbReader<'_>, name: &str) -> Result<bool, 
     Ok(exists)
 }
 
+/// Check for native values or a stored seed when classifying an unbound pool.
+pub async fn has_values_or_definition(
+    conn: impl DbReader<'_>,
+    name: &str,
+) -> Result<bool, DatabaseError> {
+    let query = "SELECT EXISTS(SELECT 1 FROM resource_pool WHERE name = $1)
+                     OR EXISTS(SELECT 1 FROM resource_pool_def WHERE name = $1)";
+    sqlx::query_scalar(query)
+        .bind(name)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))
+}
+
 /// Reconcile declared pool definitions against what was previously seeded.
 /// Each declared pool is classified by its saved snapshot and whether it has
-/// inventory rows or a remote gRPC binding. Either makes the pool present below.
+/// inventory rows or a provider binding. Either makes the pool present below.
 ///
 ///   1. **New** (no snapshot, pool absent): seed and snapshot.
 ///   2. **Backfill** (no snapshot, pool present): record the snapshot only.
@@ -1212,7 +1226,7 @@ pub async fn reconcile_pool_defs(
     let remote_pools: HashSet<_> = binding::all(&mut *txn)
         .await?
         .into_iter()
-        .filter(|pool| pool.backend_kind == ResourcePoolBackendKind::Grpc)
+        .filter(|pool| pool.backend_kind.uses_provider())
         .map(|pool| pool.pool_name)
         .collect();
 
@@ -1694,6 +1708,17 @@ fn expand_int_range(start_s: &str, end_s: &str) -> Result<Vec<i64>, eyre::Report
     Ok((start..end).collect())
 }
 
+/// Construct an Ethernet handle using the same descriptor type checked at first binding.
+fn ethernet_pool<T>(name: &str) -> eyre::Result<Arc<ResourcePool<T>>>
+where
+    T: ToString + FromStr + Send + Sync + 'static,
+    T::Err: std::error::Error,
+{
+    let value_type = resource_pool::common::ethernet_pool_value_type(name)
+        .ok_or_else(|| eyre::eyre!("unknown built-in resource pool {name:?}"))?;
+    Ok(Arc::new(ResourcePool::new(name.to_owned(), value_type)))
+}
+
 /// Build shared pool handles after checking mandatory pool readiness. Integrated
 /// or unbound pools need free local values; remote pools need an accepted definition.
 pub async fn create_common_pools<DB>(
@@ -1703,63 +1728,21 @@ pub async fn create_common_pools<DB>(
 where
     for<'db> &'db mut DB: DbReader<'db>,
 {
-    let mut pool_names = Vec::new();
-
-    let pool_loopback_ip: Arc<ResourcePool<IpAddr>> =
-        Arc::new(ResourcePool::new(LOOPBACK_IP.to_string(), ValueType::Ipv4));
-    pool_names.push(pool_loopback_ip.name().to_string());
-    let pool_loopback_ip_v6: Arc<ResourcePool<Ipv6Addr>> = Arc::new(ResourcePool::new(
-        LOOPBACK_IP_V6.to_string(),
-        ValueType::Ipv6,
-    ));
-    let pool_vlan_id: Arc<ResourcePool<i16>> =
-        Arc::new(ResourcePool::new(VLANID.to_string(), ValueType::Integer));
-    pool_names.push(pool_vlan_id.name().to_string());
-    let pool_vni: Arc<ResourcePool<i32>> =
-        Arc::new(ResourcePool::new(VNI.to_string(), ValueType::Integer));
-    pool_names.push(pool_vni.name().to_string());
-    let pool_vpc_vni: Arc<ResourcePool<i32>> =
-        Arc::new(ResourcePool::new(VPC_VNI.to_string(), ValueType::Integer));
-    pool_names.push(pool_vpc_vni.name().to_string());
-    let pool_fnn_asn: Arc<ResourcePool<u32>> =
-        Arc::new(ResourcePool::new(FNN_ASN.to_string(), ValueType::Integer));
-
-    let pool_dpa_vni: Arc<ResourcePool<i32>> =
-        Arc::new(ResourcePool::new(DPA_VNI.to_string(), ValueType::Integer));
-
-    let pool_vpc_dpu_loopback_ip: Arc<ResourcePool<IpAddr>> = Arc::new(ResourcePool::new(
-        VPC_DPU_LOOPBACK.to_string(),
-        ValueType::Ipv4,
-    ));
-
-    let pool_external_vpc_vni: Arc<ResourcePool<i32>> = Arc::new(ResourcePool::new(
-        EXTERNAL_VPC_VNI.to_string(),
-        ValueType::Integer,
-    ));
-
     // Mandatory pools need local capacity when Integrated or unbound, and an
     // accepted provider definition when remote.
-    for name in &pool_names {
+    for name in [LOOPBACK_IP, VLANID, VNI, VPC_VNI] {
         match binding::load(&mut *conn, name).await? {
-            Some(ResourcePoolBinding {
-                backend_kind: ResourcePoolBackendKind::Grpc,
-                binding_id,
-                ..
-            }) => {
+            Some(binding) if binding.backend_kind.uses_provider() => {
                 // Local inventory cannot establish remote readiness. Provider
                 // capacity is checked when allocating.
-                if registration::latest_accepted(&mut *conn, binding_id)
+                if registration::latest_accepted(&mut *conn, binding.binding_id)
                     .await?
                     .is_none()
                 {
                     eyre::bail!("remote resource pool '{name}' has no accepted definition");
                 }
             }
-            None
-            | Some(ResourcePoolBinding {
-                backend_kind: ResourcePoolBackendKind::Integrated,
-                ..
-            }) => {
+            _ => {
                 if stats(&mut *conn, name).await?.free == 0 {
                     eyre::bail!(
                         "resource pool '{name}' missing or full. edit config file and restart"
@@ -1787,15 +1770,15 @@ where
 
     Ok(Arc::new(CommonPools {
         ethernet: EthernetPools {
-            pool_loopback_ip,
-            pool_loopback_ip_v6,
-            pool_vlan_id,
-            pool_vni,
-            pool_vpc_vni,
-            pool_external_vpc_vni,
-            pool_dpa_vni,
-            pool_fnn_asn,
-            pool_vpc_dpu_loopback_ip,
+            pool_loopback_ip: ethernet_pool(LOOPBACK_IP)?,
+            pool_loopback_ip_v6: ethernet_pool(LOOPBACK_IP_V6)?,
+            pool_vlan_id: ethernet_pool(VLANID)?,
+            pool_vni: ethernet_pool(VNI)?,
+            pool_vpc_vni: ethernet_pool(VPC_VNI)?,
+            pool_external_vpc_vni: ethernet_pool(EXTERNAL_VPC_VNI)?,
+            pool_dpa_vni: ethernet_pool(DPA_VNI)?,
+            pool_fnn_asn: ethernet_pool(FNN_ASN)?,
+            pool_vpc_dpu_loopback_ip: ethernet_pool(VPC_DPU_LOOPBACK)?,
         },
         infiniband: IbPools { pkey_pools },
     }))
@@ -3344,7 +3327,9 @@ mod tests {
     async fn common_pool_readiness_uses_the_saved_backend(pool: sqlx::PgPool) -> eyre::Result<()> {
         use model::resource_pool::binding::INTEGRATED_AUTHORITY_ID;
         use model::resource_pool::registration::ResourcePoolRegistration;
-        use model::resource_pool::{ResourcePoolSelection, ResourcePoolValueDomain};
+        use model::resource_pool::{
+            ResourcePoolBackendKind, ResourcePoolSelection, ResourcePoolValueDomain,
+        };
 
         let loopback = ResourcePool::<IpAddr>::new(LOOPBACK_IP.to_owned(), ValueType::Ipv4);
         let vlan = ResourcePool::<i16>::new(VLANID.to_owned(), ValueType::Integer);
@@ -3452,6 +3437,57 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(remote_rows, 0);
+
+        // PostgreSQL bindings use the same persisted acceptance gate. Reuse the
+        // provider lifecycle proof above and check only the new backend kind here.
+        let mut txn = pool.txn_begin().await?;
+        let postgres = binding::bind_or_verify(
+            &mut txn,
+            &ResourcePoolSelection {
+                pool_name: VPC_VNI.to_owned(),
+                value_domain: ResourcePoolValueDomain::Integer,
+                backend_name: Some("postgres".to_owned()),
+                backend_kind: ResourcePoolBackendKind::Postgres,
+                authority_id: "postgres-authority".to_owned(),
+                remote_pool: "tenant-vpc-vnis".to_owned(),
+            },
+        )
+        .await?;
+        txn.commit().await?;
+        assert_eq!(stats(&pool, VPC_VNI).await?.free, 1);
+        let with_local_vpc_vni = resource_pool_inventory(&pool).await?;
+        let Err(error) =
+            create_common_pools(&mut PgPoolReader::from(pool.clone()), HashSet::new()).await
+        else {
+            panic!("a PostgreSQL mandatory pool needs an accepted definition");
+        };
+        assert_eq!(
+            error.to_string(),
+            "remote resource pool 'vpc-vni' has no accepted definition"
+        );
+        assert_eq!(resource_pool_inventory(&pool).await?, with_local_vpc_vni);
+
+        let mut txn = pool.txn_begin().await?;
+        registration::lock_binding(&mut txn, postgres.binding_id).await?;
+        registration::insert(
+            &mut txn,
+            &ResourcePoolRegistration {
+                binding_id: postgres.binding_id,
+                revision: 1,
+                request: vec![1, 2, 3],
+                accepted: false,
+            },
+        )
+        .await?;
+        registration::acknowledge(&mut txn, postgres.binding_id, 1).await?;
+        sqlx::query("DELETE FROM resource_pool WHERE name = $1")
+            .bind(VPC_VNI)
+            .execute(txn.as_mut())
+            .await?;
+        txn.commit().await?;
+        let without_local_vpc_vni = resource_pool_inventory(&pool).await?;
+        create_common_pools(&mut PgPoolReader::from(pool.clone()), HashSet::new()).await?;
+        assert_eq!(resource_pool_inventory(&pool).await?, without_local_vpc_vni);
 
         // Acceptance does not bypass the retained Integrated capacity check.
         let mut txn = pool.txn_begin().await?;

@@ -16,7 +16,12 @@
  */
 
 use carbide_uuid::machine::MachineType;
+use eyre::Context;
+use rpc::admin_cli::OutputFormat;
+use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 
+use super::view::render_overview;
 use crate::dpf::snapshot::args::SnapshotQuery;
 use crate::errors::{CarbideCliError, CarbideCliResult};
 use crate::rpc::ApiClient;
@@ -24,6 +29,9 @@ use crate::rpc::ApiClient;
 pub(super) async fn snapshot(
     query: &SnapshotQuery,
     api_client: &ApiClient,
+    format: OutputFormat,
+    color: bool,
+    output: &mut (dyn tokio::io::AsyncWrite + Unpin),
 ) -> CarbideCliResult<()> {
     if query.host_machine_id.machine_type() == MachineType::Dpu {
         return Err(CarbideCliError::GenericError(
@@ -33,7 +41,23 @@ pub(super) async fn snapshot(
 
     let payload = api_client
         .get_dpf_host_snapshot(query.host_machine_id)
-        .await?;
-    println!("{payload}");
+        .await
+        .context("fetch DPF incident snapshot")?;
+    let snapshot: Value = serde_json::from_str(&payload).context("decode DPF incident snapshot")?;
+    let rendered = match format {
+        OutputFormat::Json => payload,
+        OutputFormat::Yaml => {
+            serde_yaml::to_string(&snapshot).context("serialize DPF incident snapshot as YAML")?
+        }
+        OutputFormat::AsciiTable => render_overview(&snapshot, color),
+        OutputFormat::Csv => payload,
+    };
+    output
+        .write_all(format!("{rendered}\n").as_bytes())
+        .await
+        .context("write DPF incident snapshot")?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

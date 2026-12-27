@@ -137,7 +137,6 @@ async fn exercise_rack_queries(
     expected.config = RackConfig {
         ingestion_in_progress: true,
         reprovision_requested: true,
-        topology_changed: true,
         maintenance_requested: Some(MaintenanceScope {
             requested_at: Some(timestamp),
             ..Default::default()

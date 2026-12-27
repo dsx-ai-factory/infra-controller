@@ -59,15 +59,8 @@ func (v *MachineStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := MachineStatus(value)
-	for _, existing := range AllowedMachineStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid MachineStatus", value)
+	*v = MachineStatus(value)
+	return nil
 }
 
 // NewMachineStatusFromValue returns a pointer to a valid MachineStatus

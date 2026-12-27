@@ -335,7 +335,7 @@ impl DhcpServerControl for DhcpServerControlService {
             .map_err(|e| Status::invalid_argument(format!("invalid host_config: {e}")))?;
         // Omission retains the durable host file, so lifetime admission must inspect that state before transferring queue ownership.
         let retained_host = if model_host.is_none() {
-            match get_host_config(self.retained_host_config_path.clone()).await {
+            match get_host_config(self.retained_host_config_path.as_deref()).await {
                 Ok(host) => host,
                 Err(DhcpError::MissingArgument(_)) => None,
                 Err(DhcpError::IoError(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1156,7 +1156,7 @@ mod tests {
                 let retained_config = crate::load_config(
                     &args,
                     &args.dhcp_config,
-                    args.host_config.clone(),
+                    args.host_config.as_deref(),
                     false,
                     &carbide_instrument::Instrumentation::from_meter_provider(
                         &opentelemetry::metrics::noop::NoopMeterProvider::new(),

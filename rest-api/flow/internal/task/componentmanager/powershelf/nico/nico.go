@@ -227,6 +227,9 @@ func (m *Manager) InjectExpectation(
 	return nil
 }
 
+// SupportsPowerCredentialOverrides marks the manager's direct NICo power path.
+func (m *Manager) SupportsPowerCredentialOverrides() {}
+
 func (m *Manager) PowerControl(
 	ctx context.Context,
 	target common.Target,
@@ -262,6 +265,7 @@ func (m *Manager) PowerControl(
 	req := &corev1.ComponentPowerControlRequest{
 		Action:                action,
 		BypassStateController: info.OverrideReadinessCheck,
+		CredentialOverrides:   info.CredentialOverrides,
 	}
 	if target.UsesMACAddresses() {
 		req.Target = &corev1.ComponentPowerControlRequest_PowerShelfPmcMacs{
@@ -277,14 +281,9 @@ func (m *Manager) PowerControl(
 		return err
 	}
 	resp, err := m.nicoClient.ComponentPowerControl(ctx, req)
+	err = nicoprovider.PowerControlResult(resp, err, target.UsesMACAddresses(), info.CredentialOverrides != nil)
 	if err != nil {
-		return fmt.Errorf("ComponentPowerControl failed: %w", err)
-	}
-
-	for _, r := range resp.GetResults() {
-		if r.GetStatus() != corev1.ComponentManagerStatusCode_COMPONENT_MANAGER_STATUS_CODE_SUCCESS {
-			return fmt.Errorf("power control failed for %s: %s", nicoprovider.ResultIdentifier(r, target.UsesMACAddresses()), r.GetError())
-		}
+		return err
 	}
 
 	log.Info().Msgf("PowerShelf power control %s on %s completed via NICo",

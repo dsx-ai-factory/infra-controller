@@ -739,6 +739,9 @@ type APIMachineMetadata struct {
 	BMCInfo *APIBMCInfo `json:"bmcInfo"`
 	// GPUInfo is the list of GPUs for the machine
 	GPUs []APIMachineGPUInfo `json:"gpus"`
+	// GPUSkus is the sorted list of distinct GPU SKU IDs the host BMC reports for the machine.
+	// Always rendered, as [] when the GPU SKUs are unknown.
+	GPUSkus []string `json:"gpuSkus"`
 	// Disks is the list of disks of the machine
 	Disks []APIMachineDisk `json:"disks"`
 	// NetworkInterfaces is the list of Ethernet interfaces of the machine
@@ -758,6 +761,7 @@ func (m *APIMachineMetadata) FromProto(machine *corev1.Machine) {
 	m.DMIData = nil
 	m.BMCInfo = nil
 	m.GPUs = []APIMachineGPUInfo{}
+	m.GPUSkus = []string{}
 	m.Disks = []APIMachineDisk{}
 	m.NetworkInterfaces = []APIMachineNetworkInterface{}
 	m.InfiniBandInterfaces = []APIMachineInfiniBandInterface{}
@@ -768,6 +772,7 @@ func (m *APIMachineMetadata) FromProto(machine *corev1.Machine) {
 	}
 
 	m.BMCInfo = newAPIBMCInfoFromMachine(machine)
+	m.GPUSkus = append(m.GPUSkus, machine.GetStatus().GetGpuSkus()...)
 
 	discoveryInfo := machine.GetStatus().GetDiscoveryInfo()
 	if discoveryInfo != nil {

@@ -104,7 +104,8 @@ fn oem_patch(oem: &Oem, manager_id: &str) -> serde_json::Value {
                     }
                 }
             }
-        }),
+        })
+        .patch(redfish::oem::dell::idrac::manager_patch()),
         // bmc-explorer's HPE lockdown check reads
         // Oem.Hpe.VirtualNICEnabled; false is the locked-down state.
         Oem::Hpe { .. } => json!({
@@ -346,7 +347,7 @@ impl SingleManagerState {
 
         let resource = redfish::manager_network_protocol::manager_resource(self.id);
         let network = self.state.network_protocol();
-        ManagerNetworkProtocol::new(
+        let mut document = ManagerNetworkProtocol::new(
             resource.odata_id.as_ref(),
             resource.id.as_ref(),
             resource.name.as_ref(),
@@ -360,7 +361,15 @@ impl SingleManagerState {
                 .protocol_enabled(network.ntp_enabled)
                 .ntp_servers(network.ntp_servers),
         )
-        .into_json()
+        .into_json();
+        if matches!(self.config.oem, Some(Oem::Hpe { .. })) {
+            document = document.patch(json!({"Oem": {"Hpe": redfish::oem::object(
+                "#HpeiLOManagerNetworkService.v2_3_0.HpeiLOManagerNetworkService",
+                super::schema::hpei_lo_manager_network_service::HpeiLoManagerNetworkService::new()
+                    .kcs_enabled(network.kcs_enabled),
+            )}}));
+        }
+        document
     }
 
     fn patch_network_protocol(&self, patch: serde_json::Value) {
@@ -382,8 +391,12 @@ impl SingleManagerState {
                     .map(str::to_owned)
                     .collect()
             });
+        let kcs_enabled = patch
+            .pointer("/Oem/Hpe/KcsEnabled")
+            .and_then(serde_json::Value::as_bool)
+            .filter(|_| matches!(self.config.oem, Some(Oem::Hpe { .. })));
         self.state
-            .patch_network_protocol(ipmi_enabled, ntp_enabled, ntp_servers);
+            .patch_network_protocol(ipmi_enabled, ntp_enabled, ntp_servers, kcs_enabled);
     }
 
     fn has_host_interface(&self, id: &str) -> bool {
@@ -688,7 +701,7 @@ async fn post_reset_manager<C: Callbacks>(
         event_service = state.event_service.is_some(),
         "BMC self-reset"
     );
-    json!({}).into_ok_response()
+    http::ok_success()
 }
 
 #[derive(Deserialize)]
@@ -779,7 +792,7 @@ async fn factory_reset<C: Callbacks>(
                 &resource(manager_id).odata_id,
                 action,
             ));
-            json!({}).into_ok_response()
+            http::ok_success()
         }
         Err(ActionError::BadRequest(error)) => {
             http::redfish_error(StatusCode::BAD_REQUEST, &error.to_string())

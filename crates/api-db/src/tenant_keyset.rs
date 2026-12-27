@@ -14,7 +14,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-use model::tenant::{TenantKeyset, TenantKeysetId, TenantKeysetIdentifier, UpdateTenantKeyset};
+use model::tenant::{
+    TenantKeyset, TenantKeysetId, TenantKeysetIdentifier, TenantOrganizationId, UpdateTenantKeyset,
+};
 use sqlx::PgConnection;
 
 use crate::db_read::DbReader;
@@ -95,8 +97,17 @@ pub async fn find_by_ids(
     Ok(keysets)
 }
 
+/// `find` returns keysets selected by organization and keyset ID.
+///
+/// With an organization, `keyset_filter` selects all, one, or the listed
+/// keysets; an empty list returns no rows. Without an organization, this
+/// returns every tenant's keysets and ignores `keyset_filter`.
+///
+/// Results have no guaranteed order. When `include_key_data` is false,
+/// their `public_keys` vectors are empty. Database and decoding failures
+/// return an error.
 pub async fn find(
-    organization_id: Option<String>,
+    organization_id: Option<&TenantOrganizationId>,
     keyset_filter: ObjectFilter<'_, String>,
     include_key_data: bool,
     conn: impl DbReader<'_>,
@@ -107,7 +118,7 @@ pub async fn find(
                 "SELECT organization_id, keyset_id, content, version
                      FROM tenant_keysets WHERE organization_id = $1",
             )
-            .bind(&organization_id)
+            .bind(organization_id)
             .fetch_all(conn)
             .await
             .map_err(|e| DatabaseError::new("keyset All", e)),
@@ -116,7 +127,7 @@ pub async fn find(
                 let query = "SELECT organization_id, keyset_id, content, version
                     FROM tenant_keysets WHERE organization_id = $1 AND keyset_id = $2";
                 sqlx::query_as(query)
-                    .bind(&organization_id)
+                    .bind(organization_id)
                     .bind(keyset_id)
                     .fetch_all(conn)
                     .await
@@ -127,7 +138,7 @@ pub async fn find(
                 let query = "SELECT organization_id, keyset_id, content, version
                     FROM tenant_keysets WHERE organization_id = $1 AND keyset_id = ANY($2)";
                 sqlx::query_as(query)
-                    .bind(&organization_id)
+                    .bind(organization_id)
                     .bind(keyset_ids)
                     .fetch_all(conn)
                     .await
@@ -180,8 +191,8 @@ pub async fn update(
 ) -> Result<(), DatabaseError> {
     // Validate if sent version is same.
     let current_keyset = find(
-        Some(value.keyset_identifier.organization_id.to_string()),
-        ObjectFilter::One(value.keyset_identifier.keyset_id.clone()),
+        Some(&value.keyset_identifier.organization_id),
+        ObjectFilter::List(std::slice::from_ref(&value.keyset_identifier.keyset_id)),
         false,
         &mut *txn,
     )
@@ -299,7 +310,7 @@ mod tests {
             (
                 "find all for tenant",
                 find(
-                    Some("projection-tenant".to_string()),
+                    Some(&expected.keyset_identifier.organization_id),
                     ObjectFilter::All,
                     true,
                     &mut txn,
@@ -309,7 +320,7 @@ mod tests {
             (
                 "find one for tenant",
                 find(
-                    Some("projection-tenant".to_string()),
+                    Some(&expected.keyset_identifier.organization_id),
                     ObjectFilter::One(expected.keyset_identifier.keyset_id.clone()),
                     true,
                     &mut txn,
@@ -319,8 +330,8 @@ mod tests {
             (
                 "find list for tenant",
                 find(
-                    Some("projection-tenant".to_string()),
-                    ObjectFilter::List(&[expected.keyset_identifier.keyset_id.clone()]),
+                    Some(&expected.keyset_identifier.organization_id),
+                    ObjectFilter::List(std::slice::from_ref(&expected.keyset_identifier.keyset_id)),
                     true,
                     &mut txn,
                 )

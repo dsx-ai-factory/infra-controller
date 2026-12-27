@@ -23,9 +23,11 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::header::{CONTENT_TYPE, IF_MATCH, LOCATION, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+use futures::AsyncReadExt as _;
 use http_body_util::BodyExt;
 use nv_redfish::bmc_http::{
-    BmcCredentials, CacheableError, HttpClient, RejectedUriReferenceError, RequestError,
+    BmcCredentials, CacheableError, HttpClient, ModificationDecodeError, RejectedUriReferenceError,
+    RequestError, decode_modification,
 };
 use nv_redfish::core::odata::ODataType;
 use nv_redfish::core::upload::{HttpPushUriUpdateRequest, MultipartUpdateRequest, UploadReader};
@@ -46,6 +48,9 @@ pub enum Error {
         text: String,
     },
     Json(serde_json::Error),
+    /// A successful body that is neither the requested type nor a success
+    /// message.
+    Decode(Box<ModificationDecodeError>),
     Http(axum::http::Error),
     Cache(String),
     RejectedUriReference(String),
@@ -75,6 +80,7 @@ impl fmt::Display for Error {
                 write!(f, "invalid response {} {}: {}", status, url, text)
             }
             Self::Json(err) => write!(f, "json error: {err}"),
+            Self::Decode(err) => write!(f, "decode error: {err}"),
             Self::Http(err) => write!(f, "http build error: {err}"),
             Self::Cache(reason) => write!(f, "cache error: {reason}"),
             Self::RejectedUriReference(reason) => {
@@ -94,7 +100,7 @@ impl BmcError for Error {
             Self::InvalidResponse { status, .. } => BmcErrorClass::HttpResponse {
                 status: status.as_u16(),
             },
-            Self::Json(_) => BmcErrorClass::ResponseParse,
+            Self::Json(_) | Self::Decode(_) => BmcErrorClass::ResponseParse,
             _ => BmcErrorClass::Other,
         }
     }
@@ -226,39 +232,13 @@ impl AxumRouterHttpClient {
         T: DeserializeOwned + Send + Sync,
     {
         let (status, headers, bytes) = Self::response_bytes(response).await?;
-        if !status.is_success() {
-            return Err(Error::InvalidResponse {
-                url,
-                status,
-                text: String::from_utf8_lossy(&bytes).into_owned(),
-            });
-        }
-        if status == StatusCode::ACCEPTED {
-            let location = headers
-                .get(LOCATION)
-                .and_then(|value| value.to_str().ok())
-                .ok_or_else(|| Error::InvalidResponse {
-                    url: url.clone(),
-                    status,
-                    text: "202 Accepted without Location header".to_string(),
-                })?;
-            return Ok(ModificationResponse::Task(AsyncTask {
-                location: ODataId::from(location.to_string()).into(),
-                retry_after: retry_after(&headers),
-                task: task_from_body(&bytes),
-            }));
-        }
-        if bytes.is_empty() {
-            return Ok(ModificationResponse::Empty);
-        }
-        let value = serde_json::from_slice::<serde_json::Value>(&bytes).map_err(Error::Json)?;
-        match serde_json::from_value(value.clone()) {
-            Ok(entity) => Ok(ModificationResponse::Entity(entity)),
-            Err(_) if value.as_object().is_some_and(serde_json::Map::is_empty) => {
-                Ok(ModificationResponse::Empty)
+        decode_modification(&url, status, &headers, &bytes).map_err(|error| match error {
+            ModificationDecodeError::InvalidResponse { url, status, text } => {
+                Error::InvalidResponse { url, status, text }
             }
-            Err(error) => Err(Error::Json(error)),
-        }
+            ModificationDecodeError::Json(error) => Error::Json(error),
+            other => Error::Decode(Box::new(other)),
+        })
     }
 }
 
@@ -448,18 +428,28 @@ impl HttpClient for AxumRouterHttpClient {
 
     async fn post_http_push_uri_update<U, T>(
         &self,
-        _: Url,
-        _: HttpPushUriUpdateRequest<U>,
-        _: &BmcCredentials,
-        _: &HeaderMap,
+        url: Url,
+        request: HttpPushUriUpdateRequest<U>,
+        credentials: &BmcCredentials,
+        custom_headers: &HeaderMap,
     ) -> Result<ModificationResponse<T>, Self::Error>
     where
         U: UploadReader,
         T: DeserializeOwned + Send + Sync,
     {
-        Err(Error::NotSupported(
-            "HttpPushUri update is not supported yet",
-        ))
+        let mut image = Vec::new();
+        Box::pin(request.update_stream.reader)
+            .read_to_end(&mut image)
+            .await
+            .map_err(|_| Error::NotSupported("upload stream read error"))?;
+        let request = Self::request_builder(Method::POST, &url, credentials, custom_headers)
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            )
+            .body(Body::from(image))
+            .map_err(Error::Http)?;
+        Self::modification_response(url, self.call(request).await?).await
     }
 }
 

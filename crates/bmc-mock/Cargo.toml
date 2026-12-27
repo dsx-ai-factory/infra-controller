@@ -37,7 +37,7 @@ clap = { workspace = true }
 eyre = { workspace = true }
 flate2 = { workspace = true }
 form_urlencoded = { workspace = true }
-futures = { workspace = true }
+futures = { features = ["std"], workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 indexmap = { workspace = true }

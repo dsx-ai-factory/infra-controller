@@ -749,16 +749,17 @@ func TestNewAPIExpectedPowerShelfWithSite(t *testing.T) {
 	siteID := uuid.New()
 	epsID := uuid.New()
 
-	t.Run("maps Site when provided", func(t *testing.T) {
+	t.Run("maps Site summary without registration credentials", func(t *testing.T) {
 		site := &cdbm.Site{
-			ID:                       siteID,
-			Name:                     "Test Site",
-			Org:                      "test-org",
-			InfrastructureProviderID: uuid.New(),
-			IsSerialConsoleEnabled:   false,
-			Status:                   "active",
-			Created:                  time.Now(),
-			Updated:                  time.Now(),
+			ID:                          siteID,
+			Name:                        "Test Site",
+			InfrastructureProviderID:    uuid.New(),
+			IsSerialConsoleEnabled:      false,
+			Status:                      cdbm.SiteStatusRegistered,
+			RegistrationToken:           cutil.GetPtr("test-registration-token"),
+			RegistrationTokenExpiration: cutil.GetPtr(time.Now()),
+			Created:                     time.Now(),
+			Updated:                     time.Now(),
 		}
 
 		dbEPS := &cdbm.ExpectedPowerShelf{
@@ -775,10 +776,20 @@ func TestNewAPIExpectedPowerShelfWithSite(t *testing.T) {
 
 		apiEPS := NewAPIExpectedPowerShelf(dbEPS)
 		assert.NotNil(t, apiEPS)
-		assert.NotNil(t, apiEPS.Site)
+		require.NotNil(t, apiEPS.Site)
 		assert.Equal(t, siteID.String(), apiEPS.Site.ID)
 		assert.Equal(t, "Test Site", apiEPS.Site.Name)
-		assert.Equal(t, "test-org", apiEPS.Site.Org)
+		assert.Equal(t, site.InfrastructureProviderID.String(), apiEPS.Site.InfrastructureProviderID)
+
+		raw, err := json.Marshal(apiEPS)
+		require.NoError(t, err)
+		var response struct {
+			Site map[string]json.RawMessage `json:"site"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &response))
+		require.Contains(t, response.Site, "id")
+		assert.NotContains(t, response.Site, "registrationToken")
+		assert.NotContains(t, response.Site, "registrationTokenExpiration")
 	})
 
 	t.Run("handles nil Site gracefully", func(t *testing.T) {

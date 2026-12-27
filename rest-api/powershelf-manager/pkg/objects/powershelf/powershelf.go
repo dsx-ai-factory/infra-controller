@@ -7,7 +7,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/powershelf-manager/pkg/objects/pmc"
 	"github.com/NVIDIA/infra-controller/rest-api/powershelf-manager/pkg/objects/powersupply"
 
-	gofish "github.com/stmcginnis/gofish/redfish"
+	gofish "github.com/stmcginnis/gofish/schemas"
 )
 
 // PowerShelf is a snapshot of a powershelf. Consists of the power-shelf's PMC and its Redfish-exposed chassis, manager, and power supplies.

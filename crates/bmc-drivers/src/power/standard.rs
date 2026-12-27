@@ -5,6 +5,8 @@
 
 //! Standard Redfish power control.
 
+use std::time::SystemTime;
+
 use async_trait::async_trait;
 use bmc_platform::{BootProgress, DriverOutcome, OpCx, PlatformError, Power, Quirk};
 use nv_redfish::core::{ActionError, Bmc};
@@ -50,6 +52,16 @@ where
     /// Standard Redfish offers no AC power cycle.
     async fn ac_power_cycle_supported(&self, _cx: &OpCx<'_, B>) -> Result<bool, PlatformError> {
         Ok(false)
+    }
+
+    /// Standard Redfish names no log service or message that records a
+    /// restart.
+    async fn restarted_since(
+        &self,
+        _cx: &OpCx<'_, B>,
+        _since: SystemTime,
+    ) -> Result<Option<SystemTime>, PlatformError> {
+        Err(PlatformError::Unsupported)
     }
 
     fn may_use_ipmi_restart(&self, cx: &OpCx<'_, B>, reset_type: ResetType) -> bool {

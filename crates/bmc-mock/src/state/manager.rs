@@ -39,6 +39,8 @@ pub(crate) struct NetworkProtocolState {
     pub(crate) ipmi_port: Option<u16>,
     pub(crate) ntp_enabled: bool,
     pub(crate) ntp_servers: Vec<String>,
+    /// iLO's host KCS access, reported only by iLO managers.
+    pub(crate) kcs_enabled: bool,
 }
 
 impl Default for NetworkProtocolState {
@@ -48,6 +50,7 @@ impl Default for NetworkProtocolState {
             ipmi_port: None,
             ntp_enabled: true,
             ntp_servers: Vec::new(),
+            kcs_enabled: false,
         }
     }
 }
@@ -127,10 +130,14 @@ impl ManagerState {
         ipmi_enabled: Option<bool>,
         ntp_enabled: Option<bool>,
         ntp_servers: Option<Vec<String>>,
+        kcs_enabled: Option<bool>,
     ) {
         let mut network = self.network.lock().expect("mutex poisoned");
         if let Some(enabled) = ipmi_enabled {
             network.ipmi_enabled = enabled;
+        }
+        if let Some(enabled) = kcs_enabled {
+            network.kcs_enabled = enabled;
         }
         if let Some(enabled) = ntp_enabled {
             network.ntp_enabled = enabled;

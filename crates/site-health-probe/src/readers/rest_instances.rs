@@ -29,7 +29,8 @@ pub(crate) const FAMILIES: [Family; 3] = [
 // A complete cached read has bounded rows, bytes and pages. Exceeding a cap is
 // unavailable, never a truncated census. There is no snapshot across REST pages.
 const MAX_ROWS: usize = 200_000;
-const MAX_BYTES: usize = 64 << 20;
+// Fits 30,000 hosts at about 8.9 KB per `/machine` row.
+const MAX_BYTES: usize = 256 << 20;
 const MAX_SCANS: usize = 3;
 
 pub(crate) struct Fixture {
@@ -158,10 +159,7 @@ async fn scan<T: DeserializeOwned>(
             )
             .await
             .map_err(|e| Failure::call("fixture_page", &e))?;
-        bytes += reply.body.len();
-        if bytes > MAX_BYTES {
-            return Err(invalid("pages over the byte cap"));
-        }
+        count_bytes(&mut bytes, reply.body.len())?;
         let n = pagination_total(&reply).map_err(|e| Failure::call("fixture_page", &e))?;
         if n > MAX_ROWS as u64 {
             return Err(invalid("total over the row cap"));
@@ -191,6 +189,14 @@ async fn scan<T: DeserializeOwned>(
         }
     }
     Err(invalid("paging did not complete"))
+}
+
+fn count_bytes(bytes: &mut usize, reply: usize) -> Result<(), Failure> {
+    *bytes += reply;
+    if *bytes > MAX_BYTES {
+        return Err(invalid("pages over the byte cap"));
+    }
+    Ok(())
 }
 
 fn unit(id: String, kind: UnitType, status: String) -> Unit {
@@ -601,6 +607,17 @@ mod tests {
             "REST machine total changed during paging"
         );
         assert_eq!(scans, 3);
+    }
+
+    #[test]
+    fn byte_cap_counts_every_page_of_a_scan() {
+        let mut bytes = 0;
+        count_bytes(&mut bytes, MAX_BYTES - 1).unwrap();
+        count_bytes(&mut bytes, 1).unwrap();
+        assert_eq!(
+            count_bytes(&mut bytes, 1).unwrap_err().error,
+            "REST fixture evidence is incomplete: pages over the byte cap"
+        );
     }
 
     // The REST API sends null (or "") until the site controller reconciles

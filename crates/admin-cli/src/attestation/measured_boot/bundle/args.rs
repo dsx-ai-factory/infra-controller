@@ -60,18 +60,38 @@ pub(crate) enum CmdBundle {
         about = "Create a new bundle with a given values, for a given profile ID.",
         visible_alias = "c"
     )]
+    #[command(
+        long_about = "Create a measurement bundle for a profile. In JSON and YAML, --extended adds value_id, bundle_id, and the creation timestamp (ts) to each bundle value.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Create(Create),
 
     #[clap(about = "Delete a bundle based on ID", visible_alias = "d")]
+    #[command(
+        long_about = "Delete a bundle by ID. In JSON and YAML, --extended adds value_id, bundle_id, and the creation timestamp (ts) to each bundle value.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Delete(Delete),
 
     #[clap(about = "Rename a bundle.", visible_alias = "r")]
+    #[command(
+        long_about = "Rename a bundle. In JSON and YAML, --extended adds value_id, bundle_id, and the creation timestamp (ts) to each bundle value.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Rename(Rename),
 
     #[clap(about = "Set a new state for a bundle.", visible_alias = "u")]
+    #[command(
+        long_about = "Change the state of a bundle. In JSON and YAML, --extended adds value_id, bundle_id, and the creation timestamp (ts) to each bundle value.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     SetState(SetState),
 
     #[clap(about = "Show a bundle (or all).", visible_alias = "s")]
+    #[command(
+        long_about = "Show one or all bundles. In JSON and YAML, --extended adds value_id, bundle_id, and the creation timestamp (ts) to each bundle value.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Show(Show),
 
     #[clap(
@@ -353,6 +373,10 @@ Find the closest matching bundle for a report:
 ")]
 pub(crate) enum FindClosestMatch {
     #[clap(about = "The existing report ID.")]
+    #[command(
+        long_about = "Find the closest matching bundle for a report. In JSON and YAML, --extended adds value_id, bundle_id, and the creation timestamp (ts) to each bundle value.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Report(ReportId),
 }
 

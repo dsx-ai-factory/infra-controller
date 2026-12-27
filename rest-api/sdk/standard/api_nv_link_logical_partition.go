@@ -331,7 +331,7 @@ func (r ApiGetAllNvlinkInterfaceRequest) NvLinkLogicalPartitionId(nvLinkLogicalP
 	return r
 }
 
-// Filter NVLink Interfaces by Core-reported NVLink domain UUID, not the rack group ID returned by the Domain API. Can be specified multiple times to filter on more than one UUID.
+// Filter NVLink Interfaces by Core-reported NVLink domain UUID. This is the NMX-C domain UUID that the Domain API reports as nmxcClusterId, not the Domain id. Can be specified multiple times to filter on more than one UUID.
 func (r ApiGetAllNvlinkInterfaceRequest) NvLinkDomainId(nvLinkDomainId []string) ApiGetAllNvlinkInterfaceRequest {
 	r.nvLinkDomainId = &nvLinkDomainId
 	return r
@@ -556,6 +556,7 @@ type ApiGetAllNvlinkLogicalPartitionRequest struct {
 	org               string
 	siteId            *string
 	status            *string
+	name              *[]string
 	query             *string
 	includeInterfaces *bool
 	includeStats      *bool
@@ -578,7 +579,13 @@ func (r ApiGetAllNvlinkLogicalPartitionRequest) Status(status string) ApiGetAllN
 	return r
 }
 
-// Search for matches across all NVLink Logical Partitions. Input will be matched against name, description, and status fields
+// Filter NVLink Logical Partitions by Name. Repeat the parameter to match any of the specified names. Empty values are ignored.
+func (r ApiGetAllNvlinkLogicalPartitionRequest) Name(name []string) ApiGetAllNvlinkLogicalPartitionRequest {
+	r.name = &name
+	return r
+}
+
+// Search for matches across all NVLink Logical Partitions. Input will be matched against name, description, status, and labels fields
 func (r ApiGetAllNvlinkLogicalPartitionRequest) Query(query string) ApiGetAllNvlinkLogicalPartitionRequest {
 	r.query = &query
 	return r
@@ -678,6 +685,17 @@ func (a *NVLinkLogicalPartitionAPIService) GetAllNvlinkLogicalPartitionExecute(r
 	if r.status != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "status", r.status, "form", "")
 	}
+	if r.name != nil {
+		t := *r.name
+		if reflect.TypeOf(t).Kind() == reflect.Slice {
+			s := reflect.ValueOf(t)
+			for i := 0; i < s.Len(); i++ {
+				parameterAddToHeaderOrQuery(localVarQueryParams, "name", s.Index(i).Interface(), "form", "multi")
+			}
+		} else {
+			parameterAddToHeaderOrQuery(localVarQueryParams, "name", t, "form", "multi")
+		}
+	}
 	if r.query != nil {
 		parameterAddToHeaderOrQuery(localVarQueryParams, "query", r.query, "form", "")
 	}
@@ -752,6 +770,17 @@ func (a *NVLinkLogicalPartitionAPIService) GetAllNvlinkLogicalPartitionExecute(r
 		newErr := &GenericOpenAPIError{
 			body:  localVarBody,
 			error: localVarHTTPResponse.Status,
+		}
+		if localVarHTTPResponse.StatusCode == 400 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 403 {
 			var v NICoAPIError

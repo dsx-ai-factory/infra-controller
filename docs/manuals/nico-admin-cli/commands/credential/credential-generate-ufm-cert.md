@@ -10,7 +10,7 @@ nico-admin-cli-credential-generate-ufm-cert - Generate UFM credential
 
 ```text
 nico-admin-cli credential generate-ufm-cert [--fabric]
-[--extended] [--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -22,24 +22,6 @@ Generate UFM credential
 `--fabric <FABRIC> [default: default]`
 
 Infiniband fabric.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

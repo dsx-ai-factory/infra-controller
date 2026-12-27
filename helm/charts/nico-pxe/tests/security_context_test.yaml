@@ -84,3 +84,16 @@ tests:
       - matchRegex:
           path: spec.template.spec.initContainers[-1].command[2]
           pattern: 'chgrp -R 10001 /forge-boot-artifacts/blobs/internal'
+
+  - it: renders a seven-digit fsGroup as an integer in the permissions init
+    # Values files decode numbers as float64, which Go templates print in
+    # scientific notation unless the chart converts them.
+    values:
+      - values/large_fs_group.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.fsGroup
+          value: 1000000
+      - matchRegex:
+          path: spec.template.spec.initContainers[-1].command[2]
+          pattern: 'chgrp -R 1000000 /forge-boot-artifacts/blobs/internal'

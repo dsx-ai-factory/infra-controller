@@ -10,8 +10,8 @@ for a switch
 ## SYNOPSIS
 
 ```text
-nico-admin-cli switch health-report show [--extended]
-[--sort-by] [-h|--help] <SWITCH_ID>
+nico-admin-cli switch health-report show [-h|--help]
+<SWITCH_ID>
 ```
 
 ## DESCRIPTION
@@ -19,24 +19,6 @@ nico-admin-cli switch health-report show [--extended]
 List health report sources for a switch
 
 ## OPTIONS
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

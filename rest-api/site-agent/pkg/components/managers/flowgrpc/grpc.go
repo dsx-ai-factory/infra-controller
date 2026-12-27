@@ -4,8 +4,11 @@
 package flowgrpc
 
 import (
+	"context"
 	"sync"
 
+	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
+	ctemporal "github.com/NVIDIA/infra-controller/rest-api/common/pkg/temporal"
 	computils "github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/utils"
 	"github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/grpc/client"
 	"github.com/gogo/status"
@@ -79,8 +82,9 @@ func isGrpcUp(c codes.Code) bool {
 	return true
 }
 
-// UpdateGrpcClientState updates the Flow gRPC client state
-func (flowgrpc *API) UpdateGrpcClientState(err error) {
+// UpdateGrpcClientState updates the Flow gRPC client state. ctx is the
+// finished RPC's context, so failure logs carry its workflow and trace fields.
+func (flowgrpc *API) UpdateGrpcClientState(ctx context.Context, err error) {
 	if err == nil {
 		ManagerAccess.Data.EB.Managers.FlowGrpc.State.GrpcSucc.Inc()
 		ManagerAccess.Data.EB.Managers.FlowGrpc.State.HealthStatus.Store(uint64(computils.CompHealthy))
@@ -88,14 +92,15 @@ func (flowgrpc *API) UpdateGrpcClientState(err error) {
 	}
 	ManagerAccess.Data.EB.Managers.FlowGrpc.State.GrpcFail.Inc()
 	ManagerAccess.Data.EB.Managers.FlowGrpc.State.Err.Store(err.Error())
-	log.Error().Err(err).Msg("Flow gRPC: Failed to send request to server")
+	logger := cotel.LoggerWithTrace(ctx, ctemporal.LoggerWithActivityExecution(ctx, ManagerAccess.Data.EB.Log))
+	logger.Error().Err(err).Msg("Flow gRPC: Failed to send request to server")
 	st, ok := status.FromError(err)
 	if ok {
 		if !isGrpcUp(st.Code()) {
 			ManagerAccess.Data.EB.Managers.FlowGrpc.State.HealthStatus.Store(uint64(computils.CompUnhealthy))
-			log.Error().Err(err).Msg("Flow gRPC: Connection down")
+			logger.Error().Err(err).Msg("Flow gRPC: Connection down")
 		} else {
-			log.Info().Msgf("Flow gRPC: Application error %v", st.Code())
+			logger.Info().Msgf("Flow gRPC: Application error %v", st.Code())
 		}
 	}
 }

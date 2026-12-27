@@ -26,6 +26,8 @@ pub const EXPECTED_BIOS_ATTRS: [BiosAttr; 5] = [
     BiosAttr::new_str("ProcAmdIoVt", "Enabled"),  // AMD
     BiosAttr::new_str("ProcVirtualization", "Enabled"), // iLO 7 Intel fallback
     // UEFI:
+    // NICo expects DHCPv4 enabled even for IPv6 boot so the next
+    // provisioning network can switch back to IPv4.
     BiosAttr::new_str("Dhcpv4", "Enabled"),
     BiosAttr::new_str("HttpSupport", "Auto"),
 ];

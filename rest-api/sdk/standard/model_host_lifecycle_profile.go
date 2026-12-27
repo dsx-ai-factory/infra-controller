@@ -24,7 +24,7 @@ var _ MappedNullable = &HostLifecycleProfile{}
 type HostLifecycleProfile struct {
 	// When true, the server is not locked down during host lifecycle management. When omitted, the existing value is preserved.
 	DisableLockdown NullableBool `json:"disableLockdown,omitempty"`
-	// When true, the machine is designated to retain HBN configuration on boot. This allows the machine to boot while NICO's DHCP and gRPC services are unavailable. A designated machine must declare a dpu_bmc and a dpu_os interface, and requires a fixed or retained IP allocation on the host BMC and on both DPU interfaces. A machine whose dpuPolicy attaches no DPU declares neither. When omitted, the existing value is preserved.
+	// When true, records the offline-boot designation and validates management address declarations; configure HBN persistence separately. The host BMC and any declared `DpuBmc` or `DpuOs` must use `Fixed`, `Retained`, or `Preserved` allocation. Both DPU declarations are required unless this machine explicitly sets `dpuPolicy` to `Ignore`; inheriting a Site-level `Ignore` does not waive them. A `Preserved` DPU management declaration must include a MAC address. DHCP-based addresses must be learned before an offline boot; selecting the policy does not convert an active `Dynamic` lease. False removes the designation. Omission or null preserves it on PATCH; create and full replacement default to no designation.
 	RetainHbnConfigOnBoot NullableBool `json:"retainHbnConfigOnBoot,omitempty"`
 }
 

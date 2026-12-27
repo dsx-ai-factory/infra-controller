@@ -472,9 +472,21 @@ func (o DhcpOptionSet) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *DhcpOptionSet) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varDhcpOptionSet := _DhcpOptionSet{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varDhcpOptionSet)
+
+	if err != nil {
+		return err
+	}
+
+	*o = DhcpOptionSet(varDhcpOptionSet)
+
+	return err
+}
+
+func (o *DhcpOptionSet) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -490,11 +502,12 @@ func (o *DhcpOptionSet) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into DhcpOptionSet")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -507,17 +520,13 @@ func (o *DhcpOptionSet) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varDhcpOptionSet := _DhcpOptionSet{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varDhcpOptionSet)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDhcpOptionSet)
 	if err != nil {
 		return err
 	}
 
 	*o = DhcpOptionSet(varDhcpOptionSet)
-
-	return err
+	return nil
 }
 
 type NullableDhcpOptionSet struct {

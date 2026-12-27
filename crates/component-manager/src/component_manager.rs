@@ -10,12 +10,14 @@ use carbide_rack::firmware_object::rack_maintenance_access_token_key;
 use carbide_redfish::libredfish::RedfishClientPool;
 use carbide_secrets::credentials::{CredentialManager, Credentials};
 use carbide_uuid::machine::HostMachineId;
+use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
-use db::{ObjectColumnFilter, TransactionVending, WithTransaction};
+use db::{TransactionVending, WithTransaction};
 use librms::RmsApi;
 use model::machine::{HostMachine, MachineMaintenanceOperation};
-use model::rack::{MaintenanceActivity, MaintenanceScope, RackState};
+use model::nvlink_domain::{NvLinkDomainSnapshot, NvLinkDomainState};
+use model::rack::{MaintenanceActivity, MaintenanceScope};
 use model::rack_type::{RackHardwareTopology, RackProfileConfig};
 use model::switch::SwitchMaintenanceOperation;
 use sqlx::PgPool;
@@ -92,25 +94,28 @@ pub enum RackMaintenanceRequestOutcome {
     AlreadyPending,
     /// A different maintenance request is pending and was left untouched.
     Busy,
-    /// No request is pending, but the rack's current state is not eligible.
-    Deferred { state: RackState },
+    /// No request is pending, but the Domain's current state is not eligible.
+    Deferred { state: NvLinkDomainState },
 }
 
 /// Credential to persist if this call wins the rack-maintenance scheduling
-/// race. It is written only after the scheduling transaction commits, so no
-/// database lock is held during the external credential-store operation.
+/// race. It is written after the scheduling transaction commits, so no
+/// database lock is held during the external credential-store operation. The
+/// Domain does not start the request until the tokens are stored.
 pub struct RackMaintenanceAccessToken<'a> {
     pub credential_manager: &'a dyn CredentialManager,
     pub token: String,
 }
 
-/// Atomically request rack maintenance through the rack state controller.
+/// Atomically request maintenance of the NVLink Domain containing a rack.
 ///
-/// The rack row is locked before inspecting its state and existing scope, and
+/// Maintenance runs in the Domain state controller. A rack outside any Domain,
+/// or shared by several Domains, cannot be maintained through this path. The
+/// Domain row is locked before inspecting its state and existing request, and
 /// remains locked through the config write. Exact retries are idempotent;
 /// unrelated pending work is never overwritten. Existing work is checked
 /// before state eligibility so a retry can still observe `AlreadyPending`
-/// after the rack controller has started transitioning the rack.
+/// after the Domain controller has started.
 ///
 /// This is a free function because the API supports rack maintenance even when
 /// no `ComponentManager` backend is configured.
@@ -121,203 +126,368 @@ pub async fn request_rack_maintenance_via_state_controller(
     eligibility: RackMaintenanceEligibility,
     maintenance_access_token: Option<RackMaintenanceAccessToken<'_>>,
 ) -> Result<RackMaintenanceRequestOutcome, ComponentManagerError> {
-    let rack_id = rack_id.clone();
     let transaction_rack_id = rack_id.clone();
+    let stores_token = maintenance_access_token.is_some();
 
     let result = transactions
         .with_txn(|txn| {
             Box::pin(async move {
-                if !db::rack::lock_for_update(txn.as_mut(), &transaction_rack_id)
-                    .await
-                    .map_err(|error| ComponentManagerError::Internal(error.to_string()))?
-                {
-                    return Err(ComponentManagerError::NotFound(format!(
-                        "rack {transaction_rack_id} not found"
+                let domain_id = nvlink_domain_for_rack(txn.as_mut(), &transaction_rack_id).await?;
+                let mut domain = lock_nvlink_domain(txn.as_mut(), &domain_id).await?;
+                // Deletion can commit between the lookup and the lock.
+                if domain.deleted.is_some() {
+                    return Err(ComponentManagerError::RejectedBeforeDispatch(format!(
+                        "the NVLink domain containing rack {transaction_rack_id} is being deleted"
                     )));
                 }
-                let rack = db::rack::find_by(
-                    txn.as_mut(),
-                    ObjectColumnFilter::One(db::rack::IdColumn, &transaction_rack_id),
-                )
-                .await
-                .map_err(|error| ComponentManagerError::Internal(error.to_string()))?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    ComponentManagerError::NotFound(format!("rack {transaction_rack_id} not found"))
-                })?;
 
-                if let Some(existing_scope) = rack.config.maintenance_requested.as_ref() {
-                    return Ok((
-                        if existing_scope.same_request(&scope) {
-                            RackMaintenanceRequestOutcome::AlreadyPending
-                        } else {
-                            RackMaintenanceRequestOutcome::Busy
-                        },
-                        None,
-                    ));
+                if let Some(existing_scope) = domain.config.maintenance_requested.as_ref() {
+                    if !existing_scope.same_request(&scope) {
+                        return Ok((RackMaintenanceRequestOutcome::Busy, None));
+                    }
+                    // An exact retry stores tokens an earlier attempt did not.
+                    // `same_request` ignores the token, so if attempts overlap,
+                    // the last write wins and a job may use either operator
+                    // token for this same request.
+                    let accepted = if stores_token && domain.config.maintenance_credentials_pending
+                    {
+                        let member_racks = domain_member_racks(txn.as_mut(), &domain).await?;
+                        Some((domain_id, existing_scope.clone(), member_racks))
+                    } else {
+                        None
+                    };
+                    return Ok((RackMaintenanceRequestOutcome::AlreadyPending, accepted));
                 }
 
-                let state = rack.controller_state.value.clone();
+                let state = domain.controller_state.value.clone();
                 let eligible = match eligibility {
-                    RackMaintenanceEligibility::RequireReady => state == RackState::Ready,
+                    RackMaintenanceEligibility::RequireReady => state == NvLinkDomainState::Ready,
                     RackMaintenanceEligibility::AllowErrorRecovery => {
-                        matches!(&state, RackState::Ready | RackState::Error { .. })
+                        matches!(
+                            &state,
+                            NvLinkDomainState::Ready | NvLinkDomainState::Error { .. }
+                        )
                     }
                 };
                 if !eligible {
                     return Ok((RackMaintenanceRequestOutcome::Deferred { state }, None));
                 }
+                // Checked at submission only: a Domain declared afterward on one of
+                // these racks is not excluded while this request runs.
+                let member_racks = domain_member_racks(txn.as_mut(), &domain).await?;
+                reject_shared_member_racks(txn.as_mut(), &domain_id, &member_racks).await?;
 
-                let reset_firmware_upgrade_job =
+                let reset_firmware_upgrade_jobs =
                     scope.should_run(&MaintenanceActivity::FirmwareUpgrade {
                         firmware_version: None,
                         components: vec![],
                         force_update: false,
                     });
-                let reset_nvos_job = (scope.is_full_rack() || !scope.switch_ids.is_empty())
-                    && (reset_firmware_upgrade_job
+                let reset_nvos_jobs = (scope.is_full_rack() || !scope.switch_ids.is_empty())
+                    && (reset_firmware_upgrade_jobs
                         || scope.should_run(&MaintenanceActivity::NvosUpdate {
                             config_json: String::new(),
                         }));
                 let mut accepted_scope = scope;
                 accepted_scope.requested_at = Some(chrono::Utc::now());
-                let mut config = rack.config;
-                config.maintenance_requested = Some(accepted_scope);
-                let updated = db::rack::update(txn.as_mut(), &transaction_rack_id, &config)
-                    .await
-                    .map_err(|error| ComponentManagerError::Internal(error.to_string()))?;
-                // Compensation must compare the exact persisted request, including
-                // the action identity assigned by the database layer.
-                let accepted_scope = updated.config.maintenance_requested.ok_or_else(|| {
-                    ComponentManagerError::Internal(
-                        "rack update did not retain the accepted maintenance request".into(),
+                accepted_scope.requested_rack_id = Some(transaction_rack_id.clone());
+                domain.config.maintenance_requested = Some(accepted_scope.clone());
+                domain.config.maintenance_credentials_pending = stores_token;
+                db::nvlink_domain::lifecycle::request_config(
+                    txn.as_mut(),
+                    &domain_id,
+                    domain.config.version,
+                    &domain.config,
+                )
+                .await
+                .map_err(internal)?;
+
+                // Earlier jobs must not be reported as this request's progress.
+                if reset_firmware_upgrade_jobs {
+                    db::nvlink_domain::lifecycle::update_firmware_upgrade_jobs(
+                        txn.as_mut(),
+                        &domain_id,
+                        &Default::default(),
                     )
-                })?;
-
-                // Preserve the operator API's existing behavior, and keep this
-                // reset atomic with accepting the maintenance request.
-                if reset_firmware_upgrade_job {
-                    db::rack::update_firmware_upgrade_job(txn.as_mut(), &transaction_rack_id, None)
-                        .await
-                        .map_err(|error| ComponentManagerError::Internal(error.to_string()))?;
+                    .await
+                    .map_err(internal)?;
                 }
-
-                // Like hardware job reset, this shares the acceptance transaction.
-                // A later BMC-only request must not inherit an older NVOS failure.
-                if reset_nvos_job {
-                    db::rack::update_nvos_update_job(txn.as_mut(), &transaction_rack_id, None)
-                        .await
-                        .map_err(|error| ComponentManagerError::Internal(error.to_string()))?;
+                if reset_nvos_jobs {
+                    db::nvlink_domain::lifecycle::update_nvos_update_jobs(
+                        txn.as_mut(),
+                        &domain_id,
+                        &Default::default(),
+                    )
+                    .await
+                    .map_err(internal)?;
                 }
 
                 Ok((
                     RackMaintenanceRequestOutcome::Scheduled,
-                    Some(accepted_scope),
+                    Some((domain_id, accepted_scope, member_racks)),
                 ))
             })
         })
         .await;
 
-    let (outcome, accepted_scope) = match result {
+    let (outcome, accepted) = match result {
         Ok(Ok(accepted)) => accepted,
         Ok(Err(error)) => return Err(error),
         Err(error) => return Err(ComponentManagerError::Internal(error.to_string())),
     };
 
-    if outcome == RackMaintenanceRequestOutcome::Scheduled
-        && let Some(accepted_scope) = accepted_scope.as_ref()
+    if let Some((domain_id, accepted_scope, member_racks)) = accepted.as_ref()
         && let Some(RackMaintenanceAccessToken {
             credential_manager,
             token,
         }) = maintenance_access_token
-        && let Err(error) = credential_manager
-            .set_credentials(
-                &rack_maintenance_access_token_key(&rack_id),
-                &Credentials::UsernamePassword {
-                    username: "access_token".into(),
-                    password: token,
-                },
-            )
-            .await
     {
-        let recovery = recover_rack_maintenance_after_credential_failure(
-            transactions,
-            &rack_id,
-            accepted_scope,
-        )
-        .await;
-        return Err(ComponentManagerError::Internal(match recovery {
-            Ok(recovery) => format!(
-                "failed to store rack maintenance access token: {error}; recovery: {recovery:?}"
-            ),
-            Err(recovery_error) => format!(
-                "failed to store rack maintenance access token: {error}; failed to recover maintenance request: {recovery_error}"
-            ),
-        }));
+        // The Domain submits one backend job per member rack, each with the
+        // token stored under that rack's key.
+        for member_rack_id in member_racks {
+            let Err(error) = credential_manager
+                .set_credentials(
+                    &rack_maintenance_access_token_key(member_rack_id),
+                    &Credentials::UsernamePassword {
+                        username: "access_token".into(),
+                        password: token.clone(),
+                    },
+                )
+                .await
+            else {
+                continue;
+            };
+            let recovery = recover_domain_maintenance_after_credential_failure(
+                transactions,
+                domain_id,
+                accepted_scope,
+            )
+            .await;
+            return Err(ComponentManagerError::Internal(match recovery {
+                Ok(recovery) => format!(
+                    "failed to store rack maintenance access token: {error}; recovery: {recovery:?}"
+                ),
+                Err(recovery_error) => format!(
+                    "failed to store rack maintenance access token: {error}; failed to recover maintenance request: {recovery_error}"
+                ),
+            }));
+        }
+        if release_stored_credentials(transactions, domain_id, accepted_scope).await? {
+            for member_rack_id in member_racks {
+                if let Err(error) = credential_manager
+                    .delete_credentials(&rack_maintenance_access_token_key(member_rack_id))
+                    .await
+                {
+                    tracing::warn!(
+                        %domain_id,
+                        rack_id = %member_rack_id,
+                        %error,
+                        "Failed to delete an access token stored for a deleted NVLink Domain",
+                    );
+                }
+            }
+        }
     }
 
     Ok(outcome)
 }
 
-#[derive(Debug)]
-enum RackMaintenanceCredentialRecovery {
-    Cleared,
-    RequestChanged,
-    ExecutionStarted,
-    RackNotFound,
+/// Racks the Domain declares positions in; each needs its own access token.
+async fn domain_member_racks(
+    txn: &mut sqlx::PgConnection,
+    domain: &NvLinkDomainSnapshot,
+) -> Result<Vec<RackId>, ComponentManagerError> {
+    db::nvlink_domain::members::declared_rack_ids(txn, &domain.domain)
+        .await
+        .map_err(internal)
 }
 
-async fn recover_rack_maintenance_after_credential_failure(
+/// Rejects maintenance of a Domain when another Domain also declares one of
+/// its racks: both would maintain that rack and share its access-token key.
+async fn reject_shared_member_racks(
+    txn: &mut sqlx::PgConnection,
+    domain_id: &NvLinkDomainId,
+    member_racks: &[RackId],
+) -> Result<(), ComponentManagerError> {
+    let owners = db::nvlink_domain::members::domain_ids_by_rack(txn)
+        .await
+        .map_err(internal)?;
+    let shared = member_racks
+        .iter()
+        .filter(|rack_id| {
+            owners
+                .get(*rack_id)
+                .is_some_and(|ids| ids.iter().any(|id| id != domain_id))
+        })
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    if shared.is_empty() {
+        return Ok(());
+    }
+    Err(ComponentManagerError::RejectedBeforeDispatch(format!(
+        "NVLink Domain {domain_id} shares racks [{}] with other NVLink Domains; rack maintenance supports a rack in one Domain",
+        shared.join(", ")
+    )))
+}
+
+/// Lets the Domain start `scope` now that its access tokens are stored. A
+/// request that changed or ended meanwhile is left alone. Returns whether the
+/// Domain was deleted meanwhile, so its cleanup may have run before the
+/// tokens were written.
+async fn release_stored_credentials(
     transactions: &(impl TransactionVending + Sync),
+    domain_id: &NvLinkDomainId,
+    scope: &MaintenanceScope,
+) -> Result<bool, ComponentManagerError> {
+    let scope = scope.clone();
+    transactions
+        .with_txn(|txn| {
+            Box::pin(async move {
+                let mut domain = match lock_nvlink_domain(txn.as_mut(), domain_id).await {
+                    Ok(domain) => domain,
+                    Err(ComponentManagerError::NotFound(_)) => return Ok(true),
+                    Err(error) => return Err(error),
+                };
+                if domain.deleted.is_some() {
+                    return Ok(true);
+                }
+                if !domain.config.maintenance_credentials_pending
+                    || domain.config.maintenance_requested.as_ref() != Some(&scope)
+                {
+                    return Ok(false);
+                }
+                domain.config.maintenance_credentials_pending = false;
+                db::nvlink_domain::lifecycle::request_config(
+                    txn.as_mut(),
+                    domain_id,
+                    domain.config.version,
+                    &domain.config,
+                )
+                .await
+                .map_err(internal)?;
+                Ok(false)
+            })
+        })
+        .await
+        .map_err(|error| ComponentManagerError::Internal(error.to_string()))?
+}
+
+fn internal(error: impl std::fmt::Display) -> ComponentManagerError {
+    ComponentManagerError::Internal(error.to_string())
+}
+
+/// The single NVLink Domain that declares positions in `rack_id`, which owns
+/// the rack's maintenance.
+pub async fn nvlink_domain_for_rack(
+    txn: &mut sqlx::PgConnection,
     rack_id: &RackId,
+) -> Result<NvLinkDomainId, ComponentManagerError> {
+    // Holding the rack row keeps it from being deleted while maintenance is requested.
+    if !db::rack::lock_for_update(&mut *txn, rack_id)
+        .await
+        .map_err(internal)?
+    {
+        return Err(ComponentManagerError::NotFound(format!(
+            "rack {rack_id} not found"
+        )));
+    }
+    let domain_ids = db::nvlink_domain::members::domain_ids_for_rack(txn, rack_id)
+        .await
+        .map_err(internal)?;
+    match domain_ids.as_slice() {
+        [domain_id] => Ok(domain_id.clone()),
+        [] => Err(ComponentManagerError::RejectedBeforeDispatch(format!(
+            "rack {rack_id} is not in an NVLink Domain; maintain its trays individually"
+        ))),
+        _ => Err(ComponentManagerError::RejectedBeforeDispatch(format!(
+            "rack {rack_id} is shared by NVLink Domains [{}]; rack maintenance supports a rack in one Domain",
+            domain_ids
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// Locks an NVLink Domain row and loads its snapshot.
+pub async fn lock_nvlink_domain(
+    txn: &mut sqlx::PgConnection,
+    domain_id: &NvLinkDomainId,
+) -> Result<NvLinkDomainSnapshot, ComponentManagerError> {
+    let not_found =
+        || ComponentManagerError::NotFound(format!("NVLink Domain {domain_id} not found"));
+    if !db::nvlink_domain::lifecycle::lock_for_update(txn, domain_id)
+        .await
+        .map_err(internal)?
+    {
+        return Err(not_found());
+    }
+    db::nvlink_domain::lifecycle::find_snapshot(txn, domain_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(not_found)
+}
+
+#[derive(Debug)]
+enum DomainMaintenanceCredentialRecovery {
+    Cleared,
+    RequestChanged,
+    /// Another attempt already stored every token and released the request.
+    CredentialsStored,
+    ExecutionStarted,
+    DomainNotFound,
+}
+
+async fn recover_domain_maintenance_after_credential_failure(
+    transactions: &(impl TransactionVending + Sync),
+    domain_id: &NvLinkDomainId,
     scheduled_scope: &MaintenanceScope,
-) -> Result<RackMaintenanceCredentialRecovery, ComponentManagerError> {
-    let rack_id = rack_id.clone();
+) -> Result<DomainMaintenanceCredentialRecovery, ComponentManagerError> {
     let scheduled_scope = scheduled_scope.clone();
     let result = transactions
         .with_txn(|txn| {
             Box::pin(async move {
-                if !db::rack::lock_for_update(txn.as_mut(), &rack_id)
-                    .await
-                    .map_err(|error| ComponentManagerError::Internal(error.to_string()))?
-                {
-                    return Ok(RackMaintenanceCredentialRecovery::RackNotFound);
+                let mut domain = match lock_nvlink_domain(txn.as_mut(), domain_id).await {
+                    Ok(domain) => domain,
+                    Err(ComponentManagerError::NotFound(_)) => {
+                        return Ok(DomainMaintenanceCredentialRecovery::DomainNotFound);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if domain.config.maintenance_requested.as_ref() != Some(&scheduled_scope) {
+                    return Ok(DomainMaintenanceCredentialRecovery::RequestChanged);
                 }
-                let Some(mut rack) = db::rack::find_by(
+                // A late failure must not withdraw a request an overlapping
+                // retry already released.
+                if !domain.config.maintenance_credentials_pending {
+                    return Ok(DomainMaintenanceCredentialRecovery::CredentialsStored);
+                }
+                let state = &domain.controller_state.value;
+                if !matches!(
+                    state,
+                    NvLinkDomainState::Ready | NvLinkDomainState::Error { .. }
+                ) {
+                    // Once execution starts, the Domain fails on the missing token
+                    // and clears the request itself.
+                    tracing::warn!(
+                        %domain_id,
+                        ?state,
+                        "Domain maintenance started before credential storage failed; leaving cleanup to the Domain state controller",
+                    );
+                    return Ok(DomainMaintenanceCredentialRecovery::ExecutionStarted);
+                }
+                domain.config.maintenance_requested = None;
+                domain.config.maintenance_credentials_pending = false;
+                db::nvlink_domain::lifecycle::request_config(
                     txn.as_mut(),
-                    ObjectColumnFilter::One(db::rack::IdColumn, &rack_id),
+                    domain_id,
+                    domain.config.version,
+                    &domain.config,
                 )
                 .await
-                .map_err(|error| ComponentManagerError::Internal(error.to_string()))?
-                .into_iter()
-                .next()
-                else {
-                    return Ok(RackMaintenanceCredentialRecovery::RackNotFound);
-                };
-
-                if rack.config.maintenance_requested.as_ref() != Some(&scheduled_scope) {
-                    return Ok(RackMaintenanceCredentialRecovery::RequestChanged);
-                }
-
-                let state = rack.controller_state.value.clone();
-                if !matches!(&state, RackState::Ready | RackState::Error { .. }) {
-                    // Once execution starts, clearing the scope would make the rack controller
-                    // interpret the default scope as "run all activities". Leave recovery to
-                    // its established missing-credential error path instead.
-                    tracing::warn!(
-                        rack_id = %rack_id,
-                        ?state,
-                        "rack maintenance started before credential storage failed; leaving cleanup to the rack state controller",
-                    );
-                    return Ok(RackMaintenanceCredentialRecovery::ExecutionStarted);
-                }
-
-                rack.config.maintenance_requested = None;
-                db::rack::update(txn.as_mut(), &rack_id, &rack.config)
-                    .await
-                    .map_err(|error| ComponentManagerError::Internal(error.to_string()))?;
-                Ok(RackMaintenanceCredentialRecovery::Cleared)
+                .map_err(internal)?;
+                Ok(DomainMaintenanceCredentialRecovery::Cleared)
             })
         })
         .await;
@@ -942,11 +1112,7 @@ mod tests {
     use carbide_secrets::credentials::{CredentialKey, CredentialReader, CredentialWriter};
     use carbide_secrets::test_support::credentials::TestCredentialManager;
     use carbide_uuid::rack::RackId;
-    use db::ObjectColumnFilter;
-    use model::rack::{
-        FirmwareUpgradeJob, MaintenanceActivity, MaintenanceScope, RackConfig,
-        RackErrorRecoveryPolicy, RackState,
-    };
+    use model::rack::{FirmwareUpgradeJob, MaintenanceActivity, MaintenanceScope, RackConfig};
     use model::rack_type::{
         RackCapabilitiesSet, RackCapabilityCompute, RackCapabilityPowerShelf, RackCapabilitySwitch,
         RackHardwareTopology, RackProductFamily, RackProfile,
@@ -1199,35 +1365,92 @@ mod tests {
         assert!(mock.factory_reset_job_status_calls().is_empty());
     }
 
-    async fn create_rack_in_state(pool: &PgPool, state: RackState) -> RackId {
-        let rack_id = RackId::new(uuid::Uuid::new_v4().to_string());
+    /// Creates `rack_count` racks in a new rack group and a Domain declaring a
+    /// compute position in each, moved to `state`.
+    async fn create_domain_in_state(
+        pool: &PgPool,
+        rack_count: usize,
+        state: NvLinkDomainState,
+    ) -> (NvLinkDomainId, Vec<RackId>) {
+        let group_id = uuid::Uuid::new_v4().to_string();
+        let rack_ids = (0..rack_count)
+            .map(|_| RackId::new(uuid::Uuid::new_v4().to_string()))
+            .collect::<Vec<_>>();
         let mut txn = pool.txn_begin().await.unwrap();
-        let rack = db::rack::create(txn.as_mut(), &rack_id, None, &RackConfig::default(), None)
-            .await
-            .unwrap();
-        if state != RackState::Created {
-            assert_eq!(
-                db::rack::try_update_controller_state(
-                    txn.as_mut(),
-                    &rack_id,
-                    rack.controller_state.version,
-                    rack.controller_state.version.increment(),
-                    &state,
-                )
+        for rack_id in &rack_ids {
+            db::rack::create(txn.as_mut(), rack_id, None, &RackConfig::default(), None)
                 .await
-                .unwrap(),
-                db::ConditionalWrite::Applied(())
-            );
+                .unwrap();
         }
+        let racks = rack_ids
+            .iter()
+            .map(|rack_id| serde_json::json!({"rack_id": rack_id, "members": []}))
+            .collect::<Vec<_>>();
+        sqlx::query(
+            "INSERT INTO expected_rack_groups (rack_group_id, topology, racks) VALUES ($1, 'topology', $2)",
+        )
+        .bind(&group_id)
+        .bind(serde_json::Value::Array(racks))
+        .execute(txn.as_mut())
+        .await
+        .unwrap();
         txn.commit().await.unwrap();
-        rack_id
+        let domain_id = create_domain(pool, &group_id, rack_count, 1, state).await;
+        (domain_id, rack_ids)
     }
 
-    async fn load_rack(pool: &PgPool, rack_id: &RackId) -> model::rack::Rack {
-        db::rack::find_by(pool, ObjectColumnFilter::One(db::rack::IdColumn, rack_id))
+    async fn create_domain(
+        pool: &PgPool,
+        group_id: &str,
+        rack_count: usize,
+        slot_index: u32,
+        state: NvLinkDomainState,
+    ) -> NvLinkDomainId {
+        let domain = model::nvlink_domain::NvLinkDomain {
+            id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
+            rack_group_id: group_id.parse().unwrap(),
+            name: None,
+            members: (0..rack_count)
+                .map(|rack_index| model::nvlink_domain::NvLinkDomainMember {
+                    rack_index: rack_index.try_into().unwrap(),
+                    slot_index,
+                    component_type: model::nvlink_domain::NvLinkDomainMemberType::Compute,
+                })
+                .collect(),
+        };
+        let mut txn = pool.txn_begin().await.unwrap();
+        db::nvlink_domain::lifecycle::create(&mut txn, &domain)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        if state != NvLinkDomainState::Created {
+            set_domain_state(pool, &domain.id, state).await;
+        }
+        domain.id
+    }
+
+    async fn set_domain_state(pool: &PgPool, domain_id: &NvLinkDomainId, state: NvLinkDomainState) {
+        let version = load_domain(pool, domain_id).await.controller_state.version;
+        let mut txn = pool.txn_begin().await.unwrap();
+        assert_eq!(
+            db::nvlink_domain::lifecycle::try_update_controller_state(
+                txn.as_mut(),
+                domain_id,
+                version,
+                version.increment(),
+                &state,
+            )
+            .await
+            .unwrap(),
+            db::ConditionalWrite::Applied(())
+        );
+        txn.commit().await.unwrap();
+    }
+
+    async fn load_domain(pool: &PgPool, domain_id: &NvLinkDomainId) -> NvLinkDomainSnapshot {
+        db::nvlink_domain::lifecycle::find_snapshot(pool, domain_id)
             .await
             .unwrap()
-            .pop()
             .unwrap()
     }
 
@@ -1238,15 +1461,28 @@ mod tests {
         }
     }
 
+    fn firmware_scope(firmware_version: &str) -> MaintenanceScope {
+        MaintenanceScope {
+            activities: vec![MaintenanceActivity::FirmwareUpgrade {
+                firmware_version: Some(firmware_version.into()),
+                components: vec![],
+                force_update: false,
+            }],
+            ..Default::default()
+        }
+    }
+
     #[carbide_macros::sqlx_test]
     async fn rack_maintenance_scheduler_is_atomic_and_idempotent(pool: PgPool) {
-        let ready_rack = create_rack_in_state(&pool, RackState::Ready).await;
+        let (domain_id, racks) = create_domain_in_state(&pool, 1, NvLinkDomainState::Ready).await;
+        let ready_rack = &racks[0];
         let scope = nmx_scope();
+        let config_version = load_domain(&pool, &domain_id).await.config.version;
 
         assert_eq!(
             request_rack_maintenance_via_state_controller(
                 &pool,
-                &ready_rack,
+                ready_rack,
                 scope.clone(),
                 RackMaintenanceEligibility::RequireReady,
                 None,
@@ -1255,51 +1491,36 @@ mod tests {
             .unwrap(),
             RackMaintenanceRequestOutcome::Scheduled,
         );
-        let scheduled = load_rack(&pool, &ready_rack)
-            .await
+        let domain = load_domain(&pool, &domain_id).await;
+        assert_eq!(
+            domain.config.version.version_nr(),
+            config_version.version_nr() + 1,
+            "an accepted request invalidates in-flight controller iterations",
+        );
+        let scheduled = domain
             .config
             .maintenance_requested
-            .expect("the accepted request is persisted");
+            .clone()
+            .expect("the accepted request is persisted on the Domain");
         let requested_at = scheduled
             .requested_at
             .expect("acceptance stamps the request time");
-        let action_id = scheduled.action_id.expect("acceptance retains log context");
-        assert!(
-            db::cm_action::trace_id(&pool, Some(action_id))
-                .await
-                .unwrap()
-                .is_some()
-        );
         assert_eq!(
             scheduled,
             MaintenanceScope {
-                action_id: Some(action_id),
                 requested_at: Some(requested_at),
+                requested_rack_id: Some(ready_rack.clone()),
                 ..scope.clone()
             },
         );
 
-        // Exact retries are idempotent, including after the rack state has
+        // Exact retries are idempotent, including after the Domain state has
         // moved on. A different request is busy and cannot replace it.
-        let rack = load_rack(&pool, &ready_rack).await;
-        let mut txn = pool.txn_begin().await.unwrap();
-        assert_eq!(
-            db::rack::try_update_controller_state(
-                txn.as_mut(),
-                &ready_rack,
-                rack.controller_state.version,
-                rack.controller_state.version.increment(),
-                &RackState::Discovering,
-            )
-            .await
-            .unwrap(),
-            db::ConditionalWrite::Applied(())
-        );
-        txn.commit().await.unwrap();
+        set_domain_state(&pool, &domain_id, NvLinkDomainState::Discovering).await;
         assert_eq!(
             request_rack_maintenance_via_state_controller(
                 &pool,
-                &ready_rack,
+                ready_rack,
                 scope.clone(),
                 RackMaintenanceEligibility::RequireReady,
                 None,
@@ -1308,7 +1529,6 @@ mod tests {
             .unwrap(),
             RackMaintenanceRequestOutcome::AlreadyPending,
         );
-
         let unrelated_scope = MaintenanceScope {
             activities: vec![MaintenanceActivity::PowerSequence],
             ..Default::default()
@@ -1316,7 +1536,7 @@ mod tests {
         assert_eq!(
             request_rack_maintenance_via_state_controller(
                 &pool,
-                &ready_rack,
+                ready_rack,
                 unrelated_scope,
                 RackMaintenanceEligibility::RequireReady,
                 None,
@@ -1326,30 +1546,24 @@ mod tests {
             RackMaintenanceRequestOutcome::Busy,
         );
         assert_eq!(
-            load_rack(&pool, &ready_rack)
+            load_domain(&pool, &domain_id)
                 .await
                 .config
                 .maintenance_requested,
-            Some(MaintenanceScope {
-                action_id: Some(action_id),
-                requested_at: Some(requested_at),
-                ..scope
-            }),
+            Some(scheduled),
             "the pending request, timestamp included, survives both retries",
         );
 
-        // Automatic callers defer non-Ready racks; operator callers may
-        // explicitly opt into recovering a rack from Error.
-        let error_state = RackState::Error {
-            certificate_failure: None,
+        // Automatic callers defer non-Ready Domains; operator callers may
+        // explicitly opt into recovering a Domain from Error.
+        let error_state = NvLinkDomainState::Error {
             cause: "test".into(),
-            recovery_policy: RackErrorRecoveryPolicy::ComponentsReady,
         };
-        let error_rack = create_rack_in_state(&pool, error_state.clone()).await;
+        let (_, error_racks) = create_domain_in_state(&pool, 1, error_state.clone()).await;
         assert_eq!(
             request_rack_maintenance_via_state_controller(
                 &pool,
-                &error_rack,
+                &error_racks[0],
                 nmx_scope(),
                 RackMaintenanceEligibility::RequireReady,
                 None,
@@ -1361,7 +1575,7 @@ mod tests {
         assert_eq!(
             request_rack_maintenance_via_state_controller(
                 &pool,
-                &error_rack,
+                &error_racks[0],
                 nmx_scope(),
                 RackMaintenanceEligibility::AllowErrorRecovery,
                 None,
@@ -1372,30 +1586,16 @@ mod tests {
         );
 
         // Two different requests racing for an empty slot serialize on the
-        // rack row: one wins and the other observes Busy.
-        let race_rack = create_rack_in_state(&pool, RackState::Ready).await;
-        let first_scope = MaintenanceScope {
-            activities: vec![MaintenanceActivity::FirmwareUpgrade {
-                firmware_version: Some(r#"{"Id":"first"}"#.into()),
-                components: vec![],
-                force_update: false,
-            }],
-            ..Default::default()
-        };
-        let second_scope = MaintenanceScope {
-            activities: vec![MaintenanceActivity::FirmwareUpgrade {
-                firmware_version: Some(r#"{"Id":"second"}"#.into()),
-                components: vec![],
-                force_update: false,
-            }],
-            ..Default::default()
-        };
+        // Domain row: one wins and the other observes Busy. The winner's token
+        // is stored for every member rack, since each gets its own backend job.
+        let (race_domain, race_racks) =
+            create_domain_in_state(&pool, 2, NvLinkDomainState::Ready).await;
         let credential_manager = TestCredentialManager::default();
         let (first, second) = tokio::join!(
             request_rack_maintenance_via_state_controller(
                 &pool,
-                &race_rack,
-                first_scope,
+                &race_racks[0],
+                firmware_scope(r#"{"Id":"first"}"#),
                 RackMaintenanceEligibility::RequireReady,
                 Some(RackMaintenanceAccessToken {
                     credential_manager: &credential_manager,
@@ -1404,8 +1604,8 @@ mod tests {
             ),
             request_rack_maintenance_via_state_controller(
                 &pool,
-                &race_rack,
-                second_scope,
+                &race_racks[1],
+                firmware_scope(r#"{"Id":"second"}"#),
                 RackMaintenanceEligibility::RequireReady,
                 Some(RackMaintenanceAccessToken {
                     credential_manager: &credential_manager,
@@ -1413,9 +1613,7 @@ mod tests {
                 }),
             ),
         );
-        let first = first.unwrap();
-        let second = second.unwrap();
-        let winning_token = match (&first, &second) {
+        let winning_token = match (first.unwrap(), second.unwrap()) {
             (RackMaintenanceRequestOutcome::Scheduled, RackMaintenanceRequestOutcome::Busy) => {
                 "first-token"
             }
@@ -1424,59 +1622,120 @@ mod tests {
             }
             unexpected => panic!("expected one Scheduled and one Busy outcome, got {unexpected:?}"),
         };
-        let stored_credentials = credential_manager
-            .get_credentials(&CredentialKey::RackMaintenanceAccessToken {
-                rack_id: race_rack.clone(),
-            })
-            .await
-            .unwrap()
-            .expect("the winning request should persist its token");
-        assert_eq!(
-            stored_credentials,
-            Credentials::UsernamePassword {
-                username: "access_token".into(),
-                password: winning_token.into(),
-            }
+        for rack_id in &race_racks {
+            assert_eq!(
+                credential_manager
+                    .get_credentials(&CredentialKey::RackMaintenanceAccessToken {
+                        rack_id: rack_id.clone(),
+                    })
+                    .await
+                    .unwrap(),
+                Some(Credentials::UsernamePassword {
+                    username: "access_token".into(),
+                    password: winning_token.into(),
+                }),
+                "member rack {rack_id} has the winning token",
+            );
+        }
+        // With every token stored, the Domain may start the request.
+        assert!(
+            !load_domain(&pool, &race_domain)
+                .await
+                .config
+                .maintenance_credentials_pending
         );
 
-        // Firmware bookkeeping is cleared in the same transaction that
-        // accepts a firmware maintenance request.
-        let firmware_rack = create_rack_in_state(&pool, RackState::Ready).await;
+        // An attempt that committed its request but stopped before storing
+        // tokens is completed by an exact retry.
+        let (retry_domain, retry_racks) =
+            create_domain_in_state(&pool, 1, NvLinkDomainState::Ready).await;
+        let retry_scope = firmware_scope(r#"{"Id":"retry"}"#);
         let mut txn = pool.txn_begin().await.unwrap();
-        db::rack::update_firmware_upgrade_job(
+        let mut stranded = lock_nvlink_domain(txn.as_mut(), &retry_domain)
+            .await
+            .unwrap();
+        stranded.config.maintenance_requested = Some(retry_scope.clone());
+        stranded.config.maintenance_credentials_pending = true;
+        db::nvlink_domain::lifecycle::request_config(
             txn.as_mut(),
-            &firmware_rack,
-            Some(&FirmwareUpgradeJob {
-                job_id: Some("stale-job".into()),
-                ..Default::default()
-            }),
-        )
-        .await
-        .unwrap();
-        db::rack::update_nvos_update_job(
-            txn.as_mut(),
-            &firmware_rack,
-            Some(&model::rack::NvosUpdateJob {
-                status: Some("failed".into()),
-                ..Default::default()
-            }),
+            &retry_domain,
+            stranded.config.version,
+            &stranded.config,
         )
         .await
         .unwrap();
         txn.commit().await.unwrap();
-        let firmware_scope = MaintenanceScope {
-            activities: vec![MaintenanceActivity::FirmwareUpgrade {
-                firmware_version: Some("{}".into()),
-                components: vec![],
-                force_update: false,
-            }],
-            ..Default::default()
-        };
+        let retry_credentials = TestCredentialManager::default();
         assert_eq!(
             request_rack_maintenance_via_state_controller(
                 &pool,
-                &firmware_rack,
-                firmware_scope,
+                &retry_racks[0],
+                retry_scope,
+                RackMaintenanceEligibility::RequireReady,
+                Some(RackMaintenanceAccessToken {
+                    credential_manager: &retry_credentials,
+                    token: "retry-token".into(),
+                }),
+            )
+            .await
+            .unwrap(),
+            RackMaintenanceRequestOutcome::AlreadyPending,
+        );
+        assert!(
+            retry_credentials
+                .get_credentials(&CredentialKey::RackMaintenanceAccessToken {
+                    rack_id: retry_racks[0].clone(),
+                })
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !load_domain(&pool, &retry_domain)
+                .await
+                .config
+                .maintenance_credentials_pending
+        );
+
+        // Earlier Domain jobs are cleared in the same transaction that
+        // accepts a firmware maintenance request.
+        let (firmware_domain, firmware_racks) =
+            create_domain_in_state(&pool, 1, NvLinkDomainState::Ready).await;
+        let mut txn = pool.txn_begin().await.unwrap();
+        db::nvlink_domain::lifecycle::update_firmware_upgrade_jobs(
+            txn.as_mut(),
+            &firmware_domain,
+            &[(
+                firmware_racks[0].clone(),
+                FirmwareUpgradeJob {
+                    job_id: Some("stale-job".into()),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        )
+        .await
+        .unwrap();
+        db::nvlink_domain::lifecycle::update_nvos_update_jobs(
+            txn.as_mut(),
+            &firmware_domain,
+            &[(
+                firmware_racks[0].clone(),
+                model::rack::NvosUpdateJob {
+                    status: Some("failed".into()),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        )
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        assert_eq!(
+            request_rack_maintenance_via_state_controller(
+                &pool,
+                &firmware_racks[0],
+                firmware_scope("{}"),
                 RackMaintenanceEligibility::RequireReady,
                 None,
             )
@@ -1484,30 +1743,21 @@ mod tests {
             .unwrap(),
             RackMaintenanceRequestOutcome::Scheduled,
         );
-        assert!(
-            load_rack(&pool, &firmware_rack)
-                .await
-                .firmware_upgrade_job
-                .is_none()
-        );
+        let firmware_domain = load_domain(&pool, &firmware_domain).await;
+        assert!(firmware_domain.firmware_upgrade_jobs.is_empty());
+        assert!(firmware_domain.nvos_update_jobs.is_empty());
 
         // Soft-deleted racks cannot accept new maintenance work.
-        let deleted_rack = create_rack_in_state(&pool, RackState::Ready).await;
-        assert!(
-            load_rack(&pool, &firmware_rack)
-                .await
-                .nvos_update_job
-                .is_none()
-        );
+        let (_, deleted_racks) = create_domain_in_state(&pool, 1, NvLinkDomainState::Ready).await;
         let mut txn = pool.txn_begin().await.unwrap();
-        db::rack::mark_as_deleted(&deleted_rack, txn.as_mut())
+        db::rack::mark_as_deleted(&deleted_racks[0], txn.as_mut())
             .await
             .unwrap();
         txn.commit().await.unwrap();
         assert!(matches!(
             request_rack_maintenance_via_state_controller(
                 &pool,
-                &deleted_rack,
+                &deleted_racks[0],
                 nmx_scope(),
                 RackMaintenanceEligibility::RequireReady,
                 None,
@@ -1516,21 +1766,14 @@ mod tests {
             Err(ComponentManagerError::NotFound(_)),
         ));
 
-        // Credential storage happens after commit. If it fails before the rack controller
-        // starts the request, the compensating transaction removes that exact request.
-        let credential_failure_rack = create_rack_in_state(&pool, RackState::Ready).await;
-        let credential_failure_scope = MaintenanceScope {
-            activities: vec![MaintenanceActivity::FirmwareUpgrade {
-                firmware_version: Some("{}".into()),
-                components: vec![],
-                force_update: false,
-            }],
-            ..Default::default()
-        };
+        // Credential storage happens after commit, and the Domain waits for it.
+        // If storage fails, the compensating transaction removes the request.
+        let (credential_domain, credential_racks) =
+            create_domain_in_state(&pool, 1, NvLinkDomainState::Ready).await;
         let error = request_rack_maintenance_via_state_controller(
             &pool,
-            &credential_failure_rack,
-            credential_failure_scope,
+            &credential_racks[0],
+            firmware_scope("{}"),
             RackMaintenanceEligibility::RequireReady,
             Some(RackMaintenanceAccessToken {
                 credential_manager: &FailingCredentialManager,
@@ -1544,20 +1787,131 @@ mod tests {
             "unexpected error: {error}"
         );
         assert!(
-            load_rack(&pool, &credential_failure_rack)
+            load_domain(&pool, &credential_domain)
                 .await
                 .config
                 .maintenance_requested
                 .is_none()
         );
-        let actions: (i64, i64) = sqlx::query_as(
-            "SELECT count(*), count(*) FILTER (WHERE completed_at IS NULL) FROM cm_actions WHERE rack_id = $1",
+
+        // A failure that arrives after an overlapping attempt released the
+        // request leaves it in place.
+        assert_eq!(
+            request_rack_maintenance_via_state_controller(
+                &pool,
+                &credential_racks[0],
+                firmware_scope("{}"),
+                RackMaintenanceEligibility::RequireReady,
+                None,
+            )
+            .await
+            .unwrap(),
+            RackMaintenanceRequestOutcome::Scheduled,
+        );
+        let released = load_domain(&pool, &credential_domain)
+            .await
+            .config
+            .maintenance_requested
+            .clone()
+            .unwrap();
+        assert!(matches!(
+            recover_domain_maintenance_after_credential_failure(
+                &pool,
+                &credential_domain,
+                &released
+            )
+            .await
+            .unwrap(),
+            DomainMaintenanceCredentialRecovery::CredentialsStored
+        ));
+        assert!(
+            load_domain(&pool, &credential_domain)
+                .await
+                .config
+                .maintenance_requested
+                .is_some()
+        );
+    }
+
+    #[carbide_macros::sqlx_test]
+    async fn rack_maintenance_requires_exactly_one_domain(pool: PgPool) {
+        let lone_rack = RackId::new(uuid::Uuid::new_v4().to_string());
+        let mut txn = pool.txn_begin().await.unwrap();
+        db::rack::create(txn.as_mut(), &lone_rack, None, &RackConfig::default(), None)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        let (_, shared_racks) = create_domain_in_state(&pool, 1, NvLinkDomainState::Ready).await;
+        let group_id: String =
+            sqlx::query_scalar("SELECT rack_group_id FROM nvlink_domains LIMIT 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        create_domain(&pool, &group_id, 1, 2, NvLinkDomainState::Ready).await;
+        // Two hosts claiming the second Domain's slot leave it unresolved; it
+        // still holds the rack.
+        sqlx::query(
+            "INSERT INTO machines (id, dpf, rack_id, slot_number, controller_state)
+            SELECT id, '{}', $1, 2, '{\"state\":\"ready\"}' FROM unnest($2::text[]) AS id",
         )
-        .bind(&credential_failure_rack)
+        .bind(&shared_racks[0])
+        .bind([
+            "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30",
+            "fm100hseddco33hvlofuqvg543p6p9aj60g76q5cq491g9m9tgtf2dk0530",
+        ])
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // A Domain pending deletion holds its rack until it is removed.
+        let (_, deleting_racks) = create_domain_in_state(&pool, 1, NvLinkDomainState::Ready).await;
+        let deleting_group: String = sqlx::query_scalar(
+            "SELECT rack_group_id FROM nvlink_domains WHERE rack_group_id <> $1 LIMIT 1",
+        )
+        .bind(&group_id)
         .fetch_one(&pool)
         .await
         .unwrap();
-        assert_eq!(actions, (1, 0), "compensation retires the accepted action");
+        let deleting = create_domain(&pool, &deleting_group, 1, 2, NvLinkDomainState::Ready).await;
+        let mut txn = pool.txn_begin().await.unwrap();
+        db::nvlink_domain::delete(txn.as_mut(), &deleting)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        // A request through a rack only this Domain declares still checks the
+        // Domain's other racks.
+        let (spanning, spanning_racks) =
+            create_domain_in_state(&pool, 2, NvLinkDomainState::Ready).await;
+        let spanning_group: String =
+            sqlx::query_scalar("SELECT rack_group_id FROM nvlink_domains WHERE id = $1")
+                .bind(&spanning)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        create_domain(&pool, &spanning_group, 1, 2, NvLinkDomainState::Ready).await;
+        let shares_first_rack = format!("shares racks [{}]", spanning_racks[0]);
+
+        for (rack_id, expected) in [
+            (&lone_rack, "is not in an NVLink Domain"),
+            (&shared_racks[0], "is shared by NVLink Domains"),
+            (&deleting_racks[0], "is shared by NVLink Domains"),
+            (&spanning_racks[1], shares_first_rack.as_str()),
+        ] {
+            let error = request_rack_maintenance_via_state_controller(
+                &pool,
+                rack_id,
+                nmx_scope(),
+                RackMaintenanceEligibility::RequireReady,
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&error, ComponentManagerError::RejectedBeforeDispatch(message) if message.contains(expected)),
+                "unexpected error for {rack_id}: {error:?}"
+            );
+        }
     }
 
     fn rms_rack_profiles(profile: RackProfile) -> RackProfileConfig {

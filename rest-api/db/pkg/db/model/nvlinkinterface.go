@@ -113,12 +113,15 @@ type NVLinkInterfaceClearInput struct {
 	NVLinkDomainID    bool
 	Device            bool
 	GpuGUID           bool
+	// Deleted clears the soft-delete timestamp.
+	Deleted bool
 }
 
 // NVLinkInterfaceFilterInput input parameters for Filter method
 type NVLinkInterfaceFilterInput struct {
 	NVLinkInterfaceIDs        []uuid.UUID
 	InstanceIDs               []uuid.UUID
+	TenantIDs                 []uuid.UUID
 	SiteIDs                   []uuid.UUID
 	NVLinkLogicalPartitionIDs []uuid.UUID
 	NVLinkDomainIDs           []uuid.UUID
@@ -126,6 +129,8 @@ type NVLinkInterfaceFilterInput struct {
 	Devices                   []string
 	DeviceInstances           []int
 	SearchQuery               *string
+	// IncludeDeleted returns soft-deleted rows in addition to active rows.
+	IncludeDeleted bool
 }
 
 var _ bun.BeforeAppendModelHook = (*NVLinkInterface)(nil)
@@ -216,11 +221,19 @@ func (nvlisd NVLinkInterfaceSQLDAO) GetAll(ctx context.Context, tx *db.Tx, filte
 	nvlis := []NVLinkInterface{}
 
 	query := db.GetIDB(tx, nvlisd.dbSession).NewSelect().Model(&nvlis)
+	if filter.IncludeDeleted {
+		query = query.WhereAllWithDeleted()
+	}
 	if filter.NVLinkInterfaceIDs != nil {
 		query = query.Where("nvli.id IN (?)", bun.In(filter.NVLinkInterfaceIDs))
 	}
 	if filter.InstanceIDs != nil {
 		query = query.Where("nvli.instance_id IN (?)", bun.In(filter.InstanceIDs))
+	}
+	if filter.TenantIDs != nil {
+		query = query.
+			Join("JOIN instance AS fi ON fi.id = nvli.instance_id AND fi.deleted IS NULL").
+			Where("fi.tenant_id IN (?)", bun.In(filter.TenantIDs))
 	}
 	if filter.SiteIDs != nil {
 		query = query.Where("nvli.site_id IN (?)", bun.In(filter.SiteIDs))
@@ -429,10 +442,19 @@ func (nvlisd NVLinkInterfaceSQLDAO) Clear(ctx context.Context, tx *db.Tx, input 
 		updatedFields = append(updatedFields, "gpu_guid")
 	}
 
+	if input.Deleted {
+		nvli.Deleted = nil
+		updatedFields = append(updatedFields, "deleted")
+	}
+
 	if len(updatedFields) > 0 {
 		updatedFields = append(updatedFields, "updated")
 
-		_, err := db.GetIDB(tx, nvlisd.dbSession).NewUpdate().Model(nvli).Column(updatedFields...).Where("id = ?", nvli.ID).Exec(ctx)
+		query := db.GetIDB(tx, nvlisd.dbSession).NewUpdate().Model(nvli).Column(updatedFields...).Where("id = ?", nvli.ID)
+		if input.Deleted {
+			query = query.WhereAllWithDeleted()
+		}
+		_, err := query.Exec(ctx)
 		if err != nil {
 			return nil, err
 		}

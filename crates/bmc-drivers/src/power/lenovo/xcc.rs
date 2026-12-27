@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use bmc_platform::{DriverOutcome, OpCx, PlatformError, Power, Quirk};
@@ -12,7 +12,10 @@ use nv_redfish::oem::lenovo::SystemResetType;
 use nv_redfish::resource::{PowerState, ResetType};
 
 use crate::power::standard::StandardPower;
-use crate::power::support::current_power_state;
+use crate::power::support::{RestartLog, current_power_state, restart_logged_since};
+
+/// The audit log message XCC writes when the server restarts.
+const RESTART_MESSAGES: &[&str] = &["The server is restarted by chassis control command."];
 
 /// Lenovo XClarity Controller power behavior.
 ///
@@ -84,6 +87,14 @@ where
                 .map_err(|error| cx.map_redfish_error(error)),
             other => self.standard().set(cx, other).await,
         }
+    }
+
+    async fn restarted_since(
+        &self,
+        cx: &OpCx<'_, B>,
+        since: SystemTime,
+    ) -> Result<Option<SystemTime>, PlatformError> {
+        restart_logged_since(cx, RestartLog::System("AuditLog"), RESTART_MESSAGES, since).await
     }
 }
 

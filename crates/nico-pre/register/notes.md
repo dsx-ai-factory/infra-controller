@@ -546,7 +546,7 @@ Optional components. Skipping does not remove the RMS DB prereqs; also set `rms.
 the helm-prereqs values. External RMS is documented in one sentence on the component-manager page,
 "point `[rms] api_url` at it and pass `--skip-rms`", plus the chart value comments. The part no page
 covers is the mTLS material: in-cluster, the RMS client reuses nico-api's own SPIFFE certificate
-because both are minted by `vault-nico-issuer`; an external RMS has a different CA, so the provider
+because both chain to the `site-root` CA; an external RMS has a different CA, so the provider
 must mount a client certificate, key, and the RMS CA into nico-api and set the three path values,
 and the page does not say how The component manager is not a separate decision (folded 2026-11-06):
 the nico-api chart enables it with all three backends on `rms` and dispatch through the state

@@ -21,7 +21,7 @@ import (
 )
 
 func TestNewCoreGrpcClient(t *testing.T) {
-	testRPCCompletion(t, func(address string, callback func(error)) (*grpc.ClientConn, error) {
+	testRPCCompletion(t, func(address string, callback func(context.Context, error)) (*grpc.ClientConn, error) {
 		c, err := NewCoreGrpcClient(&CoreGrpcClientConfig{Address: address, OnRPCFinish: callback})
 		if err != nil {
 			return nil, err
@@ -31,7 +31,7 @@ func TestNewCoreGrpcClient(t *testing.T) {
 }
 
 func TestNewFlowGrpcClient(t *testing.T) {
-	testRPCCompletion(t, func(address string, callback func(error)) (*grpc.ClientConn, error) {
+	testRPCCompletion(t, func(address string, callback func(context.Context, error)) (*grpc.ClientConn, error) {
 		c, err := NewFlowGrpcClient(&FlowGrpcClientConfig{Address: address, OnRPCFinish: callback})
 		if err != nil {
 			return nil, err
@@ -40,7 +40,7 @@ func TestNewFlowGrpcClient(t *testing.T) {
 	})
 }
 
-func testRPCCompletion(t *testing.T, connect func(string, func(error)) (*grpc.ClientConn, error)) {
+func testRPCCompletion(t *testing.T, connect func(string, func(context.Context, error)) (*grpc.ClientConn, error)) {
 	t.Helper()
 	for _, tc := range []struct {
 		name   string
@@ -61,18 +61,20 @@ func testRPCCompletion(t *testing.T, connect func(string, func(error)) (*grpc.Cl
 			healthpb.RegisterHealthServer(server, &completionHealthServer{end: end})
 			go func() { _ = server.Serve(listener) }()
 			t.Cleanup(server.Stop)
-			completions := make(chan error, 8)
-			conn, err := connect(listener.Addr().String(), func(err error) { completions <- err })
+			completions := make(chan rpcCompletion, 8)
+			conn, err := connect(listener.Addr().String(), func(ctx context.Context, err error) {
+				completions <- rpcCompletion{ctx: ctx, err: err}
+			})
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, conn.Close()) })
 			// The constructor's real Version probe is itself one completed RPC.
 			select {
-			case err := <-completions:
-				require.NoError(t, err)
+			case completion := <-completions:
+				require.NoError(t, completion.err)
 			case <-time.After(5 * time.Second):
 				t.Fatal("Version completion callback missing")
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), rpcContextKey{}, tc.name), 5*time.Second)
 			defer cancel()
 			stream, err := healthpb.NewHealthClient(conn).Watch(ctx, &healthpb.HealthCheckRequest{})
 			require.NoError(t, err)
@@ -91,8 +93,9 @@ func testRPCCompletion(t *testing.T, connect func(string, func(error)) (*grpc.Cl
 				require.Equal(t, tc.code, status.Code(err))
 			}
 			select {
-			case finalErr := <-completions:
-				assert.Equal(t, tc.code, status.Code(finalErr))
+			case completion := <-completions:
+				assert.Equal(t, tc.code, status.Code(completion.err))
+				assert.Equal(t, tc.name, completion.ctx.Value(rpcContextKey{}), "callback must receive the stream's context")
 			case <-time.After(5 * time.Second):
 				t.Fatal("RPC completion callback missing")
 			}
@@ -102,6 +105,15 @@ func testRPCCompletion(t *testing.T, connect func(string, func(error)) (*grpc.Cl
 		})
 	}
 }
+
+// rpcCompletion is one OnRPCFinish call.
+type rpcCompletion struct {
+	ctx context.Context
+	err error
+}
+
+// rpcContextKey marks the context a test RPC was issued under.
+type rpcContextKey struct{}
 
 type completionCoreServer struct {
 	corev1.UnimplementedForgeServer

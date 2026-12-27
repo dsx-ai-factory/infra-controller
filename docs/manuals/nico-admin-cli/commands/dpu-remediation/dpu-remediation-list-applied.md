@@ -11,8 +11,7 @@ applied remediations
 
 ```text
 nico-admin-cli dpu-remediation list-applied [--remediation-id]
-[--machine-id] [--extended] [--sort-by]
-[-h|--help]
+[--machine-id] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -32,24 +31,6 @@ see all the details for a specific remediation and machine.
 The machine id to query, in case the user wants to see which
 remediations have been applied to a specific box. Provide both arguments
 to see all the details for a specific remediation and machine.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

@@ -31,10 +31,12 @@ type ExpectedRack struct {
 	RackId string `json:"rackId"`
 	// ID of the Site the Expected Rack belongs to
 	SiteId string `json:"siteId"`
+	// Summary of the Site, present when requested through includeRelation
+	Site *SiteSummary `json:"site,omitempty"`
 	// Identifier of the Rack Profile this rack conforms to
 	RackProfileId string `json:"rackProfileId"`
 	// External rack group ID selected and persisted at creation together with rackProfileId. Null for legacy rows without a recorded group; metadata updates preserve it.
-	RackGroupId NullableString `json:"rackGroupId"`
+	RackGroupId NullableString `json:"rackGroupId,omitempty"`
 	// Human-readable name of the Expected Rack
 	Name string `json:"name"`
 	// Human-readable description of the Expected Rack
@@ -53,13 +55,12 @@ type _ExpectedRack ExpectedRack
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExpectedRack(id string, rackId string, siteId string, rackProfileId string, rackGroupId NullableString, name string, description string, labels map[string]string, created time.Time, updated time.Time) *ExpectedRack {
+func NewExpectedRack(id string, rackId string, siteId string, rackProfileId string, name string, description string, labels map[string]string, created time.Time, updated time.Time) *ExpectedRack {
 	this := ExpectedRack{}
 	this.Id = id
 	this.RackId = rackId
 	this.SiteId = siteId
 	this.RackProfileId = rackProfileId
-	this.RackGroupId = rackGroupId
 	this.Name = name
 	this.Description = description
 	this.Labels = labels
@@ -148,6 +149,38 @@ func (o *ExpectedRack) SetSiteId(v string) {
 	o.SiteId = v
 }
 
+// GetSite returns the Site field value if set, zero value otherwise.
+func (o *ExpectedRack) GetSite() SiteSummary {
+	if o == nil || IsNil(o.Site) {
+		var ret SiteSummary
+		return ret
+	}
+	return *o.Site
+}
+
+// GetSiteOk returns a tuple with the Site field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *ExpectedRack) GetSiteOk() (*SiteSummary, bool) {
+	if o == nil || IsNil(o.Site) {
+		return nil, false
+	}
+	return o.Site, true
+}
+
+// HasSite returns a boolean if a field has been set.
+func (o *ExpectedRack) HasSite() bool {
+	if o != nil && !IsNil(o.Site) {
+		return true
+	}
+
+	return false
+}
+
+// SetSite gets a reference to the given SiteSummary and assigns it to the Site field.
+func (o *ExpectedRack) SetSite(v SiteSummary) {
+	o.Site = &v
+}
+
 // GetRackProfileId returns the RackProfileId field value
 func (o *ExpectedRack) GetRackProfileId() string {
 	if o == nil {
@@ -172,18 +205,16 @@ func (o *ExpectedRack) SetRackProfileId(v string) {
 	o.RackProfileId = v
 }
 
-// GetRackGroupId returns the RackGroupId field value
-// If the value is explicit nil, the zero value for string will be returned
+// GetRackGroupId returns the RackGroupId field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *ExpectedRack) GetRackGroupId() string {
-	if o == nil || o.RackGroupId.Get() == nil {
+	if o == nil || IsNil(o.RackGroupId.Get()) {
 		var ret string
 		return ret
 	}
-
 	return *o.RackGroupId.Get()
 }
 
-// GetRackGroupIdOk returns a tuple with the RackGroupId field value
+// GetRackGroupIdOk returns a tuple with the RackGroupId field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedRack) GetRackGroupIdOk() (*string, bool) {
@@ -193,9 +224,28 @@ func (o *ExpectedRack) GetRackGroupIdOk() (*string, bool) {
 	return o.RackGroupId.Get(), o.RackGroupId.IsSet()
 }
 
-// SetRackGroupId sets field value
+// HasRackGroupId returns a boolean if a field has been set.
+func (o *ExpectedRack) HasRackGroupId() bool {
+	if o != nil && o.RackGroupId.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetRackGroupId gets a reference to the given NullableString and assigns it to the RackGroupId field.
 func (o *ExpectedRack) SetRackGroupId(v string) {
 	o.RackGroupId.Set(&v)
+}
+
+// SetRackGroupIdNil sets the value for RackGroupId to be an explicit nil
+func (o *ExpectedRack) SetRackGroupIdNil() {
+	o.RackGroupId.Set(nil)
+}
+
+// UnsetRackGroupId ensures that no value is present for RackGroupId, not even an explicit nil
+func (o *ExpectedRack) UnsetRackGroupId() {
+	o.RackGroupId.Unset()
 }
 
 // GetName returns the Name field value
@@ -247,6 +297,7 @@ func (o *ExpectedRack) SetDescription(v string) {
 }
 
 // GetLabels returns the Labels field value
+// If the value is explicit nil, the zero value for map[string]string will be returned
 func (o *ExpectedRack) GetLabels() map[string]string {
 	if o == nil {
 		var ret map[string]string
@@ -257,9 +308,9 @@ func (o *ExpectedRack) GetLabels() map[string]string {
 }
 
 // GetLabelsOk returns a tuple with the Labels field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *ExpectedRack) GetLabelsOk() (map[string]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Labels) {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
@@ -331,8 +382,13 @@ func (o ExpectedRack) ToMap() (map[string]interface{}, error) {
 	toSerialize["id"] = o.Id
 	toSerialize["rackId"] = o.RackId
 	toSerialize["siteId"] = o.SiteId
+	if !IsNil(o.Site) {
+		toSerialize["site"] = o.Site
+	}
 	toSerialize["rackProfileId"] = o.RackProfileId
-	toSerialize["rackGroupId"] = o.RackGroupId.Get()
+	if o.RackGroupId.IsSet() {
+		toSerialize["rackGroupId"] = o.RackGroupId.Get()
+	}
 	toSerialize["name"] = o.Name
 	toSerialize["description"] = o.Description
 	toSerialize["labels"] = o.Labels
@@ -342,38 +398,6 @@ func (o ExpectedRack) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExpectedRack) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"rackId",
-		"siteId",
-		"rackProfileId",
-		"name",
-		"description",
-		"labels",
-		"created",
-		"updated",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["rackGroupId"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "rackGroupId")
-	}
-
 	varExpectedRack := _ExpectedRack{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -386,6 +410,46 @@ func (o *ExpectedRack) UnmarshalJSON(data []byte) (err error) {
 	*o = ExpectedRack(varExpectedRack)
 
 	return err
+}
+
+func (o *ExpectedRack) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"rackId",
+		"siteId",
+		"rackProfileId",
+		"name",
+		"description",
+		"created",
+		"updated",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExpectedRack")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["labels"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "labels")
+	}
+
+	varExpectedRack := _ExpectedRack{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExpectedRack)
+	if err != nil {
+		return err
+	}
+
+	*o = ExpectedRack(varExpectedRack)
+	return nil
 }
 
 type NullableExpectedRack struct {

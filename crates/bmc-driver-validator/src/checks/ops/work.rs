@@ -75,7 +75,7 @@ pub(in crate::checks) async fn sent_or_dropped(
 ) -> Result<DriverOutcome, Outcome> {
     cx.trace(format!("{operation} …"));
     match request.await {
-        Err(PlatformError::Unreachable) => {
+        Err(PlatformError::Unreachable { .. }) => {
             cx.trace(format!(
                 "{operation}: the BMC dropped before answering; waiting for it"
             ));

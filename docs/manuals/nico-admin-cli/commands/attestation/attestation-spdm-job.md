@@ -9,8 +9,8 @@ nico-admin-cli-attestation-spdm-job - Manage SPDM attestation jobs
 ## SYNOPSIS
 
 ```text
-nico-admin-cli attestation spdm job [--sort-by]
-[-h|--help] <subcommands>
+nico-admin-cli attestation spdm job [-h|--help]
+<subcommands>
 ```
 
 ## DESCRIPTION
@@ -19,19 +19,9 @@ Manage SPDM attestation jobs
 
 ## OPTIONS
 
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with '-h')
+Print help
 
 ## Subcommands
 

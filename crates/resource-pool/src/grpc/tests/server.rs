@@ -155,6 +155,7 @@ impl TestServer {
 #[derive(Default)]
 pub(crate) struct Gate {
     pub(crate) calls: AtomicUsize,
+    pub(crate) waits_dropped: AtomicUsize,
     pub(crate) entered: Notify,
     pub(crate) release: Notify,
     pub(crate) dropped: Arc<Notify>,
@@ -163,10 +164,20 @@ pub(crate) struct Gate {
 
 impl Gate {
     async fn wait(&self) {
-        let _dropped = NotifyOnDrop(self.dropped.clone());
+        let _wait = GateWait(self);
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.entered.notify_one();
         self.release.notified().await;
+    }
+}
+
+/// Counts each finished or cancelled wait even when drop notifications coalesce.
+struct GateWait<'a>(&'a Gate);
+
+impl Drop for GateWait<'_> {
+    fn drop(&mut self) {
+        self.0.waits_dropped.fetch_add(1, Ordering::SeqCst);
+        self.0.dropped.notify_one();
     }
 }
 
@@ -251,7 +262,7 @@ pub(crate) struct FaultProvider {
     pub(crate) cancel_calls: Arc<AtomicUsize>,
     pub(crate) release_calls: Arc<AtomicUsize>,
     pub(crate) committed: Arc<Mutex<Option<Allocation>>>,
-    pub(super) stats_calls: Arc<AtomicUsize>,
+    pub(crate) stats_calls: Arc<AtomicUsize>,
     pub(super) traceparent: Arc<Mutex<Option<String>>>,
     pub(super) grpc_timeout: Arc<Mutex<Option<String>>>,
     pub(crate) describe_calls: Arc<AtomicUsize>,
@@ -274,6 +285,16 @@ impl FaultProvider {
             grpc_timeout: Arc::default(),
             describe_calls: Arc::default(),
         }
+    }
+
+    pub(crate) fn describe_timeout(&self) -> Duration {
+        super::grpc_timeout(
+            self.grpc_timeout
+                .lock()
+                .expect("request timeout")
+                .as_deref()
+                .expect("Describe supplied a timeout"),
+        )
     }
 }
 
@@ -669,7 +690,7 @@ pub(crate) fn provider() -> LocalProvider {
     .expect("create provider inventory")
 }
 
-pub(super) fn definition() -> DefineRequest {
+pub(crate) fn definition() -> DefineRequest {
     DefineRequest {
         pool: Some(pool()),
         eligibility_revision: "initial".into(),
@@ -685,7 +706,7 @@ pub(super) fn definition() -> DefineRequest {
     }
 }
 
-pub(super) fn operation(request_id: &str) -> AllocationOperation {
+pub(crate) fn operation(request_id: &str) -> AllocationOperation {
     AllocationOperation {
         pool: Some(pool()),
         request_id: request_id.into(),

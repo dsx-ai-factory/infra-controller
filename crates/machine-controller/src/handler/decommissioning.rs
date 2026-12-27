@@ -16,9 +16,11 @@
  */
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use bmc_platform::{
-    LockdownDesiredState, LockdownScope, OperationStatus, PlatformError, PowerState, ResetType,
+    FirmwareComponent, ImageUpdate, LockdownDesiredState, LockdownScope, OperationReference,
+    OperationStatus, PlatformError, PowerState, ResetType, Task, TaskState,
 };
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use carbide_secrets::credentials::{
@@ -27,9 +29,6 @@ use carbide_secrets::credentials::{
 use carbide_uuid::machine::{DpuMachineId, MachineId, MachineIdSubtypeTrait};
 use db::TransactionVending as _;
 use itertools::Itertools;
-use libredfish::Redfish;
-use libredfish::model::task::{Task, TaskState};
-use libredfish::model::update_service::TransferProtocolType;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem, NewBmcSuppression};
 use model::dpa_interface::{DpaInterfaceControllerState, DpaInterfaceType, DpaLockMode};
 use model::machine::{
@@ -54,7 +53,6 @@ const VANILLA_BFB_IMAGE_URI: &str =
     "carbide-pxe.forge//public/blobs/internal/aarch64/preingestion.bfb";
 const DPU_OS_TARGET: &str = "redfish/v1/UpdateService/FirmwareInventory/DPU_OS";
 const SIMPLE_UPDATE_ACTION: &str = "/redfish/v1/UpdateService/Actions/UpdateService.SimpleUpdate";
-const TASKS_COLLECTION: &str = "/redfish/v1/TaskService/Tasks";
 
 fn deconfiguring_dpus_after_host_reset(state: &ManagedHostStateSnapshot) -> ManagedHostState {
     ManagedHostState::Decommissioning {
@@ -547,29 +545,48 @@ pub(super) async fn handle_deconfiguring_dpus(
             ))
         }
         DeconfiguringDpuState::InstallingBfb => {
-            let redfish_client = ctx.services.create_redfish_client_from_machine(dpu).await?;
-            let task = redfish_client
-                .update_firmware_simple_update(
-                    VANILLA_BFB_IMAGE_URI,
-                    vec![DPU_OS_TARGET.to_string()],
-                    TransferProtocolType::HTTP,
-                )
-                .await
-                .map_err(|error| {
+            let bmc = ctx.services.connect_bmc(dpu).await?;
+            let outcome = async {
+                bmc.firmware()?
+                    .simple_update(&ImageUpdate {
+                        image_uri: VANILLA_BFB_IMAGE_URI.to_string(),
+                        component: FirmwareComponent::DpuOs,
+                    })
+                    .await
+            }
+            .await
+            .map_err(|error: PlatformError| {
+                StateHandlerError::GenericError(eyre::eyre!(
+                    "failed to install vanilla BFB on DPU {dpu_id}: {error}"
+                ))
+            })?;
+            let task_id = outcome
+                .references()
+                .next()
+                .map(OperationReference::encode_task_id)
+                .ok_or_else(|| {
                     StateHandlerError::GenericError(eyre::eyre!(
-                        "failed to install vanilla BFB on DPU {dpu_id}: {error}"
+                        "failed to install vanilla BFB on DPU {dpu_id}: SimpleUpdate returned no task"
                     ))
                 })?;
             Ok(transition_dpu(
-                DeconfiguringDpuState::WaitForInstallComplete { task_id: task.id },
+                DeconfiguringDpuState::WaitForInstallComplete { task_id },
             ))
         }
         DeconfiguringDpuState::WaitForInstallComplete { task_id } => {
-            let redfish_client = ctx.services.create_redfish_client_from_machine(dpu).await?;
+            let bmc = ctx.services.connect_bmc(dpu).await?;
             let install = format!("vanilla BFB install task {task_id} on DPU {dpu_id}");
-            let recovery_reason = match redfish_client.get_task(task_id).await {
+            let reference = OperationReference::decode_task_id(task_id).map_err(|error| {
+                let details = format!("failed to decode {install}: {error}");
+                StateHandlerError::GenericError(eyre::Report::new(error).wrap_err(details))
+            })?;
+            let expected_id = reference.redfish_task_id();
+            let recovery_reason = match bmc.task(&reference).await {
                 Ok(task) => {
-                    let is_install = task.id == *task_id
+                    let id_matches = expected_id
+                        .as_deref()
+                        .is_none_or(|expected| task.id == expected);
+                    let is_install = id_matches
                         && is_vanilla_bfb_install(&task).map_err(|error| {
                             let details =
                                 format!("failed to decode the request for {install}: {error}");
@@ -591,7 +608,7 @@ pub(super) async fn handle_deconfiguring_dpus(
                             Some(TaskState::New | TaskState::Starting | TaskState::Running) => {
                                 return Ok(StateHandlerOutcome::wait(format!(
                                     "waiting for {install} to complete: {}%",
-                                    task.percent_complete.unwrap_or_default()
+                                    task.percent_complete.flatten().unwrap_or_default()
                                 )));
                             }
                             Some(
@@ -599,9 +616,13 @@ pub(super) async fn handle_deconfiguring_dpus(
                                 | TaskState::Cancelled
                                 | TaskState::Killed),
                             ) => {
-                                let messages =
-                                    task.messages.iter().map(|msg| &msg.message).join("\n");
-                                format!("{install} failed with state {task_state}\n{messages}")
+                                let messages = task
+                                    .messages
+                                    .iter()
+                                    .flatten()
+                                    .filter_map(|msg| msg.message.as_deref())
+                                    .join("\n");
+                                format!("{install} failed with state {task_state:?}\n{messages}")
                             }
                             task_state => {
                                 return Err(StateHandlerError::GenericError(eyre::eyre!(
@@ -611,7 +632,13 @@ pub(super) async fn handle_deconfiguring_dpus(
                         }
                     }
                 }
-                Err(error) if error.not_found() => format!("{install} returned HTTP 404"),
+                Err(PlatformError::Bmc {
+                    status: status @ (404 | 410),
+                    ..
+                }) => format!("{install} returned HTTP {status}"),
+                Err(PlatformError::Unsupported) if expected_id.is_none() => {
+                    format!("{install} does not name a Task resource")
+                }
                 Err(error) => {
                     let details = format!("failed to poll {install}: {error}");
                     return Err(StateHandlerError::GenericError(
@@ -620,15 +647,18 @@ pub(super) async fn handle_deconfiguring_dpus(
                 }
             };
 
-            let replacement = find_vanilla_bfb_install(redfish_client.as_ref())
+            let scan_error = |error: eyre::Report| {
+                let details = format!(
+                    "{recovery_reason}\nfailed to scan for a replacement vanilla BFB install: {error:#}"
+                );
+                StateHandlerError::GenericError(error.wrap_err(details))
+            };
+            let tasks = bmc
+                .tasks()
                 .await
-                .map_err(|error| {
-                    let details = format!(
-                        "{recovery_reason}\nfailed to scan for a replacement vanilla BFB install: {error:#}"
-                    );
-                    StateHandlerError::GenericError(error.wrap_err(details))
-                })?;
-            let Some(replacement_id) = replacement else {
+                .map_err(|error| scan_error(eyre::Report::new(error)))?;
+            let replacement = select_vanilla_bfb_install(&tasks).map_err(scan_error)?;
+            let Some(replacement) = replacement else {
                 let address = dpu
                     .bmc_addr()
                     .ok_or_else(|| StateHandlerError::MissingData {
@@ -642,12 +672,20 @@ pub(super) async fn handle_deconfiguring_dpus(
                      --target {DPU_OS_TARGET}"
                 )));
             };
-            if replacement_id == *task_id {
+            if expected_id.as_deref() == Some(replacement.id.as_str())
+                || reference.redfish_task_uri().as_ref() == Some(&replacement.odata_id)
+            {
                 // The task may have appeared at the same ID between the poll and the scan.
                 return Ok(StateHandlerOutcome::wait(format!(
                     "found {install} in the task collection; will poll it again"
                 )));
             }
+            let replacement_id = OperationReference::RedfishTask {
+                uri: replacement.odata_id.clone(),
+                retry_after_seconds: None,
+                task: None,
+            }
+            .encode_task_id();
             Ok(transition_dpu(
                 DeconfiguringDpuState::WaitForInstallComplete {
                     task_id: replacement_id,
@@ -691,17 +729,7 @@ fn is_vanilla_bfb_install(task: &Task) -> Result<bool, serde_json::Error> {
         && body["Targets"] == serde_json::json!([DPU_OS_TARGET]))
 }
 
-async fn find_vanilla_bfb_install(client: &dyn Redfish) -> eyre::Result<Option<String>> {
-    let mut collection = client.get_collection(TASKS_COLLECTION.into()).await?;
-    let members = collection
-        .body
-        .remove("Members")
-        .ok_or_else(|| eyre::eyre!("expanded task collection is missing the members array"))?;
-    let tasks: Vec<Task> = serde_json::from_value(members)?;
-    select_vanilla_bfb_install(&tasks)
-}
-
-fn select_vanilla_bfb_install(tasks: &[Task]) -> eyre::Result<Option<String>> {
+fn select_vanilla_bfb_install(tasks: &[Arc<Task>]) -> eyre::Result<Option<&Task>> {
     let active = tasks.iter().filter(|task| {
         matches!(
             task.task_state,
@@ -718,7 +746,7 @@ fn select_vanilla_bfb_install(tasks: &[Task]) -> eyre::Result<Option<String>> {
                 task.id
             ))
         })? {
-            return Ok(Some(task.id.clone()));
+            return Ok(Some(task.as_ref()));
         }
     }
     Ok(None)
@@ -1164,19 +1192,24 @@ mod tests {
 
     use super::*;
 
-    fn task(id: &str, state: &str, method: &str, action: &str, body: Value) -> Task {
-        serde_json::from_value(json!({
-            "@odata.id": format!("{TASKS_COLLECTION}/{id}"),
-            "@odata.type": "#Task.v1_4_3.Task",
-            "Id": id,
-            "TaskState": state,
-            "Payload": {
-                "HttpOperation": method,
-                "TargetUri": action,
-                "JsonBody": body.to_string(),
-            },
-        }))
-        .unwrap()
+    const TASKS_COLLECTION: &str = "/redfish/v1/TaskService/Tasks";
+
+    fn task(id: &str, state: &str, method: &str, action: &str, body: Value) -> Arc<Task> {
+        Arc::new(
+            serde_json::from_value(json!({
+                "@odata.id": format!("{TASKS_COLLECTION}/{id}"),
+                "@odata.type": "#Task.v1_4_3.Task",
+                "Id": id,
+                "Name": id,
+                "TaskState": state,
+                "Payload": {
+                    "HttpOperation": method,
+                    "TargetUri": action,
+                    "JsonBody": body.to_string(),
+                },
+            }))
+            .unwrap(),
+        )
     }
 
     fn install_body() -> Value {
@@ -1228,7 +1261,12 @@ mod tests {
             install("running-z", "Running"),
             install("running-a", "Running"),
         ];
-        value_scenarios!(run = |tasks: Vec<Task>| select_vanilla_bfb_install(&tasks).unwrap();
+        value_scenarios!(
+            run = |tasks: Vec<Arc<Task>>| {
+                select_vanilla_bfb_install(&tasks)
+                    .unwrap()
+                    .map(|task| task.id.clone())
+            };
             "active beats earlier completed" {
                 [&history[..], &active[..]].concat() => Some("running-z".to_owned())
             }

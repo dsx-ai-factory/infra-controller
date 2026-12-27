@@ -312,6 +312,7 @@ impl From<rpc::forge::SkuStatus> for SkuStatus {
 
         SkuStatus {
             verify_request_time,
+            verify_request_revision: None,
             last_match_attempt,
             last_generate_attempt,
         }

@@ -9,11 +9,7 @@ nico-admin-cli-managed-host-show - Display managed host information
 ## SYNOPSIS
 
 ```text
-nico-admin-cli managed-host show [--help]
-[-a|--all] [-i|--ips]
-[-t|--instance-type-id] [-m|--more] [--fix]
-[--quarantine] [--max-width] [--extended]
-[--sort-by] [MACHINE]
+nico-admin-cli managed-host show [OPTIONS] [MACHINE]
 ```
 
 ## DESCRIPTION
@@ -66,17 +62,9 @@ For a header containing spaces, quote the whole COLUMN=WIDTH argument,
 e.g. "COLUMN NAME=40". An unmatched COLUMN is ignored with a warning
 listing the valid headers for this invocation.
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
 `--sort-by <SORT_BY> [default: primary-id]`
 
-Sort output by specified field
+Sort list output by the specified field
 
 *Possible values:*
 

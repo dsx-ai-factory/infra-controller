@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::time::Duration;
 
@@ -28,11 +28,13 @@ use carbide_uuid::network::NetworkSegmentId;
 use db::ConditionalWrite;
 use libredfish::{PowerState, RedfishError, SystemPowerControl};
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem, NewBmcSuppression};
+use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::dpa_interface::{DpaInterfaceControllerState, DpaInterfaceType, NewDpaInterface};
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::{
-    CleanupState, DecommissioningState, DeconfiguringHostState, MachineLastRebootRequestedMode,
-    ManagedHostState, SpdmMeasuringState,
+    CleanupState, DecommissioningState, DeconfiguringDpuState, DeconfiguringHostState,
+    MachineLastRebootRequestedMode, MachineMaintenanceOperation, ManagedHostState,
+    SpdmMeasuringState,
 };
 use state_controller::db_write_batch::DbWriteBatch;
 use state_controller::state_handler::{StateHandler, StateHandlerContext, StateHandlerError};
@@ -378,7 +380,7 @@ async fn decommission_and_allocation_serialize_in_both_commit_orders(pool: sqlx:
             "{scenario}",
         );
 
-        // Check the Ready handler's persisted decision without transition-driven
+        // Check the controller's persisted decision without transition-driven
         // requeues advancing the same host again while other tasks finish.
         env.run_machine_state_controller_iteration_without_requeue()
             .await;
@@ -404,7 +406,175 @@ async fn decommission_and_allocation_serialize_in_both_commit_orders(pool: sqlx:
 }
 
 #[crate::sqlx_test]
-async fn ready_instance_defers_decommission_until_release_cleanup_finishes(pool: sqlx::PgPool) {
+async fn decommission_takes_over_maintenance_and_power_managed_ready(pool: sqlx::PgPool) {
+    let mut config = get_config();
+    config.power_manager_options.enabled = true;
+    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+
+    for initial_state in [
+        ManagedHostState::Maintenance {
+            operation: MachineMaintenanceOperation::PowerOn,
+            request: None,
+        },
+        ManagedHostState::Ready,
+    ] {
+        let managed_host = create_managed_host(&env).await;
+        let host_id = managed_host.id.into();
+        let mut txn = env.db_txn().await;
+        if initial_state == ManagedHostState::Ready {
+            // Desired Off normally holds Ready before the controller dispatches lifecycle work.
+            let snapshot = managed_host.snapshot(&mut txn).await;
+            let options = snapshot.host_snapshot.status.power_options.unwrap();
+            db::power_options::update_desired_state(
+                &host_id,
+                model::power_manager::PowerState::Off,
+                &options.desired_power_state_version,
+                &mut txn,
+            )
+            .await
+            .unwrap();
+            txn.commit().await.unwrap();
+            env.run_machine_state_controller_iteration_without_requeue()
+                .await;
+            let host = managed_host.host().db_machine(&env.pool).await;
+            assert!(matches!(
+                host.controller_state_outcome,
+                Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason.contains("power manager")
+            ));
+        } else {
+            db::machine::update_state(&mut txn, &host_id, &initial_state)
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+        }
+
+        env.api
+            .decommission_managed_host(Request::new(DecommissionManagedHostRequest {
+                machine_id: Some(managed_host.id),
+            }))
+            .await
+            .unwrap();
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+
+        let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
+        let expected = ManagedHostState::Decommissioning {
+            decommissioning_state: DecommissioningState::SuppressingSiteExplorer,
+        };
+        assert_eq!(snapshot.managed_state, expected, "{initial_state}");
+        assert_eq!(
+            managed_host.dpu().db_machine(&env.pool).await.state.value,
+            expected,
+            "{initial_state}"
+        );
+        assert!(
+            !snapshot.host_snapshot.decommission_requested,
+            "{initial_state}"
+        );
+    }
+}
+
+#[crate::sqlx_test]
+async fn decommission_starts_cleanup_after_host_and_dpu_failures(
+    pool: sqlx::PgPool,
+) -> eyre::Result<()> {
+    use model::machine::{FailureCause, FailureDetails, FailureSource};
+
+    let env = create_test_env(pool).await;
+    let managed_host = create_managed_host(&env).await;
+    let mut txn = env.db_txn().await;
+    for id in [managed_host.id.into(), managed_host.dpu().id.into()] {
+        db::machine::update_failure_details_by_machine_id(
+            &id,
+            &mut txn,
+            FailureDetails {
+                cause: FailureCause::Discovery {
+                    err: "discovery failed".into(),
+                },
+                failed_at: chrono::Utc::now(),
+                source: FailureSource::Scout,
+            },
+        )
+        .await?;
+    }
+    txn.commit().await?;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let host = managed_host.host().db_machine(&env.pool).await;
+    assert!(matches!(host.state.value, ManagedHostState::Failed { .. }));
+
+    env.api
+        .decommission_managed_host(Request::new(DecommissionManagedHostRequest {
+            machine_id: Some(managed_host.id),
+        }))
+        .await?;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let snapshot = managed_host.snapshot(&mut env.db_reader()).await;
+    assert_eq!(
+        snapshot.managed_state,
+        ManagedHostState::Decommissioning {
+            decommissioning_state: DecommissioningState::SuppressingSiteExplorer,
+        }
+    );
+
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    for machine in [
+        &snapshot.host_snapshot.status,
+        &snapshot.dpu_snapshots[0].status,
+    ] {
+        assert_eq!(machine.failure_details.cause, FailureCause::NoError);
+        assert!(
+            db::bmc_suppression::find(
+                &env.pool,
+                machine.bmc_info.mac.unwrap(),
+                BmcSuppressionSubsystem::SiteExplorer,
+                BmcSuppressionSource::Decommissioning,
+            )
+            .await?
+            .is_some()
+        );
+    }
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn repeated_decommission_preserves_dpu_install_progress(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let managed_host = create_managed_host(&env).await;
+    let state = ManagedHostState::Decommissioning {
+        decommissioning_state: DecommissioningState::DeconfiguringDpus {
+            dpu_states: HashMap::from([(
+                managed_host.dpu().id,
+                DeconfiguringDpuState::WaitForInstallComplete {
+                    task_id: "JID_893866234996".into(),
+                },
+            )]),
+        },
+    };
+    let mut txn = env.db_txn().await;
+    db::machine::update_state(&mut txn, &managed_host.id.into(), &state)
+        .await
+        .unwrap();
+    let version = managed_host.host().db_machine(&mut txn).await.state.version;
+    txn.commit().await.unwrap();
+
+    env.api
+        .decommission_managed_host(Request::new(DecommissionManagedHostRequest {
+            machine_id: Some(managed_host.id),
+        }))
+        .await
+        .unwrap();
+
+    let host = managed_host.host().db_machine(&env.pool).await;
+    assert_eq!(host.state.value, state);
+    assert_eq!(host.state.version, version);
+    assert!(!host.decommission_requested);
+}
+
+#[crate::sqlx_test]
+async fn pending_decommission_is_deferred_while_an_instance_is_attached(pool: sqlx::PgPool) {
     let mut config = get_config();
     config.bom_validation.enabled = false;
     config.machine_validation_config.enabled = false;
@@ -458,10 +628,7 @@ async fn ready_instance_defers_decommission_until_release_cleanup_finishes(pool:
         .await
         .unwrap();
 
-    let mut cleanup_completed = false;
-    let mut returned_to_ready = false;
-    // Report the same reboot, network and cleanup observations as the release fixture,
-    // but stop at Ready before a requeue can consume the pending decommission.
+    // Drive release until the instance row is gone, checking the marker after each pass.
     for _ in 0..64 {
         managed_host.network_configured(&env).await;
         let mut txn = env.db_txn().await;
@@ -479,7 +646,6 @@ async fn ready_instance_defers_decommission_until_release_cleanup_finishes(pool:
             db::machine::update_cleanup_time(&snapshot.host_snapshot, &mut txn)
                 .await
                 .unwrap();
-            cleanup_completed = true;
         }
         txn.commit().await.unwrap();
 
@@ -492,16 +658,10 @@ async fn ready_instance_defers_decommission_until_release_cleanup_finishes(pool:
             "release consumed the pending decommission in {:?}",
             snapshot.managed_state,
         );
-        returned_to_ready = snapshot.managed_state == ManagedHostState::Ready;
-        if returned_to_ready {
-            assert!(snapshot.instance.is_none());
-        }
-        if returned_to_ready {
+        if snapshot.instance.is_none() {
             break;
         }
     }
-    assert!(cleanup_completed, "release must complete host cleanup");
-    assert!(returned_to_ready, "release must return the host to Ready");
     assert!(
         db::instance::find_by_id(&env.pool, instance_id)
             .await

@@ -10,7 +10,7 @@ at an observed tenant version
 ## SYNOPSIS
 
 ```text
-nico-admin-cli firmware nic tenant set [OPTIONS] --tenant-org-id <ID> --profile <ID> --if-version-match <VERSION>
+nico-admin-cli firmware nic tenant set --tenant-org-id <ID> --profile <ID> --if-version-match <VERSION>
 ```
 
 ## DESCRIPTION
@@ -61,7 +61,7 @@ tenant version: JSON/YAML returns one object with tenant_org_id,
 profile_id, and config_version; table/CSV returns Tenant Org ID, Tenant
 Version, and Profile ID. Output defaults to stdout. --output requires a
 path that does not exist and creates it before the write, even if the
-write fails. --sort-by and --extended have no effect.
+write fails.
 
 ## OPTIONS
 
@@ -79,24 +79,6 @@ controls
 
 Complete observed tenant version, such as V1-T1789080000000000; keep
 unchanged when repeating this request
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

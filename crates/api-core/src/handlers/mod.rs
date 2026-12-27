@@ -47,6 +47,7 @@ pub(super) mod expected_switch;
 pub(super) mod extension_service;
 pub(super) mod finder;
 pub(super) mod firmware;
+pub(super) mod firmware_baseline;
 pub(super) mod health;
 pub(super) mod host_reprovisioning;
 pub(super) mod host_state;
@@ -73,6 +74,8 @@ pub(super) mod measured_boot;
 pub(super) mod mlx_admin;
 pub(super) mod mlx_device_identity;
 mod mlx_device_report;
+#[cfg(test)]
+pub(crate) use mlx_device_report::INVENTORY_LOCK_ORDER_TEST;
 pub(super) mod network_devices;
 pub(super) mod network_security_group;
 pub(super) mod network_segment;
@@ -130,8 +133,9 @@ pub(crate) async fn resolve_machine_interface_for_test(
 pub(crate) async fn process_scout_req_for_test(
     api: &crate::Api,
     machine_id: carbide_uuid::machine::HostMachineId,
+    host_version: config_version::ConfigVersion,
 ) -> crate::CarbideResult<rpc::forge_agent_control_response::Action> {
-    svpc::process_scout_req(api, machine_id).await
+    svpc::process_scout_req(api, machine_id, host_version, || Ok(())).await
 }
 
 /// Exposes the private scout update path to crate-level database race tests.

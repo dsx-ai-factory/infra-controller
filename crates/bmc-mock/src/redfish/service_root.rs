@@ -110,6 +110,7 @@ impl ServiceRootState {
         let response = builder
             .managers(redfish::manager::collection().odata_id.as_ref())
             .update_service(redfish::update_service::resource().odata_id.as_ref())
+            .tasks(redfish::task_service::resource().odata_id.as_ref())
             .telemetry_service(redfish::telemetry_service::resource().odata_id.as_ref())
             .into_json();
 
@@ -250,6 +251,14 @@ mod tests {
             ),
             (
                 HardwareType::GenericSupermicro,
+                Some("Supermicro"),
+                Some("Super Server"),
+                "1.17.0",
+                true,
+                true,
+            ),
+            (
+                HardwareType::SupermicroX13,
                 Some("Supermicro"),
                 Some("Super Server"),
                 "1.17.0",

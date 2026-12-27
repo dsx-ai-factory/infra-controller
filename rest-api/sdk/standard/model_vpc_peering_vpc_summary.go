@@ -231,9 +231,21 @@ func (o VpcPeeringVpcSummary) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *VpcPeeringVpcSummary) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varVpcPeeringVpcSummary := _VpcPeeringVpcSummary{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varVpcPeeringVpcSummary)
+
+	if err != nil {
+		return err
+	}
+
+	*o = VpcPeeringVpcSummary(varVpcPeeringVpcSummary)
+
+	return err
+}
+
+func (o *VpcPeeringVpcSummary) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -242,11 +254,12 @@ func (o *VpcPeeringVpcSummary) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into VpcPeeringVpcSummary")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -262,17 +275,13 @@ func (o *VpcPeeringVpcSummary) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varVpcPeeringVpcSummary := _VpcPeeringVpcSummary{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varVpcPeeringVpcSummary)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcPeeringVpcSummary)
 	if err != nil {
 		return err
 	}
 
 	*o = VpcPeeringVpcSummary(varVpcPeeringVpcSummary)
-
-	return err
+	return nil
 }
 
 type NullableVpcPeeringVpcSummary struct {

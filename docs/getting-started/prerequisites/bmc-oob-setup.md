@@ -74,7 +74,7 @@ Before ingesting hosts, you must also configure the credentials NICo will set on
 - **Host UEFI password**: Per-device UEFI password for managed hosts
 - **DPU UEFI password**: Per-device UEFI password for managed DPUs
 
-These are configured via `nico-admin-cli` after NICo is deployed. Refer to the [Ingesting Hosts](../../provisioning/ingesting-hosts.md) page for the credential setup commands.
+After deploying NICo, configure these credentials with `nico-admin-cli`. Refer to [Ingesting Hosts](../../provisioning/ingesting-hosts.md) for the commands.
 
 Host ingestion does not start until these credentials are set. Site Explorer verifies the
 site-wide BMC root and both UEFI site defaults before contacting any BMC, and
@@ -84,12 +84,12 @@ refer to [Set the site-wide BMC root credential](../../manuals/dpf.md#36-set-the
 
 ## BMC Redfish Requirements
 
-NICo communicates with host BMCs and DPU BMCs exclusively via Redfish. The BMC must support the following Redfish operations:
+NICo uses Redfish to manage host and DPU BMCs. Some platforms also require direct IPMI connectivity for restarts or resets. Check the following requirements for each platform:
 
 | Operation | Purpose |
 |---|---|
 | Power control | Power on, power off, and reset managed hosts and DPUs. |
-| Boot order configuration | Set UEFI boot order (DPU first). |
+| Boot order configuration | Put the selected boot interface first in the UEFI boot order. |
 | UEFI Secure Boot toggle | Enable/disable Secure Boot |
 | Firmware inventory | Inventory UEFI, BMC, and NIC firmware versions. |
 | Firmware update | Apply firmware updates out-of-band. |
@@ -97,3 +97,5 @@ NICo communicates with host BMCs and DPU BMCs exclusively via Redfish. The BMC m
 | IPv6 | Support the IPv6 protocol; used for BMC communication. |
 
 For a complete list of Redfish endpoints and required response fields, refer to the [Redfish Endpoints Reference](../../architecture/redfish/endpoints_reference.md) page.
+
+To test compiled drivers on isolated hardware, refer to [Validating Drivers Against a Live BMC with `bmc-validate`](../../development/new_hardware_support.md#validating-drivers-against-a-live-bmc-with-bmc-validate). To verify site rules, credentials, and proxy routing before rollout, refer to [Configuring BMC Drivers](../../configuration/bmc-drivers.md).

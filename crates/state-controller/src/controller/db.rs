@@ -25,6 +25,7 @@ use sqlx::PgConnection;
 use crate::controller::{
     ControllerIteration, ControllerIterationId, LockedControllerIteration, QueuedObject,
 };
+use crate::io::StateControllerIO;
 
 /// Inserts a new entry into the iteration table
 async fn create_iteration(
@@ -171,6 +172,35 @@ pub async fn queue_objects(
     Ok(num_enqueued)
 }
 
+/// Hold an unclaimed queue entry so a controller cannot start handling the
+/// object before the caller commits. A missing entry is queued on commit.
+/// An active processor or a competing enqueue returns false. A locked entry
+/// returns a lock error and a concurrent insertion can wait up to the caller's
+/// statement timeout.
+///
+/// # Arguments
+/// * `txn` - Transaction that must finish changing the object before a processor claims it.
+/// * `object_id` - Object whose controller handler must be idle.
+pub async fn try_lock_idle_object<IO: StateControllerIO>(
+    txn: &mut ::db::Transaction<'_>,
+    object_id: &IO::ObjectId,
+) -> Result<bool, DatabaseError> {
+    let table = IO::DB_QUEUED_OBJECTS_TABLE_NAME;
+    let id = object_id.to_string();
+    let mut query = sqlx::QueryBuilder::new("SELECT processed_by IS NULL FROM ");
+    query.push(table).push(" WHERE object_id = ").push_bind(&id);
+    query.push(" FOR UPDATE NOWAIT");
+    if let Some(unclaimed) = query
+        .build_query_scalar()
+        .fetch_optional(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::new("StateController::try_lock_idle_object", error))?
+    {
+        return Ok(unclaimed);
+    }
+    Ok(queue_objects(txn, table, std::slice::from_ref(&id)).await? == 1)
+}
+
 /// Fetches all objects which have been queued for execution
 #[cfg(any(test, feature = "test-support"))]
 pub async fn fetch_queued_objects(
@@ -275,8 +305,82 @@ mod tests {
     use sqlx::Connection;
 
     use super::*;
-    use crate::io::StateControllerIO;
     use crate::tests::{TestStateControllerIO, create_test_state_controller_tables};
+
+    /// A processor racing an outside state change can claim both an existing
+    /// entry and a newly enqueued one only after the change commits.
+    #[carbide_macros::sqlx_test]
+    async fn idle_queue_lock_excludes_processor_until_commit(
+        pool: sqlx::PgPool,
+    ) -> eyre::Result<()> {
+        create_test_state_controller_tables(&pool).await;
+        let table = TestStateControllerIO::DB_QUEUED_OBJECTS_TABLE_NAME;
+        let queued = "already-queued".to_string();
+        let missing = "new-to-queue".to_string();
+        let mut processor = pool.acquire().await?;
+        // A concurrent enqueue can be invisible to SELECT while still owning
+        // the unique index entry. Its uncommitted row must not grant ownership.
+        let mut enqueue = pool.txn_begin().await?;
+        queue_objects(&mut enqueue, table, std::slice::from_ref(&missing)).await?;
+        let mut competing = pool.txn_begin().await?;
+        sqlx::query("SET LOCAL lock_timeout = '100ms'")
+            .execute(competing.as_mut())
+            .await?;
+        assert!(
+            try_lock_idle_object::<TestStateControllerIO>(&mut competing, &missing)
+                .await
+                .unwrap_err()
+                .is_lock_not_available()
+        );
+        competing.rollback().await?;
+        enqueue.rollback().await?;
+
+        // An outside state change can now insert the entry, but rolling it
+        // back must leave the processor with no new object to handle.
+        let mut change = pool.txn_begin().await?;
+        assert!(try_lock_idle_object::<TestStateControllerIO>(&mut change, &missing).await?);
+        change.rollback().await?;
+        assert!(
+            fetch_queued_objects(&mut processor, table)
+                .await?
+                .is_empty()
+        );
+
+        // Acquiring an existing entry and creating a missing entry each exclude
+        // the processor through commit. Both are available in its next claim.
+        queue_objects(&mut processor, table, std::slice::from_ref(&queued)).await?;
+
+        let mut change = pool.txn_begin().await?;
+        for id in [&queued, &missing] {
+            assert!(try_lock_idle_object::<TestStateControllerIO>(&mut change, id).await?);
+        }
+        // A second changer must get NOWAIT's lock error on a visible entry.
+        // The earlier insert conflict uses a different unique-index wait.
+        let mut contender = pool.txn_begin().await?;
+        sqlx::raw_sql("SET LOCAL statement_timeout = 0; SET LOCAL lock_timeout = 0")
+            .execute(contender.as_mut())
+            .await?;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                try_lock_idle_object::<TestStateControllerIO>(&mut contender, &queued),
+            )
+            .await?
+            .unwrap_err()
+            .is_lock_not_available()
+        );
+        contender.rollback().await?;
+        let lease = Duration::from_secs(300);
+        assert!(
+            acquire_queued_objects(&mut processor, table, 2, "processor", lease)
+                .await?
+                .is_empty()
+        );
+        change.commit().await?;
+        let claimed = acquire_queued_objects(&mut processor, table, 2, "processor", lease).await?;
+        assert_eq!(claimed.len(), 2);
+        Ok(())
+    }
 
     #[carbide_macros::sqlx_test]
     async fn controller_queries_survive_added_columns(pool: sqlx::PgPool) -> eyre::Result<()> {

@@ -186,10 +186,10 @@ fn validate_expected_machine_for_insert(machine: &ExpectedMachine) -> Result<(),
 
 /// Validate retain-hbn-config-on-boot configuration rules.
 ///
-/// A machine with a retain-hbn-config-on-boot is meant to be able to perform
-/// a full power cycle while NICo, including its DHCP service, is entirely offline. A control-plane machine must complete a full power-on cycle while the
-/// Therefore, the host BMC, and DPU BMC, and BMC must all be configured as
-/// `Fixed` or `Retained` interfaces.
+/// This designation lets a configured machine power-cycle while NICo and its
+/// DHCP service are offline. The Host BMC, DPU BMC, and DPU OS therefore need
+/// `Fixed`, `Retained`, or `Preserved` addresses. The learned policies provide
+/// those addresses after initial DHCP, not before the first allocation.
 ///
 /// The Host BMC is judged through `effective_host_bmc`, because
 /// `normalize_host_bmc` deliberately leaves a legacy-only declaration in the
@@ -209,7 +209,7 @@ fn validate_retain_hbn_config_on_boot_designation(
     let host_bmc = machine.effective_host_bmc();
     if host_bmc.resolved_ip_allocation() == ExpectedInterfaceIpAllocation::Dynamic {
         return Err(CarbideError::InvalidArgument(format!(
-            "host bmc {}: a control-plane machine requires a fixed or retained \
+            "host bmc {}: a control-plane machine requires a fixed, retained, or preserved \
              ip_allocation on every {} interface, not dynamic",
             host_bmc.identity(),
             host_bmc.role,
@@ -229,8 +229,8 @@ fn validate_retain_hbn_config_on_boot_designation(
                 .any(|interface| interface.role == required)
             {
                 return Err(CarbideError::InvalidArgument(format!(
-                    "a control-plane machine must declare a {required} interface with a fixed or \
-                     retained ip_allocation, because an undeclared one uses dynamic"
+                    "a control-plane machine must declare a {required} interface with a fixed, \
+                     retained, or preserved ip_allocation, because an undeclared one uses dynamic"
                 )));
             }
         }
@@ -243,9 +243,17 @@ fn validate_retain_hbn_config_on_boot_designation(
         ) {
             continue;
         }
+        if interface.ip_allocation == Some(ExpectedInterfaceIpAllocation::Preserved) {
+            interface.require_mac_address().map_err(|message| {
+                CarbideError::InvalidArgument(format!(
+                    "interfaces entry {}: preserved management allocation requires a DHCP-addressable MAC for retainHbnConfigOnBoot: {message}",
+                    interface.identity(),
+                ))
+            })?;
+        }
         if interface.resolved_ip_allocation() == ExpectedInterfaceIpAllocation::Dynamic {
             return Err(CarbideError::InvalidArgument(format!(
-                "interfaces entry {}: a control-plane machine requires a fixed or retained \
+                "interfaces entry {}: a control-plane machine requires a fixed, retained, or preserved \
                  ip_allocation on every {} interface, not dynamic",
                 interface.identity(),
                 interface.role,
@@ -284,6 +292,7 @@ impl<'a> ExpectedMachineWrite<'a> {
         machine: ExpectedMachine,
     ) -> Result<Self, CarbideError> {
         validate_expected_machine_for_insert(&machine)?;
+        validate_preserved_interface_topology(txn, &machine).await?;
         let changed_loopbacks = changed_loopbacks_for_update(txn, &machine).await?;
         validate_loopback_ownership(txn, common_pools, &changed_loopbacks).await?;
         Ok(Self {
@@ -579,13 +588,20 @@ pub(crate) async fn delete(
 ) -> Result<tonic::Response<()>, tonic::Status> {
     log_request_data(&request);
 
+    let request = request.into_inner();
+    let allow_delete = request.allow_delete_with_actual_inventory;
     let req: ExpectedMachineRequest = request
-        .into_inner()
         .try_into()
         .map_err(|e| CarbideError::InvalidArgument(format!("{}", e)))?;
 
     let mut txn = api.txn_begin().await?;
 
+    let mac = db::expected_machine::find_mac_for_delete(&mut txn, &req)
+        .await
+        .map_err(CarbideError::from)?;
+    if !allow_delete {
+        check_removal(&mut txn, &[mac]).await?;
+    }
     db::expected_machine::delete(&mut txn, &req)
         .await
         .map_err(CarbideError::from)?;
@@ -824,6 +840,13 @@ async fn apply_machine_patches(
     }
     let mut txn = api.txn_begin().await?;
     let mut preallocations = Vec::new();
+    if patches.len() > 1 {
+        let ids = patches
+            .iter()
+            .map(|patch| patch.expected_machine_id)
+            .collect::<Vec<_>>();
+        db::expected_machine::lock_batch_for_update(&mut txn, &ids).await?;
+    }
     for patch in patches {
         match apply_machine_patch(&mut txn, &api.common_pools, patch, &preallocator).await {
             Ok(applied) => preallocations.extend(applied),
@@ -967,8 +990,12 @@ pub(crate) async fn replace_all(
     api: &Api,
     request: tonic::Request<rpc::ExpectedMachineList>,
 ) -> Result<tonic::Response<()>, tonic::Status> {
-    log_request_data(&request);
     let request = request.into_inner();
+    log_request_data_redacted(format!(
+        "entry_count={}, allow_delete_with_actual_inventory={}",
+        request.expected_machines.len(),
+        request.allow_delete_with_actual_inventory,
+    ));
 
     let mut txn = api.txn_begin().await?;
     let previous = db::expected_machine::find_all_for_replace(&mut txn).await?;
@@ -1004,6 +1031,14 @@ pub(crate) async fn replace_all(
         parsed_replacements.push(write);
     }
 
+    if !request.allow_delete_with_actual_inventory {
+        let removed = previous
+            .into_iter()
+            .map(|machine| machine.bmc_mac_address)
+            .filter(|mac| !seen_bmc_macs.contains(mac))
+            .collect::<Vec<_>>();
+        check_removal(&mut txn, &removed).await?;
+    }
     db::expected_machine::clear(&mut txn).await?;
     for write in parsed_replacements {
         // Replace-all returns the database's insertion error directly, unlike Add.
@@ -1027,6 +1062,7 @@ pub(crate) async fn get_all(
 
     Ok(tonic::Response::new(rpc::ExpectedMachineList {
         expected_machines: expected_machine_list.into_iter().map(Into::into).collect(),
+        allow_delete_with_actual_inventory: false,
     }))
 }
 
@@ -1064,20 +1100,97 @@ pub(crate) async fn get_all_unexpected_machines(
     Ok(tonic::Response::new(list))
 }
 
-/// Deletes every expected machine row.
+/// Deletes every expected machine row unless a BMC MAC has actual inventory.
 pub(crate) async fn delete_all(
     api: &Api,
     request: tonic::Request<()>,
 ) -> Result<tonic::Response<()>, tonic::Status> {
     log_request_data(&request);
-
     let mut txn = api.txn_begin().await?;
-
+    let macs = db::expected_machine::find_all_for_replace(&mut txn)
+        .await
+        .map_err(CarbideError::from)?
+        .into_iter()
+        .map(|machine| machine.bmc_mac_address)
+        .collect::<Vec<_>>();
+    check_removal(&mut txn, &macs).await?;
     db::expected_machine::clear(&mut txn).await?;
 
     txn.commit().await?;
 
     Ok(tonic::Response::new(()))
+}
+
+/// Rejects the entire removal if any of the candidate BMC MACs still has actual inventory.
+/// Read actual inventory once in the removal transaction. Site Explorer records endpoints
+/// without the expected-inventory lock, so an endpoint recorded after this read does not block.
+async fn check_removal(
+    txn: &mut sqlx::PgConnection,
+    macs: &[MacAddress],
+) -> Result<(), CarbideError> {
+    if macs.is_empty() {
+        return Ok(());
+    }
+
+    let blockers = db::expected_machine::find_macs_with_actual_inventory(txn, macs).await?;
+    if blockers.is_empty() {
+        return Ok(());
+    }
+    Err(CarbideError::FailedPrecondition(removal_error_message(
+        &blockers,
+    )))
+}
+
+/// Shows the first ten blockers and the full count when the diagnostic is truncated.
+fn removal_error_message(blockers: &[MacAddress]) -> String {
+    const MAX_SHOWN: usize = 10;
+    let macs = blockers
+        .iter()
+        .take(MAX_SHOWN)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let count = if blockers.len() > MAX_SHOWN {
+        format!(" ({} total)", blockers.len())
+    } else {
+        String::new()
+    };
+    format!(
+        "cannot remove expected machines: these BMC MACs still have a machine or explored endpoint: {macs}{count}"
+    )
+}
+
+/// Reject Preserved when discovery has already identified a DPU-served Host
+/// link. `machine` is the proposed inventory and `txn` reads its current physical
+/// associations. A simultaneous discovery/policy edit remains separate work.
+async fn validate_preserved_interface_topology(
+    txn: &mut sqlx::PgConnection,
+    machine: &ExpectedMachine,
+) -> Result<(), CarbideError> {
+    let host_bmc = machine.effective_host_bmc();
+    for declaration in machine
+        .data
+        .interfaces
+        .iter()
+        .chain(std::iter::once(&host_bmc))
+    {
+        if declaration.ip_allocation != Some(ExpectedInterfaceIpAllocation::Preserved) {
+            continue;
+        }
+        let Some(mac) = declaration.mac_address else {
+            continue;
+        };
+        for interface in db::machine_interface::find_by_mac_address(&mut *txn, mac).await? {
+            if interface.attached_dpu_machine_id.is_some()
+                && interface.attached_dpu_machine_id.map(Into::into) != interface.machine_id
+            {
+                return Err(CarbideError::InvalidArgument(format!(
+                    "preserved is not supported for DPU-backed host admin interface {mac}; its IP follows the host when its primary DPU changes",
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reject invalid expected-interface allocation and primary declarations.
@@ -1699,6 +1812,11 @@ async fn process_batch_operations(
     let mut ordered_results = Vec::with_capacity(prepared.len());
     let mut preallocations = Vec::new();
 
+    if op.is_update() && prepared.len() > 1 {
+        let ids = prepared.iter().map(|(_, _, id, _)| *id).collect::<Vec<_>>();
+        db::expected_machine::lock_batch_for_update(&mut txn, &ids).await?;
+    }
+
     for (request_index, machine, id, parsed_mac) in prepared {
         let (result_machine, operation_preallocations) = match apply_operation(
             op,
@@ -1796,6 +1914,34 @@ mod tests {
     use carbide_test_support::{Case, Check, check_cases, check_values};
 
     use super::*;
+
+    /// Tests the display boundary without provisioning eleven live machines.
+    #[test]
+    fn removal_error_message_bounds_blocker_list() {
+        let blockers = (0xaa..=0xb4)
+            .map(|suffix| MacAddress::new([0, 0x11, 0x22, 0x33, 0x44, suffix]))
+            .collect::<Vec<_>>();
+        let first_ten = "cannot remove expected machines: these BMC MACs still have a machine or explored endpoint: \
+                         00:11:22:33:44:AA, 00:11:22:33:44:AB, 00:11:22:33:44:AC, \
+                         00:11:22:33:44:AD, 00:11:22:33:44:AE, 00:11:22:33:44:AF, \
+                         00:11:22:33:44:B0, 00:11:22:33:44:B1, 00:11:22:33:44:B2, \
+                         00:11:22:33:44:B3";
+        check_values(
+            [
+                Check {
+                    scenario: "ten blockers fit without a total",
+                    input: &blockers[..10],
+                    expect: first_ten.to_string(),
+                },
+                Check {
+                    scenario: "eleven omit the last MAC but show the total",
+                    input: blockers.as_slice(),
+                    expect: format!("{first_ten} (11 total)"),
+                },
+            ],
+            removal_error_message,
+        );
+    }
 
     #[test]
     fn fixed_addresses_must_identify_a_single_interface() {
@@ -1929,6 +2075,16 @@ mod tests {
                     expect: Yields(()),
                 },
                 Case {
+                    scenario: "DPU OS explicitly preserved",
+                    input: (
+                        Some(true),
+                        ExpectedInterfaceRole::DpuOs,
+                        Some(ExpectedInterfaceIpAllocation::Preserved),
+                        false,
+                    ),
+                    expect: Yields(()),
+                },
+                Case {
                     scenario: "host data NIC stays unconstrained",
                     input: (Some(true), ExpectedInterfaceRole::Host, None, false),
                     expect: Yields(()),
@@ -1968,6 +2124,34 @@ mod tests {
                 .map_err(drop)
             },
         );
+    }
+
+    /// A name-only inventory entry cannot preserve a DHCP-learned management
+    /// address: DHCP matches declarations by MAC, not the Astra interface name.
+    #[test]
+    fn retain_hbn_preserved_management_requires_a_mac() {
+        let mut machine = ExpectedMachine {
+            id: None,
+            bmc_mac_address: "02:00:00:00:00:01".parse().unwrap(),
+            data: ExpectedMachineData {
+                dpu_policy: HostDpuPolicy::Ignore,
+                interfaces: vec![ExpectedInterface {
+                    physical_ifname: Some("enp1s0".into()),
+                    role: ExpectedInterfaceRole::DpuOs,
+                    ip_allocation: Some(ExpectedInterfaceIpAllocation::Preserved),
+                    ..Default::default()
+                }],
+                host_lifecycle_profile: model::expected_machine::HostLifecycleProfile {
+                    retain_hbn_config_on_boot: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        };
+        let error = validate_retain_hbn_config_on_boot_designation(&machine).unwrap_err();
+        assert!(error.to_string().contains("MAC"));
+        machine.data.interfaces[0].mac_address = Some("02:00:00:00:00:02".parse().unwrap());
+        validate_retain_hbn_config_on_boot_designation(&machine).unwrap();
     }
 
     /// A DPU interface that is never declared takes a dynamic lease when its MAC

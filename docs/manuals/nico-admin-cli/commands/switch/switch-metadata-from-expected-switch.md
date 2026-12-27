@@ -11,8 +11,7 @@ Metadata from Expected-Switch to Switch
 
 ```text
 nico-admin-cli switch metadata from-expected-switch
-[--replace-all] [--extended] [--sort-by]
-[-h|--help] <SWITCH>
+[--replace-all] [-h|--help] <SWITCH>
 ```
 
 ## DESCRIPTION
@@ -33,24 +32,6 @@ exist on the Switch will be added. - If set, the Switches Metadata will
 be set to the same values as they would if the Switch would get freshly
 ingested. Metadata that is currently set on the Switch will be
 overridden.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

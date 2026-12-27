@@ -19,6 +19,10 @@ import (
 const (
 	authModeAudit   = "AUDIT"
 	authModeEnforce = "ENFORCE"
+
+	// unidentified stands in for the caller's identity in logs when no
+	// identity could be read from its certificate.
+	unidentified = "unidentified"
 )
 
 // certificateAuthorizer verifies the client chain and exact SPIFFE URI at the
@@ -107,6 +111,9 @@ func (s *Server) authorizeCertificateRequest(next http.Handler) http.Handler {
 			reason = "SPIFFE identity is not allowed"
 		}
 		if reason != "" {
+			if identity == "" {
+				identity = unidentified
+			}
 			core.GetLogger(r.Context()).WithField("authorization_mode", a.mode).
 				WithField("service_identity", identity).WithField("rejection_reason", reason).
 				Warn("certificate issuance authorization rejected caller")

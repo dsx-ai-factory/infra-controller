@@ -10,8 +10,8 @@ managed host
 ## SYNOPSIS
 
 ```text
-nico-admin-cli managed-host decommission [--extended]
-[--sort-by] [-h|--help] <MACHINE_ID>
+nico-admin-cli managed-host decommission [-h|--help]
+<MACHINE_ID>
 ```
 
 ## DESCRIPTION
@@ -20,31 +20,13 @@ Start decommissioning a managed host
 
 ## OPTIONS
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
 Print help (see a summary with '-h')
 
 `<MACHINE_ID>`
 
-ID of the managed host to decommission. It must be ready and have no
+ID of the managed host to decommission. It must have no attached
 instance
 
 ## Examples

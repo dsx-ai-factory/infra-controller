@@ -529,7 +529,7 @@ func operationFrom(
 func upgradeFirmwareOperationFrom(
 	upgrade *pb.UpgradeFirmwareRequest,
 ) (*operationrun.Operation, error) {
-	if upgrade.GetDeviceCredentialOverrides() != nil {
+	if upgrade.GetDeviceCredentialOverrides() != nil || upgrade.GetReuseCredentialsForTargetPower() {
 		return nil, fmt.Errorf("operation runs do not support device credential overrides")
 	}
 

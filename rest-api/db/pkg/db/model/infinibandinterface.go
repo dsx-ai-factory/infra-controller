@@ -127,6 +127,8 @@ type InfiniBandInterfaceClearInput struct {
 	VirtualFunctionId     bool
 	PhysicalGUID          bool
 	GUID                  bool
+	// Deleted clears the soft-delete timestamp.
+	Deleted bool
 }
 
 // InfiniBandInterfaceFilterInput input parameters for Filter method
@@ -135,6 +137,7 @@ type InfiniBandInterfaceFilterInput struct {
 	SiteIDs                []uuid.UUID
 	InfiniBandPartitionIDs []uuid.UUID
 	InstanceIDs            []uuid.UUID
+	TenantIDs              []uuid.UUID
 	Statuses               []string
 	Devices                []string
 	Vendors                []string
@@ -142,6 +145,8 @@ type InfiniBandInterfaceFilterInput struct {
 	PhysicalGUIDs          []string
 	GUIDs                  []string
 	SearchQuery            *string
+	// IncludeDeleted returns soft-deleted rows in addition to active rows.
+	IncludeDeleted bool
 }
 
 var _ bun.BeforeAppendModelHook = (*InfiniBandInterface)(nil)
@@ -231,8 +236,16 @@ func (ibisd InfiniBandInterfaceSQLDAO) GetAll(ctx context.Context, tx *db.Tx, fi
 	ibis := []InfiniBandInterface{}
 
 	query := db.GetIDB(tx, ibisd.dbSession).NewSelect().Model(&ibis)
+	if filter.IncludeDeleted {
+		query = query.WhereAllWithDeleted()
+	}
 	if filter.InstanceIDs != nil {
 		query = query.Where("ibi.instance_id IN (?)", bun.In(filter.InstanceIDs))
+	}
+	if filter.TenantIDs != nil {
+		query = query.
+			Join("JOIN instance AS fi ON fi.id = ibi.instance_id AND fi.deleted IS NULL").
+			Where("fi.tenant_id IN (?)", bun.In(filter.TenantIDs))
 	}
 	if filter.SiteIDs != nil {
 		query = query.Where("ibi.site_id IN (?)", bun.In(filter.SiteIDs))
@@ -416,10 +429,19 @@ func (ibisd InfiniBandInterfaceSQLDAO) Clear(ctx context.Context, tx *db.Tx, inp
 		updatedFields = append(updatedFields, "guid")
 	}
 
+	if input.Deleted {
+		ibi.Deleted = nil
+		updatedFields = append(updatedFields, "deleted")
+	}
+
 	if len(updatedFields) > 0 {
 		updatedFields = append(updatedFields, "updated")
 
-		_, err := db.GetIDB(tx, ibisd.dbSession).NewUpdate().Model(ibi).Column(updatedFields...).Where("id = ?", ibi.ID).Exec(ctx)
+		query := db.GetIDB(tx, ibisd.dbSession).NewUpdate().Model(ibi).Column(updatedFields...).Where("id = ?", ibi.ID)
+		if input.Deleted {
+			query = query.WhereAllWithDeleted()
+		}
+		_, err := query.Exec(ctx)
 		if err != nil {
 			return nil, err
 		}

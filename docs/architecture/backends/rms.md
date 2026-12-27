@@ -1,4 +1,4 @@
-# Rack Management Service (RMS) Backend <Badge intent="info">v2.2</Badge> <Badge intent="launch" minimal>New</Badge>
+# Rack Management Service (RMS) Backend <Badge intent="info">v2.2</Badge>
 
 NICo delegates rack-level hardware operations to the **Rack Management Service (RMS)**, a
 separate service that owns the protocols each device class speaks. NICo decides *what* should
@@ -59,8 +59,10 @@ RMS runs as its own Deployment in its own namespace, alongside NICo rather than 
   `/etc/rms/config.toml`.
 - **Persistence** uses a database and user separate from NICo's on the same PostgreSQL cluster,
   which keeps RMS migrations, permissions, and restore decisions independent of NICo's.
-- **Certificates** come from the same cert-manager issuer that signs NICo's own certificate,
-  which is what lets the two services complete mutual TLS without extra configuration.
+- **Certificates** are issued by cert-manager from the same certificate authority that signs
+  NICo's own certificate, which is what lets the two services complete mutual TLS without
+  extra configuration. The reference installation issues the RMS certificate from the
+  `site-issuer` ClusterIssuer, with or without Vault.
 
 ### Transport and Trust
 
@@ -80,8 +82,8 @@ differs by hop:
 
 NICo does not need a dedicated RMS client certificate. The RMS client library discovers
 NICo's own SPIFFE certificate mount and presents it to RMS, and because the RMS server
-certificate is minted from the same issuer, both directions verify. Supplying explicit
-certificate paths is an override for sites that want different material.
+certificate is signed by the same certificate authority, both directions verify. Supplying
+explicit certificate paths is an override for sites that want different material.
 
 ### RMS APIs NICo Calls
 
@@ -220,6 +222,75 @@ RMS then reads the artifact URLs from the manifest body that NICo forwarded and 
 artifact payloads itself. The payloads do not pass through NICo. The artifact host must
 therefore be reachable from the RMS namespace.
 
+## NVSwitch and NVLink Requirements
+
+NICo ingests and configures NVSwitches through the `[component_manager]` NVSwitch backend, and
+only the `rms` backend supports those steps. NVLink partitioning calls NMX-C directly, but for
+hosts in a rack it needs the switch state that RMS reports.
+
+### NVSwitch Ingestion
+
+After BMC time sync, preingestion checks that the NVSwitch backend is
+initialized and supports NVOS password rotation. The default `rms` backend
+supports rotation. The `nsm` and `mock` backends leave the switch at this step.
+
+With an initialized RMS backend, a confirmed NVOS password version lets the
+switch skip the rotation call and continue to switch certificate setup, which
+also uses RMS, and then to firmware checks. First-time rotation requires a
+reachable RMS service and a published site password version. Refer to
+[Start the Rotation](../../operations/nvos-password-rotation.md#start-the-rotation).
+After preingestion completes, Site Explorer can create an eligible switch when
+`[site_explorer] create_switches = true` (the default).
+
+### NMX-C Configuration
+
+The rack's NVLink Domain waits in `Discovering` until every declared position
+has a discovered tray and every declared switch is Ready. It then runs
+maintenance, whose `ConfigureNmxCluster` step installs switch certificates and
+configures NMX-C through RMS. RMS selects the primary switch, and NICo records
+it with each switch's Fabric Manager status. NICo reads `rack_hardware_topology`
+from the profile of the member rack with the lowest rack group index. If that
+field is missing, the Domain moves to `Error`.
+
+This step also moves the Domain to `Error` when the component manager is not
+configured or an RMS certificate or Fabric Manager job fails. The Domain stays
+in `Error` until a new maintenance request for the rack is accepted. Refer to
+[ConfigureNmxCluster sub-states](../state_machines/nvlink_domain.md#configurenmxcluster-sub-states).
+
+### NVLink Partitioning
+
+When `[nvlink_config] enabled = true`, the partition monitor calls NMX-C
+directly. It can continue during an RMS outage while NMX-C is reachable and
+the saved switch endpoint stays eligible. An eligible switch is in a rack, is
+Ready, and has an NVOS address, an OK Fabric Manager state, and a configured
+control plane.
+
+Rack lookup prefers the primary switch and can use another eligible switch in
+the rack. A resolved NVLink domain requires its own eligible primary switch.
+Without that endpoint, the monitor skips the domain. Unresolved domain
+membership falls back to rack grouping. Hosts with no rack and no resolved
+domain use per-chassis endpoints registered with
+`nico-admin-cli nvlink-nmxc-endpoints`, which do not need RMS. Refer to
+[Configuring NMX-C-based NVLink Partitioning](../../manuals/nvlink_partitioning.md#configuring-nmx-c-based-nvlink-partitioning).
+
+### RMS Endpoint
+
+An unset or empty `[rms] api_url` leaves Core without an RMS client. Refer to
+[RMS Configuration](../../configuration/rms.md#api_url) for the endpoint
+settings and backend requirements. `setup.sh --skip-rms` skips only the
+installation. Core uses the `nico-api` chart's `rms.apiUrl`, rendered while
+`rms.enabled` is `true` and defaulting to the in-cluster RMS Service. A site
+TOML value overrides it.
+
+Adding or changing the URL requires restarting `nico-api`. NICo skips an
+endpoint while it waits for a Site Explorer refresh or has an exploration error.
+
+If a certificate status check times out, NICo polls the saved RMS job again
+on a later preingestion pass. If submission fails or times out, or RMS reports
+a failed job, the endpoint enters `Failed`. Reconcile the RMS operation and
+the switch's TLS state before clearing the endpoint error to retry preingestion.
+Refer to [Switch certificates before firmware](../../operations/firmware-updates/pre-ingestion.md#switch-certificates-before-firmware).
+
 ## Key Insights
 
 - **RMS is a backend, not a dependency of record.** NICo remains the inventory owner. RMS is
@@ -242,7 +313,7 @@ therefore be reachable from the RMS namespace.
 ## Related
 
 - [RMS Configuration](../../configuration/rms.md) — the NICo settings that enable and tune this integration
-- [Rack state machine](../state_machines/rackstatemachine.md) — where rack maintenance calls into RMS
+- [NVLink Domain state machine](../state_machines/nvlink_domain.md) — where rack maintenance calls into RMS
 - [Switch certificate configuration](../state_machines/switch_configure_certificate.md) — the switch mTLS workflow
 - [RMS external architecture](https://docs.nvidia.com/rms/documentation/architecture/external-view) — RMS northbound and southbound interfaces
 - [RMS documentation home](https://docs.nvidia.com/rms/documentation/home) — deployment, operations, and hardware compatibility

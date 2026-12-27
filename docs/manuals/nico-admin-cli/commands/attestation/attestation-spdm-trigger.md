@@ -12,7 +12,7 @@ given machine with id
 ```text
 nico-admin-cli attestation spdm trigger
 <--redfish-timeout-secs> [--attester-id-regex]
-[--sort-by] [-h|--help] <MACHINE_ID>
+[-h|--help] <MACHINE_ID>
 ```
 
 ## DESCRIPTION
@@ -31,20 +31,10 @@ Timeout in seconds for Redfish operations while triggering attestation
 Override profile selection, including mode NONE or a missing profile,
 for this request only. Uses Rust regex syntax; matching is
 case-sensitive by default and searches within each reported attester ID
-unless anchored with ^ and \$. Device eligibility checks and site-wide
+unless anchored with ^ and $. Device eligibility checks and site-wide
 SPDM enablement still apply. Empty or invalid patterns are rejected. If
 no eligible attester matches, no job is created. Omit this option to use
 the profile for this machine.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

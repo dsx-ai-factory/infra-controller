@@ -36,7 +36,7 @@ spec:
     {{- if .Values.certificate.uris }}
     {{- toYaml .Values.certificate.uris | nindent 4 }}
     {{- else }}
-    - spiffe://nico.local/{{ include "nico-rest-site-agent.namespace" . }}/sa/{{ include "nico-rest-site-agent.name" . }}
+    - {{ printf "spiffe://%s/%s/sa/%s" (default "nico.local" (.Values.global.spiffe | default dict).trustDomain) (include "nico-rest-site-agent.namespace" .) (include "nico-rest-site-agent.name" .) }}
     {{- end }}
   issuerRef:
     name: {{ .Values.global.certificate.issuerRef.name }}

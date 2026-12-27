@@ -24,15 +24,10 @@ use carbide_uuid::machine::{
     StableHostMachineId,
 };
 use db::DatabaseError;
-use db::db_read::DbReader;
-// `PgPoolReader` and `LoadSnapshotOptions` are only used by the `#[cfg(test)]`
-// `TestManagedHostSnapshots` trait below, so gate them out of test-support-only builds.
-#[cfg(test)]
-use db::db_read::PgPoolReader;
-#[cfg(test)]
-use model::machine::LoadSnapshotOptions;
+use db::db_read::{AsDbReader, DbReader, PgPoolReader};
 use model::machine::{
-    DpuMachine, InstanceState, ManagedHostState, ManagedHostStateSnapshot, ReprovisionState,
+    DpuMachine, InstanceState, LoadSnapshotOptions, ManagedHostState, ManagedHostStateSnapshot,
+    ReprovisionState,
 };
 use rpc::forge::forge_agent_control_response::LegacyAction;
 use rpc::forge::forge_server::Forge;
@@ -100,10 +95,10 @@ where
 
     // Keep snapshots on the heap: tests often retain several across awaits, and
     // returning them inline also creates large temporaries in the caller's poll frame.
-    pub(in crate::tests) async fn snapshot<DB>(&self, db: &mut DB) -> Box<ManagedHostStateSnapshot>
-    where
-        for<'db> &'db mut DB: DbReader<'db>,
-    {
+    pub(in crate::tests) async fn snapshot<DB: AsDbReader>(
+        &self,
+        db: &mut DB,
+    ) -> Box<ManagedHostStateSnapshot> {
         Box::new(
             db::managed_host::load_snapshot(db, self.id.as_machine_id(), Default::default())
                 .await
@@ -202,9 +197,6 @@ impl TestManagedHost {
     }
 }
 
-// Only consumed by this crate's own `#[cfg(test)]` test cases (not by the `test-support` consumers),
-// so gate it out of test-support-only builds to keep dead-code detection working.
-#[cfg(test)]
 pub(in crate::tests) trait TestManagedHostSnapshots {
     async fn snapshots(
         &self,
@@ -213,7 +205,6 @@ pub(in crate::tests) trait TestManagedHostSnapshots {
     ) -> HashMap<HostMachineId, ManagedHostStateSnapshot>;
 }
 
-#[cfg(test)]
 impl<ID> TestManagedHostSnapshots for Vec<TestAnyManagedHost<ID>>
 where
     ID: HostMachineIdSubtypeTrait,

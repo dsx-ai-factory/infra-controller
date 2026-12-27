@@ -25,11 +25,6 @@ use clap::Parser;
 use crate::cfg::dispatch::Dispatch;
 
 #[derive(Parser, Debug, Dispatch)]
-// These inherited global flags are accepted for compatibility but do not affect this command.
-#[command(defer = |cmd| cmd.mut_args(|arg| match arg.get_id().as_str() {
-    "extended" | "sort_by" => arg.hide(true),
-    _ => arg,
-}))]
 #[command(
     long_about = "Inspect named profiles from the fnn.routing_profiles configuration loaded by the connected Core server. This is site-wide configuration inventory, not the permitted choices for a tenant or the effective policy for a VPC. The inline admin VPC profile is excluded."
 )]

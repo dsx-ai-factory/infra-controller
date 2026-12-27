@@ -234,7 +234,7 @@ fn validate_host_config(host_config: &HostConfig) -> Result<(), DhcpError> {
 /// This config is fetched by dpu-agent from controller periodically. In case of any change in
 /// this configuration, dpu-agent MUST restart dhcp-server.
 pub async fn get_host_config(
-    host_config_path: Option<String>,
+    host_config_path: Option<&str>,
 ) -> Result<Option<HostConfig>, DhcpError> {
     let Some(host_config) = host_config_path else {
         return Err(DhcpError::MissingArgument(

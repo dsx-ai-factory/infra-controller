@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	goset "github.com/deckarep/golang-set/v2"
 	"github.com/google/uuid"
@@ -227,6 +228,11 @@ func (gaeh GetAuditEntryHandler) Handle(c echo.Context) error {
 		}
 		logger.Error().Err(err).Msg("error retrieving AuditEntry from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Audit Entry", nil)
+	}
+
+	// Don't reveal whether another org's audit entry exists.
+	if strings.ToLower(dbAuditEntry.OrgName) != orgName {
+		return cutil.NewAPIErrorResponse(c, http.StatusNotFound, "Could not find Audit Entry with specified ID", nil)
 	}
 
 	// get user

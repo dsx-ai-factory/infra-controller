@@ -147,19 +147,32 @@ func (o ServiceAccount) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ServiceAccount) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varServiceAccount := _ServiceAccount{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varServiceAccount)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ServiceAccount(varServiceAccount)
+
+	return err
+}
+
+func (o *ServiceAccount) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"enabled",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ServiceAccount")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -175,17 +188,13 @@ func (o *ServiceAccount) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varServiceAccount := _ServiceAccount{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varServiceAccount)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varServiceAccount)
 	if err != nil {
 		return err
 	}
 
 	*o = ServiceAccount(varServiceAccount)
-
-	return err
+	return nil
 }
 
 type NullableServiceAccount struct {

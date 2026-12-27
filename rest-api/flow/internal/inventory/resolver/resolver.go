@@ -28,6 +28,7 @@ var ErrUnresolvable = errors.New("inventory resource cannot be resolved")
 // shapes intentionally align with the underlying inventory manager and store
 // implementations so they can satisfy this interface without adapters.
 type InventoryReader interface {
+	ResolveRackID(context.Context, identifier.Identifier) (uuid.UUID, error)
 	GetComponentByID(context.Context, uuid.UUID) (*component.Component, error)
 	GetComponentsByExternalIDs(context.Context, []string) ([]*component.Component, error)
 	GetRackByIdentifier(context.Context, identifier.Identifier, bool) (*rack.Rack, error)
@@ -121,6 +122,22 @@ func selectComponent(
 	}
 
 	return nil, unresolvableError("%d matching components", len(matches))
+}
+
+// ResolveRackID resolves a canonical UUID or exact external ID without loading
+// Rack status or relations. Missing identities retain ErrUnresolvable semantics.
+func (r *Resolver) ResolveRackID(ctx context.Context, ref identifier.Identifier) (uuid.UUID, error) {
+	if ref.Name != "" || (ref.ID != uuid.Nil) == (ref.ExternalID != "") {
+		return uuid.Nil, unresolvableError("exactly one rack id or external id is required; name is unsupported")
+	}
+	id, err := r.inventory.ResolveRackID(ctx, ref)
+	if err != nil {
+		return uuid.Nil, classifyLookupError(fmt.Sprintf("rack reference %+v", ref), err)
+	}
+	if id == uuid.Nil || (ref.ID != uuid.Nil && id != ref.ID) {
+		return uuid.Nil, unresolvableError("rack reference %+v resolved to invalid canonical id %s", ref, id)
+	}
+	return id, nil
 }
 
 // RackByID returns the canonical rack for one Flow UUID. A nil rack, unknown

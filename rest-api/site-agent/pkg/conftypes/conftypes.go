@@ -45,6 +45,15 @@ type TemporalConfig struct {
 	// Temporal workflow page. Read from INVENTORY_CLOUD_PAGE_SIZE, defaulting to
 	// DefaultInventoryCloudPageSize; bounded by MaxInventoryCloudPageSize.
 	InventoryCloudPageSize int `json:"inventoryCloudPageSize"`
+	// WorkerMaxConcurrentActivityPollers is the number of activity task pollers the Temporal
+	// worker runs. Read from TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_POLLERS.
+	WorkerMaxConcurrentActivityPollers int `json:"workerMaxConcurrentActivityPollers"`
+	// WorkerMaxConcurrentWorkflowTaskPollers is the number of workflow task pollers the Temporal
+	// worker runs. Read from TEMPORAL_WORKER_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS.
+	WorkerMaxConcurrentWorkflowTaskPollers int `json:"workerMaxConcurrentWorkflowTaskPollers"`
+	// WorkerMaxConcurrentActivityExecutionSize is the number of activities the Temporal worker
+	// runs at once. Read from TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE.
+	WorkerMaxConcurrentActivityExecutionSize int `json:"workerMaxConcurrentActivityExecutionSize"`
 }
 
 const (
@@ -57,6 +66,30 @@ const (
 	// publish ladder's job, which shrinks a page until it measures small enough, and this bound
 	// only keeps the starting page size somewhere sensible.
 	MaxInventoryCloudPageSize = 100
+)
+
+// Defaults and bounds of the Temporal worker options. Each value applies to one Site Agent pod.
+const (
+	// DefaultWorkerMaxConcurrentActivityPollers matches the nico-rest-workflow default.
+	DefaultWorkerMaxConcurrentActivityPollers = 10
+	// MinWorkerMaxConcurrentActivityPollers is the fewest pollers that still fetch activity tasks.
+	MinWorkerMaxConcurrentActivityPollers = 1
+	// MaxWorkerMaxConcurrentActivityPollers matches the nico-rest-workflow maximum.
+	MaxWorkerMaxConcurrentActivityPollers = 20
+
+	// DefaultWorkerMaxConcurrentWorkflowTaskPollers matches the count nico-rest-workflow runs.
+	DefaultWorkerMaxConcurrentWorkflowTaskPollers = 10
+	// MinWorkerMaxConcurrentWorkflowTaskPollers is 2 because the Temporal SDK panics on 1.
+	MinWorkerMaxConcurrentWorkflowTaskPollers = 2
+	// MaxWorkerMaxConcurrentWorkflowTaskPollers matches the activity task poller maximum.
+	MaxWorkerMaxConcurrentWorkflowTaskPollers = 20
+
+	// DefaultWorkerMaxConcurrentActivityExecutionSize matches the nico-rest-workflow default.
+	DefaultWorkerMaxConcurrentActivityExecutionSize = 128
+	// MinWorkerMaxConcurrentActivityExecutionSize is one activity at a time.
+	MinWorkerMaxConcurrentActivityExecutionSize = 1
+	// MaxWorkerMaxConcurrentActivityExecutionSize is the Temporal SDK default.
+	MaxWorkerMaxConcurrentActivityExecutionSize = 1000
 )
 
 // GetTemporalCertOTPFullPath - Get Temporal Cert OTP path

@@ -51,8 +51,18 @@ EXAMPLES:
 Replace the entire expected machines table from a JSON file:
     $ nico-admin-cli expected-machine replace-all --filename ./expected-machines.json
 
+Replace the inventory even if a machine or explored endpoint still exists for an omitted BMC MAC:
+    $ nico-admin-cli expected-machine replace-all --filename ./expected-machines.json \
+    --allow-delete-with-actual-inventory
+
 ")]
 pub(crate) struct Args {
     #[clap(short, long)]
     pub(super) filename: String,
+
+    #[clap(
+        long,
+        help = "Allow the file to omit an expected machine even if a machine or explored endpoint still exists for its BMC MAC."
+    )]
+    pub(super) allow_delete_with_actual_inventory: bool,
 }

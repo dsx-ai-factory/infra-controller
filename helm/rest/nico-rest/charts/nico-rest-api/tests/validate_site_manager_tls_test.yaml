@@ -1,0 +1,122 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: Site Manager TLS path restrictions
+templates:
+  - validate-site-manager-tls.yaml
+release:
+  namespace: nico-rest
+tests:
+  - it: accepts the defaults, where each Secret has its own directory
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # The identity mount is the chart's own, so a path naming it from the values
+  # could only ever disagree with it. Rejected rather than silently replaced,
+  # which is what left a key configured into a directory nothing mounted.
+  - it: rejects a chart-managed certificate path
+    set:
+      config.siteManager.tls.certPath: /etc/pki/identity/client.pem
+    asserts:
+      - failedTemplate:
+          errorPattern: 'config\.siteManager\.tls\.certPath is chart-managed and must not be set'
+
+  - it: rejects a chart-managed key path
+    set:
+      config.siteManager.tls.keyPath: /etc/pki/keys/client.key
+    asserts:
+      - failedTemplate:
+          errorPattern: 'config\.siteManager\.tls\.keyPath is chart-managed and must not be set'
+
+  # caPath is the one path still configured, and its directory becomes a
+  # mountPath. Two volumes cannot share one, so the API server would reject
+  # the Deployment. Caught at render time, naming the mount it landed on.
+  - it: rejects a CA path inside the identity mount
+    set:
+      config.siteManager.tls.caPath: /var/secrets/site-manager-client/ca.crt
+    asserts:
+      - failedTemplate:
+          errorPattern: 'caPath is "/var/secrets/site-manager-client/ca\.crt", whose directory /var/secrets/site-manager-client is already the mountPath of the "site-manager-client" volume'
+
+  # The identity mount is not the only neighbour it can land on.
+  - it: rejects a CA path inside an unconditional mount
+    set:
+      config.siteManager.tls.caPath: /var/secrets/temporal/ca.crt
+    asserts:
+      - failedTemplate:
+          errorPattern: 'directory /var/secrets/temporal is already the mountPath of the "temporal-encryption-key" volume'
+
+  - it: rejects a CA path at the root of the container filesystem scratch
+    set:
+      config.siteManager.tls.caPath: /tmp/ca.crt
+    asserts:
+      - failedTemplate:
+          errorPattern: 'directory /tmp is already the mountPath of the "tmp" volume'
+
+  # A conditional mount only reserves its path when the Deployment renders it.
+  - it: rejects a CA path inside a conditional mount that is enabled
+    set:
+      secrets.dbCreds: db-creds
+      config.siteManager.tls.caPath: /var/secrets/db/ca.crt
+    asserts:
+      - failedTemplate:
+          errorPattern: 'directory /var/secrets/db is already the mountPath of the "db-creds" volume'
+
+  - it: allows a CA path inside a conditional mount that is not rendered
+    set:
+      secrets.dbCreds: ""
+      config.siteManager.tls.caPath: /var/secrets/db/ca.crt
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # Mounts nest already, so only an exact directory match is a conflict.
+  - it: allows a CA path nested under an existing mount
+    set:
+      config.siteManager.tls.caPath: /var/secrets/temporal/ca/ca.crt
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # A doubled separator names the same directory, so the comparison cleans
+  # both sides rather than matching the string as written.
+  - it: rejects an unnormalized CA path inside a mount
+    set:
+      config.siteManager.tls.caPath: /var/secrets//site-manager-client/ca.crt
+    asserts:
+      - failedTemplate:
+          errorPattern: 'directory /var/secrets/site-manager-client is already the mountPath'
+
+  # Each of these leaves that directory unclaimed, so the CA is free to use it.
+  - it: allows a CA path there when no identity is mounted
+    set:
+      clientCertificate.enabled: false
+      config.siteManager.tls.caPath: /var/secrets/site-manager-client/ca.crt
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: allows a CA path there when Site Manager is disabled
+    set:
+      config.siteManager.enabled: false
+      config.siteManager.tls.caPath: /var/secrets/site-manager-client/ca.crt
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: allows a CA path there when no CA Secret is mounted
+    set:
+      siteManagerCa.secretName: ""
+      config.siteManager.tls.caPath: /var/secrets/site-manager-client/ca.crt
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # Emptying caPath is how a deployment opts out of verifying Site Manager.
+  - it: accepts an empty CA path
+    set:
+      config.siteManager.tls.caPath: ""
+    asserts:
+      - hasDocuments:
+          count: 0

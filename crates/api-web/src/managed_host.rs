@@ -692,17 +692,8 @@ fn group_hosts(
         return None;
     }
 
-    let mut count = HashMap::new();
-    let mut groups = HashMap::new();
-    for h in hosts {
-        let k = h.grouping_key(group_by);
-        count.entry(k.clone()).and_modify(|c| *c += 1).or_insert(1);
-        groups.insert(k, h);
-    }
-
-    let mut total = 0;
     let mut groups = Vec::new();
-    for (k, num) in count {
+    for (k, num) in hosts.iter().counts_by(|h| h.grouping_key(group_by)) {
         let fields: Vec<String> = k.as_str().split(',').map(|s| s.to_string()).collect();
         let query = active_filters.to_drilldown_query_params(group_by, &fields);
         groups.push(HostGroup {
@@ -710,7 +701,6 @@ fn group_hosts(
             group_fields: fields,
             query,
         });
-        total += num;
     }
     groups.sort_unstable_by_key(|g| std::cmp::Reverse(g.num_in_group));
 
@@ -718,7 +708,7 @@ fn group_hosts(
     Some(GroupedHosts {
         headers,
         groups,
-        total,
+        total: hosts.len(),
     })
 }
 

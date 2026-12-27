@@ -30,8 +30,8 @@ type ExpectedRackGroupMemberRequest struct {
 	Manufacturer string `json:"manufacturer"`
 	// Non-blank external device identifier.
 	Id string `json:"id"`
-	// Required rack-unit (U) position. Zero is valid.
-	Position uint32 `json:"position"`
+	// Optional rack-unit (U) position. Zero is valid.
+	Position NullableUint32 `json:"position,omitempty"`
 }
 
 type _ExpectedRackGroupMemberRequest ExpectedRackGroupMemberRequest
@@ -40,12 +40,11 @@ type _ExpectedRackGroupMemberRequest ExpectedRackGroupMemberRequest
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExpectedRackGroupMemberRequest(type_ string, manufacturer string, id string, position uint32) *ExpectedRackGroupMemberRequest {
+func NewExpectedRackGroupMemberRequest(type_ string, manufacturer string, id string) *ExpectedRackGroupMemberRequest {
 	this := ExpectedRackGroupMemberRequest{}
 	this.Type = type_
 	this.Manufacturer = manufacturer
 	this.Id = id
-	this.Position = position
 	return &this
 }
 
@@ -129,28 +128,47 @@ func (o *ExpectedRackGroupMemberRequest) SetId(v string) {
 	o.Id = v
 }
 
-// GetPosition returns the Position field value
+// GetPosition returns the Position field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *ExpectedRackGroupMemberRequest) GetPosition() uint32 {
-	if o == nil {
+	if o == nil || IsNil(o.Position.Get()) {
 		var ret uint32
 		return ret
 	}
-
-	return o.Position
+	return *o.Position.Get()
 }
 
-// GetPositionOk returns a tuple with the Position field value
+// GetPositionOk returns a tuple with the Position field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExpectedRackGroupMemberRequest) GetPositionOk() (*uint32, bool) {
 	if o == nil {
 		return nil, false
 	}
-	return &o.Position, true
+	return o.Position.Get(), o.Position.IsSet()
 }
 
-// SetPosition sets field value
+// HasPosition returns a boolean if a field has been set.
+func (o *ExpectedRackGroupMemberRequest) HasPosition() bool {
+	if o != nil && o.Position.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetPosition gets a reference to the given NullableUint32 and assigns it to the Position field.
 func (o *ExpectedRackGroupMemberRequest) SetPosition(v uint32) {
-	o.Position = v
+	o.Position.Set(&v)
+}
+
+// SetPositionNil sets the value for Position to be an explicit nil
+func (o *ExpectedRackGroupMemberRequest) SetPositionNil() {
+	o.Position.Set(nil)
+}
+
+// UnsetPosition ensures that no value is present for Position, not even an explicit nil
+func (o *ExpectedRackGroupMemberRequest) UnsetPosition() {
+	o.Position.Unset()
 }
 
 func (o ExpectedRackGroupMemberRequest) MarshalJSON() ([]byte, error) {
@@ -166,35 +184,13 @@ func (o ExpectedRackGroupMemberRequest) ToMap() (map[string]interface{}, error) 
 	toSerialize["type"] = o.Type
 	toSerialize["manufacturer"] = o.Manufacturer
 	toSerialize["id"] = o.Id
-	toSerialize["position"] = o.Position
+	if o.Position.IsSet() {
+		toSerialize["position"] = o.Position.Get()
+	}
 	return toSerialize, nil
 }
 
 func (o *ExpectedRackGroupMemberRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"type",
-		"manufacturer",
-		"id",
-		"position",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varExpectedRackGroupMemberRequest := _ExpectedRackGroupMemberRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -207,6 +203,38 @@ func (o *ExpectedRackGroupMemberRequest) UnmarshalJSON(data []byte) (err error) 
 	*o = ExpectedRackGroupMemberRequest(varExpectedRackGroupMemberRequest)
 
 	return err
+}
+
+func (o *ExpectedRackGroupMemberRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"type",
+		"manufacturer",
+		"id",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExpectedRackGroupMemberRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varExpectedRackGroupMemberRequest := _ExpectedRackGroupMemberRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExpectedRackGroupMemberRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = ExpectedRackGroupMemberRequest(varExpectedRackGroupMemberRequest)
+	return nil
 }
 
 type NullableExpectedRackGroupMemberRequest struct {

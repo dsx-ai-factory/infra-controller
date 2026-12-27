@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"k8s.io/client-go/rest"
 
+	"github.com/NVIDIA/infra-controller/rest-api/site-manager/internal/authz"
 	"github.com/NVIDIA/infra-controller/rest-api/site-manager/internal/certmanager"
 	"github.com/NVIDIA/infra-controller/rest-api/site-manager/internal/server"
 	"github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/api"
@@ -47,6 +48,8 @@ type Options struct {
 	namespace      string
 	// otpDuration is how long a Site's OTP stays valid.
 	otpDuration time.Duration
+	// authorization decides which callers may reach the Site routes.
+	authorization authz.Config
 }
 
 // SiteManager defines an instance of Site Manager
@@ -74,13 +77,38 @@ func NewSiteManager(ctx context.Context, o Options, crdClient crdclient.Interfac
 	if err != nil {
 		return nil, errors.Wrap(err, "tlsSetup")
 	}
+
+	identity, err := siteRouteIdentity(o.authorization)
+	if err != nil {
+		return nil, errors.Wrap(err, "configure Site route authorization")
+	}
+
 	sites := crdClient.ForgeV1().Sites(s.namespace)
 	s.echo = server.InitSiteManagerServer(
 		"nico_rest_site_manager",
 		api.NewSystemRoutes(metadata.Version),
 		api.NewSiteRoutes(sites, s.otpDuration, certManager),
+		identity,
 	)
 	return s, nil
+}
+
+// siteRouteIdentity returns the middleware that authenticates the Site
+// routes, or nil when authorization is disabled. Only an explicit DISABLED
+// mode leaves the routes open; a missing client CA is an error.
+func siteRouteIdentity(c authz.Config) (echo.MiddlewareFunc, error) {
+	authorizer, err := authz.New(c)
+	if err != nil {
+		return nil, err
+	}
+	if authorizer == nil {
+		log.Warn().Str("authorization_mode", string(authz.ModeDisabled)).
+			Msg("serving the Site routes without authentication")
+		return nil, nil
+	}
+	log.Info().Str("authorization_mode", string(authorizer.Mode())).Int("allowed_identities", len(c.AllowedIdentities)).
+		Msg("authenticating the Site routes by SPIFFE identity")
+	return authorizer.Middleware(), nil
 }
 
 // newCRDClient returns a Site CRD client for the cluster Site Manager runs in.

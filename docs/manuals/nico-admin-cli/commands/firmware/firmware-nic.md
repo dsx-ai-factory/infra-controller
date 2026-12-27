@@ -9,7 +9,7 @@ nico-admin-cli-firmware-nic - Manage NIC firmware
 ## SYNOPSIS
 
 ```text
-nico-admin-cli firmware nic [OPTIONS] <COMMAND>
+nico-admin-cli firmware nic <COMMAND>
 ```
 
 ## DESCRIPTION
@@ -17,24 +17,6 @@ nico-admin-cli firmware nic [OPTIONS] <COMMAND>
 Manage NIC firmware
 
 ## OPTIONS
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 
@@ -60,6 +42,7 @@ nico-admin-cli firmware nic desired fm100ht038bg3qsho433vkg684heguv282qaggmrsh2u
 | [`tenant`](./firmware-nic-tenant.md) | Manage tenant NIC firmware profile selections |
 | [`machine`](./firmware-nic-machine.md) | Manage machine and card NIC firmware configuration |
 | [`desired`](./firmware-nic-desired.md) | Show desired NIC firmware and selection diagnostics |
+| [`update`](./firmware-nic-update.md) | Request or inspect an idle NIC firmware update |
 
 ---
 

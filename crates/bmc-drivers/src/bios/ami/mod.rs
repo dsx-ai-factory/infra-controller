@@ -3,4 +3,5 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+pub(crate) mod ingrasys_vera_rubin;
 pub(crate) mod megarac;

@@ -305,7 +305,7 @@ fn validate_search_config(search_config: &DpaSearchConfig) -> Result<(), Databas
     Ok(())
 }
 
-// Used by the machine statemachine controller to find all DPAs associated with a given machine
+/// Finds the live DPA interfaces on one host. The SVPC and Astra filters are mutually exclusive.
 pub async fn find_by_machine_id(
     txn: impl DbReader<'_>,
     machine_id: HostMachineId,
@@ -314,8 +314,9 @@ pub async fn find_by_machine_id(
     validate_search_config(&search_config)?;
 
     let mut builder = sqlx::QueryBuilder::new(
-        "SELECT row_to_json(m.*) from (select * from dpa_interfaces WHERE deleted is NULL AND machine_id = $1",
+        "SELECT row_to_json(m.*) from (select * from dpa_interfaces WHERE deleted is NULL AND machine_id = ",
     );
+    builder.push_bind(machine_id);
 
     if search_config.only_svpc {
         builder.push(" AND interface_type = 'Svpc'");
@@ -330,7 +331,6 @@ pub async fn find_by_machine_id(
     let results: Vec<DpaInterface> = {
         builder
             .build_query_as()
-            .bind(machine_id)
             .fetch_all(txn)
             .await
             .map_err(|e| DatabaseError::query(builder.sql(), e))?
@@ -356,6 +356,53 @@ pub async fn find_svpc_by_machine_id_for_update(
         .fetch_all(txn)
         .await
         .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// Keep the prepared Scout commands on their original card revisions and PCI routes
+/// until handout commits. A DPA controller may already hold a card before it needs
+/// the host, so a busy row defers the batch instead of waiting behind that controller.
+pub async fn try_lock_svpc_handout(
+    txn: &mut PgConnection,
+    host: HostMachineId,
+    prepared: &mut [&DpaInterface],
+) -> Result<bool, DatabaseError> {
+    prepared.sort_unstable_by_key(|card| card.id);
+    let ids: Vec<_> = prepared.iter().map(|card| card.id).collect();
+    let query = "SELECT id, controller_state_version, pci_name, device_info FROM dpa_interfaces
+                 WHERE machine_id=$1 AND id=ANY($2) AND interface_type='Svpc' AND deleted IS NULL
+                 ORDER BY id FOR SHARE SKIP LOCKED";
+    #[derive(sqlx::FromRow)]
+    struct HandoutCard {
+        id: DpaInterfaceId,
+        controller_state_version: ConfigVersion,
+        pci_name: String,
+        device_info: Option<sqlx::types::Json<MlxDeviceInfo>>,
+    }
+    // These are the report fields used to select an S-VPC firmware image.
+    fn firmware_inputs(
+        device: &MlxDeviceInfo,
+    ) -> (&Option<String>, &Option<String>, &Option<String>) {
+        (
+            &device.part_number,
+            &device.psid,
+            &device.fw_version_current,
+        )
+    }
+    let current: Vec<HandoutCard> = sqlx::query_as(query)
+        .bind(host)
+        .bind(ids)
+        .fetch_all(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(current.len() == prepared.len()
+        && current.iter().zip(prepared.iter()).all(|(live, card)| {
+            live.id == card.id
+                && live.controller_state_version == card.controller_state.version
+                && live.pci_name == card.pci_name
+                && (card.controller_state.value != DpaInterfaceControllerState::ApplyFirmware
+                    || live.device_info.as_deref().map(firmware_inputs)
+                        == card.device_info.as_ref().map(firmware_inputs))
+        }))
 }
 
 /// Batch-load DPA interfaces for many machines in a single query.
@@ -729,7 +776,9 @@ mod test {
     /// The observation loader must return only this host's SVPC cards in ID
     /// order. Fixed IDs keep insertion order from accidentally proving sorting.
     #[crate::sqlx_test]
-    async fn locked_svpc_query_returns_exact_membership_in_id_order(pool: sqlx::PgPool) {
+    async fn host_interface_queries_filter_by_type_and_return_svpc_ids_in_order(
+        pool: sqlx::PgPool,
+    ) {
         let hosts: [MachineId; 2] = [1, 2].map(|byte| {
             GenericMachineId::new(
                 MachineIdSource::ProductBoardChassisSerial,
@@ -769,6 +818,36 @@ mod test {
         txn.commit().await.unwrap();
 
         let mut txn = pool.txn_begin().await.unwrap();
+        for (only_svpc, only_astra, expected) in
+            [(true, false, &[1, 2][..]), (false, true, &[3][..])]
+        {
+            let config = DpaSearchConfig {
+                only_svpc,
+                only_astra,
+            };
+            let cards = super::find_by_machine_id(&mut *txn, hosts[0], config)
+                .await
+                .unwrap();
+            let mut ids: Vec<_> = cards.into_iter().map(|card| card.id).collect();
+            ids.sort_unstable();
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|&id| DpaInterfaceId::from(uuid::Uuid::from_u128(id)))
+                .collect();
+            assert_eq!(
+                ids, expected,
+                "only_svpc={only_svpc}, only_astra={only_astra}"
+            );
+        }
+        let invalid = DpaSearchConfig {
+            only_svpc: true,
+            only_astra: true,
+        };
+        assert!(matches!(
+            super::find_by_machine_id(&mut *txn, hosts[0], invalid).await,
+            Err(crate::DatabaseError::Internal { .. })
+        ));
+
         let cards = super::find_svpc_by_machine_id_for_update(&mut txn, hosts[0])
             .await
             .unwrap();

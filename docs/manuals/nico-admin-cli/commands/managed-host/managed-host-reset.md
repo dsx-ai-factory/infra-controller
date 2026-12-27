@@ -10,8 +10,8 @@ instance and DPF resources, then re-ingest
 ## SYNOPSIS
 
 ```text
-nico-admin-cli managed-host reset [--extended]
-[--sort-by] [-h|--help] <subcommands>
+nico-admin-cli managed-host reset [-h|--help]
+<subcommands>
 ```
 
 ## DESCRIPTION
@@ -21,28 +21,14 @@ re-ingest it.
 
 If the host still has an Instance, Reset waits for every attached DPU to
 acknowledge Admin networking before deleting the Instance and releasing
-its network resources. An unreachable DPU can keep Reset waiting
-indefinitely. A started Reset cannot be canceled.
+its remaining network resources. Retained Service VPC interfaces also
+require placement withdrawal, required network acknowledgements, and DPF
+chain isolation. Service VPC interface allocations can be released
+before every DPU acknowledges Admin networking. An unreachable DPU or
+unavailable DPF observer can keep Reset waiting indefinitely. A started
+Reset cannot be canceled.
 
 ## OPTIONS
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

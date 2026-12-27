@@ -49,15 +49,8 @@ func (v *LeakHandlingStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := LeakHandlingStatus(value)
-	for _, existing := range AllowedLeakHandlingStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid LeakHandlingStatus", value)
+	*v = LeakHandlingStatus(value)
+	return nil
 }
 
 // NewLeakHandlingStatusFromValue returns a pointer to a valid LeakHandlingStatus

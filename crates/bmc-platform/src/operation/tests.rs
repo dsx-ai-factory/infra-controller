@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use carbide_test_support::value_scenarios;
 use nv_redfish::core::{AsyncTask, ODataId};
 use serde_json::json;
 
@@ -228,6 +229,41 @@ fn task_id_encoding_round_trips_losslessly_for_tasks_and_task_monitors() {
             uri: "/redfish/v1/TaskService/TaskMonitors/42".to_string().into(),
             retry_after_seconds: None,
             task: None,
+        }
+    );
+}
+
+#[test]
+fn redfish_task_uri_and_id_resolve_canonical_task_from_task_or_uri() {
+    let task = |uri: &str, task: Option<&str>| OperationReference::RedfishTask {
+        uri: uri.to_string().into(),
+        retry_after_seconds: None,
+        task: task.map(|task| task.to_string().into()),
+    };
+    value_scenarios!(
+        run = |reference: OperationReference| (
+            reference.redfish_task_uri().map(|uri| uri.to_string()),
+            reference.redfish_task_id(),
+        );
+        "the Task the BMC named" {
+            monitor_reference() => (
+                Some("/redfish/v1/TaskService/Tasks/42".to_string()),
+                Some("42".to_string()),
+            ),
+        }
+        "the URI it polls, stripping trailing monitor segments" {
+            task("/redfish/v1/TaskService/Tasks/7/Monitor", None) => (
+                Some("/redfish/v1/TaskService/Tasks/7".to_string()),
+                Some("7".to_string()),
+            ),
+            task_reference() => (
+                Some("/redfish/v1/TaskService/Tasks/42".to_string()),
+                Some("42".to_string()),
+            ),
+        }
+        "no Task" {
+            task("/redfish/v1/TaskService/TaskMonitors/7", None) => (None, None),
+            job_reference() => (None, None),
         }
     );
 }

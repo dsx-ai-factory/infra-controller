@@ -19,9 +19,7 @@ use model::resource_pool::remote::{
     AllocationAssignment, AllocationOwner, AllocationSelection, CompletionAuthority,
     ProviderRouteTargetPolicy, RemoteAllocationRequest, RemotePoolIdentity,
 };
-use model::resource_pool::{
-    OwnerType, ResourcePool, ResourcePoolBackendKind, ResourcePoolValueDomain,
-};
+use model::resource_pool::{OwnerType, ResourcePool, ResourcePoolValueDomain};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -265,25 +263,8 @@ where
         result?.resolve(database, cancel).await
     }
 
-    /// Save a synchronous allocation request alongside the caller's creation ID
-    /// and locks. Commit before [`PreparedAllocationRequest::resolve`]. Remote
-    /// attachment expires sixty seconds after this transaction's database clock;
-    /// only this foreground attempt may attach it. Integrated preparation does
-    /// no I/O. The caller bounds and commits this transaction.
-    pub async fn prepare_foreground_request(
-        &self,
-        txn: &mut db::Transaction<'_>,
-        owner_type: OwnerType,
-        owner_id: &str,
-        slot: &str,
-        requested: Option<T>,
-    ) -> Result<PreparedAllocationRequest<'a, T>, ResourcePoolBackendError> {
-        self.prepare_foreground_selected_request(txn, owner_type, owner_id, slot, requested.into())
-            .await
-    }
-
-    /// Keep the foreground deadline shared by convenience and caller-owned
-    /// preparation. Integrated never stores or uses a completion authority.
+    /// Keep the foreground deadline shared by convenience preparation.
+    /// Integrated never stores or uses a completion authority.
     async fn prepare_foreground_selected_request(
         &self,
         txn: &mut db::Transaction<'_>,
@@ -373,7 +354,7 @@ where
                     },
                 });
             }
-            ResourcePoolBackend::Grpc(remote) => remote,
+            ResourcePoolBackend::Provider(remote) => remote,
         };
         let binding = binding::load(&mut **txn, self.pool.name())
             .await?
@@ -381,8 +362,7 @@ where
                 kind: "resource pool binding",
                 id: self.pool.name().to_owned(),
             })?;
-        if binding.backend_kind != ResourcePoolBackendKind::Grpc
-            || binding.authority_id != remote.authority_id()
+        if !remote.serves(binding.backend_kind, &binding.authority_id)
             || binding.value_domain != ResourcePoolValueDomain::from(self.pool.value_type)
         {
             return Err(RemoteResourcePoolError::InvalidRecord(

@@ -43,6 +43,7 @@ mod test_support;
 
 pub use drivers::{
     CatalogError, Driver, Drivers, PluginId, PluginIdError, SelectError, SelectedDrivers,
+    UnresolvedCapabilities,
 };
 pub use rules::{built_in_rules, rules_with_overrides};
 pub use selection::{

@@ -16,11 +16,23 @@ import (
 // Purpose separation prevents substitution with download-authentication ciphertext.
 // Like download authentication, this envelope relies on persistence authorization
 // and integrity for protection against relocation between firmware tasks.
-const deviceCredentialsAAD = "flow:firmware-device-credentials"
+const (
+	deviceCredentialsAAD      = "flow:firmware-device-credentials"
+	powerDeviceCredentialsAAD = "flow:power-device-credentials"
+)
 
 // EncryptDeviceCredentials validates complete login pairs and protects them before
 // task persistence or Temporal dispatch. Missing overrides remain absent.
 func EncryptDeviceCredentials(cipher *secret.Cipher, credentials *pb.DeviceCredentialOverrides) (*secret.EncryptedData, error) {
+	return encryptDeviceCredentials(cipher, credentials, deviceCredentialsAAD)
+}
+
+// EncryptPowerDeviceCredentials uses a separate purpose for power dispatch.
+func EncryptPowerDeviceCredentials(cipher *secret.Cipher, credentials *pb.DeviceCredentialOverrides) (*secret.EncryptedData, error) {
+	return encryptDeviceCredentials(cipher, credentials, powerDeviceCredentialsAAD)
+}
+
+func encryptDeviceCredentials(cipher *secret.Cipher, credentials *pb.DeviceCredentialOverrides, aad string) (*secret.EncryptedData, error) {
 	if credentials == nil {
 		return nil, nil
 	}
@@ -35,7 +47,7 @@ func EncryptDeviceCredentials(cipher *secret.Cipher, credentials *pb.DeviceCrede
 	if err != nil {
 		return nil, fmt.Errorf("encode device credential overrides")
 	}
-	return cipher.EncryptData(plaintext, []byte(deviceCredentialsAAD))
+	return cipher.EncryptData(plaintext, []byte(aad))
 }
 
 func validateDeviceCredentials(credentials *pb.DeviceCredentialOverrides) error {
@@ -53,13 +65,22 @@ func validateDeviceCredentials(credentials *pb.DeviceCredentialOverrides) error 
 // DecryptDeviceCredentials opens the envelope only inside an activity and builds
 // Core's request. Decode errors never contain plaintext credential values.
 func DecryptDeviceCredentials(cipher *secret.Cipher, encrypted *secret.EncryptedData) (*corev1.ComponentCredentialOverrides, error) {
+	return decryptDeviceCredentials(cipher, encrypted, deviceCredentialsAAD)
+}
+
+// DecryptPowerDeviceCredentials uses a separate purpose for power dispatch.
+func DecryptPowerDeviceCredentials(cipher *secret.Cipher, encrypted *secret.EncryptedData) (*corev1.ComponentCredentialOverrides, error) {
+	return decryptDeviceCredentials(cipher, encrypted, powerDeviceCredentialsAAD)
+}
+
+func decryptDeviceCredentials(cipher *secret.Cipher, encrypted *secret.EncryptedData, aad string) (*corev1.ComponentCredentialOverrides, error) {
 	if encrypted == nil {
 		return nil, nil
 	}
 	if cipher == nil {
 		return nil, ErrDataCipherNotConfigured
 	}
-	plaintext, err := cipher.DecryptData(encrypted, []byte(deviceCredentialsAAD))
+	plaintext, err := cipher.DecryptData(encrypted, []byte(aad))
 	if err != nil {
 		return nil, fmt.Errorf("cannot decrypt device credential overrides")
 	}

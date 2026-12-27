@@ -25,7 +25,7 @@ use model::machine_boot_interface::{MachineBootInterface, canonical_redfish_boot
 use model::predicted_machine_interface::PredictedMachineInterface;
 
 use crate::DatabaseResult;
-use crate::db_read::DbReader;
+use crate::db_read::AsDbReader;
 
 /// A machine's non-BMC interfaces and pending interface predictions.
 /// Every real row is retained, including same-MAC rows in different segments.
@@ -39,15 +39,20 @@ pub struct MachineInterfaces {
 impl MachineInterfaces {
     /// Loads both collections with one query per table.
     /// Missing machines produce empty collections. Selection methods perform no I/O.
-    pub async fn load<DB>(conn: &mut DB, machine_id: &MachineId) -> DatabaseResult<Self>
-    where
-        for<'db> &'db mut DB: DbReader<'db>,
-    {
+    ///
+    /// Each query borrows the supplied [`AsDbReader`]. This starts no transaction;
+    /// a shared snapshot depends on the caller's handle and isolation level.
+    pub async fn load<DB: AsDbReader>(
+        conn: &mut DB,
+        machine_id: &MachineId,
+    ) -> DatabaseResult<Self> {
         let mut interfaces_by_machine =
-            crate::machine_interface::find_by_machine_ids(&mut *conn, &[*machine_id]).await?;
+            crate::machine_interface::find_by_machine_ids(conn.as_db_reader(), &[*machine_id])
+                .await?;
         let interfaces = interfaces_by_machine.remove(machine_id).unwrap_or_default();
         let predictions =
-            crate::predicted_machine_interface::find_by_machine_id(conn, machine_id).await?;
+            crate::predicted_machine_interface::find_by_machine_id(conn.as_db_reader(), machine_id)
+                .await?;
         Ok(Self {
             interfaces,
             predictions,
@@ -135,6 +140,13 @@ mod tests {
 
     use super::*;
     use crate::TransactionVending as _;
+
+    async fn load_from_reader<DB: AsDbReader>(
+        conn: &mut DB,
+        machine_id: &MachineId,
+    ) -> DatabaseResult<MachineInterfaces> {
+        MachineInterfaces::load(conn, machine_id).await
+    }
 
     /// Scope both tables to one owner without collapsing same-MAC segment rows.
     #[crate::sqlx_test]
@@ -229,7 +241,7 @@ mod tests {
         )
         .await?;
 
-        let loaded = MachineInterfaces::load(txn.as_mut(), &owner).await?;
+        let loaded = load_from_reader(txn.as_mut(), &owner).await?;
         assert_eq!(loaded.interfaces.len(), 2);
         assert!(
             loaded
@@ -256,7 +268,7 @@ mod tests {
             "NIC.Predicted"
         );
 
-        let absent = MachineInterfaces::load(txn.as_mut(), &id(0x43)).await?;
+        let absent = load_from_reader(txn.as_mut(), &id(0x43)).await?;
         assert!(absent.interfaces.is_empty() && absent.predictions.is_empty());
         txn.rollback().await?;
         Ok(())

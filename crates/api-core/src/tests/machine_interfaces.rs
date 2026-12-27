@@ -46,8 +46,8 @@ use model::machine_interface::InterfaceType;
 use model::machine_interface_address::MachineInterfaceAssociation;
 use model::network_segment::NetworkSegmentType;
 use model::test_support::ManagedHostConfig;
-use rpc::forge::InterfaceSearchQuery;
 use rpc::forge::forge_server::Forge;
+use rpc::forge::{HostVpcBindingType, InstanceNetworkSegmentMembershipType, InterfaceSearchQuery};
 use tokio::sync::broadcast;
 use tonic::Code;
 
@@ -1181,6 +1181,23 @@ async fn reconcile_admin_addresses_allows_host_inband_primary_with_dormant_dpu_l
     }
 
     txn.commit().await?;
+
+    let reported = env.find_machine(&mh.id.into()).await;
+    let status = reported[0].status.as_ref().unwrap();
+    assert!(status.interfaces.iter().any(|interface| {
+        interface.id == Some(host_nic.id) && interface.segment_id == Some(host_inband_segment.id)
+    }));
+    let restrictions = status.instance_network_restrictions.as_ref().unwrap();
+    assert_eq!(
+        restrictions.network_segment_membership_type(),
+        InstanceNetworkSegmentMembershipType::TenantConfigurable,
+    );
+    assert_eq!(
+        restrictions.vpc_binding(),
+        HostVpcBindingType::VpcBindingNone
+    );
+    assert!(restrictions.network_segment_ids.is_empty());
+    assert!(restrictions.bound_vpc_ids.is_empty());
 
     Ok(())
 }

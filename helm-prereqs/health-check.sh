@@ -573,7 +573,12 @@ _check_deployment  "${NICO_NS}" nico-api
 _check_deployment  "${NICO_NS}" nico-bmc-proxy
 _check_deployment  "${NICO_NS}" nico-dhcp
 _check_statefulset "${NICO_NS}" nico-dns
-_check_deployment  "${NICO_NS}" nico-hardware-health
+# nico-hardware-health is a StatefulSet when the chart value shards is above 1
+if kc get statefulset -n "${NICO_NS}" nico-hardware-health &>/dev/null; then
+  _check_statefulset "${NICO_NS}" nico-hardware-health
+else
+  _check_deployment "${NICO_NS}" nico-hardware-health
+fi
 _check_deployment  "${NICO_NS}" nico-pxe
 _check_deployment  "${NICO_NS}" nico-ssh-console-rs
 
@@ -843,7 +848,8 @@ _http_check "nico-pxe metrics"       "${NICO_NS}" \
 _http_check "nico-dhcp metrics"      "${NICO_NS}" \
   "app.kubernetes.io/name=nico-dhcp"            "http://localhost:1089/metrics"  "200"
 
-if kc get deployment -n "${NICO_NS}" nico-hardware-health &>/dev/null; then
+if kc get deployment -n "${NICO_NS}" nico-hardware-health &>/dev/null \
+  || kc get statefulset -n "${NICO_NS}" nico-hardware-health &>/dev/null; then
   _http_check "nico-hardware-health metrics" "${NICO_NS}" \
     "app.kubernetes.io/name=nico-hardware-health" "http://localhost:9009/metrics" "200"
 fi

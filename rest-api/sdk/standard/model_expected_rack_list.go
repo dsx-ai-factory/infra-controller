@@ -22,7 +22,7 @@ import (
 // checks if the ExpectedRackList type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &ExpectedRackList{}
 
-// ExpectedRackList Replace-all request body for Expected Racks. The `expectedRacks` array contains the full desired set of Expected Racks for the Site identified by `siteId`. All entries must reference the same `siteId` as the top-level field, and `rackId` values must be unique within the request. The array may be empty to clear all Expected Racks for the Site.
+// ExpectedRackList Replace-all request body for Expected Racks. The `expectedRacks` array contains the full desired set of Expected Racks for the Site identified by `siteId`. All entries must reference the same `siteId` as the top-level field, and `rackId` values must be unique within the request. The array may be empty to clear all Expected Racks for the Site. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
 type ExpectedRackList struct {
 	// ID of the Site whose Expected Racks should be replaced
 	SiteId string `json:"siteId"`
@@ -115,28 +115,6 @@ func (o ExpectedRackList) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExpectedRackList) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-		"expectedRacks",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varExpectedRackList := _ExpectedRackList{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -149,6 +127,37 @@ func (o *ExpectedRackList) UnmarshalJSON(data []byte) (err error) {
 	*o = ExpectedRackList(varExpectedRackList)
 
 	return err
+}
+
+func (o *ExpectedRackList) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"siteId",
+		"expectedRacks",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExpectedRackList")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varExpectedRackList := _ExpectedRackList{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExpectedRackList)
+	if err != nil {
+		return err
+	}
+
+	*o = ExpectedRackList(varExpectedRackList)
+	return nil
 }
 
 type NullableExpectedRackList struct {

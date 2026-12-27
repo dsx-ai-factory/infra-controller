@@ -11,8 +11,7 @@ DPUs - Will apply pending BIOS/UEFI setting changes
 ## SYNOPSIS
 
 ```text
-nico-admin-cli redfish force-restart [--extended]
-[--sort-by] [-h|--help]
+nico-admin-cli redfish force-restart [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -22,24 +21,6 @@ front panel. - Will not restart DPUs - Will apply pending BIOS/UEFI
 setting changes
 
 ## OPTIONS
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

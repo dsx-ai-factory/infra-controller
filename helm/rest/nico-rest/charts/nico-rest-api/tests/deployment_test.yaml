@@ -3,6 +3,7 @@
 
 suite: REST API deployment
 templates:
+  - ca-bundle-configmap.yaml
   - configmap.yaml
   - deployment.yaml
 set:
@@ -44,3 +45,37 @@ tests:
       - matchRegex:
           path: spec.template.metadata.annotations["checksum/config"]
           pattern: ^[0-9a-f]{64}$
+
+  - it: allows extraEnv to set SSL_CERT_FILE when caBundle is unset
+    template: deployment.yaml
+    set:
+      extraEnv:
+        SSL_CERT_FILE: /etc/custom/ca.pem
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SSL_CERT_FILE
+            value: /etc/custom/ca.pem
+
+  - it: rejects extraEnv SSL_CERT_FILE when caBundle sets it
+    template: deployment.yaml
+    set:
+      caBundle: |
+        -----BEGIN CERTIFICATE-----
+        MIIB
+        -----END CERTIFICATE-----
+      extraEnv:
+        SSL_CERT_FILE: /etc/custom/ca.pem
+    asserts:
+      - failedTemplate:
+          errorPattern: extraEnv must not override chart-managed variable SSL_CERT_FILE
+
+  - it: still rejects extraEnv CONFIG_FILE_PATH
+    template: deployment.yaml
+    set:
+      extraEnv:
+        CONFIG_FILE_PATH: /other.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: extraEnv must not override chart-managed variable CONFIG_FILE_PATH

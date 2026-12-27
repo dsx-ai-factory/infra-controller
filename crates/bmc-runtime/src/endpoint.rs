@@ -20,8 +20,11 @@ use std::sync::Arc;
 
 use bmc_drivers::{
     DriverMap, Drivers, ResolvedSelection, Rules, SelectError, SelectedDrivers, SelectionHash,
+    UnresolvedCapabilities,
 };
-use bmc_platform::{ClassifyBmcError, ConsoleSpec, IpmiOps, OpCx, PlatformIdentity};
+use bmc_platform::{
+    ClassifyBmcError, ConsoleSpec, FixedBiosSettings, IpmiOps, OpCx, PlatformIdentity,
+};
 use carbide_redfish::nv_redfish::RedfishBmc;
 use carbide_secrets::credentials::{BmcCredentialType, CredentialKey};
 use carbide_utils::redfish::{BmcAccessInfo, parse_uri_host_ip};
@@ -267,6 +270,13 @@ where
         &self.drivers
     }
 
+    /// The union of the fixed BIOS attributes of the BIOS, lockdown, console
+    /// and boot order drivers. An unsupported capability adds nothing; one
+    /// whose driver cannot be resolved is an error.
+    pub fn reserved_bios_attributes(&self) -> Result<FixedBiosSettings, UnresolvedCapabilities> {
+        self.drivers.reserved_bios_attributes()
+    }
+
     /// Returns the unconnected endpoint metadata.
     pub const fn endpoint(&self) -> &BmcRef {
         &self.endpoint
@@ -276,6 +286,11 @@ where
     /// resolved system or manager.
     pub(crate) fn bmc(&self) -> &B {
         &self.bmc
+    }
+
+    /// Returns the cached Redfish service root.
+    pub(crate) fn service_root(&self) -> &ServiceRoot<B> {
+        &self.service_root
     }
 
     pub(crate) fn replace_redfish(&mut self, bmc: Arc<B>, service_root: Arc<ServiceRoot<B>>) {

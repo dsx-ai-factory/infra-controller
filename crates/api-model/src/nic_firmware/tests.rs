@@ -683,3 +683,494 @@ fn named_profile_id_owned_bytes_preserve_validation() {
         },
     );
 }
+
+/// A MAC can name another card after a move. Completing its selected update
+/// must keep the previous card's image and outstanding restoration obligation.
+#[test]
+fn verification_preserves_cards_that_once_shared_a_mac() {
+    use crate::machine::nic_firmware::baseline::{NicFirmwareBaseline, NicFirmwareVerification};
+    use crate::test_support::nic_firmware::verified_card;
+
+    let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+    let selector = NicFirmwareCardSelector::Mac(mac);
+    let mut old = verified_card("original", "ConnectX-7");
+    old.base_mac = Some(mac);
+    let mut replacement = verified_card("replacement", "ConnectX-7");
+    replacement.base_mac = Some(mac);
+    replacement.selector = selector.clone();
+    replacement.firmware.version = "2.0".into();
+    let mut incompatible = verified_card("other", "ConnectX-7");
+    incompatible.base_mac = Some(mac);
+    incompatible.firmware.psid = "incompatible".into();
+    let mut baseline = NicFirmwareBaseline {
+        cards: vec![old.clone(), incompatible.clone()],
+        ..Default::default()
+    };
+    // Scout guards this request by MAC. Even a report naming the replacement
+    // cannot exclude a later swap back to the original hardware.
+    baseline.record_submission(
+        "update",
+        &selector,
+        &replacement.firmware,
+        &[device(Some(mac), Some("replacement"))],
+    );
+    assert!(
+        !baseline
+            .writes
+            .iter()
+            .any(|write| write.identity == incompatible.identity)
+    );
+    baseline.restoring = Some(NicFirmwareVerification {
+        operation_id: "update".into(),
+        cards: vec![replacement.clone()],
+        ambiguous_macs: Vec::new(),
+    });
+    assert!(baseline.finish("update", 1, &[device(Some(mac), Some("replacement"))]));
+    assert_eq!(baseline.cards, [old.clone(), incompatible, replacement]);
+    assert_eq!(baseline.writes.len(), 1);
+    assert_eq!(baseline.writes[0].identity, old.identity);
+}
+
+/// A failed preflight can clear its own write. A second writer during
+/// lockdown instead invalidates the collection and keeps the card dirty.
+#[test]
+fn independent_write_survives_a_known_non_write_and_invalidates_verification() {
+    use crate::machine::nic_firmware::baseline::{NicFirmwareBaseline, NicFirmwareVerification};
+    use crate::test_support::nic_firmware::verified_card;
+
+    let card = verified_card("card", "ConnectX-7");
+    let mut baseline = NicFirmwareBaseline {
+        cards: vec![card.clone()],
+        ..Default::default()
+    };
+    baseline.record_submission("first", &card.identity, &card.firmware, &[]);
+    baseline.confirm_no_write("first", &card.identity);
+    assert!(baseline.writes.is_empty());
+
+    baseline.record_submission("second", &card.identity, &card.firmware, &[]);
+    baseline.restoring = Some(NicFirmwareVerification {
+        operation_id: "second".into(),
+        cards: vec![card.clone()],
+        ambiguous_macs: Vec::new(),
+    });
+    baseline.record_cx7_write();
+    baseline.confirm_no_write("second", &card.identity);
+    assert!(!baseline.finish("second", 1, &[]));
+    assert_eq!(baseline.writes.len(), 1);
+    assert_eq!(baseline.writes[0].identity, card.identity);
+    assert_eq!(baseline.cards, [card]);
+}
+
+/// A GUID-only handout cannot write a separately identified sibling. Conversely,
+/// a MAC-only handout can write a compatible GUID whose MAC Core has never learned.
+#[test]
+fn possible_writes_respect_independent_card_observations() {
+    use crate::machine::nic_firmware::baseline::NicFirmwareBaseline;
+    use crate::test_support::nic_firmware::verified_card;
+
+    let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+    let target = verified_card("target", "ConnectX-7");
+    let mut sibling = target.clone();
+    sibling.identity = NicFirmwareCardSelector::Mac(mac);
+    sibling.selector = sibling.identity.clone();
+    sibling.base_mac = Some(mac);
+    let mut baseline = NicFirmwareBaseline {
+        cards: vec![target.clone(), sibling.clone()],
+        ..Default::default()
+    };
+    // The shared collection established two cards. The sibling's approval is
+    // still independent if today's inventory is missing or the target took its MAC.
+    for devices in [vec![], vec![device(Some(mac), Some("target"))]] {
+        baseline.record_submission("guid", &target.identity, &target.firmware, &devices);
+        assert_eq!(baseline.writes.len(), 1);
+        assert_eq!(baseline.writes[0].identity, target.identity);
+        baseline.confirm_no_write("guid", &target.identity);
+    }
+
+    baseline.cards[1].observed_at -= chrono::Duration::seconds(1);
+    baseline.cards[1].received_at -= chrono::Duration::seconds(1);
+    for (selector, devices) in [
+        // The current occupant of the MAC cannot identify its historical owner.
+        (&target.identity, vec![device(Some(mac), Some("sibling"))]),
+        // A MAC handout can reach the GUID whose MAC has never been reported.
+        (&sibling.identity, vec![]),
+    ] {
+        baseline.record_submission("update", selector, &target.firmware, &devices);
+        for card in [&sibling, &target] {
+            assert!(baseline.writes.iter().any(|w| w.identity == card.identity));
+        }
+        baseline.confirm_no_write("update", selector);
+    }
+}
+
+/// A whole-host row with the firmware evidence used to confirm a MAC-only NIC.
+fn firmware_device(mac: MacAddress, guid: Option<&str>, firmware: &FirmwareSpec) -> MlxDeviceInfo {
+    MlxDeviceInfo {
+        part_number: Some(firmware.part_number.clone()),
+        psid: Some(firmware.psid.clone()),
+        fw_version_current: Some(firmware.version.clone()),
+        fw_version_running: Some(firmware.version.clone()),
+        ..device(Some(mac), guid)
+    }
+}
+
+/// A verification can omit a previously known GUID or MAC without discarding
+/// it. A tuple shared by multiple known GUIDs cannot identify either one.
+#[test]
+fn verification_with_an_omitted_identity_preserves_known_aliases() {
+    use crate::machine::nic_firmware::baseline::{NicFirmwareBaseline, NicFirmwareVerification};
+    use crate::test_support::nic_firmware::verified_card;
+
+    let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+    let mut old = verified_card("original", "ConnectX-7");
+    old.base_mac = Some(mac);
+    let mut mac_only = old.clone();
+    mac_only.identity = NicFirmwareCardSelector::Mac(mac);
+    mac_only.selector = mac_only.identity.clone();
+    let mut guid_only = old.clone();
+    guid_only.base_mac = None;
+    let mut sibling = old.clone();
+    sibling.identity = NicFirmwareCardSelector::Guid("sibling".into());
+    sibling.selector = sibling.identity.clone();
+
+    let target_row = |guid| firmware_device(mac, guid, &old.firmware);
+    let moved = MlxDeviceInfo {
+        pci_name: "0000:02:00.0".into(),
+        ..device(Some(MacAddress::new([2, 0, 0, 0, 0, 2])), Some("original"))
+    };
+    for (observed, previous, devices, expected) in [
+        // A unique MAC/part/version tuple retains its previous GUID.
+        (
+            &mac_only,
+            vec![old.clone()],
+            vec![target_row(None)],
+            old.identity.clone(),
+        ),
+        // The latest row identifies the historical card directly.
+        (
+            &mac_only,
+            vec![old.clone()],
+            vec![target_row(Some("original"))],
+            old.identity.clone(),
+        ),
+        // A different positive GUID identifies the replacement at the same MAC.
+        (
+            &mac_only,
+            vec![old.clone()],
+            vec![target_row(Some("replacement"))],
+            NicFirmwareCardSelector::Guid("replacement".into()),
+        ),
+        // With the same GUID, absent MAC information cannot erase a known alias.
+        (
+            &guid_only,
+            vec![old.clone()],
+            vec![device(None, Some("original"))],
+            old.identity.clone(),
+        ),
+        // A MAC-only collection cannot transfer either positive GUID's ownership.
+        (
+            &mac_only,
+            vec![old.clone(), sibling],
+            vec![target_row(None)],
+            mac_only.identity.clone(),
+        ),
+        // The historical GUID now belongs to a live NIC outside the operation.
+        (
+            &mac_only,
+            vec![old.clone()],
+            vec![target_row(None), moved],
+            mac_only.identity.clone(),
+        ),
+    ] {
+        let mut baseline = NicFirmwareBaseline {
+            cards: previous.clone(),
+            ..Default::default()
+        };
+        baseline.record_cx7_write();
+        baseline.restoring = Some(NicFirmwareVerification {
+            operation_id: "verified".into(),
+            cards: vec![observed.clone()],
+            ambiguous_macs: Vec::new(),
+        });
+        assert!(baseline.finish("verified", 1, &devices));
+        let saved = baseline.cards.last().unwrap();
+        assert_eq!(saved.identity, expected);
+        assert_eq!(saved.base_mac, Some(mac));
+        if expected == old.identity {
+            assert_eq!(baseline.cards.len(), 1);
+            assert!(baseline.writes.is_empty());
+        } else {
+            assert_eq!(&baseline.cards[..previous.len()], previous.as_slice());
+            assert_eq!(baseline.writes.len(), previous.len());
+        }
+    }
+}
+
+/// A later MAC-only write can reach a verified GUID at the MAC it last reported.
+#[test]
+fn a_mac_write_marks_the_guid_at_its_latest_verified_mac() {
+    use crate::machine::nic_firmware::baseline::{NicFirmwareBaseline, NicFirmwareVerification};
+    use crate::test_support::nic_firmware::verified_card;
+
+    let old_mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+    let new_mac = MacAddress::new([2, 0, 0, 0, 0, 2]);
+    let mut card = verified_card("original", "ConnectX-7");
+    card.base_mac = Some(old_mac);
+    let mut baseline = NicFirmwareBaseline {
+        restoring: Some(NicFirmwareVerification {
+            operation_id: "verify".into(),
+            cards: vec![card.clone()],
+            ambiguous_macs: Vec::new(),
+        }),
+        ..Default::default()
+    };
+
+    // The positive GUID identifies the same card despite its new MAC.
+    let moved = firmware_device(new_mac, Some("original"), &card.firmware);
+    assert!(baseline.finish("verify", 1, &[moved]));
+    assert_eq!(baseline.cards[0].base_mac, Some(new_mac));
+
+    // The next inventory omits its GUID. The MAC handout still puts the saved
+    // GUID approval back in the set that needs verification.
+    let mac_selector = NicFirmwareCardSelector::Mac(new_mac);
+    let mac_only = firmware_device(new_mac, None, &card.firmware);
+    baseline.record_submission("update", &mac_selector, &card.firmware, &[mac_only]);
+    assert!(
+        baseline
+            .writes
+            .iter()
+            .any(|write| write.identity == card.identity)
+    );
+}
+
+/// A GUID proven on one target cannot be borrowed by its MAC-only sibling
+/// even when the final report omits the GUID or either selector finds the same row.
+#[test]
+fn completion_matches_each_card_in_the_collection_once() {
+    use crate::machine::nic_firmware::baseline::{NicFirmwareBaseline, NicFirmwareVerification};
+    use crate::test_support::nic_firmware::verified_card;
+
+    let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+    let moved_mac = MacAddress::new([2, 0, 0, 0, 0, 2]);
+    let mut old = verified_card("original", "ConnectX-7");
+    old.base_mac = Some(mac);
+    let mut mac_only = old.clone();
+    mac_only.identity = NicFirmwareCardSelector::Mac(mac);
+    mac_only.selector = mac_only.identity.clone();
+    let mut moved = old.clone();
+    moved.base_mac = Some(moved_mac);
+    let verification = NicFirmwareVerification {
+        operation_id: "verified".into(),
+        cards: vec![mac_only.clone(), moved.clone()],
+        ambiguous_macs: Vec::new(),
+    };
+    let mut baseline = NicFirmwareBaseline {
+        cards: vec![old.clone(), mac_only.clone()],
+        ..Default::default()
+    };
+    baseline.record_cx7_write();
+    baseline.restoring = Some(verification.clone());
+    let writes = baseline.writes.clone();
+    assert_eq!(writes.len(), 2);
+
+    // Both selectors match, but the host reports only one of the two cards.
+    let shared = firmware_device(mac, Some("original"), &old.firmware);
+    assert!(!baseline.finish("verified", 2, &[shared]));
+    assert_eq!(baseline.cards, [old.clone(), mac_only.clone()]);
+    assert_eq!(baseline.writes, writes);
+    assert!(baseline.restoring.is_none());
+
+    // Both cards report the right firmware without GUIDs. The accepted
+    // collection still associates the historical GUID with the second card.
+    baseline.restoring = Some(verification);
+    let devices = [
+        firmware_device(mac, None, &old.firmware),
+        MlxDeviceInfo {
+            pci_name: "0000:02:00.0".into(),
+            ..firmware_device(moved_mac, None, &old.firmware)
+        },
+    ];
+    assert!(baseline.finish("verified", 2, &devices));
+    assert_eq!(baseline.cards, [mac_only, moved]);
+    assert!(baseline.writes.is_empty());
+}
+
+/// A newly reported GUID ties a real handout and later verification to an earlier
+/// MAC-only approval. Another part or GUID that reused the MAC remains independent.
+#[test]
+fn firmware_submission_supersedes_only_compatible_mac_approvals() {
+    use crate::machine::nic_firmware::baseline::{NicFirmwareBaseline, NicFirmwareVerification};
+    use crate::test_support::nic_firmware::verified_card;
+
+    let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+    let mut before = verified_card("unused", "ConnectX-7");
+    before.identity = NicFirmwareCardSelector::Mac(mac);
+    before.selector = before.identity.clone();
+    before.base_mac = Some(mac);
+    let mut other = before.clone();
+    other.firmware.part_number = "another-part".into();
+    // The first case gains a GUID. The second stays MAC-only during an actual
+    // version change. Neither can erase the incompatible card at the same MAC.
+    for guid in [Some("now-reported"), None] {
+        let mut after = before.clone();
+        if let Some(guid) = guid {
+            after.identity = NicFirmwareCardSelector::Guid(guid.into());
+            after.selector = after.identity.clone();
+        }
+        after.firmware.version = "2.0".into();
+        let before_flash = [firmware_device(mac, guid, &before.firmware)];
+        let actual = [firmware_device(mac, guid, &after.firmware)];
+        let mut baseline = NicFirmwareBaseline {
+            cards: vec![before.clone(), other.clone()],
+            restoring: Some(NicFirmwareVerification {
+                operation_id: "previous".into(),
+                cards: vec![before.clone(), other.clone()],
+                ambiguous_macs: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        baseline.record_submission("update", &after.selector, &after.firmware, &before_flash);
+        assert_eq!(baseline.restoring.as_ref().unwrap().cards, [other.clone()]);
+        // A separate write to another part at the same MAC must survive completion.
+        baseline.record_submission("other-write", &other.identity, &other.firmware, &[]);
+        baseline.restoring = Some(NicFirmwareVerification {
+            operation_id: "update".into(),
+            cards: vec![after.clone()],
+            ambiguous_macs: Vec::new(),
+        });
+        assert!(baseline.finish("update", 1, &actual));
+        assert_eq!(baseline.cards, [other.clone(), after.clone()]);
+        assert_eq!(baseline.writes.len(), 1);
+        baseline.confirm_no_write("other-write", &other.identity);
+        assert!(baseline.writes.is_empty());
+
+        // A family handout can affect the old MAC, but cannot prove that this
+        // particular version change happened on that earlier card.
+        let mut broad = NicFirmwareBaseline {
+            cards: vec![before.clone()],
+            ..Default::default()
+        };
+        broad.record_svpc_write(&before.firmware);
+        broad.record_submission("update", &after.selector, &after.firmware, &actual);
+        broad.restoring = Some(NicFirmwareVerification {
+            operation_id: "update".into(),
+            cards: vec![after],
+            ambiguous_macs: Vec::new(),
+        });
+        assert!(broad.finish("update", 1, &actual));
+        assert_eq!(broad.cards[0], before);
+        assert_eq!(broad.cards.len(), 2);
+        assert_eq!(broad.writes.len(), 1);
+        assert_eq!(broad.writes[0].identity, before.identity);
+    }
+
+    // Matching final firmware cannot transfer history between two explicitly
+    // different GUIDs, even if both were observed at this one MAC.
+    let mut baseline = NicFirmwareBaseline {
+        cards: vec![before.clone()],
+        ..Default::default()
+    };
+    let mut replacement = before.clone();
+    replacement.identity = NicFirmwareCardSelector::Guid("replacement".into());
+    baseline.record_submission(
+        "swap",
+        &before.selector,
+        &before.firmware,
+        &[firmware_device(mac, Some("original"), &before.firmware)],
+    );
+    baseline.restoring = Some(NicFirmwareVerification {
+        operation_id: "swap".into(),
+        cards: vec![replacement.clone()],
+        ambiguous_macs: Vec::new(),
+    });
+    assert!(baseline.finish(
+        "swap",
+        1,
+        &[firmware_device(mac, Some("replacement"), &before.firmware)]
+    ));
+    assert_eq!(baseline.cards, [before.clone(), replacement]);
+    assert!(
+        baseline
+            .writes
+            .iter()
+            .any(|write| write.identity == before.identity)
+    );
+}
+
+/// MAC-only verification needs the same observed hardware and firmware; a known
+/// different GUID cannot fall back to a coincidentally identical tuple.
+#[test]
+fn lockdown_readback_checks_the_mac_only_firmware_tuple() {
+    use crate::test_support::nic_firmware::verified_card;
+
+    let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+    let mut saved = verified_card("original", "ConnectX-7");
+    saved.base_mac = Some(mac);
+    saved.selector = NicFirmwareCardSelector::Mac(mac);
+    let observed = MlxDeviceInfo {
+        part_number: Some(saved.firmware.part_number.clone()),
+        psid: Some(saved.firmware.psid.clone()),
+        fw_version_current: Some(saved.firmware.version.clone()),
+        fw_version_running: Some(saved.firmware.version.clone()),
+        ..device(Some(mac), None)
+    };
+    assert!(saved.matches_readback(&observed));
+    // An approval established without any GUID uses the same tuple.
+    let mut mac_only = saved.clone();
+    mac_only.identity = NicFirmwareCardSelector::Mac(mac);
+    assert!(mac_only.matches_readback(&observed));
+    // A single-device MFT query can omit both PSID and running firmware.
+    assert!(mac_only.matches_readback(&MlxDeviceInfo {
+        psid: None,
+        fw_version_running: None,
+        ..observed.clone()
+    }));
+
+    let guid_only = device(None, Some("original"));
+    assert!(saved.matches_readback(&guid_only));
+    for changed in [
+        MlxDeviceInfo {
+            part_number: Some("another-part".into()),
+            ..observed.clone()
+        },
+        MlxDeviceInfo {
+            psid: Some("another-psid".into()),
+            ..observed.clone()
+        },
+        MlxDeviceInfo {
+            fw_version_current: Some("different-flash".into()),
+            ..observed.clone()
+        },
+        MlxDeviceInfo {
+            fw_version_running: Some("different-running".into()),
+            ..observed.clone()
+        },
+    ] {
+        assert!(!saved.matches_readback(&changed), "{changed:?}");
+    }
+    // A matching GUID cannot override a positively different running version.
+    assert!(!saved.matches_readback(&MlxDeviceInfo {
+        fw_version_running: Some("different-running".into()),
+        ..guid_only
+    }));
+    for changed in [
+        MlxDeviceInfo {
+            part_number: None,
+            ..observed.clone()
+        },
+        MlxDeviceInfo {
+            fw_version_current: None,
+            ..observed.clone()
+        },
+        MlxDeviceInfo {
+            base_mac: None,
+            ..observed.clone()
+        },
+        MlxDeviceInfo {
+            base_guid: Some("replacement".into()),
+            ..observed
+        },
+    ] {
+        assert!(!saved.matches_readback(&changed), "{changed:?}");
+    }
+}

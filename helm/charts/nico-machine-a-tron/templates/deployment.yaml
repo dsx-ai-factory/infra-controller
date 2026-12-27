@@ -11,6 +11,16 @@
 {{- fail "startupProbe must be configured — without it liveness fires immediately and can kill MAT during registration (issue #4298)" }}
 {{- end }}
 
+{{/* Hash each pod's own ConfigMap data so changing one pod does not restart the others. */}}
+{{- $configChecksums := dict }}
+{{- $configMaps := include (print $root.Template.BasePath "/configmap.yaml") $root }}
+{{- range $doc := regexSplit "(?m)^---$" $configMaps -1 }}
+{{- $configMap := fromYaml $doc }}
+{{- with $configMap.metadata }}
+{{- $_ := set $configChecksums (index .labels "nvidia-infra-controller/pod-name") ($configMap.data | toJson | sha256sum) }}
+{{- end }}
+{{- end }}
+
 {{- range $podName, $podConfig := .Values.pods }}
 {{/*
 Skip unconfigured pods
@@ -42,7 +52,7 @@ spec:
         {{- include "nico-machine-a-tron.selectorLabels" $root | nindent 8 }}
         nvidia-infra-controller/pod-name: {{ $podName | quote }}
       annotations:
-        checksum/config: {{ include (print $root.Template.BasePath "/configmap.yaml") $root | sha256sum }}
+        checksum/config: {{ get $configChecksums $podName }}
     spec:
       # Controller mode at device granularity creates one Service per BMC
       # (thousands); the default service-link env injection then breaks exec

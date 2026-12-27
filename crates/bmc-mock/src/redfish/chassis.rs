@@ -30,7 +30,7 @@ use crate::json::JsonExt;
 use crate::redfish::ModelExt;
 use crate::{Callbacks, http, redfish};
 
-pub(super) fn resource<'a>(chassis_id: &'a str) -> redfish::Resource<'a> {
+pub(crate) fn resource<'a>(chassis_id: &'a str) -> redfish::Resource<'a> {
     let odata_id = format!("{}/{chassis_id}", collection().odata_id);
     redfish::Resource {
         odata_id: Cow::Owned(odata_id),
@@ -56,6 +56,7 @@ pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcStat
     const SENSOR_ID: &str = "{sensor_id}";
     const POWER_SUPPLY_ID: &str = "{power_supply_id}";
     const LEAK_DETECTOR_ID: &str = "{leak_detector_id}";
+    const DRIVE_ID: &str = "{drive_id}";
     r.route(&collection().odata_id, get(get_chassis_collection::<C>))
         .route(&resource(CHASSIS_ID).odata_id, get(get_chassis::<C>))
         .route(
@@ -128,6 +129,14 @@ pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcStat
             &redfish::leak_detector::resource(CHASSIS_ID, LEAK_DETECTOR_ID).odata_id,
             get(get_chassis_leak_detector::<C>),
         )
+        .route(
+            &redfish::drive::chassis_collection(CHASSIS_ID).odata_id,
+            get(get_chassis_drive_collection::<C>),
+        )
+        .route(
+            &redfish::drive::chassis_resource(CHASSIS_ID, DRIVE_ID).odata_id,
+            get(get_chassis_drive::<C>),
+        )
 }
 
 pub(crate) struct SingleChassisConfig {
@@ -144,6 +153,7 @@ pub(crate) struct SingleChassisConfig {
     pub(crate) pcie_devices: Option<Vec<redfish::pcie_device::PCIeDevice>>,
     pub(crate) sensors: Option<Vec<redfish::sensor::Sensor>>,
     pub(crate) leak_detectors: Option<Vec<redfish::leak_detector::LeakDetector>>,
+    pub(crate) drives: Option<Vec<redfish::drive::Drive>>,
     pub(crate) chassis_type: ChassisType,
     pub(crate) assembly: Option<serde_json::Value>,
     pub(crate) power_supplies: Option<Vec<redfish::power_supply::PowerSupply>>,
@@ -169,6 +179,7 @@ impl SingleChassisConfig {
             pcie_devices: None,
             sensors: None,
             leak_detectors: None,
+            drives: None,
             assembly: None,
             power_supplies: None,
             oem: None,
@@ -256,6 +267,13 @@ impl SingleChassisState {
         self.config.leak_detectors.clone().unwrap_or_default()
     }
 
+    fn find_drive(&self, id: &str) -> Option<&redfish::drive::Drive> {
+        self.config
+            .drives
+            .as_ref()
+            .and_then(|drives| drives.iter().find(|drive| drive.id == id))
+    }
+
     fn find_leak_detector(&self, id: &str) -> Option<&redfish::leak_detector::LeakDetector> {
         self.config
             .leak_detectors
@@ -316,6 +334,11 @@ async fn get_chassis<C: Callbacks>(
         .is_some()
         .then_some(redfish::thermal_subsystem::resource(&chassis_id));
 
+    let drives = config
+        .drives
+        .is_some()
+        .then_some(redfish::drive::chassis_collection(&chassis_id));
+
     let resource = resource(&chassis_id);
     let model = Chassis {
         serial_number: config.serial_number.as_ref().map(|v| Some(v.to_string())),
@@ -330,6 +353,7 @@ async fn get_chassis<C: Callbacks>(
         sensors: sensors.map(|v| v.odata_id.into_owned().into()),
         power_subsystem: power_subsystem.map(|v| v.odata_id.into_owned().into()),
         thermal_subsystem: thermal_subsystem.map(|v| v.odata_id.into_owned().into()),
+        drives: drives.map(|v| v.odata_id.into_owned().into()),
         oem: config
             .oem
             .as_ref()
@@ -498,6 +522,40 @@ async fn get_chassis_sensor<C: Callbacks>(
         .unwrap_or_else(http::not_found)
 }
 
+async fn get_chassis_drive_collection<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    Path(chassis_id): Path<String>,
+) -> Response {
+    state
+        .chassis_state
+        .find(&chassis_id)
+        .and_then(|chassis_state| chassis_state.config.drives.as_ref())
+        .map(|drives| {
+            drives
+                .iter()
+                .map(|drive| redfish::drive::chassis_resource(&chassis_id, &drive.id).entity_ref())
+                .collect::<Vec<_>>()
+        })
+        .map(|members| {
+            redfish::drive::chassis_collection(&chassis_id)
+                .with_members(&members)
+                .into_ok_response()
+        })
+        .unwrap_or_else(http::not_found)
+}
+
+async fn get_chassis_drive<C: Callbacks>(
+    State(state): State<BmcState<C>>,
+    Path((chassis_id, drive_id)): Path<(String, String)>,
+) -> Response {
+    state
+        .chassis_state
+        .find(&chassis_id)
+        .and_then(|chassis_state| chassis_state.find_drive(&drive_id))
+        .map(|drive| drive.to_json().into_ok_response())
+        .unwrap_or_else(http::not_found)
+}
+
 async fn get_chassis_assembly<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path(chassis_id): Path<String>,
@@ -643,4 +701,152 @@ async fn get_chassis_leak_detector<C: Callbacks>(
         .and_then(|chassis_state| chassis_state.find_leak_detector(&leak_detector_id))
         .map(|detector| detector.to_json(&chassis_id).into_ok_response())
         .unwrap_or_else(http::not_found)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use carbide_axum_utils::injection::{Action, Rule, Selector};
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    use crate::test_support::{TestBmcConfig, TestCallbacks, create_test_bmc, host_info};
+    use crate::{BmcState, HardwareType, MachineRouterOptions};
+
+    const GROUP_0_BAY_0: &str =
+        "/redfish/v1/Chassis/NVMeSSD.0.Group.0.StorageBackplane/Drives/Disk.Bay.0";
+    const GROUP_1_BAY_0: &str =
+        "/redfish/v1/Chassis/NVMeSSD.0.Group.1.StorageBackplane/Drives/Disk.Bay.0";
+
+    fn backplane_bmc() -> (Router, BmcState<TestCallbacks>) {
+        create_test_bmc(
+            &host_info(HardwareType::GenericSupermicro),
+            TestBmcConfig::default(),
+            String::new(),
+            false,
+            MachineRouterOptions::default(),
+        )
+    }
+
+    async fn get_json(router: &Router, path: &str) -> serde_json::Value {
+        let response = router
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn get_status(router: &Router, path: &str) -> StatusCode {
+        router
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn backplane_chassis_names_the_drives_it_holds() {
+        let (router, _) = backplane_bmc();
+        let backplane = "/redfish/v1/Chassis/NVMeSSD.0.Group.0.StorageBackplane";
+        let chassis = get_json(&router, backplane).await;
+        assert_eq!(chassis["ChassisType"], "StorageEnclosure");
+        assert_eq!(
+            chassis["Drives"]["@odata.id"],
+            format!("{backplane}/Drives")
+        );
+
+        let collection = get_json(&router, &format!("{backplane}/Drives")).await;
+        assert_eq!(
+            collection["@odata.type"],
+            "#DriveCollection.DriveCollection"
+        );
+        assert_eq!(collection["Members@odata.count"], 4);
+        assert_eq!(collection["Members"][0]["@odata.id"], GROUP_0_BAY_0);
+    }
+
+    #[tokio::test]
+    async fn chassis_without_drives_omits_the_collection() {
+        let (router, _) = backplane_bmc();
+        let chassis = get_json(&router, "/redfish/v1/Chassis/Self").await;
+        assert!(chassis.get("Drives").is_none());
+        assert_eq!(
+            get_status(&router, "/redfish/v1/Chassis/Self/Drives").await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn drive_serves_configured_fields_and_omits_absent_ones() {
+        let (router, _) = backplane_bmc();
+        let drive = get_json(&router, GROUP_0_BAY_0).await;
+        assert_eq!(drive["@odata.id"], GROUP_0_BAY_0);
+        assert_eq!(drive["Id"], "Disk.Bay.0");
+        assert_eq!(drive["Protocol"], "NVMe");
+        assert_eq!(drive["CapacityBytes"], 15_362_991_415_296_i64);
+        assert_eq!(drive["StatusIndicator"], "OK");
+        assert_eq!(drive["Status"], json!({"State": "Enabled", "Health": "OK"}));
+        assert_eq!(
+            drive["PhysicalLocation"]["PartLocation"],
+            json!({"LocationType": "Bay", "LocationOrdinalValue": 0})
+        );
+        for absent in ["MediaType", "Revision", "FailurePredicted"] {
+            assert!(drive.get(absent).is_none(), "{absent} is absent");
+        }
+    }
+
+    #[tokio::test]
+    async fn colliding_bay_ids_resolve_to_distinct_drives() {
+        let (router, _) = backplane_bmc();
+        let first = get_json(&router, GROUP_0_BAY_0).await;
+        let second = get_json(&router, GROUP_1_BAY_0).await;
+        assert_eq!(first["Id"], second["Id"]);
+        assert_ne!(first["@odata.id"], second["@odata.id"]);
+        assert_ne!(first["SerialNumber"], second["SerialNumber"]);
+    }
+
+    #[tokio::test]
+    async fn an_injected_failure_applies_to_one_bay_only() {
+        let (router, state) = backplane_bmc();
+        state.injection.upsert(Rule {
+            id: "failed-drive".into(),
+            selector: Selector::OdataId(GROUP_0_BAY_0.to_owned()),
+            action: Action::JsonMerge(json!({
+                "StatusIndicator": "Fail",
+                "Status": {"State": "Disabled", "Health": null},
+            })),
+            remaining: None,
+        });
+        let failed = get_json(&router, GROUP_0_BAY_0).await;
+        assert_eq!(failed["StatusIndicator"], "Fail");
+        assert_eq!(failed["Status"]["State"], "Disabled");
+        assert!(failed["Status"]["Health"].is_null());
+
+        let healthy = get_json(&router, GROUP_1_BAY_0).await;
+        assert_eq!(healthy["StatusIndicator"], "OK");
+        assert_eq!(healthy["Status"]["State"], "Enabled");
+        assert_eq!(healthy["Status"]["Health"], "OK");
+    }
+
+    #[tokio::test]
+    async fn unknown_drives_are_not_found() {
+        let (router, _) = backplane_bmc();
+        for path in [
+            "/redfish/v1/Chassis/NVMeSSD.0.Group.0.StorageBackplane/Drives/Disk.Bay.9",
+            "/redfish/v1/Chassis/Missing/Drives/Disk.Bay.0",
+            "/redfish/v1/Chassis/Self/Drives/Disk.Bay.0",
+            "/redfish/v1/Chassis/Missing/Drives",
+        ] {
+            assert_eq!(
+                get_status(&router, path).await,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+    }
 }

@@ -22,3 +22,5 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+todo = "deny"
+let_underscore_must_use = "deny"

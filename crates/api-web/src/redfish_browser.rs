@@ -207,7 +207,15 @@ async fn find_machine_id(
     api: Arc<Api>,
     bmc_ip: std::net::IpAddr,
 ) -> Result<Option<MachineId>, tonic::Status> {
-    let machines = super::machine::fetch_machines(api, true, false).await?;
+    let machines = super::machine::fetch_machines(
+        api,
+        rpc::forge::MachineSearchConfig {
+            include_dpus: true,
+            include_predicted_host: true,
+            ..Default::default()
+        },
+    )
+    .await?;
 
     for machine in machines.machines {
         let Some(bmc_endpoint) = machine.bmc else {

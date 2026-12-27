@@ -738,21 +738,21 @@ async fn check_pair_cleanup(database: PgPool, stall_cleanup: bool) -> eyre::Resu
         assert!(
             rows.contains(&issued_vlan.allocation_id) && rows.contains(&issued_vni.allocation_id)
         );
-        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *txn)
             .await?;
-        gate = Some((txn, pid));
+        gate = Some((txn, gate_pid));
     }
     tokio::time::pause();
     // Neither individual provider call reaches its ten-second transport limit.
     // Only the shared preparation budget has now expired.
     tokio::time::advance(Duration::from_secs(8)).await;
     tokio::time::resume();
-    let result = if let Some((_, pid)) = &gate {
-        tokio::select! {
+    let (result, stalled_cleanup) = if let Some((gate, gate_pid)) = gate {
+        let cleanup_pid = tokio::select! {
             result = &mut preparation => panic!("preparation ended before attempting cleanup: {:?}", result.err()),
-            _ = wait_for_blocked_query(&fixture.env.pool, *pid, "UPDATE resource_pool_allocations") => {},
-        }
+            cleanup_pid = wait_for_blocked_query(&fixture.env.pool, gate_pid, "SET state = 'cancel_requested'") => cleanup_pid,
+        };
         tokio::time::pause();
         // The pair deadline is at 12s and its cleanup window ends at 17s.
         // SQL cancellation only started at 14s. Its own timeout cannot finish
@@ -766,9 +766,12 @@ async fn check_pair_cleanup(database: PgPool, stall_cleanup: bool) -> eyre::Resu
         let result =
             tokio::time::timeout_at(cutoff + Duration::from_millis(500), &mut preparation).await?;
         tokio::time::resume();
-        result
+        (result, Some((gate, cleanup_pid)))
     } else {
-        tokio::time::timeout(Duration::from_secs(2), &mut preparation).await?
+        (
+            tokio::time::timeout(Duration::from_secs(2), &mut preparation).await?,
+            None,
+        )
     };
     let error = result
         .err()
@@ -776,44 +779,66 @@ async fn check_pair_cleanup(database: PgPool, stall_cleanup: bool) -> eyre::Resu
     assert_preparation_deadline(error.error);
     pause.resume.notify_one();
 
-    if let Some((gate, _)) = gate {
-        gate.rollback().await?;
-        // The caller already returned. Expire these two foreground attempts so the
-        // real recovery path can finish any cancellation that SQL could not save.
-        sqlx::query(
-            "UPDATE resource_pool_allocations SET remote_request = jsonb_set(remote_request,
-             '{completion_authority,attach_before}', to_jsonb(clock_timestamp() - interval '1 second'))
-             WHERE allocation_id = ANY($1)",
-        ).bind(&[issued_vlan.allocation_id, issued_vni.allocation_id][..]).execute(&fixture.env.pool).await?;
+    if let Some((mut gate, cleanup_pid)) = stalled_cleanup {
+        // Dropping the cancellation future queues a rollback. Keep both rows
+        // locked until its backend exits so the write cannot run as recovery starts.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let exited = match sqlx::query_scalar::<_, bool>(
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+                 WHERE pid = $1 AND datname = current_database()",
+            )
+            .bind(cleanup_pid)
+            .fetch_optional(&mut *gate)
+            .await?
+            {
+                None | Some(true) => true,
+                // The target can exit between the activity scan and the signal.
+                // Use a different connection for a fresh activity snapshot.
+                Some(false) => sqlx::query_scalar(
+                    "SELECT NOT EXISTS (
+                        SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND datname = current_database()
+                    )",
+                )
+                .bind(cleanup_pid)
+                .fetch_one(&fixture.env.pool)
+                .await?,
+            };
+            assert!(exited, "cleanup backend {cleanup_pid} did not exit");
 
-        // Dropping a timed-out SQLx write queues its rollback on pool return.
-        // Drain those returns before recovery starts a fresh database deadline.
-        let mut connections = Vec::new();
-        for _ in 0..fixture.env.pool.options().get_max_connections() {
-            connections.push(fixture.env.pool.acquire().await?);
-        }
-        drop(connections);
+            // Recovery cancels pending foreground requests after their attachment deadlines.
+            sqlx::query(
+                "UPDATE resource_pool_allocations SET remote_request = jsonb_set(remote_request,
+                 '{completion_authority,attach_before}', to_jsonb(clock_timestamp() - interval '1 second'))
+                 WHERE allocation_id = ANY($1)",
+            )
+            .bind(&[issued_vlan.allocation_id, issued_vni.allocation_id][..])
+            .execute(&mut *gate)
+            .await?;
+            gate.commit().await?;
+            Ok::<_, eyre::Report>(())
+        })
+        .await??;
     }
 
-    for (pool, slot) in [(VLANID, VLAN_ALLOCATION_SLOT), (VNI, VNI_ALLOCATION_SLOT)] {
-        let cancelled = receipt(&fixture, ns.id, slot).await?;
+    assert_eq!(fixture.provider.local.provisioned_count(), 2);
+    for (pool, slot, issued) in [
+        (VLANID, VLAN_ALLOCATION_SLOT, issued_vlan),
+        (VNI, VNI_ALLOCATION_SLOT, issued_vni),
+    ] {
+        let saved = receipt(&fixture, ns.id, slot).await?;
+        assert_eq!(saved.allocation_id, issued.allocation_id, "{slot}");
         if stall_cleanup {
-            assert!(matches!(
-                cancelled.state,
-                AllocationState::Pending | AllocationState::CancelRequested
-            ));
+            assert_eq!(saved.state, AllocationState::Pending);
         } else {
-            assert_eq!(cancelled.state, AllocationState::CancelRequested);
+            assert_eq!(saved.state, AllocationState::CancelRequested);
         }
         if slot == VNI_ALLOCATION_SLOT {
-            assert_eq!(cancelled.allocation_id, issued_vni.allocation_id);
             if !stall_cleanup {
-                assert_eq!(cancelled.source, issued_vni.source);
+                assert_eq!(saved.source, issued.source);
             }
         } else {
-            assert_eq!(cancelled.allocation_id, issued_vlan.allocation_id);
             assert!(matches!(
-                &cancelled.source,
+                &saved.source,
                 AllocationSource::Remote {
                     result: Some(AllocationResult::Allocated(_)),
                     ..
@@ -822,12 +847,12 @@ async fn check_pair_cleanup(database: PgPool, stall_cleanup: bool) -> eyre::Resu
         }
         fixture
             .remote(pool)
-            .reconcile(cancelled.allocation_id, &fixture.cancel)
+            .reconcile(saved.allocation_id, &fixture.cancel)
             .await?;
-        assert_eq!(
-            receipt(&fixture, ns.id, slot).await?.state,
-            AllocationState::Cancelled
-        );
+        let recovered = remote::load(&fixture.env.pool, issued.allocation_id)
+            .await?
+            .expect("original allocation receipt survives recovery");
+        assert_eq!(recovered.state, AllocationState::Cancelled, "{slot}");
     }
     assert_eq!(fixture.provider.local.provisioned_count(), 0);
     fixture.stop().await

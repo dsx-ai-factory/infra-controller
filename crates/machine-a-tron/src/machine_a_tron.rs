@@ -23,7 +23,7 @@ use futures::future::join_all;
 use tokio::sync::mpsc;
 
 use crate::PersistedDevice;
-use crate::config::MachineATronContext;
+use crate::config::{MachineATronContext, ResolvedDeviceConfigs};
 use crate::device_simulator::{
     DeviceSimulator, MachineSimulator, PowerShelfSimulator, SimulatorLifecycle, SwitchSimulator,
 };
@@ -70,6 +70,50 @@ impl MachineATron {
         &self,
         paused: bool,
     ) -> eyre::Result<(SimulatorRegistry, ExpectedInventorySummary, ServedRecords)> {
+        let (simulators, resolved_configs) = if self.app_context.app_config.tpm.is_some() {
+            // RSA key generation for a group of hosts can occupy a runtime worker for seconds.
+            let mat = Self::new(self.app_context.clone());
+            tokio::task::spawn_blocking(move || mat.build_simulators(paused)).await??
+        } else {
+            self.build_simulators(paused)?
+        };
+        let served = served_records(
+            &simulators,
+            &resolved_configs.machines,
+            &resolved_configs.racks,
+        )?;
+
+        let summary = if self.app_context.app_config.register_expected_machines {
+            let api_client = self.app_context.api_client();
+            register_served(
+                &resolved_configs.racks,
+                &served,
+                || {
+                    with_retry("expected rack group lookup", || {
+                        api_client.declared_rack_groups()
+                    })
+                },
+                |record| {
+                    let api_client = api_client.clone();
+                    async move { api_client.add_expected_record(record).await }
+                },
+            )
+            .await?
+        } else {
+            tracing::info!(
+                device_count = simulators.devices().len(),
+                "register_expected_machines=false; skipping auto-registration of mock host(s)",
+            );
+            ExpectedInventorySummary::default()
+        };
+
+        Ok((simulators, summary, served))
+    }
+
+    fn build_simulators(
+        &self,
+        paused: bool,
+    ) -> eyre::Result<(SimulatorRegistry, ResolvedDeviceConfigs)> {
         let resolved_configs = self.app_context.app_config.resolved_device_configs()?;
 
         for (machine_group, machine) in &resolved_configs.machines {
@@ -84,14 +128,33 @@ impl MachineATron {
             }
         }
 
-        let mut persisted_devices = self
-            .app_context
-            .app_config
-            .read_persisted_devices()
-            .inspect_err(|e| {
-                tracing::info!(error=?e, "could not read persisted machines, may be the first run")
-            })
-            .unwrap_or_default();
+        let config = &self.app_context.app_config;
+        let mut persisted_devices = match config.read_persisted_devices() {
+            Ok(devices) => devices,
+            Err(error) if config.tpm.is_some() => {
+                return Err(error.wrap_err("restoring machines with TPM identities"));
+            }
+            Err(error) => {
+                tracing::info!(?error, "could not read persisted machines");
+                None
+            }
+        };
+        let has_saved_eks = persisted_devices.as_ref().is_some_and(|groups| {
+            groups
+                .values()
+                .flatten()
+                .any(|host| host.tpm_ek_private_key.is_some())
+        });
+        let tpm_ca = config.tpm_ca(has_saved_eks)?;
+        let start_host = |host: HostMachine| -> eyre::Result<DeviceSimulator> {
+            let host = match &tpm_ca {
+                Some(ca) => host.with_tpm(ca)?,
+                None => host,
+            };
+            Ok(DeviceSimulator::Machine(MachineSimulator::new(
+                host.start(paused),
+            )))
+        };
 
         // If we've persisted the machine info on a previous run, use that.
         // Reserve all persisted MACs before allocating anything new, so recovery
@@ -144,16 +207,13 @@ impl MachineATron {
                                 let kind = DeviceKind::from(persisted.hw_type);
                                 Ok(match kind {
                                     DeviceKind::Machine => {
-                                        DeviceSimulator::Machine(MachineSimulator::new(
-                                            HostMachine::from_persisted(
-                                                persisted,
-                                                config_name.clone(),
-                                                self.app_context.clone(),
-                                                config.clone(),
-                                                hw_mac_address_ranges,
-                                            )
-                                            .start(paused),
-                                        ))
+                                        start_host(HostMachine::from_persisted(
+                                            persisted,
+                                            config_name.clone(),
+                                            self.app_context.clone(),
+                                            config.clone(),
+                                            hw_mac_address_ranges,
+                                        ))?
                                     }
                                     DeviceKind::Switch => {
                                         DeviceSimulator::Switch(SwitchSimulator::new(
@@ -196,18 +256,13 @@ impl MachineATron {
                             .map(|_| {
                                 let mac_range = mac_address_pool.allocate_range_config()?;
                                 Ok(match DeviceKind::from(config.hw_type) {
-                                    DeviceKind::Machine => {
-                                        DeviceSimulator::Machine(MachineSimulator::new(
-                                            HostMachine::new(
-                                                self.app_context.clone(),
-                                                config_name.clone(),
-                                                config.clone(),
-                                                &mut mac_address_pool,
-                                                mac_range,
-                                            )
-                                            .start(paused),
-                                        ))
-                                    }
+                                    DeviceKind::Machine => start_host(HostMachine::new(
+                                        self.app_context.clone(),
+                                        config_name.clone(),
+                                        config.clone(),
+                                        &mut mac_address_pool,
+                                        mac_range,
+                                    ))?,
                                     DeviceKind::Switch => {
                                         DeviceSimulator::Switch(SwitchSimulator::new(
                                             SwitchActor::new(
@@ -248,38 +303,9 @@ impl MachineATron {
         let simulators = SimulatorRegistry::builder()
             .devices(devices)
             .racks(resolved_configs.racks.clone())
+            .tpm_ca_certificate(tpm_ca.map(|ca| ca.certificate_der().into()))
             .build()?;
-        let served = served_records(
-            &simulators,
-            &resolved_configs.machines,
-            &resolved_configs.racks,
-        )?;
-
-        let summary = if self.app_context.app_config.register_expected_machines {
-            let api_client = self.app_context.api_client();
-            register_served(
-                &resolved_configs.racks,
-                &served,
-                || {
-                    with_retry("expected rack group lookup", || {
-                        api_client.declared_rack_groups()
-                    })
-                },
-                |record| {
-                    let api_client = api_client.clone();
-                    async move { api_client.add_expected_record(record).await }
-                },
-            )
-            .await?
-        } else {
-            tracing::info!(
-                device_count = simulators.devices().len(),
-                "register_expected_machines=false; skipping auto-registration of mock host(s)",
-            );
-            ExpectedInventorySummary::default()
-        };
-
-        Ok((simulators, summary, served))
+        Ok((simulators, resolved_configs))
     }
 
     /// Runs simulators until stop, then finishes all shutdown attempts and tries to save device
@@ -379,6 +405,9 @@ impl MachineATron {
 }
 
 #[cfg(test)]
+mod tpm_tests;
+
+#[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
     use std::path::Path;
@@ -404,7 +433,7 @@ mod tests {
     /// Two hosts with one DPU each, registration disabled so nothing calls
     /// the API, and devices restored from `persist_dir` when it holds a
     /// snapshot.
-    fn records_context(persist_dir: Option<&Path>) -> Arc<MachineATronContext> {
+    pub(super) fn records_context(persist_dir: Option<&Path>) -> Arc<MachineATronContext> {
         let mut app_context = MachineATronContext::for_test();
         let context = Arc::get_mut(&mut app_context).expect("a new test context is not shared");
         context.app_config.register_expected_machines = false;
@@ -513,6 +542,7 @@ mod tests {
             observed_machine_id: None,
             installed_os: OsImage::None,
             tpm_ek_certificate: None,
+            tpm_ek_private_key: None,
             hw_mac_addr_pool: Some(crate::config::MacAddressPoolConfig {
                 base: MacAddress::new([6, 0, 0, 0, host, 0]),
                 host_bits: 8,

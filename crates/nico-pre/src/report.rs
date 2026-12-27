@@ -47,7 +47,7 @@ fn header(result: &RunResult) -> String {
     for (status, word) in [(Status::Skip, "skipped"), (Status::Error, "errors")] {
         let n = count(status);
         if n > 0 {
-            let _ = write!(counts, ", {n} {word}");
+            write!(counts, ", {n} {word}").ok();
         }
     }
     format!(
@@ -92,7 +92,7 @@ pub(crate) fn text(result: &RunResult, layout: &Layout) -> String {
             if group.is_empty() {
                 continue;
             }
-            let _ = write!(out, "\n{title} {}\n", group.len());
+            writeln!(out, "\n{title} {}", group.len()).ok();
             let id_width = group
                 .iter()
                 .map(|r| r.id.chars().count())
@@ -110,7 +110,7 @@ pub(crate) fn text(result: &RunResult, layout: &Layout) -> String {
 }
 
 fn paragraph(out: &mut String, row: &Row, width: usize) {
-    let _ = writeln!(out, "{} {}", row.status.glyph(), row.id);
+    writeln!(out, "{} {}", row.status.glyph(), row.id).ok();
     labelled(out, "expected", &[row.expected.as_str()], width);
     labelled(out, "observed", &items(&row.observed), width);
     if let Some(fix) = &row.fix {
@@ -124,15 +124,15 @@ fn labelled(out: &mut String, label: &str, items: &[&str], width: usize) {
     for item in items {
         for line in wrap(item, width - INDENT) {
             if first {
-                let _ = writeln!(out, "  {label:<LABEL$}  {line}");
+                writeln!(out, "  {label:<LABEL$}  {line}").ok();
                 first = false;
             } else {
-                let _ = writeln!(out, "{:INDENT$}{line}", "");
+                writeln!(out, "{:INDENT$}{line}", "").ok();
             }
         }
     }
     if first {
-        let _ = writeln!(out, "  {label:<LABEL$}");
+        writeln!(out, "  {label:<LABEL$}").ok();
     }
 }
 
@@ -172,16 +172,16 @@ fn one_line(out: &mut String, row: &Row, id_width: usize, width: usize) {
     // observation no room, takes its own line, the observation the next.
     let room = width.saturating_sub(prefix.chars().count());
     if prefix.trim_end().chars().count() > width || (room == 0 && !observed.is_empty()) {
-        let _ = writeln!(out, "{}", prefix.trim_end());
+        writeln!(out, "{}", prefix.trim_end()).ok();
         let shown = cut(&observed, width.saturating_sub(INDENT));
         if !shown.is_empty() {
-            let _ = writeln!(out, "{}{shown}", " ".repeat(INDENT));
+            writeln!(out, "{}{shown}", " ".repeat(INDENT)).ok();
         }
         return;
     }
     // The line is cut to the width whatever the prefix leaves.
     let shown = cut(&observed, room);
-    let _ = writeln!(out, "{}", format!("{prefix}{shown}").trim_end());
+    writeln!(out, "{}", format!("{prefix}{shown}").trim_end()).ok();
 }
 
 /// `text` within `room` characters, an ellipsis closing a cut one; empty for no room.
@@ -240,9 +240,9 @@ pub(crate) fn table(result: &RunResult) -> String {
         }
         s.trim_end().to_string()
     };
-    let _ = writeln!(out, "{}", line(header));
+    writeln!(out, "{}", line(header)).ok();
     for row in &cells {
-        let _ = writeln!(out, "{}", line([&row[0], &row[1], &row[2], &row[3]]));
+        writeln!(out, "{}", line([&row[0], &row[1], &row[2], &row[3]])).ok();
     }
     out
 }

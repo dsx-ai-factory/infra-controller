@@ -5,7 +5,8 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome, OpCx, PlatformError,
+    BootInterfaceSelector, BootOrder, BootOrderStatus, CurrentBootOrder, DriverOutcome,
+    OemBootOrder, OpCx, PlatformError,
 };
 use nv_redfish::computer_system::BootOption;
 use nv_redfish::core::Bmc;
@@ -16,6 +17,7 @@ use nv_redfish::schema::computer_system::{BootSource, BootSourceOverrideEnabled,
 use crate::boot_order::standard::StandardBootOrder;
 use crate::boot_order::support::{
     RedfishBootOrderExt as _, boot_order, display_name, is_first, persistent_device, reference,
+    resolved_boot_order,
 };
 
 /// Supermicro boot behavior.
@@ -241,6 +243,29 @@ impl<B: Bmc> BootOrder<B> for SmcBootOrder {
         })
     }
 
+    /// The standard boot order, its entries unresolved where the model
+    /// rejects the boot options read, and the fixed boot order, where the
+    /// model has one.
+    async fn current(&self, cx: &OpCx<'_, B>) -> Result<CurrentBootOrder, PlatformError> {
+        let order = boot_order(cx.system().await?);
+        let mut current = CurrentBootOrder {
+            entries: resolved_boot_order(cx, &order, |error| {
+                matches!(error, PlatformError::Unsupported) || standard_boot_order_rejected(error)
+            })
+            .await?,
+            oem: Vec::new(),
+        };
+        match fixed_boot_order(cx).await {
+            Ok(resource) => current.oem.push(OemBootOrder {
+                name: "FixedBootOrder".to_string(),
+                entries: resource.fixed_boot_order().unwrap_or_default().to_vec(),
+            }),
+            Err(PlatformError::Unsupported | PlatformError::Bmc { status: 404, .. }) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(current)
+    }
+
     /// A persistent device goes first in the fixed boot order, or becomes a
     /// continuous override on models without one.
     async fn set_override(
@@ -282,11 +307,12 @@ impl<B: Bmc> BootOrder<B> for SmcBootOrder {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::{Method, StatusCode};
     use carbide_test_support::value_scenarios;
     use serde_json::json;
 
     use super::*;
-    use crate::test_support::Fixture;
+    use crate::test_support::{Fixture, FixtureBmc};
 
     const MAC: &str = "B8:E9:24:17:6D:72";
     const ADAPTER: &str =
@@ -333,19 +359,20 @@ mod tests {
         }
     }
 
-    /// A model with no standard boot order or boot options reports the
-    /// fixed boot order `configure` writes.
-    #[tokio::test]
-    async fn status_reads_the_fixed_boot_order_without_a_standard_boot_order() {
+    /// A model with no standard boot order, only the fixed boot order, whose
+    /// linked boot options fail to read.
+    async fn fixed_boot_order_only() -> FixtureBmc {
         const SYSTEM: &str = "/redfish/v1/Systems/1";
+        const OPTIONS: &str = "/redfish/v1/Systems/1/BootOptions";
         const FIXED: &str = "/redfish/v1/Systems/1/Oem/Supermicro/FixedBootOrder";
-        let bmc = Fixture::new("Supermicro", "", "1", "1")
+        Fixture::new("Supermicro", "", "1", "1")
             .document(
                 SYSTEM,
                 json!({"@odata.id": SYSTEM, "Id": "1", "Name": "System",
-                       "Boot": {"BootOrder": []},
+                       "Boot": {"BootOrder": [], "BootOptions": {"@odata.id": OPTIONS}},
                        "Oem": {"Supermicro": {"FixedBootOrder": {"@odata.id": FIXED}}}}),
             )
+            .respond(Method::GET, OPTIONS, StatusCode::INTERNAL_SERVER_ERROR, None)
             .document(
                 FIXED,
                 json!({"@odata.id": FIXED, "@odata.type": "#SmcFixedBootOrder.v1_0_0.SmcFixedBootOrder",
@@ -354,7 +381,13 @@ mod tests {
                        "UEFINetwork": [ADAPTER]}),
             )
             .build()
-            .await;
+            .await
+    }
+
+    /// Such a model reports the fixed boot order `configure` writes.
+    #[tokio::test]
+    async fn status_reads_the_fixed_boot_order_without_a_standard_boot_order() {
+        let bmc = fixed_boot_order_only().await;
         let cx = bmc.cx().await;
 
         let status = SmcBootOrder
@@ -362,6 +395,61 @@ mod tests {
             .await
             .expect("status reads the fixed boot order");
         assert!(status.boot_interface_first);
+    }
+
+    /// Such a model's current boot order is its fixed boot order.
+    #[tokio::test]
+    async fn current_reports_the_fixed_boot_order() {
+        let bmc = fixed_boot_order_only().await;
+        let cx = bmc.cx().await;
+
+        let current = SmcBootOrder.current(&cx).await.expect("boot order reads");
+
+        assert!(current.entries.is_empty());
+        assert_eq!(
+            current.oem,
+            [OemBootOrder {
+                name: "FixedBootOrder".to_string(),
+                entries: entries(&["UEFI Network", "UEFI Hard Disk"]),
+            }]
+        );
+    }
+
+    /// A model that rejects the boot options read, and answers 404 for the
+    /// fixed boot order it links, keeps its standard order, each entry
+    /// unresolved.
+    #[tokio::test]
+    async fn current_keeps_the_order_when_the_other_reads_fail() {
+        const SYSTEM: &str = "/redfish/v1/Systems/1";
+        const OPTIONS: &str = "/redfish/v1/Systems/1/BootOptions";
+        const FIXED: &str = "/redfish/v1/Systems/1/Oem/Supermicro/FixedBootOrder";
+        let bmc = Fixture::new("Supermicro", "", "1", "1")
+            .document(
+                SYSTEM,
+                json!({"@odata.id": SYSTEM, "Id": "1", "Name": "System",
+                       "Boot": {"BootOrder": ["Boot0001"], "BootOptions": {"@odata.id": OPTIONS}},
+                       "Oem": {"Supermicro": {"FixedBootOrder": {"@odata.id": FIXED}}}}),
+            )
+            .respond(Method::GET, FIXED, StatusCode::NOT_FOUND, None)
+            .respond(
+                Method::GET,
+                OPTIONS,
+                StatusCode::BAD_REQUEST,
+                Some(json!({"error": {"code": "Base.1.4.PropertyUnknown", "message": "rejected"}})),
+            )
+            .build()
+            .await;
+        let cx = bmc.cx().await;
+
+        let current = SmcBootOrder.current(&cx).await.expect("boot order reads");
+
+        let entries: Vec<_> = current
+            .entries
+            .iter()
+            .map(|entry| (entry.reference.to_string(), entry.option.is_some()))
+            .collect();
+        assert_eq!(entries, [("Boot0001".to_string(), false)]);
+        assert!(current.oem.is_empty());
     }
 
     #[test]

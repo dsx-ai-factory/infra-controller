@@ -19,10 +19,13 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use carbide_instrument::testing::capture_logs_async;
+use carbide_instrument::testing::capture_logs_on_current_thread;
+use carbide_redfish::libredfish::test_support::RedfishSim;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_site_explorer::test_support::{MockEndpointExplorer, TestSiteExplorer};
-use carbide_site_explorer::{EndpointExplorationService, SiteExplorer};
+use carbide_site_explorer::{
+    AuthenticatedBmcClient, DpfBmcRecoveryDrainCheck, EndpointExplorationService, SiteExplorer,
+};
 use carbide_test_harness::network::segment::TestNetworkSegment;
 use carbide_test_harness::prelude::*;
 use db::TransactionVending as _;
@@ -31,7 +34,7 @@ use model::expected_switch::{ExpectedNvosInterface, ExpectedSwitch};
 use model::metadata::Metadata;
 use model::site_explorer::{
     Chassis, ComputerSystem, EndpointExplorationError, EndpointExplorationReport, EndpointType,
-    EthernetInterface, ExploredManagedSwitch, PreingestionState,
+    EthernetInterface, PreingestionState,
 };
 
 /// Keep this shared env to the setup common to most site-explorer tests.
@@ -45,7 +48,10 @@ pub(super) struct Env {
 
 impl Env {
     pub(super) async fn new(pool: PgPool) -> Self {
-        let test_harness = TestHarness::builder(pool.clone()).build().await;
+        let test_harness = TestHarness::builder(pool.clone())
+            .with_sitewide_bmc_credentials()
+            .build()
+            .await;
         let domain = test_harness.test_domain().await;
         let nc = test_harness.network_controller();
         let underlay_segment = nc.create_underlay_segment(&domain).await;
@@ -129,7 +135,10 @@ impl Env {
         };
         explorer.insert_endpoint_result(address, Err(error.clone()));
 
-        let (result, logs) = capture_logs_async(explorer.run_single_iteration()).await;
+        let (capture_guard, read_logs) = capture_logs_on_current_thread();
+        let result = explorer.run_single_iteration().await;
+        drop(capture_guard);
+        let logs = read_logs();
         result?;
         let address_text = address.to_string();
         let guard_log = logs
@@ -183,6 +192,34 @@ pub(super) fn test_site_explorer(
     test_harness: &TestHarness,
     explorer_config: SiteExplorerConfig,
 ) -> TestSiteExplorer {
+    let (site_explorer, endpoint_explorer) = site_explorer_parts(test_harness, explorer_config);
+    TestSiteExplorer::new(site_explorer, endpoint_explorer)
+}
+
+pub(super) fn test_site_explorer_with_dpf(
+    test_harness: &TestHarness,
+    explorer_config: SiteExplorerConfig,
+    sim: Arc<RedfishSim>,
+    check: Box<DpfBmcRecoveryDrainCheck>,
+) -> TestSiteExplorer {
+    let (site_explorer, endpoint_explorer) = site_explorer_parts(test_harness, explorer_config);
+    let bmc_client = Arc::new(AuthenticatedBmcClient::new(
+        sim.into(),
+        carbide_redfish::nv_redfish::new_pool(Default::default()),
+        None,
+        carbide_ipmi::test_support(),
+        test_harness.api().credential_manager().clone(),
+    ));
+    TestSiteExplorer::new(
+        site_explorer.with_dpf_recovery(bmc_client, check),
+        endpoint_explorer,
+    )
+}
+
+fn site_explorer_parts(
+    test_harness: &TestHarness,
+    explorer_config: SiteExplorerConfig,
+) -> (SiteExplorer, Arc<MockEndpointExplorer>) {
     let endpoint_explorer = Arc::new(MockEndpointExplorer::default());
     let api = test_harness.api();
     let endpoint_exploration_service = Arc::new(EndpointExplorationService::new(
@@ -195,6 +232,7 @@ pub(super) fn test_site_explorer(
         explorer_config,
         test_harness.test_meter.meter(),
         endpoint_exploration_service,
+        api.test_bmc_credential_reconciler(),
         endpoint_explorer.clone(),
         Default::default(),
         api.common_pools().clone(),
@@ -205,7 +243,7 @@ pub(super) fn test_site_explorer(
         false,
         api.instrumentation().clone(),
     );
-    TestSiteExplorer::new(site_explorer, endpoint_explorer)
+    (site_explorer, endpoint_explorer)
 }
 
 /// An expected switch record whose BMC and NVOS MAC addresses and serial are
@@ -239,14 +277,12 @@ pub(super) fn expected_switch_fixture(
     }
 }
 
-/// An explored NVIDIA switch whose report carries the switch chassis with
-/// `chassis_serial` and one NVOS interface with `nvos_mac`; the report alone
-/// is what an explored endpoint stores.
+/// An NVIDIA switch report with `chassis_serial` and one NVOS interface
+/// with `nvos_mac`.
 pub(super) fn explored_managed_switch_fixture(
-    bmc_ip: IpAddr,
     nvos_mac: MacAddress,
     chassis_serial: Option<&str>,
-) -> ExploredManagedSwitch {
+) -> EndpointExplorationReport {
     let chassis = Chassis {
         id: "mgx_nvswitch_0".to_string(),
         manufacturer: Some("NVIDIA".to_string()),
@@ -255,21 +291,18 @@ pub(super) fn explored_managed_switch_fixture(
         part_number: chassis_serial.map(String::from),
         ..Default::default()
     };
-    ExploredManagedSwitch {
-        bmc_ip,
-        report: EndpointExplorationReport {
-            endpoint_type: EndpointType::Bmc,
-            vendor: Some(bmc_vendor::BMCVendor::Nvidia),
-            chassis: vec![chassis],
-            systems: vec![ComputerSystem {
-                ethernet_interfaces: vec![EthernetInterface {
-                    mac_address: Some(nvos_mac),
-                    ..Default::default()
-                }],
+    EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        vendor: Some(bmc_vendor::BMCVendor::Nvidia),
+        chassis: vec![chassis],
+        systems: vec![ComputerSystem {
+            ethernet_interfaces: vec![EthernetInterface {
+                mac_address: Some(nvos_mac),
                 ..Default::default()
             }],
-            model: Some("Switch".to_string()),
             ..Default::default()
-        },
+        }],
+        model: Some("Switch".to_string()),
+        ..Default::default()
     }
 }

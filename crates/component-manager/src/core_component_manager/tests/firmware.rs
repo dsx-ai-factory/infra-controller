@@ -125,7 +125,7 @@ async fn firmware_inventory_preserves_members_metadata_and_endpoint_order() {
                             None
                         }
                     } else {
-                        Some("2026-11-03".into())
+                        Some("2026-11-03T00:00:00Z".into())
                     },
                 }),
             );
@@ -195,10 +195,10 @@ async fn firmware_inventory_preserves_members_metadata_and_endpoint_order() {
                         (_, 0) => None,
                         _ => Some(String::new()),
                     },
-                    release_date: match (id, host_index) {
-                        ("other", 0) => Some(String::new()),
-                        ("other", _) => None,
-                        _ => Some("2026-11-03".into()),
+                    // An empty release date is not a date, so it reads as absent.
+                    release_date: match id {
+                        "other" => None,
+                        _ => Some("2026-11-03T00:00:00Z".into()),
                     },
                 }),
             })
@@ -231,73 +231,66 @@ async fn firmware_collection_validation_reports_safe_rejection_reasons() {
         serde_json::json!({
             "Members": [{"@odata.id": uri}], "Members@odata.count": 1, "Private": PRIVATE
         })
-        .to_string()
     };
     let cases = [
-        // Defensive decoding must not put parser text or the raw input into logs.
-        (
-            "invalid JSON",
-            PRIVATE.to_owned(),
-            Some("collection_decode_failed"),
-        ),
         // Valid JSON of another type cannot stand in for an inventory object.
         (
             "nonobject",
-            serde_json::json!([PRIVATE]).to_string(),
+            serde_json::json!([PRIVATE]),
             Some("collection_not_object"),
         ),
         // An absent Members key is different from a successfully empty collection.
         (
             "missing Members",
-            serde_json::json!({"Members@odata.count": 0, "Private": PRIVATE}).to_string(),
+            serde_json::json!({"Members@odata.count": 0, "Private": PRIVATE}),
             Some("members_missing"),
         ),
         // A present non-array Members field is malformed rather than empty.
         (
             "malformed Members",
-            serde_json::json!({"Members": {}, "Members@odata.count": 0, "Private": PRIVATE}).to_string(),
+            serde_json::json!({"Members": {}, "Members@odata.count": 0, "Private": PRIVATE}),
             Some("members_missing"),
         ),
         // The required count is completeness evidence, even when a member is present.
         (
             "missing count",
-            serde_json::json!({"Members": [{"@odata.id": MEMBER}], "Private": PRIVATE}).to_string(),
+            serde_json::json!({"Members": [{"@odata.id": MEMBER}], "Private": PRIVATE}),
             Some("member_count_invalid"),
         ),
         // A string count cannot be silently coerced into a valid cardinality.
         (
             "malformed count",
-            serde_json::json!({"Members": [], "Members@odata.count": PRIVATE}).to_string(),
+            serde_json::json!({"Members": [], "Members@odata.count": PRIVATE}),
             Some("member_count_invalid"),
         ),
         // Fractional counts cannot be truncated to match an otherwise valid list.
         (
             "fractional count",
-            serde_json::json!({"Members": [{"@odata.id": MEMBER}], "Members@odata.count": 1.5, "Private": PRIVATE}).to_string(),
+            serde_json::json!({"Members": [{"@odata.id": MEMBER}], "Members@odata.count": 1.5, "Private": PRIVATE}),
             Some("member_count_invalid"),
         ),
         // A member continuation means the supplied page cannot prove completeness.
         (
             "member continuation",
-            serde_json::json!({"Members": [], "Members@odata.count": 0, "Members@odata.nextLink": PRIVATE}).to_string(),
+            serde_json::json!({"Members": [], "Members@odata.count": 0, "Members@odata.nextLink": PRIVATE}),
             Some("continuation_unsupported"),
         ),
         // A top-level OData continuation has the same incomplete-evidence meaning.
         (
             "top continuation",
-            serde_json::json!({"Members": [], "Members@odata.count": 0, "@odata.nextLink": PRIVATE}).to_string(),
+            serde_json::json!({"Members": [], "Members@odata.count": 0, "@odata.nextLink": PRIVATE}),
             Some("continuation_unsupported"),
         ),
         // The chosen strict policy rejects a supplied continuation even when null.
         (
             "null continuation",
-            serde_json::json!({"Members": [], "Members@odata.count": 0, "Members@odata.nextLink": null, "Private": PRIVATE}).to_string(),
+            serde_json::json!({"Members": [], "Members@odata.count": 0, "Members@odata.nextLink": null, "Private": PRIVATE}),
             Some("continuation_unsupported"),
         ),
         // Numeric member identities cannot be filtered away from a successful list.
         (
             "malformed member",
-            serde_json::json!({"Members": [{"@odata.id": 7}], "Members@odata.count": 1, "Private": PRIVATE}).to_string(),
+            serde_json::json!({"Members": [{"@odata.id": 7}], "Members@odata.count": 1, "Private": PRIVATE}),
             Some("member_uri_invalid"),
         ),
         // An empty child would target the collection rather than a firmware member.
@@ -357,14 +350,16 @@ async fn firmware_collection_validation_reports_safe_rejection_reasons() {
         // Existing Dell inventory names use colons within a valid child segment.
         (
             "colon",
-            with_uri("/redfish/v1/UpdateService/FirmwareInventory/Disk.Bay.0:Enclosure.Internal.0-1"),
+            with_uri(
+                "/redfish/v1/UpdateService/FirmwareInventory/Disk.Bay.0:Enclosure.Internal.0-1",
+            ),
             None,
         ),
     ];
     let endpoint = test_compute_tray_endpoint(1);
     for (name, raw, reason) in cases {
         let (result, logs) = capture_logs_async(async {
-            firmware_inventory_ids(&raw, endpoint.bmc_ip, endpoint.bmc_mac)
+            firmware_inventory_members(&raw, endpoint.bmc_ip, endpoint.bmc_mac)
         })
         .await;
 
@@ -384,7 +379,13 @@ async fn firmware_collection_validation_reports_safe_rejection_reasons() {
                 "{name}"
             );
         } else {
-            assert_eq!(result, Ok(vec!["Disk.Bay.0:Enclosure.Internal.0-1".into()]));
+            assert_eq!(
+                result,
+                Ok(vec![FirmwareInventoryMember {
+                    id: "Disk.Bay.0:Enclosure.Internal.0-1",
+                    link: "/redfish/v1/UpdateService/FirmwareInventory/Disk.Bay.0:Enclosure.Internal.0-1",
+                }])
+            );
             assert!(logs.is_empty());
         }
         assert!(
@@ -461,48 +462,39 @@ fn firmware_collection_validation_accepts_member_and_lookup_limits() {
     let endpoint = test_compute_tray_endpoint(1);
     for (name, ids) in cases {
         let members: Vec<_> = ids.iter().map(|id| serde_json::json!({"@odata.id": format!("/redfish/v1/UpdateService/FirmwareInventory/{id}")})).collect();
-        let raw =
-            serde_json::json!({"Members": members, "Members@odata.count": ids.len()}).to_string();
+        let raw = serde_json::json!({"Members": members, "Members@odata.count": ids.len()});
 
-        let result = firmware_inventory_ids(&raw, endpoint.bmc_ip, endpoint.bmc_mac);
+        let result = firmware_inventory_members(&raw, endpoint.bmc_ip, endpoint.bmc_mac);
 
-        assert_eq!(result, Ok(ids), "{name}");
+        let read: Vec<_> = result.expect(name).iter().map(|member| member.id).collect();
+        assert_eq!(read, ids, "{name}");
     }
 }
 
-/// Every retained Redfish field has an individual byte limit, independent of the
-/// aggregate allowance. The public failure test already protects oversized versions.
+/// Every retained Redfish text field has an individual byte limit, independent of
+/// the aggregate allowance. The public failure test already protects oversized versions.
 #[test]
 fn firmware_component_rejects_oversized_metadata_fields() {
-    /// Changes one field so each row isolates that field's byte cap.
-    type SetOversizedFirmwareField = fn(&mut SoftwareInventory);
-    let cases: [(&str, SetOversizedFirmwareField); 4] = [
+    let cases = [
         // Component identity must not bypass the field bound or be shortened.
-        ("id", |member| member.id = "i".repeat(1025)),
+        ("id", "Id"),
         // A response URI is independently bounded even when the lookup ID is short.
-        ("resource URI", |member| {
-            member.odata.odata_id = "u".repeat(1025)
-        }),
+        ("resource URI", "@odata.id"),
         // Descriptive text contributes to the same per-field safety limit.
-        ("description", |member| {
-            member.description = Some("d".repeat(1025))
-        }),
-        // Release dates remain strings, so they require the same byte bound.
-        ("release date", |member| {
-            member.release_date = Some("t".repeat(1025))
-        }),
+        ("description", "Description"),
     ];
-    for (name, oversize) in cases {
-        let mut member = SoftwareInventory {
-            odata: Default::default(),
-            id: "member".into(),
-            description: None,
-            version: Some("1.2.3".into()),
-            release_date: None,
-        };
-        oversize(&mut member);
+    for (name, field) in cases {
+        let mut member = serde_json::json!({
+            "@odata.id": "/redfish/v1/UpdateService/FirmwareInventory/member",
+            "Id": "member",
+            "Name": "member",
+            "Version": "1.2.3",
+        });
+        member[field] = serde_json::json!("x".repeat(1025));
+        let member: bmc_platform::SoftwareInventory =
+            serde_json::from_value(member).expect("a SoftwareInventory");
 
-        let result = firmware_component(member);
+        let result = firmware_component(&member);
 
         assert_eq!(result, Err(FirmwareReadError::LimitExceeded), "{name}");
     }
@@ -724,7 +716,7 @@ async fn firmware_inventory_bounds_total_metadata_and_endpoint_count() {
             id: "r".repeat(1024),
             description: Some("d".repeat(1024)),
             version: Some("v".repeat(1024)),
-            release_date: Some("t".repeat(1024)),
+            release_date: None,
         }),
     );
     let delayed_first = pool
@@ -752,12 +744,13 @@ async fn firmware_inventory_bounds_total_metadata_and_endpoint_count() {
             .iter()
             .all(|entry| entry.inventory_id.as_deref() == Some(id.as_str()))
     );
-    // Fourteen 1 KiB lookup IDs plus ten 5 KiB records exactly fill 65,536 bytes.
-    // The five fields exposed by the Redfish model carry text; name and update
-    // target remain absent. Omitting lookup bytes or any field changes this cutoff.
-    assert!(entries[..10].iter().all(|entry| entry.firmware.is_ok()));
+    // Fourteen 1 KiB lookup IDs plus twelve 4 KiB records fit in 65,536 bytes;
+    // a thirteenth does not. The four text fields carry 1 KiB each; release date,
+    // name and update target are absent. Omitting lookup bytes or any field
+    // changes this cutoff.
+    assert!(entries[..12].iter().all(|entry| entry.firmware.is_ok()));
     assert!(
-        entries[10..]
+        entries[12..]
             .iter()
             .all(|entry| entry.firmware == Err(FirmwareReadError::LimitExceeded))
     );

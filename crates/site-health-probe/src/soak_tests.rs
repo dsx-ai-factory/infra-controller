@@ -81,12 +81,15 @@ thread_local! {
 
 fn count(bytes: i64, allocations: i64) {
     // Unavailable while the thread is torn down; those frees go uncounted.
-    let _ = LIVE.try_with(|live| {
+    LIVE.try_with(|live| {
         let now = live.get() + bytes;
         live.set(now);
-        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
-    });
-    let _ = ALLOCATIONS.try_with(|live| live.set(live.get() + allocations));
+        PEAK.try_with(|peak| peak.set(peak.get().max(now))).ok();
+    })
+    .ok();
+    ALLOCATIONS
+        .try_with(|live| live.set(live.get() + allocations))
+        .ok();
 }
 
 /// Heap bytes the current thread holds.

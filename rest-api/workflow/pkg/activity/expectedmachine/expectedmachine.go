@@ -217,6 +217,11 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 		// reconciliation preserves Cloud's dedicated metadata columns.
 		reported := &cdbm.ExpectedMachine{}
 		reported.FromProto(rem, linkedMachineID)
+		unknownBmcPolicy := rem.BmcIpAllocation != nil && reported.BmcIpAllocation == nil
+		if unknownBmcPolicy {
+			logger.Warn().Str("ExpectedMachineID", emID.String()).Int32("bmc_ip_allocation", int32(*rem.BmcIpAllocation)).
+				Msg("ignoring unsupported Host BMC allocation policy")
+		}
 
 		// Create a new Expected Machine if it doesn't already exist in DB
 		cur, found := existingByID[emID]
@@ -251,9 +256,11 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 					Interfaces:               reported.Interfaces,
 					DpuPolicy:                reported.DpuPolicy,
 					BmcIpAddress:             reported.BmcIpAddress,
+					BmcIpAllocation:          reported.BmcIpAllocation,
 					RackID:                   reported.RackID,
 					Name:                     reported.Name,
 					Description:              reported.Description,
+					ServerName:               reported.ServerName,
 					SkuID:                    reported.SkuID,
 					MachineID:                reported.MachineID,
 					FallbackDpuSerialNumbers: reported.FallbackDpuSerialNumbers,
@@ -297,6 +304,25 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 			skuID = nil
 		}
 
+		// Core inventory is authoritative for the server name. A supplied empty
+		// value tells the DAO to clear the column.
+		var serverNameUpdate *string
+		if !util.PtrsEqual(cur.ServerName, reported.ServerName) {
+			serverNameUpdate = cutil.GetPtr(rem.GetServerName())
+		}
+
+		// A future policy can change what the address means. Keep the last
+		// recognized pair together, even when other inventory fields change.
+		if unknownBmcPolicy {
+			reported.BmcIpAddress = cur.BmcIpAddress
+			reported.BmcIpAllocation = cur.BmcIpAllocation
+		}
+		var bmcPolicyUpdate *cdbm.ExpectedMachineBmcIPAllocation
+		if !util.PtrsEqual(cur.BmcIpAllocation, reported.BmcIpAllocation) {
+			bmcPolicyUpdate = reported.BmcIpAllocation
+		}
+		clearBmcIPAllocation := cur.BmcIpAllocation != nil && reported.BmcIpAllocation == nil
+
 		// Omitted names, descriptions, and rack IDs preserve Cloud values that may
 		// predate their storage in Core. Compare only fields that `Update` or `Clear`
 		// will write.
@@ -305,9 +331,11 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 			!reflect.DeepEqual(cur.Interfaces, reported.Interfaces) ||
 			dpuPolicyChanged(cur, reported) ||
 			!util.PtrsEqual(cur.BmcIpAddress, reported.BmcIpAddress) ||
+			clearBmcIPAllocation || bmcPolicyUpdate != nil ||
 			(reported.RackID != nil && !util.PtrsEqual(cur.RackID, reported.RackID)) ||
 			(reported.Name != nil && !util.PtrsEqual(cur.Name, reported.Name)) ||
 			(reported.Description != nil && !util.PtrsEqual(cur.Description, reported.Description)) ||
+			serverNameUpdate != nil ||
 			skuID != nil ||
 			(reported.MachineID != nil && !util.PtrsEqual(cur.MachineID, reported.MachineID)) ||
 			(reported.FallbackDpuSerialNumbers != nil && !slices.Equal(cur.FallbackDpuSerialNumbers, reported.FallbackDpuSerialNumbers)) ||
@@ -349,11 +377,13 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 					return nil
 				}
 
-				// BMC IP absence is an explicit clear in machine inventory.
-				if cur.BmcIpAddress != nil && reported.BmcIpAddress == nil {
+				// Inventory can independently clear either the BMC address or its policy.
+				clearBmcIP := cur.BmcIpAddress != nil && reported.BmcIpAddress == nil
+				if clearBmcIP || clearBmcIPAllocation {
 					_, cerr := emDAO.Clear(ctx, tx, cdbm.ExpectedMachineClearInput{
 						ExpectedMachineID: cur.ID,
-						BmcIpAddress:      true,
+						BmcIpAddress:      clearBmcIP,
+						BmcIpAllocation:   clearBmcIPAllocation,
 					})
 					if cerr != nil {
 						return cerr
@@ -383,9 +413,11 @@ func (mei ManageExpectedMachine) UpdateExpectedMachinesInDB(ctx context.Context,
 					BmcMacAddress:            &reported.BmcMacAddress,
 					ChassisSerialNumber:      &reported.ChassisSerialNumber,
 					BmcIpAddress:             reported.BmcIpAddress,
+					BmcIpAllocation:          bmcPolicyUpdate,
 					RackID:                   reported.RackID,
 					Name:                     reported.Name,
 					Description:              reported.Description,
+					ServerName:               serverNameUpdate,
 					SkuID:                    skuID,
 					MachineID:                reported.MachineID,
 					FallbackDpuSerialNumbers: reported.FallbackDpuSerialNumbers,

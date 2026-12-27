@@ -42,6 +42,11 @@ message RackGroupId {
   string id = 1;
 }
 
+message FirmwareBaselineId {
+  // `{ProductName}_{milestone Name}`
+  string id = 1;
+}
+
 message SwitchId {
   string id = 1;
 }

@@ -6,6 +6,7 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/otelecho"
+	commontls "github.com/NVIDIA/infra-controller/rest-api/common/pkg/tls"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	"github.com/NVIDIA/infra-controller/rest-api/site-manager/internal/middleware"
 	"github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/api"
@@ -48,8 +50,12 @@ const (
 // InitSiteManagerServer returns Site Manager's Echo instance with its
 // middleware and routes. Metric names start with metricsNamespace. Requests
 // to siteRoutes are logged. Requests to systemRoutes, such as probes and
-// scrapes, aren't.
-func InitSiteManagerServer(metricsNamespace string, systemRoutes, siteRoutes []api.Route) *echo.Echo {
+// scrapes, aren't, and they stay reachable without a client certificate so
+// the kubelet and Prometheus can call them.
+//
+// identity authenticates the siteRoutes that ask for it. A nil identity
+// leaves every route unauthenticated.
+func InitSiteManagerServer(metricsNamespace string, systemRoutes, siteRoutes []api.Route, identity echo.MiddlewareFunc) *echo.Echo {
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
@@ -73,7 +79,11 @@ func InitSiteManagerServer(metricsNamespace string, systemRoutes, siteRoutes []a
 	}
 	requestLogger := middleware.Logger()
 	for _, route := range siteRoutes {
-		e.Add(route.Method, route.Path, route.Handler.Handle, requestLogger, metrics).Name = route.Name
+		routeMiddleware := []echo.MiddlewareFunc{requestLogger, metrics}
+		if route.RequireIdentity && identity != nil {
+			routeMiddleware = append(routeMiddleware, identity)
+		}
+		e.Add(route.Method, route.Path, route.Handler.Handle, routeMiddleware...).Name = route.Name
 	}
 
 	return e
@@ -82,15 +92,40 @@ func InitSiteManagerServer(metricsNamespace string, systemRoutes, siteRoutes []a
 // ServeTLS binds addr and serves e over TLS in the background until ctx is
 // canceled. Then it drains for shutdownGracePeriod. It returns the bound
 // listener, so callers can learn the port when addr is ":0".
+//
+// The listener requests a client certificate but does not require one, so a
+// caller without an identity still completes the handshake and reaches the
+// unauthenticated routes. The routes that need an identity verify the
+// certificate themselves.
+//
+// The serving keypair is reread in the background, so a renewal lands without
+// a restart.
 func ServeTLS(ctx context.Context, e *echo.Echo, addr, certFile, keyFile string) (net.Listener, error) {
-	listener, err := net.Listen("tcp", addr)
+	// Loaded before the port is bound, so an unusable keypair fails the
+	// command rather than every request to a listening server. The CA path is
+	// empty because the listener does not verify the chains it is handed;
+	// authz verifies them against its own bundle.
+	dynTLS, err := commontls.NewDynTLSCfg(keyFile, certFile, "", commontls.NewLogrusBridge(log.Logger))
 	if err != nil {
 		return nil, err
 	}
 
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		dynTLS.Close()
+		return nil, err
+	}
+
+	e.Server.TLSConfig = dynTLS.WithTLSCfg(&tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ClientAuth: tls.RequestClientCert,
+	}).ServerCfg()
+
 	go func() {
 		log.Info().Stringer("address", listener.Addr()).Msg("serving HTTPS")
-		serveErr := e.Server.ServeTLS(listener, certFile, keyFile)
+		// The paths are empty because the dynamic config already serves the
+		// keypair; naming them here would load a second, never refreshed one.
+		serveErr := e.Server.ServeTLS(listener, "", "")
 		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			log.Error().Err(serveErr).Msg("server stopped with an error")
 		}
@@ -98,6 +133,10 @@ func ServeTLS(ctx context.Context, e *echo.Echo, addr, certFile, keyFile string)
 
 	go func() {
 		<-ctx.Done()
+
+		// Stopped after the drain, so a handshake still in flight keeps a
+		// config to answer with.
+		defer dynTLS.Close()
 
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGracePeriod)
 		defer cancel()

@@ -140,7 +140,7 @@ async fn scp_cmd_write(
         let mut buf = String::new();
         if let Some(mut stderr) = stderr_pipe {
             use tokio::io::AsyncReadExt;
-            let _ = stderr.read_to_string(&mut buf).await;
+            stderr.read_to_string(&mut buf).await.ok();
         }
         buf
     });

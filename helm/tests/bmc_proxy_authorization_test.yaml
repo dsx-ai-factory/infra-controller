@@ -1,0 +1,38 @@
+suite: BMC proxy Fleet Intelligence authorization
+templates:
+  - charts/nico-bmc-proxy/templates/configmap.yaml
+release:
+  name: test-nico
+  namespace: nico-system
+tests:
+  - it: authorizes the collector alongside API and DPS with inventory and attestation ACLs
+    asserts:
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: '(?s)allowed_principals = \[\s*"spiffe-service-id/nico-api",\s+"spiffe-service-id/nv-dps",\s+"spiffe-service-id/fleet-intelligence-oob-collector",\s+\]'
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: '(?s)spiffe_service_base_paths = \[\s+"/nico-system/sa/",\s+"/default/sa/",\s+"/fleet-intelligence/sa/",\s+\]'
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: '(?s)"spiffe-service-id/fleet-intelligence-oob-collector" = \[\s+"GET /redfish/v1/\*\*",\s+"POST /redfish/v1/ComponentIntegrity/\*/Actions/ComponentIntegrity.SPDMGetSignedMeasurements",\s+\]'
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: '"spiffe-service-id/nico-api" = \['
+      - matchRegex:
+          path: data["nico-bmc-proxy.toml"]
+          pattern: '"spiffe-service-id/nv-dps" = \['
+  - it: leaves a complete custom config authoritative
+    set:
+      nico-bmc-proxy:
+        configFiles:
+          nicoBmcProxyConfig: 'listen = "127.0.0.1:9443"'
+    asserts:
+      - equal:
+          path: data["nico-bmc-proxy.toml"]
+          value: |
+            listen = "127.0.0.1:9443"
+      - equal:
+          path: data["carbide-bmc-proxy.toml"]
+          value: |
+            listen = "127.0.0.1:9443"

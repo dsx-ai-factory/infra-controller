@@ -24,6 +24,15 @@ import (
 	"github.com/uptrace/bun/extra/bundebug"
 )
 
+// TestTenantIPBlockLockID preserves the established tenant and block key encoding.
+func TestTenantIPBlockLockID(t *testing.T) {
+	tenantID := uuid.MustParse("11111111-2222-4333-8444-555555555555")
+	ipBlockID := uuid.MustParse("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+	want := db.GetAdvisoryLockIDFromString("11111111-2222-4333-8444-555555555555-aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+
+	assert.Equal(t, want, TenantIPBlockLockID(tenantID, ipBlockID))
+}
+
 func TestGetSiteFabricIPBlockRoutingType(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -421,6 +430,15 @@ func TestIPBlockSQLDAO_Create(t *testing.T) {
 			verifyChildSpanner: true,
 		},
 		{
+			desc: "create one with labels",
+			its: []IPBlock{
+				{
+					Name: "labeled", SiteID: site.ID, InfrastructureProviderID: ip.ID, TenantID: &tenant.ID, PrefixLength: 32, Prefix: "10.0.4.0", Labels: Labels{"owner": "networking"}, Status: IPBlockStatusPending, CreatedBy: &user.ID,
+				},
+			},
+			expectError: false,
+		},
+		{
 			desc: "create multiple, some with nullable site field",
 			its: []IPBlock{
 				{
@@ -449,6 +467,7 @@ func TestIPBlockSQLDAO_Create(t *testing.T) {
 						InfrastructureProviderID: ip.ID,
 						TenantID:                 &tenant.ID,
 						SitePrefixID:             i.SitePrefixID,
+						Labels:                   i.Labels,
 						RoutingType:              IPBlockRoutingTypePublic,
 						Prefix:                   i.Prefix,
 						PrefixLength:             i.PrefixLength,
@@ -462,6 +481,16 @@ func TestIPBlockSQLDAO_Create(t *testing.T) {
 				if !tc.expectError {
 					require.NotNil(t, it)
 					assert.Equal(t, i.SitePrefixID, it.SitePrefixID)
+
+					// Omitted labels are stored as an empty object.
+					wantLabels := i.Labels
+					if wantLabels == nil {
+						wantLabels = Labels{}
+					}
+					assert.Equal(t, wantLabels, it.Labels)
+					stored, getErr := ipsd.GetByID(ctx, nil, it.ID, nil)
+					require.NoError(t, getErr)
+					assert.Equal(t, wantLabels, stored.Labels)
 				}
 			}
 
@@ -675,6 +704,9 @@ func TestIPBlockSQLDAO_GetOne(t *testing.T) {
 	tenantSitePrefix := create("tenant-site-prefix", &tenant.ID, &tenantSitePrefixID, cutil.GetPtr(false), 32)
 	linkedAllocation := create("linked-allocation", &tenant.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr(true), 33)
 	unlinkedTenantBlock := create("unlinked-tenant-block", &tenant.ID, nil, cutil.GetPtr(false), 34)
+	retired := create("retired-tenant-root", &tenant.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr(false), 35)
+	require.NoError(t, dao.Delete(ctx, nil, retired.ID))
+
 	require.True(t, providerRoot.Managed)
 	require.True(t, allocation.Managed)
 	require.False(t, tenantSitePrefix.Managed)
@@ -692,6 +724,23 @@ func TestIPBlockSQLDAO_GetOne(t *testing.T) {
 		filter  IPBlockFilterInput
 		wantErr error
 	}{
+		{
+			name:    "soft-deleted tenant root is hidden by default",
+			id:      retired.ID,
+			filter:  IPBlockFilterInput{TenantIDs: []uuid.UUID{tenant.ID}},
+			wantErr: db.ErrDoesNotExist,
+		},
+		{
+			name:   "owner can retrieve a soft-deleted tenant root",
+			id:     retired.ID,
+			filter: IPBlockFilterInput{TenantIDs: []uuid.UUID{tenant.ID}, IncludeDeleted: true},
+		},
+		{
+			name:    "including soft-deleted rows preserves the tenant filter",
+			id:      retired.ID,
+			filter:  IPBlockFilterInput{TenantIDs: []uuid.UUID{uuid.New()}, IncludeDeleted: true},
+			wantErr: db.ErrDoesNotExist,
+		},
 		{
 			name:   "provider sees linked Allocation",
 			id:     linkedAllocation.ID,
@@ -931,10 +980,15 @@ func TestIPBlockSQLDAO_GetAll(t *testing.T) {
 			)
 			assert.NoError(t, err)
 		} else {
+			var labels map[string]string
+			if i == 0 {
+				labels = map[string]string{"owner": "search-target"}
+			}
 			ipb, err := ipbsd.Create(
 				ctx, nil, IPBlockCreateInput{
 					Name:                     fmt.Sprintf("test-%v", i),
 					Description:              cutil.GetPtr("description"),
+					Labels:                   labels,
 					SiteID:                   site2.ID,
 					InfrastructureProviderID: ip.ID,
 					TenantID:                 &tenant.ID,
@@ -1213,6 +1267,13 @@ func TestIPBlockSQLDAO_GetAll(t *testing.T) {
 			expectedError:             false,
 		},
 		{
+			desc:          "GetAll with label value search query returns objects",
+			searchQuery:   cutil.GetPtr("search-target"),
+			firstEntry:    &site2ipbs[0],
+			expectedCount: 1,
+			expectedTotal: cutil.GetPtr(1),
+		},
+		{
 			desc:                      "GetAll with empty search query returns objects",
 			siteIDs:                   nil,
 			infrastructureProviderIDs: nil,
@@ -1488,6 +1549,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 		paramProtocolVersion          *string
 		paramFullGrant                *bool
 		paramStatus                   *string
+		paramLabels                   map[string]string
 
 		expectedName                     *string
 		expectedDescription              *string
@@ -1500,6 +1562,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 		expectedProtocolVersion          *string
 		expectedFullGrant                *bool
 		expectedStatus                   *string
+		expectedLabels                   Labels
 		verifyChildSpanner               bool
 	}{
 		{
@@ -1517,6 +1580,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			paramProtocolVersion:          cutil.GetPtr("updatedProtocolVersion"),
 			paramFullGrant:                cutil.GetPtr(true),
 			paramStatus:                   cutil.GetPtr(IPBlockStatusProvisioning),
+			paramLabels:                   map[string]string{"owner": "networking", "environment": "production"},
 
 			expectedName:                     cutil.GetPtr("updatedName"),
 			expectedDescription:              cutil.GetPtr("updatedDescription"),
@@ -1529,6 +1593,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			expectedProtocolVersion:          cutil.GetPtr("updatedProtocolVersion"),
 			expectedFullGrant:                cutil.GetPtr(true),
 			expectedStatus:                   cutil.GetPtr(IPBlockStatusProvisioning),
+			expectedLabels:                   Labels{"owner": "networking", "environment": "production"},
 			verifyChildSpanner:               true,
 		},
 		{
@@ -1556,9 +1621,10 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			expectedBlockSize:                &ipb.PrefixLength,
 			expectedProtocolVersion:          cutil.GetPtr("updatedProtocolVersion"),
 			expectedStatus:                   cutil.GetPtr(IPBlockStatusProvisioning),
+			expectedLabels:                   Labels{"owner": "networking", "environment": "production"},
 		},
 		{
-			desc: "can update int fields: blocksize",
+			desc: "can update int fields: blocksize, and replace labels with a key-only label",
 			ipb:  ipb,
 
 			paramName:                     nil,
@@ -1571,6 +1637,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			paramBlockSize:                &newBlockSize,
 			paramProtocolVersion:          nil,
 			paramStatus:                   nil,
+			paramLabels:                   map[string]string{"environment": ""},
 
 			expectedName:                     cutil.GetPtr("updatedName"),
 			expectedDescription:              cutil.GetPtr("updatedDescription"),
@@ -1582,6 +1649,26 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			expectedBlockSize:                &newBlockSize,
 			expectedProtocolVersion:          cutil.GetPtr("updatedProtocolVersion"),
 			expectedStatus:                   cutil.GetPtr(IPBlockStatusProvisioning),
+			expectedLabels:                   Labels{"environment": ""},
+		},
+		{
+			desc: "can clear labels with an empty map",
+			ipb:  ipb,
+
+			paramName:   cutil.GetPtr("clearedLabels"),
+			paramLabels: map[string]string{},
+
+			expectedName:                     cutil.GetPtr("clearedLabels"),
+			expectedDescription:              cutil.GetPtr("updatedDescription"),
+			expectedSiteID:                   &site2.ID,
+			expectedInfrastructureProviderID: &ip2.ID,
+			expectedTenantID:                 &tenant2.ID,
+			expectedRoutingType:              cutil.GetPtr("updatedRoutingType"),
+			expectedPrefix:                   cutil.GetPtr("updatedPrefix"),
+			expectedBlockSize:                &newBlockSize,
+			expectedProtocolVersion:          cutil.GetPtr("updatedProtocolVersion"),
+			expectedStatus:                   cutil.GetPtr(IPBlockStatusProvisioning),
+			expectedLabels:                   Labels{},
 		},
 	}
 	for _, tc := range tests {
@@ -1605,6 +1692,7 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 					ProtocolVersion:          tc.paramProtocolVersion,
 					FullGrant:                tc.paramFullGrant,
 					Status:                   tc.paramStatus,
+					Labels:                   tc.paramLabels,
 				},
 			)
 			assert.Nil(t, err)
@@ -1627,6 +1715,10 @@ func TestIPBlockSQLDAO_Update(t *testing.T) {
 			assert.Equal(t, *tc.expectedBlockSize, got.PrefixLength)
 			assert.Equal(t, *tc.expectedProtocolVersion, got.ProtocolVersion)
 			assert.Equal(t, *tc.expectedStatus, got.Status)
+			assert.Equal(t, tc.expectedLabels, got.Labels)
+			stored, getErr := ipbsd.GetByID(ctx, nil, tc.ipb.ID, nil)
+			require.NoError(t, getErr)
+			assert.Equal(t, tc.expectedLabels, stored.Labels)
 
 			if tc.paramFullGrant != nil {
 				assert.Equal(t, *tc.expectedFullGrant, got.FullGrant)

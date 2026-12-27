@@ -50,7 +50,7 @@ type Instance struct {
 	// ID of the attached Network Security Group, if any
 	NetworkSecurityGroupId NullableString `json:"networkSecurityGroupId"`
 	// External power provisioning profile associated with the Instance.
-	PowerProfile NullableString `json:"powerProfile"`
+	PowerProfile NullableString `json:"powerProfile,omitempty"`
 	// Network Security Group propagation details. Null when no details are available, including when no Network Security Group is attached or inherited.
 	NetworkSecurityGroupPropagationDetails NullableNetworkSecurityGroupPropagationDetails `json:"networkSecurityGroupPropagationDetails"`
 	// Indicates if the Network Security Group is inherited from VPC
@@ -80,7 +80,7 @@ type Instance struct {
 	// InfiniBandInterfaces are list of the InfiniBandInterface associated with the Instance
 	InfinibandInterfaces []InfiniBandInterface `json:"infinibandInterfaces"`
 	// SpectrumXAttachments are list of the SpectrumXAttachment associated with the Instance
-	SpectrumXAttachments []SpectrumXAttachment `json:"spectrumXAttachments"`
+	SpectrumXAttachments []SpectrumXAttachment `json:"spectrumXAttachments,omitempty"`
 	// Stored NVLink Interface records for the Instance. The list can include interfaces in `Deleting` status and can contain both retiring and replacement records for the same GPU.
 	NvLinkInterfaces []NVLinkInterface `json:"nvLinkInterfaces"`
 	// DPU Extension Services deployed on DPUs of this Instance
@@ -109,7 +109,7 @@ type _Instance Instance
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewInstance(id string, name string, description NullableString, tenantId string, infrastructureProviderId string, siteId string, instanceTypeId NullableString, vpcId string, secondaryVpcIds []string, machineId NullableString, operatingSystemId NullableString, networkSecurityGroupId NullableString, powerProfile NullableString, networkSecurityGroupPropagationDetails NullableNetworkSecurityGroupPropagationDetails, networkSecurityGroupInherited bool, controllerInstanceId string, ipxeScript NullableString, alwaysBootWithCustomIpxe bool, phoneHomeEnabled bool, userData NullableString, labels map[string]string, isUpdatePending bool, serialConsoleUrl NullableString, autoNetwork bool, interfaces []Interface, infinibandInterfaces []InfiniBandInterface, spectrumXAttachments []SpectrumXAttachment, nvLinkInterfaces []NVLinkInterface, dpuExtensionServiceDeployments []DpuExtensionServiceDeployment, sshKeyGroupIds []string, sshKeyGroups []SshKeyGroupSummary, tpmEkCertificate NullableString, status InstanceStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *Instance {
+func NewInstance(id string, name string, description NullableString, tenantId string, infrastructureProviderId string, siteId string, instanceTypeId NullableString, vpcId string, secondaryVpcIds []string, machineId NullableString, operatingSystemId NullableString, networkSecurityGroupId NullableString, networkSecurityGroupPropagationDetails NullableNetworkSecurityGroupPropagationDetails, networkSecurityGroupInherited bool, controllerInstanceId string, ipxeScript NullableString, alwaysBootWithCustomIpxe bool, phoneHomeEnabled bool, userData NullableString, labels map[string]string, isUpdatePending bool, serialConsoleUrl NullableString, autoNetwork bool, interfaces []Interface, infinibandInterfaces []InfiniBandInterface, nvLinkInterfaces []NVLinkInterface, dpuExtensionServiceDeployments []DpuExtensionServiceDeployment, sshKeyGroupIds []string, sshKeyGroups []SshKeyGroupSummary, tpmEkCertificate NullableString, status InstanceStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *Instance {
 	this := Instance{}
 	this.Id = id
 	this.Name = name
@@ -123,7 +123,6 @@ func NewInstance(id string, name string, description NullableString, tenantId st
 	this.MachineId = machineId
 	this.OperatingSystemId = operatingSystemId
 	this.NetworkSecurityGroupId = networkSecurityGroupId
-	this.PowerProfile = powerProfile
 	this.NetworkSecurityGroupPropagationDetails = networkSecurityGroupPropagationDetails
 	this.NetworkSecurityGroupInherited = networkSecurityGroupInherited
 	this.ControllerInstanceId = controllerInstanceId
@@ -137,7 +136,6 @@ func NewInstance(id string, name string, description NullableString, tenantId st
 	this.AutoNetwork = autoNetwork
 	this.Interfaces = interfaces
 	this.InfinibandInterfaces = infinibandInterfaces
-	this.SpectrumXAttachments = spectrumXAttachments
 	this.NvLinkInterfaces = nvLinkInterfaces
 	this.DpuExtensionServiceDeployments = dpuExtensionServiceDeployments
 	this.SshKeyGroupIds = sshKeyGroupIds
@@ -456,18 +454,16 @@ func (o *Instance) SetNetworkSecurityGroupId(v string) {
 	o.NetworkSecurityGroupId.Set(&v)
 }
 
-// GetPowerProfile returns the PowerProfile field value
-// If the value is explicit nil, the zero value for string will be returned
+// GetPowerProfile returns the PowerProfile field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *Instance) GetPowerProfile() string {
-	if o == nil || o.PowerProfile.Get() == nil {
+	if o == nil || IsNil(o.PowerProfile.Get()) {
 		var ret string
 		return ret
 	}
-
 	return *o.PowerProfile.Get()
 }
 
-// GetPowerProfileOk returns a tuple with the PowerProfile field value
+// GetPowerProfileOk returns a tuple with the PowerProfile field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Instance) GetPowerProfileOk() (*string, bool) {
@@ -477,9 +473,28 @@ func (o *Instance) GetPowerProfileOk() (*string, bool) {
 	return o.PowerProfile.Get(), o.PowerProfile.IsSet()
 }
 
-// SetPowerProfile sets field value
+// HasPowerProfile returns a boolean if a field has been set.
+func (o *Instance) HasPowerProfile() bool {
+	if o != nil && o.PowerProfile.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetPowerProfile gets a reference to the given NullableString and assigns it to the PowerProfile field.
 func (o *Instance) SetPowerProfile(v string) {
 	o.PowerProfile.Set(&v)
+}
+
+// SetPowerProfileNil sets the value for PowerProfile to be an explicit nil
+func (o *Instance) SetPowerProfileNil() {
+	o.PowerProfile.Set(nil)
+}
+
+// UnsetPowerProfile ensures that no value is present for PowerProfile, not even an explicit nil
+func (o *Instance) UnsetPowerProfile() {
+	o.PowerProfile.Unset()
 }
 
 // GetNetworkSecurityGroupPropagationDetails returns the NetworkSecurityGroupPropagationDetails field value
@@ -700,6 +715,7 @@ func (o *Instance) SetUserData(v string) {
 }
 
 // GetLabels returns the Labels field value
+// If the value is explicit nil, the zero value for map[string]string will be returned
 func (o *Instance) GetLabels() map[string]string {
 	if o == nil {
 		var ret map[string]string
@@ -710,9 +726,9 @@ func (o *Instance) GetLabels() map[string]string {
 }
 
 // GetLabelsOk returns a tuple with the Labels field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *Instance) GetLabelsOk() (map[string]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Labels) {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
@@ -845,26 +861,34 @@ func (o *Instance) SetInfinibandInterfaces(v []InfiniBandInterface) {
 	o.InfinibandInterfaces = v
 }
 
-// GetSpectrumXAttachments returns the SpectrumXAttachments field value
+// GetSpectrumXAttachments returns the SpectrumXAttachments field value if set, zero value otherwise.
 func (o *Instance) GetSpectrumXAttachments() []SpectrumXAttachment {
-	if o == nil {
+	if o == nil || IsNil(o.SpectrumXAttachments) {
 		var ret []SpectrumXAttachment
 		return ret
 	}
-
 	return o.SpectrumXAttachments
 }
 
-// GetSpectrumXAttachmentsOk returns a tuple with the SpectrumXAttachments field value
+// GetSpectrumXAttachmentsOk returns a tuple with the SpectrumXAttachments field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *Instance) GetSpectrumXAttachmentsOk() ([]SpectrumXAttachment, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.SpectrumXAttachments) {
 		return nil, false
 	}
 	return o.SpectrumXAttachments, true
 }
 
-// SetSpectrumXAttachments sets field value
+// HasSpectrumXAttachments returns a boolean if a field has been set.
+func (o *Instance) HasSpectrumXAttachments() bool {
+	if o != nil && !IsNil(o.SpectrumXAttachments) {
+		return true
+	}
+
+	return false
+}
+
+// SetSpectrumXAttachments gets a reference to the given []SpectrumXAttachment and assigns it to the SpectrumXAttachments field.
 func (o *Instance) SetSpectrumXAttachments(v []SpectrumXAttachment) {
 	o.SpectrumXAttachments = v
 }
@@ -918,6 +942,7 @@ func (o *Instance) SetDpuExtensionServiceDeployments(v []DpuExtensionServiceDepl
 }
 
 // GetSshKeyGroupIds returns the SshKeyGroupIds field value
+// If the value is explicit nil, the zero value for []string will be returned
 func (o *Instance) GetSshKeyGroupIds() []string {
 	if o == nil {
 		var ret []string
@@ -928,9 +953,9 @@ func (o *Instance) GetSshKeyGroupIds() []string {
 }
 
 // GetSshKeyGroupIdsOk returns a tuple with the SshKeyGroupIds field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *Instance) GetSshKeyGroupIdsOk() ([]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.SshKeyGroupIds) {
 		return nil, false
 	}
 	return o.SshKeyGroupIds, true
@@ -1141,7 +1166,9 @@ func (o Instance) ToMap() (map[string]interface{}, error) {
 	toSerialize["machineId"] = o.MachineId.Get()
 	toSerialize["operatingSystemId"] = o.OperatingSystemId.Get()
 	toSerialize["networkSecurityGroupId"] = o.NetworkSecurityGroupId.Get()
-	toSerialize["powerProfile"] = o.PowerProfile.Get()
+	if o.PowerProfile.IsSet() {
+		toSerialize["powerProfile"] = o.PowerProfile.Get()
+	}
 	toSerialize["networkSecurityGroupPropagationDetails"] = o.NetworkSecurityGroupPropagationDetails.Get()
 	toSerialize["networkSecurityGroupInherited"] = o.NetworkSecurityGroupInherited
 	toSerialize["controllerInstanceId"] = o.ControllerInstanceId
@@ -1158,7 +1185,9 @@ func (o Instance) ToMap() (map[string]interface{}, error) {
 	toSerialize["autoNetwork"] = o.AutoNetwork
 	toSerialize["interfaces"] = o.Interfaces
 	toSerialize["infinibandInterfaces"] = o.InfinibandInterfaces
-	toSerialize["spectrumXAttachments"] = o.SpectrumXAttachments
+	if !IsNil(o.SpectrumXAttachments) {
+		toSerialize["spectrumXAttachments"] = o.SpectrumXAttachments
+	}
 	toSerialize["nvLinkInterfaces"] = o.NvLinkInterfaces
 	toSerialize["dpuExtensionServiceDeployments"] = o.DpuExtensionServiceDeployments
 	toSerialize["sshKeyGroupIds"] = o.SshKeyGroupIds
@@ -1175,9 +1204,21 @@ func (o Instance) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *Instance) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varInstance := _Instance{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varInstance)
+
+	if err != nil {
+		return err
+	}
+
+	*o = Instance(varInstance)
+
+	return err
+}
+
+func (o *Instance) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -1190,15 +1231,12 @@ func (o *Instance) UnmarshalJSON(data []byte) (err error) {
 		"controllerInstanceId",
 		"alwaysBootWithCustomIpxe",
 		"phoneHomeEnabled",
-		"labels",
 		"isUpdatePending",
 		"autoNetwork",
 		"interfaces",
 		"infinibandInterfaces",
-		"spectrumXAttachments",
 		"nvLinkInterfaces",
 		"dpuExtensionServiceDeployments",
-		"sshKeyGroupIds",
 		"sshKeyGroups",
 		"status",
 		"statusHistory",
@@ -1207,11 +1245,12 @@ func (o *Instance) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into Instance")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -1234,9 +1273,6 @@ func (o *Instance) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["networkSecurityGroupId"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "networkSecurityGroupId")
 	}
-	if _, exists := allProperties["powerProfile"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "powerProfile")
-	}
 	if _, exists := allProperties["networkSecurityGroupPropagationDetails"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "networkSecurityGroupPropagationDetails")
 	}
@@ -1246,25 +1282,27 @@ func (o *Instance) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["userData"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "userData")
 	}
+	if _, exists := allProperties["labels"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "labels")
+	}
 	if _, exists := allProperties["serialConsoleUrl"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "serialConsoleUrl")
+	}
+	if _, exists := allProperties["sshKeyGroupIds"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "sshKeyGroupIds")
 	}
 	if _, exists := allProperties["tpmEkCertificate"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "tpmEkCertificate")
 	}
 
 	varInstance := _Instance{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varInstance)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varInstance)
 	if err != nil {
 		return err
 	}
 
 	*o = Instance(varInstance)
-
-	return err
+	return nil
 }
 
 type NullableInstance struct {

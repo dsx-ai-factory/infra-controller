@@ -20,7 +20,8 @@ pub(crate) fn handle_validating(
     _validating_state: &RackValidationState,
     _ctx: &mut StateHandlerContext<'_, NvLinkDomainStateHandlerContext>,
 ) -> Ready<Result<StateHandlerOutcome<NvLinkDomainState>, StateHandlerError>> {
-    ready(Ok(StateHandlerOutcome::wait(
-        "waiting for domain validation".into(),
+    // Domains no longer validate; one persisted in this state becomes Ready.
+    ready(Ok(StateHandlerOutcome::transition(
+        NvLinkDomainState::Ready,
     )))
 }

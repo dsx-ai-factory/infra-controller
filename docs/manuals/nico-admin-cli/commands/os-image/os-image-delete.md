@@ -11,8 +11,7 @@ used on any instances.
 
 ```text
 nico-admin-cli os-image delete <-i|--id>
-<-t|--tenant-org-id> [--extended] [--sort-by]
-[-h|--help]
+<-t|--tenant-org-id> [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -28,24 +27,6 @@ uuid of the OS image to delete.
 `-t, --tenant-org-id <TENANT_ORG_ID>`
 
 Tenant organization identifier of OS image to delete.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkLogicalPartitionId, NvLinkPartitionId};
+use carbide_uuid::nvlink::{NvLinkFabricId, NvLinkLogicalPartitionId, NvLinkPartitionId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -44,7 +44,7 @@ pub struct MachineNvLinkGpuStatusObservation {
     pub partition_id: Option<NvLinkPartitionId>,
     pub logical_partition_id: Option<NvLinkLogicalPartitionId>,
     pub device_instance: u32,
-    pub domain_id: NvLinkDomainId,
+    pub domain_id: NvLinkFabricId,
     pub guid: u64,
 }
 

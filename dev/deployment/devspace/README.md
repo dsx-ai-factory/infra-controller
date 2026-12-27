@@ -54,6 +54,8 @@ By default this script assumes an empty cluster and will idempotently:
 
 It is safe to re-run. It uses `helm upgrade --install`, `kubectl apply`, and Vault checks before writing mounts/roles/secrets.
 
+The bootstrap script deploys Keycloak `26.8.3`, which migrates an existing `keycloak` database one way on its first start. To keep a database that Keycloak `24.0` used, back it up and record each identity provider's domain before running the bootstrap script, as [Step 4 of the Kustomize install guide](../../../rest-api/deploy/INSTALLATION.md#step-4--deploy-keycloak) describes. Skip `kubectl apply -k` in Step 4 and let the bootstrap script deploy Keycloak, then follow Step 4 after the rollout to restore the domains and assign the client scopes in the existing realm. A new database needs none of this.
+
 The bootstrap script is responsible for cluster-facing dependencies and generated wiring only. The repo deploy step does not install PostgreSQL, Vault, cert-manager, Temporal, or Keycloak.
 
 After deployment, DevSpace replaces the chart's DHCP address placeholders with
@@ -311,6 +313,27 @@ devspace deploy --profile core-only
 ```
 
 ## Ubuntu host preparation
+
+The Ubuntu host bootstrap shares cluster creation and reuse with Tilt through
+[`setup-kind.sh`](../setup-kind.sh). Ubuntu package and host configuration remain
+in this host bootstrap. It exports the selected cluster to the developer's
+`$HOME/.kube/config` and binds its commands to that
+file, ignoring an inherited `KUBECONFIG`. It retains its node TLS configuration,
+image preloading and DevSpace deployment steps. The shared helper rejects a
+cluster with multiple nodes, a different native architecture or incompatible
+pod IP families instead of rebuilding it. Kind cleans up a failed creation;
+preexisting clusters are not deleted. The selected checkout must contain
+`dev/deployment/setup-kind.sh`, including when using `--repo-ref`. Cluster names
+must be lowercase DNS labels of 1–49 characters. DevSpace retains its `nico-dev`
+default; use a separate cluster for Tilt. The `devspace purge` reset path retains
+its separate cluster recreation implementation. See the
+[shared cluster setup contract](../tilt/README.md#create-the-development-cluster).
+
+If your existing cluster has multiple nodes, rerun the host setup with an unused
+name, for example `--cluster-name nico-dev-single`. This creates a separate
+single-node cluster and leaves the existing cluster and its workloads in place.
+A later host reset clears Docker data for all clusters on the host. Pass the
+same `--cluster-name` to reset to select which cluster's kubeconfig entries to remove.
 
 [`setup-devspace-on-host.sh`](setup-devspace-on-host.sh) uses Docker and
 containerd's standard storage paths without requiring `/dockerroot` or overriding

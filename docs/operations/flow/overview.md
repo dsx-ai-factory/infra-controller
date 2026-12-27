@@ -1,4 +1,4 @@
-# Flow Operations <Badge intent="info">v2.2</Badge> <Badge intent="launch" minimal>New</Badge>
+# Flow Operations <Badge intent="info">v2.2</Badge>
 
 Flow orchestrates rack operations through tasks. Use these guides to choose the execution rule, automate dispatch, or manage a phased firmware rollout.
 
@@ -16,9 +16,9 @@ Before operating hardware, review [Flow component-manager configuration](../../c
 
 ## Inventory queries
 
-NVLink Domain topology is nullable when unavailable. Set `includeComponents=true` to include
-components; otherwise `components` is `null`. When requested but none are
-known, the Domain's component list is empty.
+NVLink Domain topology is nullable when unavailable. A Domain lists its
+declared `members`. Each member's `componentId` is the ID of the tray that
+NICo Core discovered at that position, or `null` until it is discovered.
 
 Rack, Tray, and NVLink Domain list endpoints use deterministic pagination.
 When `orderBy` is omitted, results are ordered by name ascending with an

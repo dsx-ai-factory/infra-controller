@@ -31,7 +31,7 @@ use model::machine::topology::TopologyData;
 use serde::Serialize;
 use sqlx::FromRow;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::measured_boot::interface::bundle::get_measurement_bundle_by_id;
 use crate::measured_boot::interface::common;
 use crate::measured_boot::interface::machine::{
@@ -75,17 +75,24 @@ impl CandidateMachineRecord {
     }
 }
 
-pub async fn from_id<DB>(conn: &mut DB, machine_id: MachineId) -> DatabaseResult<CandidateMachine>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    match get_candidate_machine_record_by_id(&mut *conn, machine_id).await? {
+/// Returns the candidate's DMI attributes and latest journal. An absent journal
+/// gives the candidate a [`MeasurementMachineState::Discovered`] state. Missing
+/// topology returns [`DatabaseError::NotFoundError`]; missing DMI returns an
+/// internal error. Database query errors propagate to the caller.
+///
+/// Each query borrows the supplied [`AsDbReader`]; this starts no transaction.
+/// A shared snapshot depends on the caller's handle and isolation level.
+pub async fn from_id<DB: AsDbReader>(
+    conn: &mut DB,
+    machine_id: MachineId,
+) -> DatabaseResult<CandidateMachine> {
+    match get_candidate_machine_record_by_id(conn.as_db_reader(), machine_id).await? {
         Some(record) => {
             let attrs = record
                 .dmi_attributes()
                 .ok_or_else(|| DatabaseError::internal(String::from("machine missing dmi data")))?;
 
-            let journal = get_latest_journal_for_id(conn, machine_id).await?;
+            let journal = get_latest_journal_for_id(conn.as_db_reader(), machine_id).await?;
             let state = machine_state_from_journal(&journal);
 
             Ok(CandidateMachine {
@@ -104,10 +111,15 @@ where
     }
 }
 
-pub async fn get_all<DB>(txn: &mut DB) -> DatabaseResult<Vec<CandidateMachine>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+/// Returns candidates with their DMI attributes and latest journals, skipping
+/// predicted hosts. Missing DMI on any remaining topology fails the call, as
+/// does a database query error. An absent journal gives that candidate a
+/// [`MeasurementMachineState::Discovered`] state.
+///
+/// The topology query and each candidate's journal query borrow the supplied
+/// [`AsDbReader`]. This starts no transaction; a shared snapshot depends on the
+/// caller's handle and isolation level.
+pub async fn get_all<DB: AsDbReader>(txn: &mut DB) -> DatabaseResult<Vec<CandidateMachine>> {
     get_candidate_machines(txn).await
 }
 
@@ -141,19 +153,21 @@ pub async fn get_measurement_machine_state(
     get_candidate_machine_state(db_reader, machine_id).await
 }
 
-/// get_measurement_bundle_state returns the state of the current bundle
-/// associated with the machine, if one exists.
-pub async fn get_measurement_bundle_state<DB>(
+/// Returns the current state of the bundle referenced by the machine's latest
+/// journal. Returns `None` when the journal, its bundle ID, or the bundle is
+/// absent. Database query errors propagate to the caller.
+///
+/// Both lookups borrow the supplied [`AsDbReader`]; this starts no transaction.
+/// A shared snapshot depends on the caller's handle and isolation level.
+pub async fn get_measurement_bundle_state<DB: AsDbReader>(
     db_reader: &mut DB,
     machine_id: &MachineId,
-) -> eyre::Result<Option<MeasurementBundleState>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let result = get_latest_journal_for_id(&mut *db_reader, *machine_id).await?;
+) -> eyre::Result<Option<MeasurementBundleState>> {
+    let result = get_latest_journal_for_id(db_reader.as_db_reader(), *machine_id).await?;
     if let Some(journal_record) = result
         && let Some(bundle_id) = journal_record.bundle_id
-        && let Some(bundle) = get_measurement_bundle_by_id(db_reader, bundle_id).await?
+        && let Some(bundle) =
+            get_measurement_bundle_by_id(db_reader.as_db_reader(), bundle_id).await?
     {
         return Ok(Some(bundle.state));
     }
@@ -161,12 +175,11 @@ where
 }
 
 /// get_candidate_machines returns all populated CandidateMachine instances.
-async fn get_candidate_machines<DB>(txn: &mut DB) -> DatabaseResult<Vec<CandidateMachine>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+async fn get_candidate_machines<DB: AsDbReader>(
+    txn: &mut DB,
+) -> DatabaseResult<Vec<CandidateMachine>> {
     let mut res: Vec<CandidateMachine> = Vec::new();
-    let mut records = get_candidate_machine_records(&mut *txn).await?;
+    let mut records = get_candidate_machine_records(txn.as_db_reader()).await?;
 
     for record in records.drain(..) {
         // there is no dmi_data for predicted hosts, so skip them
@@ -177,7 +190,7 @@ where
             .dmi_attributes()
             .ok_or_else(|| DatabaseError::internal(String::from("machine missing dmi data")))?;
 
-        let journal = get_latest_journal_for_id(&mut *txn, record.machine_id).await?;
+        let journal = get_latest_journal_for_id(txn.as_db_reader(), record.machine_id).await?;
         let state = machine_state_from_journal(&journal);
 
         res.push(CandidateMachine {

@@ -1273,10 +1273,24 @@ pub struct DpuNodeInfo {
     pub node_id: String,
     /// BMC IP of the host.
     pub host_bmc_ip: IpAddr,
+    /// Caller-defined identifier for the host machine.
+    /// Passed through to the labeler for resource labels.
+    pub host_machine_id: String,
     /// Identifiers of each device attached to this node.
     pub device_ids: Vec<String>,
     /// Deployment type for the DPUs on this node — used to look up deployment-specific labels.
     pub deployment_type: DpuDeploymentType,
+}
+
+/// The entry of `status.conditions` whose status changed most recently, whatever that status is,
+/// or `None` when DPF has set no condition.
+pub(crate) fn latest_condition(status: &DpuStatus) -> Option<Condition> {
+    status
+        .conditions
+        .iter()
+        .flatten()
+        .max_by_key(|condition| &condition.last_transition_time)
+        .cloned()
 }
 
 /// A lifecycle phase and any terminal failure details from the same DPU CR observation.
@@ -1284,6 +1298,8 @@ pub struct DpuNodeInfo {
 pub struct DpuPhaseObservation {
     /// Actionable lifecycle phase; a deletion timestamp overrides the reported status.
     pub phase: DpuPhase,
+    /// The condition DPF changed last, or `None` for a DPU that has none or is being deleted.
+    pub latest_condition: Option<Condition>,
     /// Diagnostic context present only for a non-terminating DPU in the `Error` phase.
     pub failure: Option<DpuFailureObservation>,
 }

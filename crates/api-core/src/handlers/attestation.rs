@@ -25,6 +25,7 @@ use carbide_uuid::machine::{MachineId, MachineType};
 use db::ObjectFilter;
 use itertools::Itertools;
 use model::attestation::spdm as model_spdm;
+use model::attestation_message::WhatChanged;
 use model::attestation_scheduling::SchedulingOutcome;
 use model::bmc_info::BmcInfo;
 use model::machine::machine_search_config::MachineSearchConfig;
@@ -37,6 +38,8 @@ use uuid::Uuid;
 
 use crate::CarbideError;
 use crate::api::{Api, log_machine_id, log_request_data};
+use crate::auth::AuthContext;
+use crate::handlers::attestation_profile::updated_by;
 
 pub(crate) async fn trigger_machine_attestation(
     api: &Api,
@@ -154,7 +157,7 @@ pub(crate) async fn trigger_machine_attestation(
         machine_id: Some(machine_id),
         devices_under_attestation: result.devices_scheduled as i32,
         resolved_hardware_class: result.decision.hardware_class.unwrap_or_default(),
-        outcome: reported_outcome(result.decision.outcome).into(),
+        outcome: rpc::SpdmSchedulingOutcome::from(result.decision.outcome).into(),
         used_any_fallback: result.decision.used_any_fallback,
         profile_version: result.decision.profile_version,
         started_at: result.started_at.map(Into::into),
@@ -166,32 +169,12 @@ pub(crate) async fn trigger_machine_attestation(
     }))
 }
 
-/// Spelled out rather than derived, so adding an outcome fails to compile
-/// until it has been given a wire value. Neither type is local to this crate,
-/// so this cannot be a `From`.
-fn reported_outcome(outcome: SchedulingOutcome) -> rpc::SpdmSchedulingOutcome {
-    match outcome {
-        SchedulingOutcome::Scheduled => rpc::SpdmSchedulingOutcome::Scheduled,
-        SchedulingOutcome::PartiallySatisfied => rpc::SpdmSchedulingOutcome::PartiallySatisfied,
-        SchedulingOutcome::AttestationDisabled => rpc::SpdmSchedulingOutcome::AttestationDisabled,
-        SchedulingOutcome::NoAttestersFound => rpc::SpdmSchedulingOutcome::NoAttestersFound,
-        SchedulingOutcome::PolicyMatchedNothing => rpc::SpdmSchedulingOutcome::PolicyMatchedNothing,
-        SchedulingOutcome::ClassNotRecorded => rpc::SpdmSchedulingOutcome::ClassNotRecorded,
-        SchedulingOutcome::NoProfile => rpc::SpdmSchedulingOutcome::NoProfile,
-        SchedulingOutcome::AttesterOverrideMatchedNothing => {
-            rpc::SpdmSchedulingOutcome::AttesterOverrideMatchedNothing
-        }
-        SchedulingOutcome::AttesterOverrideScheduled => {
-            rpc::SpdmSchedulingOutcome::AttesterOverrideScheduled
-        }
-    }
-}
-
 pub(crate) async fn waive_attestation(
     api: &Api,
     request: Request<::rpc::Uuid>,
 ) -> Result<Response<()>, Status> {
     log_request_data(&request);
+    require_spdm_enabled(api)?;
 
     let job_id: Uuid = Uuid::try_from(request.into_inner())
         .map_err(|e| CarbideError::InvalidArgument(e.to_string()))?;
@@ -204,7 +187,11 @@ pub(crate) async fn waive_attestation(
         model_spdm::SpdmCancellationTarget::Waive,
     )
     .await?;
-    republish_attestation_alerts(&mut txn, &machine_ids).await?;
+    for machine_id in machine_ids {
+        let what_changed =
+            db::attestation::message::job_end(&mut txn, &machine_id, &job_id).await?;
+        republish_attestation_alerts(&mut txn, &[machine_id], what_changed).await?;
+    }
     txn.commit().await?;
 
     Ok(Response::new(()))
@@ -217,13 +204,15 @@ pub(crate) async fn waive_attestation(
 /// would keep reporting the result the operator just overrode until some
 /// later attestation of that machine rebuilt them. A DPU is attested only
 /// when an operator asks, so for one there may be no later attestation.
+///
+/// With `what_changed`, also records each machine's attestation message.
 async fn republish_attestation_alerts(
     txn: &mut db::Transaction<'_>,
     machine_ids: &[MachineId],
+    what_changed: Option<WhatChanged>,
 ) -> Result<(), db::DatabaseError> {
     for machine_id in machine_ids {
-        let report = db::attestation::health::build_health_report(txn, machine_id).await?;
-        db::machine::update_attestation_health_report(txn, machine_id, &report).await?;
+        db::attestation::health::update_and_record(txn, machine_id, what_changed.clone()).await?;
     }
     Ok(())
 }
@@ -233,6 +222,7 @@ pub(crate) async fn fail_attestation(
     request: Request<::rpc::Uuid>,
 ) -> Result<Response<()>, Status> {
     log_request_data(&request);
+    require_spdm_enabled(api)?;
     let job_id: Uuid = Uuid::try_from(request.into_inner())
         .map_err(|error| CarbideError::InvalidArgument(error.to_string()))?;
 
@@ -244,8 +234,82 @@ pub(crate) async fn fail_attestation(
         model_spdm::SpdmCancellationTarget::Fail,
     )
     .await?;
-    republish_attestation_alerts(&mut txn, &machine_ids).await?;
+    for machine_id in machine_ids {
+        let what_changed =
+            db::attestation::message::job_end(&mut txn, &machine_id, &job_id).await?;
+        republish_attestation_alerts(&mut txn, &[machine_id], what_changed).await?;
+    }
     txn.commit().await?;
+    Ok(Response::new(()))
+}
+
+fn require_spdm_enabled(api: &Api) -> Result<(), CarbideError> {
+    if api.runtime_config.spdm.enabled {
+        Ok(())
+    } else {
+        Err(CarbideError::UnavailableError(
+            "SPDM attestation is disabled for this site".to_string(),
+        ))
+    }
+}
+
+pub(crate) async fn set_attestation_standing_waiver(
+    api: &Api,
+    request: Request<rpc::SetAttestationStandingWaiverRequest>,
+) -> Result<Response<rpc::AttestationStandingWaiver>, Status> {
+    log_request_data(&request);
+    require_spdm_enabled(api)?;
+
+    let set_by = updated_by(request.extensions().get::<AuthContext>());
+    let request = request.into_inner();
+    let machine_id = request
+        .machine_id
+        .ok_or_else(|| CarbideError::InvalidArgument("machine_id is required".to_string()))?;
+    if request.reason.trim().is_empty() {
+        return Err(CarbideError::InvalidArgument("reason must not be empty".to_string()).into());
+    }
+    log_machine_id(&machine_id);
+
+    let mut txn = api.txn_begin().await?;
+    let waiver = db::machine::set_attestation_standing_waiver(
+        &mut txn,
+        &machine_id,
+        &set_by,
+        &request.reason,
+    )
+    .await?;
+    republish_attestation_alerts(
+        &mut txn,
+        &[machine_id],
+        Some(WhatChanged::StandingWaiverSet),
+    )
+    .await?;
+    txn.commit().await?;
+
+    Ok(Response::new(waiver.into()))
+}
+
+pub(crate) async fn clear_attestation_standing_waiver(
+    api: &Api,
+    request: Request<MachineId>,
+) -> Result<Response<()>, Status> {
+    log_request_data(&request);
+    require_spdm_enabled(api)?;
+
+    let machine_id = request.into_inner();
+    log_machine_id(&machine_id);
+
+    let mut txn = api.txn_begin().await?;
+    if db::machine::clear_attestation_standing_waiver(&mut txn, &machine_id).await? {
+        republish_attestation_alerts(
+            &mut txn,
+            &[machine_id],
+            Some(WhatChanged::StandingWaiverCleared),
+        )
+        .await?;
+    }
+    txn.commit().await?;
+
     Ok(Response::new(()))
 }
 
@@ -586,23 +650,25 @@ async fn list_machine_predictions(
     // Presence matters: enum zero means in-progress, not an omitted filter.
     let status = request
         .attestation_status
-        .map(|value| {
-            rpc::SpdmAttestationStatus::try_from(value)
-                .map(|status| match status {
-                    rpc::SpdmAttestationStatus::SpdmAttInProgress => {
-                        model_spdm::SpdmAttestationStatus::InProgress
-                    }
-                    rpc::SpdmAttestationStatus::SpdmAttWaived => {
-                        model_spdm::SpdmAttestationStatus::Waived
-                    }
-                    rpc::SpdmAttestationStatus::SpdmAttPassed => {
-                        model_spdm::SpdmAttestationStatus::Passed
-                    }
-                    rpc::SpdmAttestationStatus::SpdmAttFailed => {
-                        model_spdm::SpdmAttestationStatus::Failed
-                    }
-                })
-                .map_err(|_| Status::invalid_argument("invalid attestation status"))
+        .map(|value| match rpc::SpdmAttestationStatus::try_from(value) {
+            Ok(rpc::SpdmAttestationStatus::SpdmAttInProgress) => {
+                Ok(model_spdm::SpdmAttestationStatus::InProgress)
+            }
+            Ok(rpc::SpdmAttestationStatus::SpdmAttWaived) => {
+                Ok(model_spdm::SpdmAttestationStatus::Waived)
+            }
+            Ok(rpc::SpdmAttestationStatus::SpdmAttPassed) => {
+                Ok(model_spdm::SpdmAttestationStatus::Passed)
+            }
+            Ok(rpc::SpdmAttestationStatus::SpdmAttFailed) => {
+                Ok(model_spdm::SpdmAttestationStatus::Failed)
+            }
+            // Only attestation messages compute these.
+            Ok(
+                rpc::SpdmAttestationStatus::SpdmAttNotAttested
+                | rpc::SpdmAttestationStatus::SpdmAttSpdmDisabled,
+            )
+            | Err(_) => Err(Status::invalid_argument("invalid attestation status")),
         })
         .transpose()?;
     // Machine inventory supports hosts and DPUs; other RPC machine types have no rows here.
@@ -707,6 +773,40 @@ pub(crate) async fn get_attestation(
             })
             .collect(),
     }))
+}
+
+pub(crate) async fn get_machine_attestation_state(
+    api: &Api,
+    request: Request<MachineId>,
+) -> Result<Response<rpc::MachineAttestationState>, Status> {
+    log_request_data(&request);
+    let machine_id = request.into_inner();
+    log_machine_id(&machine_id);
+
+    let mut txn = api.txn_begin().await?;
+    db::set_read_only_snapshot(&mut txn).await?;
+    let (machine_created_at, message) = db::attestation::message::find_last(&mut txn, &machine_id)
+        .await?
+        .ok_or_else(|| CarbideError::NotFoundError {
+            kind: "machine",
+            id: machine_id.to_string(),
+        })?;
+    let state = match message {
+        Some(message) => message.into(),
+        None => rpc::MachineAttestationState {
+            machine_id: Some(machine_id),
+            machine_created_at: Some(machine_created_at.into()),
+            ..db::attestation::message::current_state(
+                &mut txn,
+                &machine_id,
+                api.runtime_config.spdm.enabled,
+            )
+            .await?
+            .into()
+        },
+    };
+    txn.commit().await?;
+    Ok(Response::new(state))
 }
 
 #[cfg(feature = "linux-build")]
@@ -864,11 +964,8 @@ pub(crate) async fn attest_quote(
 ) -> std::result::Result<Response<rpc::AttestQuoteResponse>, Status> {
     unimplemented!()
 }
-
 #[cfg(test)]
 mod tests {
-    use super::{SchedulingOutcome, reported_outcome, rpc};
-
     #[cfg(feature = "linux-build")]
     #[test]
     fn attest_report_status_aborts_only_a_changed_profile() {
@@ -898,49 +995,5 @@ mod tests {
         let status = super::attest_report_status(machine_id, database_error);
         assert_eq!(status.code(), tonic::Code::Internal);
         assert_eq!(status.message(), "internal database error");
-    }
-
-    /// One outcome is spelled twice: `LabelValue` snake-cases the variant for
-    /// the metric, and protobuf screaming-cases it for the wire. Two derives,
-    /// no common source, so renaming either side moves one spelling and
-    /// leaves the other, and an operator reading a metric no longer finds the
-    /// same word on the API.
-    #[test]
-    fn the_metric_label_and_the_wire_name_stay_one_vocabulary() {
-        const PREFIX: &str = "SPDM_SCHEDULING_OUTCOME_";
-
-        let covered = [
-            SchedulingOutcome::Scheduled,
-            SchedulingOutcome::PartiallySatisfied,
-            SchedulingOutcome::AttestationDisabled,
-            SchedulingOutcome::NoAttestersFound,
-            SchedulingOutcome::PolicyMatchedNothing,
-            SchedulingOutcome::ClassNotRecorded,
-            SchedulingOutcome::NoProfile,
-            SchedulingOutcome::AttesterOverrideMatchedNothing,
-            SchedulingOutcome::AttesterOverrideScheduled,
-        ]
-        .map(|outcome| {
-            let wire = reported_outcome(outcome);
-            assert_eq!(
-                carbide_instrument::LabelValue::label_value(&outcome).as_str(),
-                wire.as_str_name()
-                    .strip_prefix(PREFIX)
-                    .expect("every value carries the enum prefix")
-                    .to_lowercase(),
-                "{outcome:?}"
-            );
-            wire
-        });
-
-        // An outcome added to the schema but never listed above would
-        // otherwise go unchecked, since nothing here iterates the enum.
-        // Reserved values leave gaps, so scan a fixed range instead of
-        // stopping at the first value that does not decode.
-        for value in 1..64 {
-            if let Ok(wire) = rpc::SpdmSchedulingOutcome::try_from(value) {
-                assert!(covered.contains(&wire), "{wire:?} is not covered above");
-            }
-        }
     }
 }

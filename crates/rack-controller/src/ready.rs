@@ -20,20 +20,13 @@
 use std::fmt::Write;
 
 use carbide_rack_controller::context::RackStateHandlerContextObjects;
-use carbide_rack_controller::maintenance::first_maintenance_state;
 use carbide_uuid::machine::MachineId;
 use carbide_uuid::rack::RackId;
-use db::{
-    TransactionVending as _, machine as db_machine, power_shelf as db_power_shelf, rack as db_rack,
-    switch as db_switch,
-};
+use db::{machine as db_machine, power_shelf as db_power_shelf, switch as db_switch};
 use model::DeletedFilter;
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::power_shelf::PowerShelfSearchFilter;
-use model::rack::{
-    FirmwareUpgradeState, Rack, RackConfig, RackErrorRecoveryPolicy, RackMaintenanceState,
-    RackState,
-};
+use model::rack::{RackErrorRecoveryPolicy, RackState};
 use model::switch::SwitchSearchFilter;
 use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
@@ -46,85 +39,8 @@ const MACHINE_FAILED_STATE: &str = "failed";
 
 pub async fn handle_ready(
     id: &RackId,
-    state: &mut Rack,
-    config: &RackConfig,
     ctx: &mut StateHandlerContext<'_, RackStateHandlerContextObjects>,
 ) -> Result<StateHandlerOutcome<RackState>, StateHandlerError> {
-    if config.topology_changed {
-        tracing::info!(
-            rack_id = %id,
-            "Rack topology changed, transitioning from Ready to Discovering",
-        );
-        state.config.topology_changed = false;
-        let mut txn = ctx
-            .services
-            .db_pool
-            .txn_begin()
-            .await
-            .map_err(StateHandlerError::from_transaction)?;
-        db_rack::update(txn.as_mut(), id, &state.config).await?;
-        return Ok(StateHandlerOutcome::transition(RackState::Discovering).with_txn(txn));
-    }
-
-    if config.reprovision_requested {
-        tracing::info!(
-            rack_id = %id,
-            "Rack reprovision requested, transitioning from Ready to Maintenance",
-        );
-        state.config.reprovision_requested = false;
-        state.config.ingestion_in_progress = false;
-        state.config.maintenance_requested = None;
-        let mut txn = ctx
-            .services
-            .db_pool
-            .txn_begin()
-            .await
-            .map_err(StateHandlerError::from_transaction)?;
-        db_rack::update(txn.as_mut(), id, &state.config).await?;
-        return Ok(StateHandlerOutcome::transition(RackState::Maintenance {
-            maintenance_state: RackMaintenanceState::FirmwareUpgrade {
-                rack_firmware_upgrade: FirmwareUpgradeState::Start,
-            },
-        })
-        .with_txn(txn));
-    }
-
-    if let Some(scope) = &config.maintenance_requested {
-        let activities_desc = if scope.activities.is_empty() {
-            "all non-power activities".to_string()
-        } else {
-            let mut description = String::new();
-            for (index, activity) in scope.activities.iter().enumerate() {
-                if index > 0 {
-                    description.push_str(", ");
-                }
-                write!(description, "{activity}").expect("writing to a String cannot fail");
-            }
-            description
-        };
-        if scope.is_full_rack() {
-            tracing::info!(
-                rack_id = %id,
-                activity_description = %activities_desc,
-                "Rack on-demand maintenance requested (full rack, activities), transitioning to Maintenance",
-            );
-        } else {
-            tracing::info!(
-                rack_id = %id,
-                requested_machine_count = scope.machine_ids.len(),
-                requested_switch_count = scope.switch_ids.len(),
-                requested_power_shelf_count = scope.power_shelf_ids.len(),
-                activity_description = %activities_desc,
-                "Rack on-demand maintenance requested (partial: machines, switches, power shelves, activities), transitioning to Maintenance",
-            );
-        }
-        // Leave maintenance_requested set; the maintenance handler reads the
-        // scope to decide which activities to run and clears it on Completed.
-        return Ok(StateHandlerOutcome::transition(RackState::Maintenance {
-            maintenance_state: first_maintenance_state(scope),
-        }));
-    }
-
     if let Some(cause) = detect_component_failure(id, ctx).await? {
         tracing::warn!(
             rack_id = %id,
@@ -138,9 +54,7 @@ pub async fn handle_ready(
         }));
     }
 
-    Ok(StateHandlerOutcome::wait(
-        "rack is ready, no maintenance requested".into(),
-    ))
+    Ok(StateHandlerOutcome::wait("rack is ready".into()))
 }
 
 /// Returns a cause string if any switch, power shelf, or machine in the rack

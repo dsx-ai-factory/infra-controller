@@ -316,7 +316,7 @@ Unit/count sweep metadata adds `lastAttemptSucceeded` and
 source times. Before the first good unit read, 503 includes any recorded,
 sanitized source failure. Require success, a matching process and bounded
 source age.
-A complete REST scan is bounded to 200,000 rows and 64 MiB across pages,
+A complete REST scan is bounded to 200,000 rows and 256 MiB across pages,
 rejecting duplicate IDs, missing pages and changing totals. REST pages share
 no transaction. Repeat full agreement after writes settle, and never infer
 late-create settlement from an empty listing. The fixture adds two allocation

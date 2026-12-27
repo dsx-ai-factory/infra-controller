@@ -174,6 +174,7 @@ func TestInfiniBandInterface_GetAll(t *testing.T) {
 		inifiniBandPartitionIDs []uuid.UUID
 		searchQuery             *string
 		statuses                []string
+		includeDeleted          bool
 		offset                  *int
 		limit                   *int
 		orderBy                 *paginator.OrderBy
@@ -286,6 +287,9 @@ func TestInfiniBandInterface_GetAll(t *testing.T) {
 		infiniBandInterfaces = append(infiniBandInterfaces, *ibif)
 	}
 
+	deletedIbif := testBuildInfiniBandInterface(t, dbSession, nil, st.ID, i1.ID, ibpr.ID, 2, false, nil, nil, false, cutil.GetPtr(InfiniBandInterfaceStatusDeleting), tnu1.ID)
+	require.NoError(t, NewInfiniBandInterfaceDAO(dbSession).Delete(ctx, nil, deletedIbif.ID))
+
 	tests := []struct {
 		name               string
 		fields             fields
@@ -365,6 +369,20 @@ func TestInfiniBandInterface_GetAll(t *testing.T) {
 			},
 			wantCount:      totalCount / 2,
 			wantTotalCount: totalCount / 2,
+			wantErr:        false,
+		},
+		{
+			name: "get all InfiniBandInterfaces with IncludeDeleted returns soft-deleted objects",
+			fields: fields{
+				dbSession: dbSession,
+			},
+			args: args{
+				ctx:            context.Background(),
+				instanceIDs:    []uuid.UUID{i1.ID},
+				includeDeleted: true,
+			},
+			wantCount:      totalCount/2 + 1,
+			wantTotalCount: totalCount/2 + 1,
 			wantErr:        false,
 		},
 		{
@@ -468,6 +486,7 @@ func TestInfiniBandInterface_GetAll(t *testing.T) {
 					Statuses:               tt.args.statuses,
 					InfiniBandInterfaceIDs: tt.args.ids,
 					SearchQuery:            tt.args.searchQuery,
+					IncludeDeleted:         tt.args.includeDeleted,
 				},
 				paginator.PageInput{
 					Offset:  tt.args.offset,
@@ -843,6 +862,8 @@ func TestInfiniBandInterfaceSQLDAO_Clear(t *testing.T) {
 
 	ibpr := testBuildInfiniBandPartition(t, dbSession, nil, "test-infinibandpartition", nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(uuid.New()), nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(InfiniBandPartitionStatusReady), tnu.ID)
 	ibif := testBuildInfiniBandInterface(t, dbSession, nil, st.ID, i1.ID, ibpr.ID, 1, false, nil, nil, false, cutil.GetPtr(InfiniBandInterfaceStatusReady), tnu.ID)
+	deletedIbif := testBuildInfiniBandInterface(t, dbSession, nil, st.ID, i1.ID, ibpr.ID, 2, false, nil, nil, false, cutil.GetPtr(InfiniBandInterfaceStatusDeleting), tnu.ID)
+	require.NoError(t, NewInfiniBandInterfaceDAO(dbSession).Delete(ctx, nil, deletedIbif.ID))
 
 	// OTEL Spanner configuration
 	_, _, ctx = testCommonTraceProviderSetup(t, context.Background())
@@ -856,6 +877,7 @@ func TestInfiniBandInterfaceSQLDAO_Clear(t *testing.T) {
 		id                uuid.UUID
 		virtualFunctionID bool
 		guid              bool
+		deleted           bool
 	}
 	tests := []struct {
 		name               string
@@ -878,6 +900,17 @@ func TestInfiniBandInterfaceSQLDAO_Clear(t *testing.T) {
 			wantErr:            false,
 			verifyChildSpanner: true,
 		},
+		{
+			name: "clearing soft-delete timestamp returns success",
+			fields: fields{
+				dbSession: dbSession,
+			},
+			args: args{
+				ctx:     ctx,
+				id:      deletedIbif.ID,
+				deleted: true,
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -893,6 +926,7 @@ func TestInfiniBandInterfaceSQLDAO_Clear(t *testing.T) {
 					VirtualFunctionId:     tt.args.virtualFunctionID,
 					PhysicalGUID:          false,
 					GUID:                  tt.args.guid,
+					Deleted:               tt.args.deleted,
 				},
 			)
 			if tt.wantErr {
@@ -900,6 +934,7 @@ func TestInfiniBandInterfaceSQLDAO_Clear(t *testing.T) {
 			} else {
 				assert.NoError(t, err)
 			}
+			assert.Nil(t, got.Deleted)
 
 			if tt.args.virtualFunctionID {
 				assert.Nil(t, got.VirtualFunctionID)

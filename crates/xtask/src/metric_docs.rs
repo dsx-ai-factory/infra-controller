@@ -586,7 +586,7 @@ mod tests {
     #[test]
     fn collect_scans_a_file_declaring_only_a_metric_family() {
         let dir = std::env::temp_dir().join("metric-docs-family-only-scan");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).expect("temp scan root");
         std::fs::write(
             dir.join("family_only.rs"),
@@ -603,7 +603,7 @@ mod tests {
 
         let mut out = Vec::new();
         collect(&dir, &dir, &mut out).expect("scan succeeds");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).ok();
 
         let names: Vec<&str> = out.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(

@@ -443,9 +443,9 @@ mod tests {
             }
         );
 
-        let _ = std::fs::remove_file(sot_token);
-        let _ = std::fs::remove_file(sot_no_token);
-        let _ = std::fs::remove_file(sot_empty_token);
+        std::fs::remove_file(sot_token).ok();
+        std::fs::remove_file(sot_no_token).ok();
+        std::fs::remove_file(sot_empty_token).ok();
     }
 
     // A firmware source is rejected when its parts are incoherent: an access
@@ -499,7 +499,7 @@ mod tests {
             }
         );
 
-        let _ = std::fs::remove_file(invalid_json);
+        std::fs::remove_file(invalid_json).ok();
     }
 
     #[test]
@@ -787,6 +787,6 @@ mod tests {
         assert_eq!(rack_ids.rack_ids.len(), 1);
         assert_eq!(rack_ids.rack_ids[0].to_string(), RACK_ID);
 
-        let _ = std::fs::remove_file(sot_json);
+        std::fs::remove_file(sot_json).ok();
     }
 }

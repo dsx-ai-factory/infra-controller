@@ -60,7 +60,7 @@ impl ErrorCapturingMock {
     }
 
     fn emit_dpu(&self, dpu: DPU) {
-        let _ = self.dpu_tx.send(dpu);
+        self.dpu_tx.send(dpu).ok();
     }
 
     async fn wait_for_watchers(&self, n: usize) {

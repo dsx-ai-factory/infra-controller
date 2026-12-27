@@ -68,7 +68,8 @@ SELECT m.* FROM (
                 i2.*,
                 COALESCE(a.json, '[]') AS addresses,
                 COALESCE(v.json, '[]') AS vendors,
-                ns.network_segment_type
+                ns.network_segment_type,
+                ns.vpc_id AS network_segment_vpc_id
                 FROM machine_interfaces i2
 
                 -- (1.1.1) Join in addresses for each interface
@@ -186,7 +187,8 @@ SELECT m.* FROM (
                 i2.*,
                 COALESCE(a.json, '[]') AS addresses,
                 COALESCE(v.json, '[]') AS vendors,
-                ns.network_segment_type
+                ns.network_segment_type,
+                ns.vpc_id AS network_segment_vpc_id
                 FROM machine_interfaces i2
 
                 -- (2.1.1) Join in addresses for each interface

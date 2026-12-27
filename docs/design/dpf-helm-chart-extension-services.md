@@ -122,9 +122,7 @@ rotate, update, or delete DPF Helm-chart credentials.
 Credential availability is a launch/admin prerequisite, rather than an
 eventually consistent setup step. DPF can create a DPUService and its Argo CD
 Application while the corresponding repository Secret is absent, but Argo CD
-then cannot fetch a private chart. Because the implemented status path reports
-placement-label convergence rather than DPF workload health, that failure is
-not sufficient to prevent a placement-ready service from being reported as `Running`.
+then cannot fetch a private chart. For attachments without Service VPC interfaces, that fetch failure can coexist with `Running` after placement has converged. [DPF Helm Attachment Status](../manuals/dpu_extension_service.md#dpf-helm-attachment-status) describes the additional evidence required for networked attachments.
 
 ### 3.2 Extension-Service State Controller
 
@@ -612,8 +610,7 @@ in-place update.
 
 DPF deletes a DPUService asynchronously: after accepting deletion, it can retain
 the CR while finalizers remove the associated Argo CD Applications and related
-resources. For `DPF_HELM_CHART`, an omitted version or `V1` identifies the
-sole deployable service; any other version is rejected.
+resources. For `DPF_HELM_CHART`, omit the version or supply a `V1-T<timestamp>` string to identify the sole deployable service. Bare `V1` and other version numbers are rejected.
 
 The handler locks the service and rejects deletion while it is referenced by an
 active instance, or by a deleting instance whose extension-service cleanup is
@@ -718,6 +715,10 @@ enum DpuExtensionServiceDpuTarget {
 
 #### 3.6.2 Label Placement Reconciliation
 
+The label-only reconciliation below applies to Instances without Service VPC interfaces. For Instances with Service VPC interfaces, the machine controller reconciles the fixed DPUs recorded for those interfaces before the ordinary state handlers, except in `ForceDeletion`. Service VPC reconciliation uses the DPU IDs persisted with the interfaces, including DPUs outside the current host-network selection. It maintains the generic service placement label and the placement label for each interface's `interface_ordinal` and `slot_index`. [DPF Helm Attachment Status](../manuals/dpu_extension_service.md#dpf-helm-attachment-status) describes the additional network and DPF chain evidence required for these attachments.
+
+The `WaitingForExtensionServicesConfig` path below applies to instances recovering persisted legacy states. [Network Readiness Gates](../architecture/state_machines/managedhost.md#network-readiness-gates) describes normal provisioning, which advances directly from `WaitingForNetworkConfig` to `WaitingForRebootToReady`.
+
 Label synchronization runs while the instance is in
 `InstanceState::WaitingForExtensionServicesConfig`, where successful placement
 gates initial instance readiness, and again during `InstanceState::Ready` to
@@ -754,7 +755,11 @@ the instance state.
 
 ### 3.7 Instance Extension Service Status
 
+This section describes Helm services without a Service VPC interface requirement. [DPF Helm Attachment Status](../manuals/dpu_extension_service.md#dpf-helm-attachment-status) describes the additional network and chain evidence required for networked Helm services.
+
 #### 3.7.1 Placement Status
+
+The label-only status below applies to `DPF_HELM_CHART` attachments without Service VPC interfaces. Attachments with Service VPC interfaces require current placement, DPU network acknowledgement, and DPF chain convergence or isolation for every DPU recorded for those interfaces, as described in [DPF Helm Attachment Status](../manuals/dpu_extension_service.md#dpf-helm-attachment-status).
 
 NICo does not yet receive per-DPU, per-`DPUService` workload status from DPF.
 **Placement status is a compromise** while that integration is unavailable:
@@ -826,6 +831,8 @@ another. Instance-status derivation combines the type-keyed observations with
 the persisted extension-service configuration.
 
 ### 3.8 Detach Service
+
+Sections 3.8 and 3.9 describe placement-only teardown for Helm services without a Service VPC interface requirement. For networked services, `Terminated` additionally requires current DPU network acknowledgement and isolated DPF `ServiceChain` evidence for every Service VPC interface on its retained Node. [DPF Helm Attachment Status](../manuals/dpu_extension_service.md#dpf-helm-attachment-status) describes the corresponding removal requirements.
 
 #### 3.8.1 Detachment API and Persisted Intent
 
@@ -909,9 +916,7 @@ The following rules apply across the lifecycle described above:
    workload absence are distinct states. A successful extension-service delete
    response means cleanup was accepted; it does not mean DPF has removed the
    DPUService or its workload.
-6. In the implemented path, DPF Helm placement decisions use generated
-   placement-label convergence. Future workload status will use DPF's per-DPU,
-   per-`DPUService` workload observations.
+6. DPF Helm attachments without Service VPC interfaces use placement-label convergence for deployment status. Attachments with Service VPC interfaces also require the network and chain evidence described in [DPF Helm Attachment Status](../manuals/dpu_extension_service.md#dpf-helm-attachment-status). Future workload status will use DPF's per-DPU, per-`DPUService` workload observations.
 7. A physical DPU must not be an active extension-service target of two
    instances at the same time. If the platform cannot enforce this, durable per-DPU attachment
    state and label reference counting are required before launch.

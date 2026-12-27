@@ -48,6 +48,19 @@ use crate::libredfish::{RedfishAuth, RedfishClientCreationError, RedfishClientPo
 
 const TRIGGER_EVIDENCE_TASK_ID: &str = "SpdmTriggerEvidenceTaskId";
 
+/// Wraps a test client with the production decorator so callers can check the
+/// operation and result reported by their libredfish adapter.
+pub fn instrument_client(
+    client: Box<dyn Redfish>,
+    instrumentation: carbide_instrument::Instrumentation,
+) -> Box<dyn Redfish> {
+    Box::new(super::instrumented::InstrumentedRedfish::new(
+        client,
+        Vec::new(),
+        instrumentation,
+    ))
+}
+
 /// An intercepted reset request whose response is supplied by the test.
 #[derive(Debug)]
 pub struct BmcFactoryResetRequest {
@@ -109,18 +122,22 @@ struct RedfishSimState {
     next_bmc_factory_reset: Option<tokio::sync::oneshot::Sender<BmcFactoryResetRequest>>,
     next_ipmi_access_error: Option<String>,
     job_state_sequence: VecDeque<JobState>,
+    next_job_state_error: Option<RedfishError>,
     /// Offset (in seconds) applied to the BMC `DateTime` returned by
     /// `get_manager`, relative to the controller's `Utc::now()`. Defaults to 0
     /// (perfectly in sync); tests set it to simulate a BMC clock that is out of
     /// sync to exercise the time-sync reset/retry path.
     bmc_time_offset_seconds: i64,
+    /// Explicit log responses let tests exercise restart verification without
+    /// changing the default unsupported behavior of unrelated fixtures.
+    bmc_event_log: Option<Vec<libredfish::model::sel::LogEntry>>,
     /// When enabled, powered-off hosts report the stable BlueField-3
     /// StandbyOffline state as `Paused`.
     paused_when_off: bool,
     /// When enabled, successful `ForceRestart` requests leave power unchanged.
     force_restart_leaves_power_unchanged: bool,
-    /// Number of `get_tasks` calls to fail after a BMC reset, modelling the
-    /// interval before the reset service is reachable again.
+    /// Number of `get_tasks` or `get_power_state` calls to fail after a BMC
+    /// reset, modelling the interval before the BMC is reachable again.
     bmc_reset_unavailable_polls: usize,
     /// Records every call to `RedfishClientPool::create_client` so tests can
     /// assert what vendor was passed at each call site.
@@ -264,6 +281,11 @@ pub struct RedfishSimAuthAttempt {
 #[derive(Debug)]
 struct RedfishSimHostState {
     power: PowerState,
+    power_action_pause: Option<(
+        SystemPowerControl,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     onboard_nics: Option<EnabledDisabled>,
     lockdown: libredfish::EnabledDisabled,
     actions: Vec<RedfishSimAction>,
@@ -285,12 +307,17 @@ struct RedfishSimHostState {
     /// `is_boot_order_setup` check.
     is_boot_order_setup: Option<bool>,
     bmc_reset_unavailable_polls: usize,
+    missing_firmware_member: Option<String>,
+    boss_decommission_results: VecDeque<Result<Option<String>, RedfishError>>,
+    boss_create_results: VecDeque<Result<Option<String>, RedfishError>>,
+    boss_create_requests: Vec<(String, String)>,
 }
 
 impl Default for RedfishSimHostState {
     fn default() -> Self {
         Self {
             power: PowerState::default(),
+            power_action_pause: None,
             onboard_nics: None,
             lockdown: libredfish::EnabledDisabled::Disabled,
             actions: Vec::default(),
@@ -300,6 +327,10 @@ impl Default for RedfishSimHostState {
             http_dev1_enabled: true,
             is_boot_order_setup: None,
             bmc_reset_unavailable_polls: 0,
+            missing_firmware_member: None,
+            boss_decommission_results: VecDeque::new(),
+            boss_create_results: VecDeque::new(),
+            boss_create_requests: Vec::new(),
         }
     }
 }
@@ -413,6 +444,17 @@ impl RedfishSim {
         self.state.lock().unwrap().firmware_for_component_error = error;
     }
 
+    /// Return HTTP 404 for a firmware member on one BMC. Passing `None` restores its inventory.
+    pub fn set_missing_firmware_member(&self, host: &str, member: Option<&str>) {
+        self.state
+            .lock()
+            .unwrap()
+            .hosts
+            .entry(host.to_owned())
+            .or_default()
+            .missing_firmware_member = member.map(str::to_owned);
+    }
+
     /// Return the evidence-collection task as `Exception`, modelling a BMC
     /// that keeps failing to produce evidence.
     pub fn set_get_task_trigger_evidence_returns_exception(&self, exception: bool) {
@@ -482,6 +524,11 @@ impl RedfishSim {
         self.state.lock().unwrap().job_state_sequence = VecDeque::from(states);
     }
 
+    /// Fails one job lookup without changing the job's reported state sequence.
+    pub fn fail_next_job_state_read(&self, error: RedfishError) {
+        self.state.lock().unwrap().next_job_state_error = Some(error);
+    }
+
     /// Sets the BOSS controller and drive data returned to cleanup tests.
     pub fn set_boss_controller(&self, boss_controller: Option<BossController>) {
         self.state.lock().unwrap().boss_controller = boss_controller;
@@ -490,6 +537,47 @@ impl RedfishSim {
     /// Fails the next BOSS controller read so callers can test rediscovery fallback.
     pub fn fail_next_boss_controller_read(&self, error: RedfishError) {
         self.state.lock().unwrap().next_boss_controller_error = Some(error);
+    }
+
+    /// Scripts decommission results for one host so tests can exercise repeated failures and recovery.
+    pub fn script_boss_decommission(
+        &self,
+        host: &str,
+        results: impl IntoIterator<Item = Result<Option<String>, RedfishError>>,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .hosts
+            .entry(host.to_string())
+            .or_default()
+            .boss_decommission_results = results.into_iter().collect();
+    }
+
+    /// Scripts create-volume results for one host so tests can distinguish submission from polling.
+    pub fn script_boss_create(
+        &self,
+        host: &str,
+        results: impl IntoIterator<Item = Result<Option<String>, RedfishError>>,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .hosts
+            .entry(host.to_string())
+            .or_default()
+            .boss_create_results = results.into_iter().collect();
+    }
+
+    /// Returns the controller and volume names of attempted BOSS writes for one host.
+    pub fn boss_create_requests(&self, host: &str) -> Vec<(String, String)> {
+        self.state
+            .lock()
+            .unwrap()
+            .hosts
+            .get(host)
+            .map(|host| host.boss_create_requests.clone())
+            .unwrap_or_default()
     }
 
     pub fn set_is_bios_setup(&self, ready: bool) {
@@ -618,6 +706,32 @@ impl RedfishSim {
         receiver
     }
 
+    /// Pause the next matching power request for this BMC before applying it.
+    /// The receiver signals entry. Sending or dropping the sender resumes it.
+    ///
+    /// # Arguments
+    /// * `host` - BMC address used by the simulated Redfish client.
+    /// * `action` - Power command to pause at that BMC.
+    pub fn pause_next_power_action(
+        &self,
+        host: &str,
+        action: SystemPowerControl,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        self.state
+            .lock()
+            .unwrap()
+            .hosts
+            .entry(host.into())
+            .or_default()
+            .power_action_pause = Some((action, started, paused));
+        (entered, resume)
+    }
+
     /// Set whether clients report AC power cycle support through `power`.
     pub fn set_ac_powercycle_supported(&self, supported: bool) {
         self.state.lock().unwrap().ac_powercycle_supported = supported;
@@ -640,8 +754,16 @@ impl RedfishSim {
         self.state.lock().unwrap().bmc_time_offset_seconds = offset;
     }
 
-    /// Keep the simulated BMC unavailable to task queries for this many polls
-    /// after reset, before allowing the caller to power the host back on.
+    /// `set_bmc_event_log` enables successful BMC log reads for this simulator.
+    /// Every client returns these entries unchanged. An empty list means the
+    /// read succeeded without finding a restart; unset logs remain unsupported.
+    pub fn set_bmc_event_log(&self, entries: Vec<libredfish::model::sel::LogEntry>) {
+        self.state.lock().unwrap().bmc_event_log = Some(entries);
+    }
+
+    /// Keep the simulated BMC unavailable to task and power-state reads for
+    /// this many polls after reset, before allowing the caller to power the
+    /// host back on.
     pub fn set_bmc_reset_unavailable_polls(&self, polls: usize) {
         self.state.lock().unwrap().bmc_reset_unavailable_polls = polls;
     }
@@ -954,6 +1076,8 @@ pub enum RedfishSimAction {
     SetEnableOnboardNics(EnabledDisabled),
     /// Records an onboard NIC write rejected before it was applied.
     SetEnableOnboardNicsFailed(EnabledDisabled),
+    /// The one-time boot source configured before the next power action.
+    BootOnce(libredfish::Boot),
     Power(libredfish::SystemPowerControl),
     /// A power request rejected before its effect was applied.
     PowerFailed(libredfish::SystemPowerControl),
@@ -1100,6 +1224,13 @@ impl Redfish for RedfishSimClient {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             self.authorize(&mut state, "Systems/System.Embedded.1")?;
+            let host_state = state.hosts.get_mut(&self._host).unwrap();
+            if host_state.bmc_reset_unavailable_polls > 0 {
+                host_state.bmc_reset_unavailable_polls -= 1;
+                return Err(RedfishError::GenericError {
+                    error: "BMC reset is still in progress".to_string(),
+                });
+            }
             if let Some((remaining, error)) = state.next_power_state_error.as_mut() {
                 if *remaining == 0 {
                     let error = error.clone();
@@ -1120,7 +1251,7 @@ impl Redfish for RedfishSimClient {
     fn get_power_metrics<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::power::Power, RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn power<'a>(
@@ -1128,12 +1259,23 @@ impl Redfish for RedfishSimClient {
         action: libredfish::SystemPowerControl,
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
         Box::pin(async move {
-            let delay = {
+            let (pause, delay) = {
                 let mut state = self.state.lock().unwrap();
-                state
+                let pause = state
+                    .hosts
+                    .get_mut(&self._host)
+                    .unwrap()
+                    .power_action_pause
+                    .take_if(|(expected, _, _)| *expected == action);
+                let delay = state
                     .next_power_action_delay
-                    .take_if(|(delayed_action, _, _)| *delayed_action == action)
+                    .take_if(|(delayed_action, _, _)| *delayed_action == action);
+                (pause, delay)
             };
+            if let Some((_, started, paused)) = pause {
+                started.send(()).ok();
+                paused.await.ok();
+            }
             if let Some((_, delay, started)) = delay {
                 let sleep = tokio::time::sleep(delay);
                 started.send(()).ok();
@@ -1232,7 +1374,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::thermal::Thermal, RedfishError>>
     {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn machine_setup<'a>(
@@ -1328,13 +1470,13 @@ impl Redfish for RedfishSimClient {
     fn setup_serial_console<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn serial_console_status<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::Status, RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn get_boot_options<'a>(
@@ -1371,9 +1513,19 @@ impl Redfish for RedfishSimClient {
 
     fn boot_once<'a>(
         &'a self,
-        _target: libredfish::Boot,
+        target: libredfish::Boot,
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { Ok(()) })
+        Box::pin(async move {
+            self.state
+                .lock()
+                .unwrap()
+                .hosts
+                .get_mut(&self._host)
+                .unwrap()
+                .actions
+                .push(RedfishSimAction::BootOnce(target));
+            Ok(())
+        })
     }
 
     fn boot_first<'a>(
@@ -1391,7 +1543,7 @@ impl Redfish for RedfishSimClient {
     }
 
     fn clear_tpm<'a>(&'a self) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn bios<'a>(
@@ -1413,18 +1565,18 @@ impl Redfish for RedfishSimClient {
         &'a self,
         _values: HashMap<String, serde_json::Value>,
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn pending<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<HashMap<String, serde_json::Value>, RedfishError>>
     {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn clear_pending<'a>(&'a self) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn pcie_devices<'a>(
@@ -1541,6 +1693,20 @@ impl Redfish for RedfishSimClient {
         Result<libredfish::model::software_inventory::SoftwareInventory, RedfishError>,
     > {
         Box::pin(async move {
+            if self
+                .state
+                .lock()
+                .unwrap()
+                .hosts
+                .get(&self._host)
+                .is_some_and(|host| host.missing_firmware_member.as_deref() == Some(id))
+            {
+                return Err(sim_http_error(
+                    http::StatusCode::NOT_FOUND,
+                    &format!("/redfish/v1/UpdateService/FirmwareInventory/{id}"),
+                    "firmware inventory member not found",
+                ));
+            }
             if id == "Bluefield_FW_ERoT" {
                 Ok(serde_json::from_str(
                     "{
@@ -1554,19 +1720,26 @@ impl Redfish for RedfishSimClient {
             }",
                 )
                 .unwrap())
-            } else if id == "DPU_NIC" {
-                Ok(serde_json::from_str(
-                    "{
-            \"@odata.id\": \"/redfish/v1/UpdateService/FirmwareInventory/DPU_NIC\",
-            \"@odata.type\": \"#SoftwareInventory.v1_4_0.SoftwareInventory\",
-            \"Description\": \"Other image\",
-            \"Id\": \"DPU_NIC\",
-            \"Manufacturer\": \"NVIDIA\",
-            \"Name\": \"Software Inventory\",
-            \"Version\": \"32.39.2048\"
-            }",
-                )
-                .unwrap())
+            } else if matches!(id, "DPU_NIC" | "BlueField_FW_NIC_0") {
+                // The BF4 member can be read directly; the default collection models BF3.
+                let version = if id == "BlueField_FW_NIC_0" {
+                    "24.42.1000"
+                } else {
+                    "32.39.2048"
+                };
+                Ok(SoftwareInventory {
+                    odata: ODataLinks {
+                        odata_context: None,
+                        odata_id: format!("/redfish/v1/UpdateService/FirmwareInventory/{id}"),
+                        odata_type: "#SoftwareInventory.v1_4_0.SoftwareInventory".to_string(),
+                        odata_etag: None,
+                        links: None,
+                    },
+                    description: Some("Other image".to_string()),
+                    id: id.to_string(),
+                    version: Some(version.to_string()),
+                    release_date: None,
+                })
             } else {
                 let state = self.state.lock().unwrap();
                 Ok(serde_json::from_str(
@@ -1808,7 +1981,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
         _id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<Assembly, RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn get_manager_ethernet_interfaces<'a>(
@@ -2305,6 +2478,9 @@ impl Redfish for RedfishSimClient {
     ) -> libredfish::RedfishFuture<'a, Result<Vec<libredfish::model::sel::LogEntry>, RedfishError>>
     {
         Box::pin(async move {
+            if let Some(entries) = &self.state.lock().unwrap().bmc_event_log {
+                return Ok(entries.clone());
+            }
             Err(RedfishError::NotSupported(
                 "BMC Event Log not supported for tests".to_string(),
             ))
@@ -2442,6 +2618,9 @@ impl Redfish for RedfishSimClient {
     ) -> libredfish::RedfishFuture<'a, Result<JobState, RedfishError>> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
+            if let Some(error) = state.next_job_state_error.take() {
+                return Err(error);
+            }
             Ok(state
                 .job_state_sequence
                 .pop_front()
@@ -2547,7 +2726,7 @@ impl Redfish for RedfishSimClient {
         _id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<NetworkAdapter, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2574,7 +2753,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<UpdateService, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2610,7 +2789,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<Vec<GPUSensors>, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2618,7 +2797,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<Vec<Drives>, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2761,26 +2940,30 @@ impl Redfish for RedfishSimClient {
         controller_id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
         Box::pin(async move {
-            self.state
-                .lock()
-                .unwrap()
-                .hosts
-                .get_mut(&self._host)
-                .unwrap()
-                .actions
+            let mut state = self.state.lock().unwrap();
+            let host = state.hosts.get_mut(&self._host).unwrap();
+            host.actions
                 .push(RedfishSimAction::DecommissionStorageController {
                     controller_id: controller_id.to_string(),
                 });
-            Ok(None)
+            host.boss_decommission_results
+                .pop_front()
+                .unwrap_or(Ok(None))
         })
     }
 
     fn create_storage_volume<'a>(
         &'a self,
-        _controller_id: &'a str,
-        _volume_name: &'a str,
+        controller_id: &'a str,
+        volume_name: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
-        Box::pin(async move { Ok(None) })
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            let host = state.hosts.get_mut(&self._host).unwrap();
+            host.boss_create_requests
+                .push((controller_id.to_string(), volume_name.to_string()));
+            host.boss_create_results.pop_front().unwrap_or(Ok(None))
+        })
     }
 
     fn is_boot_order_setup<'a>(

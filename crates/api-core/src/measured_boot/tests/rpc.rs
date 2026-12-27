@@ -166,6 +166,21 @@ mod tests {
         let read_profile_by_name = resp.system_profile.unwrap();
         assert_eq!(read_profile_by_name.profile_id, created_profile.profile_id);
         assert_eq!(read_profile_by_name.name, created_profile.name);
+        for profile in [&read_profile_by_id, &read_profile_by_name] {
+            let mut attrs: Vec<_> = profile
+                .attrs
+                .iter()
+                .map(|attr| (attr.key.as_str(), attr.value.as_str()))
+                .collect();
+            attrs.sort_unstable();
+            assert_eq!(
+                attrs,
+                [
+                    ("product_name", "PowerEdge R750"),
+                    ("sys_vendor", "Dell, Inc.")
+                ]
+            );
+        }
 
         // And now show all and make sure the one returned is the right one.
         /////////////////////////////////////////////////////////////////////

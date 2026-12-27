@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use std::time::SystemTime;
+
 use async_trait::async_trait;
 use bmc_platform::{BootProgress, DriverOutcome, OpCx, PlatformError, Power};
 use nv_redfish::core::{ActionError, Bmc};
@@ -84,6 +86,14 @@ where
             }
             _ => Err(PlatformError::Unsupported),
         }
+    }
+
+    async fn restarted_since(
+        &self,
+        cx: &OpCx<'_, B>,
+        since: SystemTime,
+    ) -> Result<Option<SystemTime>, PlatformError> {
+        bluefield::BlueFieldPower.restarted_since(cx, since).await
     }
 }
 

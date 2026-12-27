@@ -30,6 +30,7 @@ use crate::rack::{
     RacksStatusResponse,
 };
 use crate::status::DeviceStatusConfig;
+use crate::tpm::CaCertificate;
 
 #[derive(Debug, Clone)]
 pub struct SimulatorRegistry {
@@ -43,11 +44,13 @@ struct SimulatorRegistryInner {
     /// Devices by BMC MAC, which is how an RMS power request names them.
     by_bmc_mac: HashMap<MacAddress, usize>,
     racks: BTreeMap<RackId, RackInstance>,
+    tpm_ca_certificate: Option<CaCertificate>,
 }
 
 pub(crate) struct SimulatorRegistryBuilder {
     devices: Option<Vec<DeviceSimulator>>,
     rack_registrations: Vec<RackRegistration>,
+    tpm_ca_certificate: Option<CaCertificate>,
 }
 
 impl SimulatorRegistry {
@@ -55,6 +58,7 @@ impl SimulatorRegistry {
         SimulatorRegistryBuilder {
             devices: None,
             rack_registrations: Vec::new(),
+            tpm_ca_certificate: None,
         }
     }
 
@@ -75,6 +79,7 @@ impl SimulatorRegistry {
         let SimulatorRegistryBuilder {
             devices,
             rack_registrations,
+            tpm_ca_certificate,
         } = builder;
         let devices =
             devices.ok_or_else(|| eyre::eyre!("simulator registry devices were not configured"))?;
@@ -142,12 +147,17 @@ impl SimulatorRegistry {
                 by_mat_id,
                 by_bmc_mac,
                 racks,
+                tpm_ca_certificate,
             }),
         })
     }
 
     pub fn devices(&self) -> &[DeviceSimulator] {
         &self.inner.devices
+    }
+
+    pub(crate) fn tpm_ca_certificate(&self) -> Option<&CaCertificate> {
+        self.inner.tpm_ca_certificate.as_ref()
     }
 
     /// Every rack, in rack-id order, with each member's device.
@@ -276,6 +286,11 @@ impl SimulatorRegistryBuilder {
 
     pub(crate) fn racks(mut self, rack_registrations: Vec<RackRegistration>) -> Self {
         self.rack_registrations = rack_registrations;
+        self
+    }
+
+    pub(crate) fn tpm_ca_certificate(mut self, certificate: Option<CaCertificate>) -> Self {
+        self.tpm_ca_certificate = certificate;
         self
     }
 

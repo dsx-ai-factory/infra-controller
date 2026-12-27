@@ -52,12 +52,11 @@ BUILD_CONTAINER_AARCH64_URL = { value = "urm.nvidia.com/swngc-ngcc-docker-local/
   "BUILD_CONTAINER_AARCH64_URL",
 ] } }
 
-# Nightly is *ONLY* used for check-format-nightly, which enables a
-# more-opinionated rustfmt that sorts imports for us. rust-toolchain.toml is
-# respected for everything else.
+# Nightly provides rustfmt's import sorting and builds and tests our custom
+# compiler lints. The root `rust-toolchain.toml` is respected for other tasks.
 #
-# Make sure to update the RUST_NIGHTLY variable in
-# dev/docker/Dockerfile.build-container-x86_64 if you change this.
+# Keep this pin in sync with `lints/carbide-lints/rust-toolchain.toml` and
+# `RUST_NIGHTLY` in `dev/docker/Dockerfile.build-container-x86_64`.
 RUST_NIGHTLY = "nightly-2026-11-11"
 
 [tasks.book]
@@ -686,6 +685,7 @@ dependencies = [
   "generate-rest-core-proto",
   "clippy-flow",
   "carbide-lints",
+  "test-carbide-lints",
   "lint-error-messages",
   "check-format-nightly",
   "check-event-names",
@@ -704,6 +704,7 @@ dependencies = [
   "generate-rest-core-proto",
   "clippy-docker",
   "carbide-lints-docker",
+  "test-carbide-lints",
   "lint-error-messages",
   "check-format-nightly",
   "check-event-names",
@@ -980,6 +981,16 @@ workspace = false
 description = "Run custom lints defined in lints/carbide-lints"
 dependencies = ["setup-carbide-lints"]
 script = ["cargo carbide-lints --all-features"]
+
+[tasks.test-carbide-lints]
+workspace = false
+description = "Verify custom lint diagnostics against the compiler fixture"
+dependencies = ["setup-nightly-rust"]
+# The fixture uses Cargo's progress line to find the start of the diagnostics.
+env = { CARGO_TERM_QUIET = "false" }
+script = [
+  "cd \"${REPO_ROOT}/lints/carbide-lints\" && cargo +${RUST_NIGHTLY} test --locked --test integration",
+]
 
 [tasks.check-workspace-deps]
 workspace = false

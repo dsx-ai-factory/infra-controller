@@ -26,7 +26,7 @@ use measured_boot::site::SiteModel;
 use sqlx::PgConnection;
 
 use crate::DatabaseResult;
-use crate::db_read::DbReader;
+use crate::db_read::AsDbReader;
 use crate::measured_boot::interface::bundle::{
     get_measurement_bundle_records, get_measurement_bundles_values, import_measurement_bundles,
     import_measurement_bundles_values,
@@ -47,16 +47,28 @@ pub async fn import(txn: &mut PgConnection, model: &SiteModel) -> DatabaseResult
     Ok(())
 }
 
-/// export builds a SiteModel from the records in the database.
-pub async fn export<DB>(txn: &mut DB) -> DatabaseResult<SiteModel>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let measurement_system_profiles = export_measurement_profile_records(&mut *txn).await?;
+/// `export` collects profiles, profile attributes, bundles, and bundle values into a `SiteModel`.
+///
+/// Each query borrows the supplied [`AsDbReader`]. This starts no transaction;
+/// a shared snapshot depends on the caller's handle and isolation level.
+/// Callers can pass a handle constrained only by `AsDbReader`:
+///
+/// ```rust,no_run
+/// use db::DatabaseResult;
+/// use db::db_read::AsDbReader;
+/// use measured_boot::site::SiteModel;
+///
+/// async fn export_site<DB: AsDbReader>(db: &mut DB) -> DatabaseResult<SiteModel> {
+///     db::measured_boot::site::export(db).await
+/// }
+/// ```
+pub async fn export<DB: AsDbReader>(txn: &mut DB) -> DatabaseResult<SiteModel> {
+    let measurement_system_profiles =
+        export_measurement_profile_records(txn.as_db_reader()).await?;
     let measurement_system_profiles_attrs =
-        export_measurement_system_profiles_attrs(&mut *txn).await?;
-    let measurement_bundles = get_measurement_bundle_records(&mut *txn).await?;
-    let measurement_bundles_values = get_measurement_bundles_values(&mut *txn).await?;
+        export_measurement_system_profiles_attrs(txn.as_db_reader()).await?;
+    let measurement_bundles = get_measurement_bundle_records(txn.as_db_reader()).await?;
+    let measurement_bundles_values = get_measurement_bundles_values(txn.as_db_reader()).await?;
 
     Ok(SiteModel {
         measurement_system_profiles,

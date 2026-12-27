@@ -113,6 +113,7 @@ pub(super) async fn handle_pending_dpu_actions(
     .await;
 
     match outcome {
+        ReleaseOutcome::NotPending => {}
         ReleaseOutcome::Released => tracing::info!(
             machine_id = %host.id,
             dpu_count = mh_snapshot.dpu_snapshots.len(),
@@ -152,26 +153,4 @@ async fn pending_sync_is_outstanding(
         db::machine_pending_action::is_outstanding(&ctx.services.db_pool, &host.id, DpuServiceSync)
             .await?,
     )
-}
-
-/// Marks this host's pending DPU service sync as done.
-///
-/// Callable from the DPF provisioning handler as well: releasing a node's hold
-/// there satisfies any sync recorded for it, and the watcher cannot tell the two
-/// causes apart when it writes the marker.
-pub(super) async fn complete_pending_sync(
-    ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
-    host: &HostMachine,
-) -> Result<bool, StateHandlerError> {
-    let mut conn = ctx.services.db_pool.acquire().await?;
-    // Both callers are carbide acting on its own: this handler having confirmed
-    // the DPUs are current, and the provisioning path having released the hold
-    // itself. An operator-driven release records itself separately.
-    Ok(db::machine_pending_action::complete(
-        &mut conn,
-        &host.id,
-        DpuServiceSync,
-        MachinePendingActionActor::Automatic,
-    )
-    .await?)
 }

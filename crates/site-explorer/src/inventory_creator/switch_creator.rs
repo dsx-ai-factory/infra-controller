@@ -16,15 +16,16 @@
  */
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 use carbide_uuid::switch::SwitchId;
 use db::TransactionVending as _;
 use mac_address::MacAddress;
 use model::expected_switch::ExpectedSwitch;
-use model::site_explorer::{EndpointType, ExploredManagedSwitch};
+use model::site_explorer::{EndpointType, ExploredEndpoint};
 use sqlx::{PgConnection, PgPool};
 
-use super::{Config, is_preingestion_complete};
+use super::{Config, load_completed_bmc_report};
 use crate::errors::SiteExplorerResult;
 use crate::explored_endpoint_index::ExploredEndpointIndex;
 use crate::metrics::SiteExplorationMetrics;
@@ -39,17 +40,32 @@ impl SwitchCreator {
         &self,
         expected_endpoint_index: &ExploredEndpointIndex,
         suppressed_bmc_macs: &HashSet<MacAddress>,
-    ) -> SiteExplorerResult<Vec<ExploredManagedSwitch>> {
-        let explored_endpoints =
-            db::explored_endpoints::find_all_preingestion_complete(&self.database_connection)
+        completed_endpoints: Option<&[ExploredEndpoint]>,
+    ) -> SiteExplorerResult<Vec<IpAddr>> {
+        let refreshed_endpoints;
+        let explored_endpoints = match completed_endpoints {
+            Some(endpoints) => endpoints,
+            None => {
+                let addresses = expected_endpoint_index
+                    .expected_switch_addresses()
+                    .collect::<Vec<_>>();
+                refreshed_endpoints = db::explored_endpoints::find_preingestion_complete_by_ips(
+                    &self.database_connection,
+                    &addresses,
+                )
                 .await?;
+                &refreshed_endpoints
+            }
+        };
 
-        let managed_switches = explored_endpoints
+        let switch_addresses = explored_endpoints
             .iter()
             .filter(|ep| {
-                if let Some(expected) = expected_endpoint_index.matched_expected_switch(&ep.address)
-                    && suppressed_bmc_macs.contains(&expected.bmc_mac_address)
-                {
+                let Some(expected) = expected_endpoint_index.matched_expected_switch(&ep.address)
+                else {
+                    return false;
+                };
+                if suppressed_bmc_macs.contains(&expected.bmc_mac_address) {
                     tracing::info!(
                         bmc_ip_address = %ep.address,
                         bmc_mac_address = %expected.bmc_mac_address,
@@ -60,13 +76,10 @@ impl SwitchCreator {
                 true
             })
             .filter(|ep| ep.report.endpoint_type == EndpointType::Bmc && ep.report.is_switch())
-            .map(|ep| ExploredManagedSwitch {
-                bmc_ip: ep.address,
-                report: ep.report.clone(),
-            })
+            .map(|ep| ep.address)
             .collect::<Vec<_>>();
 
-        Ok(managed_switches)
+        Ok(switch_addresses)
     }
 
     pub fn new(database_connection: PgPool, config: Config) -> Self {
@@ -76,10 +89,10 @@ impl SwitchCreator {
         }
     }
 
-    pub(crate) async fn create_switches(
+    pub(super) async fn create_switches(
         &self,
         metrics: &mut SiteExplorationMetrics,
-        explored_managed_switches: &[ExploredManagedSwitch],
+        switch_addresses: &[IpAddr],
         expected_explored_endpoint_index: &ExploredEndpointIndex,
     ) -> SiteExplorerResult<()> {
         // One query replaces a per-switch transaction for switches that already
@@ -88,41 +101,29 @@ impl SwitchCreator {
             db::switch::find_all_bmc_mac_addresses(&self.database_connection).await?;
 
         let mut skipped_existing_switches = 0usize;
-        for explored_managed_switch in explored_managed_switches {
+        let switches = switch_addresses.iter().filter_map(|&address| {
+            expected_explored_endpoint_index
+                .matched_expected_switch(&address)
+                .map(|expected| (address, expected))
+        });
+        for (bmc_ip_address, expected_switch) in switches {
             // The cap counts every pass of the run, so a later pass starts
             // from where the earlier ones left the count.
             if metrics.created_switches_count as u64 >= self.config.switches_created_per_run {
                 break;
             }
-            let expected_switch = match expected_explored_endpoint_index
-                .matched_expected_switch(&explored_managed_switch.bmc_ip)
-            {
-                Some(expected_switch) => expected_switch,
-                None => {
-                    tracing::info!(
-                        bmc_ip_address = %explored_managed_switch.bmc_ip,
-                        "No expected switch found"
-                    );
-                    continue;
-                }
-            };
-
             if existing_bmc_macs.contains(&expected_switch.bmc_mac_address) {
                 skipped_existing_switches += 1;
                 continue;
             }
 
             match self
-                .create_managed_switch(
-                    explored_managed_switch,
-                    expected_switch,
-                    &self.database_connection,
-                )
+                .create_managed_switch(bmc_ip_address, expected_switch, &self.database_connection)
                 .await
             {
                 Ok(true) => {
                     tracing::info!(
-                        bmc_ip_address = %explored_managed_switch.bmc_ip,
+                        %bmc_ip_address,
                         bmc_mac_address = %expected_switch.bmc_mac_address,
                         rack_id = ?expected_switch.rack_id,
                         "Created managed switch from explored endpoint"
@@ -134,7 +135,7 @@ impl SwitchCreator {
                 Err(error) => {
                     tracing::error!(
                         %error,
-                        bmc_ip_address = %explored_managed_switch.bmc_ip,
+                        %bmc_ip_address,
                         "Failed to create managed switch"
                     );
                 }
@@ -153,17 +154,19 @@ impl SwitchCreator {
 
     /// Creates a switch only after every allocated address on its BMC interface
     /// has an explored endpoint with completed preingestion. Returns false while
-    /// any alias is unexplored or unfinished, or the switch already exists.
+    /// the candidate no longer belongs to its BMC, any alias is unexplored or
+    /// unfinished, the switch already exists, or the
+    /// current candidate report is not a switch BMC. Identity comes from that report.
     pub async fn create_managed_switch(
         &self,
-        explored_managed_switch: &ExploredManagedSwitch,
+        bmc_ip_address: IpAddr,
         expected_switch: &ExpectedSwitch,
         pool: &PgPool,
     ) -> SiteExplorerResult<bool> {
         let mut txn = pool.txn_begin().await?;
 
         let created = self
-            .create_switch(&mut txn, explored_managed_switch, expected_switch)
+            .create_switch(&mut txn, bmc_ip_address, expected_switch)
             .await?
             .is_some();
 
@@ -175,7 +178,7 @@ impl SwitchCreator {
     async fn create_switch(
         &self,
         txn: &mut PgConnection,
-        explored_managed_switch: &ExploredManagedSwitch,
+        bmc_ip_address: IpAddr,
         expected_switch: &ExpectedSwitch,
     ) -> SiteExplorerResult<Option<SwitchId>> {
         // Defense against the duplicate-switches bug: if a switch already
@@ -194,13 +197,17 @@ impl SwitchCreator {
             return Ok(None);
         }
 
-        if !is_preingestion_complete(
-            txn,
-            expected_switch.bmc_mac_address,
-            explored_managed_switch.bmc_ip,
-        )
-        .await?
-        {
+        let Some(mut report) =
+            load_completed_bmc_report(txn, expected_switch.bmc_mac_address, bmc_ip_address).await?
+        else {
+            return Ok(None);
+        };
+        if report.endpoint_type != EndpointType::Bmc || !report.is_switch() {
+            tracing::info!(
+                %bmc_ip_address,
+                bmc_mac_address = %expected_switch.bmc_mac_address,
+                "Selected endpoint is no longer a switch BMC",
+            );
             return Ok(None);
         }
 
@@ -209,11 +216,7 @@ impl SwitchCreator {
         // `switch_id::from_hardware_info_with_type`), so a junk-serial BMC
         // read fails loudly here and is picked back up on the next
         // exploration cycle once the real serial is reported.
-        let switch_id = explored_managed_switch
-            .clone()
-            .report
-            .generate_switch_id()?
-            .unwrap();
+        let switch_id = report.generate_switch_id()?.unwrap();
 
         tracing::info!(%switch_id, "switch ID generated");
 

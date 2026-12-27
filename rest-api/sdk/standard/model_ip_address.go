@@ -115,28 +115,6 @@ func (o IPAddress) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *IPAddress) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"addressFamily",
-		"address",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varIPAddress := _IPAddress{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -149,6 +127,37 @@ func (o *IPAddress) UnmarshalJSON(data []byte) (err error) {
 	*o = IPAddress(varIPAddress)
 
 	return err
+}
+
+func (o *IPAddress) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"addressFamily",
+		"address",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into IPAddress")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varIPAddress := _IPAddress{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varIPAddress)
+	if err != nil {
+		return err
+	}
+
+	*o = IPAddress(varIPAddress)
+	return nil
 }
 
 type NullableIPAddress struct {

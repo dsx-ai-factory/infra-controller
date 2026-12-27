@@ -258,24 +258,40 @@ func TestUnaryClientInterceptor_Success(t *testing.T) {
 }
 
 func TestUnaryClientInterceptor_Failure(t *testing.T) {
-	buf := captureLogs(t)
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		omit bool
+	}{
+		{"ordinary request", context.Background(), false},
+		{"sensitive request", WithoutStatusMessage(context.Background()), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := captureLogs(t)
 
-	interceptor := UnaryClientInterceptor("nico-core-api")
-	failure := status.Error(codes.DeadlineExceeded, "ctx deadline exceeded")
+			interceptor := UnaryClientInterceptor("nico-core-api")
+			failure := status.Error(codes.DeadlineExceeded, "ctx deadline exceeded")
 
-	err := interceptor(
-		context.Background(),
-		"/forge.Forge/GetPowerOptions",
-		nil, nil,
-		nil,
-		func(_ context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
-			return failure
-		},
-	)
-	require.ErrorIs(t, err, failure)
+			err := interceptor(
+				tc.ctx,
+				"/forge.Forge/GetPowerOptions",
+				nil, nil,
+				nil,
+				func(_ context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+					return failure
+				},
+			)
+			require.ErrorIs(t, err, failure)
 
-	line := decodeOneLogLine(t, buf)
-	assert.Equal(t, "warn", line["level"])
-	assert.Equal(t, "DeadlineExceeded", line["grpc.code"])
-	assert.Equal(t, "ctx deadline exceeded", line["grpc.error"])
+			line := decodeOneLogLine(t, buf)
+			assert.Equal(t, "warn", line["level"])
+			assert.Equal(t, "DeadlineExceeded", line["grpc.code"])
+			if tc.omit {
+				assert.NotContains(t, line, "grpc.error")
+				assert.NotContains(t, buf.String(), "ctx deadline exceeded")
+			} else {
+				assert.Equal(t, "ctx deadline exceeded", line["grpc.error"])
+			}
+		})
+	}
 }

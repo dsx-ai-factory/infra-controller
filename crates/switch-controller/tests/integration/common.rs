@@ -15,14 +15,17 @@
  * limitations under the License.
  */
 
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use carbide_health_metrics::PerObjectMetricsRegistry;
 use carbide_rack::test_support::RmsSim;
 use carbide_redfish::libredfish::test_support::RedfishSim;
 use carbide_secrets::test_support::credentials::TestCredentialManager;
-use carbide_switch_controller::context::SwitchStateHandlerServices;
+use carbide_switch_controller::context::{NvosProber, SwitchStateHandlerServices};
 use carbide_switch_controller::handler::SwitchStateHandler;
 use carbide_switch_controller::io::SwitchStateControllerIO;
 use carbide_test_harness::{Api, TestHarness, rpc};
@@ -131,6 +134,7 @@ impl ControllerEnv {
                         db::credential_rotation::CredentialRotationType::Bmc,
                     ),
                     bmc_rotation_enabled: false,
+                    nvos_prober: crate::common::reachable_prober(),
                 }
                 .into(),
             )
@@ -325,6 +329,10 @@ pub(super) fn configure_certificate_start_state() -> SwitchControllerState {
     SwitchControllerState::Configuring {
         config_state: ConfiguringState::ConfigureCertificate {
             configure_certificate: ConfigureCertificateState::Start,
+            retry_count: 0,
+            retry_at: None,
+            mtls_removed: false,
+            unknown_since: None,
         },
     }
 }
@@ -336,6 +344,10 @@ pub(super) fn configure_certificate_wait_state(job_id: &str) -> SwitchController
             configure_certificate: ConfigureCertificateState::WaitForComplete {
                 job_id: job_id.to_string(),
             },
+            retry_count: 0,
+            retry_at: None,
+            mtls_removed: false,
+            unknown_since: None,
         },
     }
 }
@@ -351,4 +363,37 @@ pub(super) async fn mark_switch_as_deleted(
         .await?;
 
     Ok(())
+}
+
+/// NVOS prober whose answer a test can flip.
+pub(crate) struct ScriptedNvosProber {
+    reachable: AtomicBool,
+}
+
+impl ScriptedNvosProber {
+    pub(crate) fn new(reachable: bool) -> Arc<Self> {
+        Arc::new(Self {
+            reachable: AtomicBool::new(reachable),
+        })
+    }
+
+    pub(crate) fn set_reachable(&self, reachable: bool) {
+        self.reachable.store(reachable, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl NvosProber for ScriptedNvosProber {
+    async fn probe(&self, _ip: IpAddr) -> Result<(), String> {
+        if self.reachable.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err("connection refused".to_string())
+        }
+    }
+}
+
+/// Prober for tests that don't exercise reachability.
+pub(crate) fn reachable_prober() -> Arc<dyn NvosProber> {
+    ScriptedNvosProber::new(true)
 }

@@ -201,33 +201,6 @@ func (o VpcInactiveVniReleaseResult) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *VpcInactiveVniReleaseResult) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"vpcId",
-		"version",
-		"activeVni",
-		"releasedInactiveVni",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["routingProfile"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "routingProfile")
-	}
-
 	varVpcInactiveVniReleaseResult := _VpcInactiveVniReleaseResult{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -240,6 +213,42 @@ func (o *VpcInactiveVniReleaseResult) UnmarshalJSON(data []byte) (err error) {
 	*o = VpcInactiveVniReleaseResult(varVpcInactiveVniReleaseResult)
 
 	return err
+}
+
+func (o *VpcInactiveVniReleaseResult) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"vpcId",
+		"version",
+		"activeVni",
+		"releasedInactiveVni",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into VpcInactiveVniReleaseResult")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["routingProfile"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "routingProfile")
+	}
+
+	varVpcInactiveVniReleaseResult := _VpcInactiveVniReleaseResult{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcInactiveVniReleaseResult)
+	if err != nil {
+		return err
+	}
+
+	*o = VpcInactiveVniReleaseResult(varVpcInactiveVniReleaseResult)
+	return nil
 }
 
 type NullableVpcInactiveVniReleaseResult struct {

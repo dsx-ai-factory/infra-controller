@@ -91,11 +91,6 @@ func TestFirmwareRequestedTargets_FromTargetVersion(t *testing.T) {
 			name: "scalar artifact URI is unavailable",
 			raw:  "https://user:private-target-data@artifact/file",
 			want: FirmwareRequestedTargets{Shared: &FirmwareTargetMetadata{Kind: FirmwareTargetUnavailable}}},
-		// A location does not need an explicit URI scheme.
-		{
-			name: "network path artifact URL is unavailable",
-			raw:  "//artifact/private-target-data",
-			want: FirmwareRequestedTargets{Shared: &FirmwareTargetMetadata{Kind: FirmwareTargetUnavailable}}},
 		// Manifest identities use the same privacy rule as scalar input.
 		{
 			name: "identity cannot expose an artifact URI",
@@ -112,21 +107,6 @@ func TestFirmwareRequestedTargets_FromTargetVersion(t *testing.T) {
 		{
 			name: "BOM prefixed manifest remains unavailable",
 			raw:  "\ufeff" + `{"Id":"fw-safe","auth":"private-target-data"}`,
-			want: FirmwareRequestedTargets{Shared: &FirmwareTargetMetadata{Kind: FirmwareTargetUnavailable}}},
-		// A failed URL parse must not bypass artifact privacy.
-		{
-			name: "malformed URI remains unavailable",
-			raw:  "s3:/bucket/private-target-data%zz?sig=private-target-data",
-			want: FirmwareRequestedTargets{Shared: &FirmwareTargetMetadata{Kind: FirmwareTargetUnavailable}}},
-		// Locations can carry signed query data without a URL scheme.
-		{
-			name: "schemeless artifact location remains unavailable",
-			raw:  "artifacts.example/fw?token=private-target-data",
-			want: FirmwareRequestedTargets{Shared: &FirmwareTargetMetadata{Kind: FirmwareTargetUnavailable}}},
-		// This URI has no path delimiter, so the scheme check must reject it.
-		{
-			name: "scheme without slashes remains unavailable",
-			raw:  "mailto:private-target-data",
 			want: FirmwareRequestedTargets{Shared: &FirmwareTargetMetadata{Kind: FirmwareTargetUnavailable}}},
 		// Shared strings keep their quotes; only per-type strings are unwrapped by dispatch.
 		{

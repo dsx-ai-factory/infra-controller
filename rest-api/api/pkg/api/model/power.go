@@ -106,6 +106,22 @@ func (r *APIUpdatePowerStateRequest) Validate() error {
 	)
 }
 
+// APIUpdateTrayPowerStateRequest extends single-resource power control with tray device logins.
+type APIUpdateTrayPowerStateRequest struct {
+	APIUpdatePowerStateRequest
+	DeviceCredentialOverrides *APIDeviceCredentialOverrides `json:"deviceCredentialOverrides"`
+}
+
+func (r *APIUpdateTrayPowerStateRequest) Validate() error {
+	err := r.APIUpdatePowerStateRequest.Validate()
+	if err != nil {
+		return err
+	}
+	return validation.ValidateStruct(r,
+		validation.Field(&r.DeviceCredentialOverrides, validation.By(r.validateDeviceCredentialOverrides)),
+	)
+}
+
 // ========== Power Control Response ==========
 
 // APIUpdatePowerStateResponse is the API response for power control operations
@@ -179,7 +195,8 @@ type APIBatchUpdateTrayPowerStateRequest struct {
 	// spawned by this batch. See APIUpdatePowerStateRequest for semantics.
 	OverrideReadinessCheck bool `json:"overrideReadinessCheck"`
 	// ExecutionMode selects Strict (default) or BestEffort target isolation.
-	ExecutionMode *string `json:"executionMode"`
+	ExecutionMode             *string                       `json:"executionMode"`
+	DeviceCredentialOverrides *APIDeviceCredentialOverrides `json:"deviceCredentialOverrides"`
 }
 
 // Validate checks required fields, power state validity, and filter constraints.
@@ -197,6 +214,21 @@ func (r *APIBatchUpdateTrayPowerStateRequest) Validate() error {
 			validation.Required.Error(validationErrorValueRequired),
 			validation.In(validPowerControlStatesAny...).Error(
 				fmt.Sprintf("must be one of %v", ValidPowerControlStates))),
+		validation.Field(&r.DeviceCredentialOverrides, validation.By(r.validateDeviceCredentialOverrides)),
 		validation.Field(&r.RuleID, validationis.UUID.Error(validationErrorInvalidUUID)),
 	)
+}
+
+func (r *APIUpdateTrayPowerStateRequest) validateDeviceCredentialOverrides(_ interface{}) error {
+	if r.DeviceCredentialOverrides != nil && !r.OverrideReadinessCheck {
+		return fmt.Errorf("requires overrideReadinessCheck")
+	}
+	return nil
+}
+
+func (r *APIBatchUpdateTrayPowerStateRequest) validateDeviceCredentialOverrides(_ interface{}) error {
+	if r.DeviceCredentialOverrides != nil && !r.OverrideReadinessCheck {
+		return fmt.Errorf("requires overrideReadinessCheck")
+	}
+	return nil
 }

@@ -52,6 +52,7 @@ type PolicyProvider interface {
 type ResourceGroupProvisioner interface {
 	ValidateAllocation(ctx context.Context, machineIDs []string, powerProfile string) error
 	CreateResourceGroup(ctx context.Context, resourceGroup string, externalID int64) error
+	EnsureResourceGroup(ctx context.Context, resourceGroup string, externalID int64) (bool, error)
 	DeleteResourceGroup(ctx context.Context, resourceGroup string) error
 	AddMachine(ctx context.Context, resourceGroup, machineID, powerProfile string) error
 	AddMachines(ctx context.Context, resourceGroup string, machineIDs []string, powerProfile string) error

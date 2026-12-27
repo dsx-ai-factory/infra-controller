@@ -546,6 +546,8 @@ grep -Fq 'fail "vaultroottoken in namespace vault holds an empty token' <<< "${g
 #    declines the deployment prompt with DPF off) shows them.
 # ---------------------------------------------------------------------------
 rms_block="$(extract_section "${SETUP_SH}" '    NICO_RMS_CMD=(' '    fi')" || fail "could not extract the RMS command block"
+# The block ends at the Vault-free issuer pin, so it never runs the install.
+! grep -Fq '"${NICO_RMS_CMD[@]}"' <<< "${rms_block}" || fail "setup.sh no longer pins the RMS issuer under --skip-vault" "${rms_block}"
 core_block="$(extract_section "${SETUP_SH}" '    NICO_CORE_CMD=(' '    done')" || fail "could not extract the Core command block"
 flow_block="$(extract_section "${SETUP_SH}" 'NICO_FLOW_ARGS=(' 'fi')" || fail "could not extract the Flow arguments block"
 agent_block="$(extract_section "${SETUP_SH}" 'NICO_SITE_AGENT_ARGS=(' 'fi')" || fail "could not extract the site-agent arguments block"
@@ -564,8 +566,7 @@ build() { # $1 block, $2 array name, $3 INSTALL_VAULT; prints the array on one l
         NICO_CORE_IMAGE_NAME="${core_image_name}"
         NICO_FLOW_NAMESPACE=flow
         eval "$1"
-        local -n _built="$2"
-        printf '%s\n' "${_built[*]}"
+        eval "printf '%s\n' \"\${$2[*]}\"" # bash 3.2 has no namerefs
         [[ "$2" != NICO_CORE_CMD ]] || printf 'DISPLAY: %s\n' "${_NICO_CORE_CMD_DISPLAY}"
     )
 }
@@ -581,8 +582,23 @@ issuer_sets="--set global.certificate.issuerRef.name=site-issuer --set global.ce
 vault_free_core_sets="${issuer_sets} --set global.certificate.useCertManager=true --set global.certificate.useCertManagerUfm=true --set nico-api.vault.enabled=false"
 expect_command "RMS default" "${rms_block}" NICO_RMS_CMD true \
     "helm upgrade --install rack /charts/rms --namespace rack-manager -f /prereqs/values/rms.yaml --set namespace=rack-manager --set-string apiServer.image.repository=registry.example.com/rms --set-string global.image.tag=v0.8.0" >/dev/null
+# Helm applies --set over -f, so the pin overrides a site copy of
+# values/rms.yaml that still names vault-nico-issuer. The default command
+# leaves the file in charge.
 expect_command "RMS --skip-vault" "${rms_block}" NICO_RMS_CMD false \
     "helm upgrade --install rack /charts/rms --namespace rack-manager -f /prereqs/values/rms.yaml --set namespace=rack-manager --set-string apiServer.image.repository=registry.example.com/rms --set-string global.image.tag=v0.8.0 --set certificates.issuerRef.name=site-issuer --set certificates.issuerRef.kind=ClusterIssuer --set certificates.issuerRef.group=cert-manager.io" >/dev/null
+# After the pin, no mode adds a certificates value on the command line, where
+# it would override values/rms.yaml.
+rms_install="$(extract_section "${SETUP_SH}" '    NICO_RMS_CMD=(' '    "${NICO_RMS_CMD[@]}"')" || fail "could not extract the RMS install block"
+! grep -Fq 'certificates.' <<< "${rms_install#"${rms_block}"}" || fail "setup.sh sets RMS certificate values outside the Vault-free issuer pin; values/rms.yaml owns them" "${rms_install}"
+# values/rms.yaml issues the RMS certificate from site-issuer and leaves
+# renewBefore empty: the Vault PKI role caps lifetimes at 720h, and a fixed
+# renewBefore at a capped lifetime re-issues the certificate without pause.
+rms_values="$(grep -v '^[[:space:]]*#' "${SCRIPT_DIR}/../values/rms.yaml")"
+grep -Fxq '    name: site-issuer' <<< "${rms_values}" || fail "values/rms.yaml must issue the RMS certificate from site-issuer"
+! grep -Fq 'vault-nico-issuer' <<< "${rms_values}" || fail "values/rms.yaml names vault-nico-issuer, whose PKI role caps the lifetime at 720h"
+[[ "$(grep -E '^[[:space:]]*renewBefore:' <<< "${rms_values}")" == '  renewBefore: ""' ]] \
+    || fail "values/rms.yaml must leave certificates.renewBefore empty and set it at no other scope"
 core_default="$(expect_command "Core default" "${core_block}" NICO_CORE_CMD true \
     "helm upgrade --install nico ./helm --namespace nico-system -f /values/core.yaml --set-string global.image.repository=registry.example.com/nico/nico --set-string global.image.tag=core-tag --timeout 600s --wait --set nico-api.dpf.rbacCreate=true")"
 ! grep -Fq "site-issuer" <<< "${core_default}" || fail "Core default: the manual command names site-issuer" "${core_default}"

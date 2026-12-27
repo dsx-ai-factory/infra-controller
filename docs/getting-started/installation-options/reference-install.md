@@ -22,6 +22,8 @@ Prepare the [Quick Start Site Configuration](../quick-start.md#step-3--configure
 and [Pre-setup Checklist](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#pre-setup-checklist)
 before the pipeline deploys anything.
 
+For a multi-tenant site, check the [RMS and DPF requirements](../quick-start.md#3a-set-deployment-environment-variables) before choosing which components to deploy.
+
 | Input | How the reference installer consumes it |
 | --- | --- |
 | Target cluster | `KUBECONFIG`, or the current `kubectl` context. Verify the target and runner permissions before starting. |

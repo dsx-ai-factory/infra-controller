@@ -17,14 +17,17 @@
 use ::rpc::forge::ForgeAgentControlResponse;
 use ::rpc::model::machine::get_action_for_dpu_state;
 use ::rpc::{forge as rpc, forge_agent_control_response as fac, scout_firmware_upgrade as sfu};
+use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 use carbide_machine_controller::handler::FIRMWARE_UPGRADE_SCOUT_DELIVERY_TIMEOUT;
 use carbide_uuid::machine::{DpuMachineId, HostOrDpuId, MachineId, MachineIdSubtype};
 use model::machine::machine_search_config::MachineSearchConfig;
+use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
+use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
 use model::machine::{
     BomValidating, CleanupContext, CleanupState, DecommissioningState, DeconfiguringHostState,
     FailureCause, FailureDetails, FailureSource, HostMachine, HostReprovisionState, InstanceState,
-    MachineState, MachineValidatingState, ManagedHostState, MeasuringState, StateMachineArea,
-    ValidationState,
+    MachineState, MachineValidatingState, MachineValidationContext, ManagedHostState,
+    MeasuringState, StateMachineArea, ValidationState,
 };
 use tonic::{Request, Response, Status};
 
@@ -168,13 +171,40 @@ pub(crate) async fn forge_agent_control(
     api: &Api,
     request: Request<rpc::ForgeAgentControlRequest>,
 ) -> Result<Response<rpc::ForgeAgentControlResponse>, Status> {
+    forge_agent_control_with_firmware_clock(api, request, chrono::Utc::now).await
+}
+
+pub(crate) async fn forge_agent_control_with_firmware_clock(
+    api: &Api,
+    request: Request<rpc::ForgeAgentControlRequest>,
+    firmware_now: impl Fn() -> chrono::DateTime<chrono::Utc>,
+) -> Result<Response<rpc::ForgeAgentControlResponse>, Status> {
     log_request_data(&request);
 
     use rpc::forge_agent_control_response::Action;
 
-    let authenticated_machine_id = crate::auth::authenticated_machine_id(&request);
-    let request = request.into_inner();
-    let machine_id: MachineId = convert_and_log_machine_id(request.machine_id.as_ref())?;
+    let machine_id: MachineId = convert_and_log_machine_id(request.get_ref().machine_id.as_ref())?;
+    // Endpoint RBAC also permits machine-a-tron, which has a service identity.
+    // A machine principal can only receive firmware tasks and lockdown keys for its own host.
+    let check_scout_handout_identity = || {
+        let authorized = match crate::auth::authenticated_machine_id(&request)? {
+            Some(id) => id == machine_id,
+            None => {
+                request
+                    .extensions()
+                    .get::<crate::auth::AuthContext>()
+                    .and_then(|context| context.get_spiffe_service_id())
+                    == Some("machine-a-tron")
+            }
+        };
+        if authorized {
+            Ok(())
+        } else {
+            Err(CarbideError::PermissionDeniedError(
+                "hardware command requires the target host or machine-a-tron identity".into(),
+            ))
+        }
+    };
 
     let (action, maybe_pending_txn) = if let Ok(dpu_machine_id) = DpuMachineId::try_from(machine_id)
     {
@@ -213,34 +243,128 @@ pub(crate) async fn forge_agent_control(
         let host_machine = HostMachine::try_from(machine.clone())
             .map_err(|error| CarbideError::internal(format!("invalid host machine: {error}")))?;
         let state = host_machine.current_state();
-        let pending_firmware = matches!(
-            state,
+        let (revision, awaiting_first_post_dpu_write) = match state {
+            // Firmware delivery takes the history lock before recording contact.
             ManagedHostState::HostReprovision {
-                reprovision_state: HostReprovisionState::WaitingForScoutUpgrade {
-                    result: None,
-                    ..
-                },
+                reprovision_state: HostReprovisionState::WaitingForScoutUpgrade { result: None, .. },
                 ..
-            } | ManagedHostState::Assigned {
-                instance_state: InstanceState::HostReprovision {
-                    reprovision_state: HostReprovisionState::WaitingForScoutUpgrade {
-                        result: None,
-                        ..
-                    },
-                },
             }
-        );
-        // Firmware delivery writes history before the machine row, matching the
-        // controller's lock order. Other polls only update the contact column.
-        if !pending_firmware {
-            db::machine::update_scout_contact_time(&machine_id, &mut txn)
-                .await
-                .map_err(CarbideError::from)?;
-        }
+            | ManagedHostState::Assigned {
+                instance_state:
+                    InstanceState::HostReprovision {
+                        reprovision_state:
+                            HostReprovisionState::WaitingForScoutUpgrade { result: None, .. },
+                    },
+            } => (host_machine.current_version(), false),
+            ManagedHostState::HostInit {
+                machine_state: MachineState::CheckingNicFirmware { .. },
+            } => db::nic_firmware::initial::record_checking_scout_contact(
+                &mut txn,
+                host_machine.id,
+                request.get_ref().nic_firmware_site_cache_supported,
+            )
+            .await
+            .map_err(CarbideError::from)?,
+            _ => (
+                db::machine::update_scout_contact_time(&machine_id, &mut txn)
+                    .await
+                    .map_err(CarbideError::from)?,
+                false,
+            ),
+        };
+        let state_version_changed = revision != host_machine.current_version();
 
         match state {
+            ManagedHostState::Ready
+                if api
+                    .runtime_config
+                    .firmware_global
+                    .nic_firmware_updates_enabled =>
+            {
+                // The contact write holds the same row used to reserve maintenance
+                // or withdraw a pending request when allocation wins.
+                let pending = db::nic_firmware::baseline::find(&mut txn, host_machine.id)
+                    .await?
+                    .and_then(|baseline| baseline.idle_update);
+                let action = if let Some(NicFirmwareIdleUpdate::Pending {
+                    mut preparation,
+                    scout,
+                }) = pending
+                {
+                    use super::nic_firmware_operation::initial;
+
+                    check_scout_handout_identity()?;
+                    // machine-a-tron can report contact but cannot advertise the
+                    // physical Scout's transport or answer its lockdown handout.
+                    if crate::auth::authenticated_machine_id(&request)?.is_some() {
+                        let support = request.get_ref().nic_firmware_site_cache_supported;
+                        initial::record_idle_scout_contact(
+                            api,
+                            &mut txn,
+                            host_machine.id,
+                            &mut preparation,
+                            scout,
+                            support,
+                        )
+                        .await?;
+                        if !state_version_changed
+                            && (support
+                                || api
+                                    .runtime_config
+                                    .firmware_global
+                                    .nic_firmware_delivery_mode
+                                    == FirmwareDeliveryMode::Direct)
+                            && let Some(host) =
+                                initial::idle_preflight_host(api, &mut txn, host_machine.id).await?
+                        {
+                            idle_preparation_action(api, initial::action(&host, &preparation))
+                        } else {
+                            Action::noop()
+                        }
+                    } else {
+                        Action::noop()
+                    }
+                } else {
+                    Action::noop()
+                };
+                (action, Some(txn))
+            }
+            ManagedHostState::HostInit {
+                machine_state: MachineState::CheckingNicFirmware { preparation },
+            } => {
+                if crate::auth::authenticated_machine_id(&request)? != Some(machine_id) {
+                    return Err(CarbideError::PermissionDeniedError(
+                        "NIC firmware preparation requires the authenticated host identity".into(),
+                    )
+                    .into());
+                }
+                if state_version_changed {
+                    return Err(CarbideError::ConcurrentModificationError(
+                        "machine",
+                        host_machine.current_version().to_string(),
+                    )
+                    .into());
+                }
+                // Inventory and competing hardware commands can change without advancing
+                // the state version. The contact update now holds their machine row.
+                let host = db::machine::find_one(&mut txn, &host_machine.id, Default::default())
+                    .await?
+                    .ok_or_else(|| {
+                        CarbideError::ConcurrentModificationError(
+                            "machine",
+                            host_machine.current_version().to_string(),
+                        )
+                    })?;
+                let action = super::nic_firmware_operation::initial::action(&host, preparation);
+                let action = if awaiting_first_post_dpu_write {
+                    idle_preparation_action(api, action)
+                } else {
+                    action
+                };
+                (action, Some(txn))
+            }
             ManagedHostState::NicFirmwareUpdating { operation } => {
-                if authenticated_machine_id? != Some(machine_id) {
+                if crate::auth::authenticated_machine_id(&request)? != Some(machine_id) {
                     return Err(CarbideError::PermissionDeniedError(
                         "NIC firmware actions require the authenticated host identity".into(),
                     )
@@ -283,7 +407,8 @@ pub(crate) async fn forge_agent_control(
                             machine.current_version(),
                             operation,
                             submission_permitted,
-                            request.nic_firmware_site_cache_supported,
+                            request.get_ref().nic_firmware_site_cache_supported,
+                            host_machine.status.last_scout_contact_time,
                         )
                         .await?
                     },
@@ -350,7 +475,11 @@ pub(crate) async fn forge_agent_control(
                 if host_machine.status.last_cleanup_time.is_some()
                     || !host_machine.id.machine_type().is_host()
                 {
-                    (Action::discovery(), Some(txn))
+                    (
+                        host_discovery_action(api, &mut txn, &host_machine, state_version_changed)
+                            .await?,
+                        Some(txn),
+                    )
                 } else {
                     tracing::info!("Waiting for initial storage cleanup before host discovery");
                     (Action::retry(), Some(txn))
@@ -363,7 +492,10 @@ pub(crate) async fn forge_agent_control(
                         ..
                     },
                 ..
-            } => (Action::discovery(), Some(txn)),
+            } => (
+                host_discovery_action(api, &mut txn, &host_machine, state_version_changed).await?,
+                Some(txn),
+            ),
             // If the API is configured with attestation_enabled, and
             // the machine has been Discovered (and progressed on to the
             // point where it is WaitingForMeasurements), then let Scout (or
@@ -396,7 +528,14 @@ pub(crate) async fn forge_agent_control(
                     tracing::info!("Cleanup is already done");
                     (Action::noop(), Some(txn))
                 } else {
-                    (Action::reset(), Some(txn))
+                    let disable_host_nic_option_rom =
+                        disable_host_nic_option_rom(api, &mut txn, &host_machine).await?;
+                    (
+                        Action::Reset(fac::Reset {
+                            disable_host_nic_option_rom,
+                        }),
+                        Some(txn),
+                    )
                 }
             }
             ManagedHostState::BomValidating {
@@ -410,7 +549,11 @@ pub(crate) async fn forge_agent_control(
                 if machine.status.last_discovery_time.unwrap_or_default()
                     < machine.current_version().timestamp()
                 {
-                    (Action::discovery(), Some(txn))
+                    (
+                        host_discovery_action(api, &mut txn, &host_machine, state_version_changed)
+                            .await?,
+                        Some(txn),
+                    )
                 } else {
                     (Action::noop(), Some(txn))
                 }
@@ -422,11 +565,14 @@ pub(crate) async fn forge_agent_control(
                 txn.commit().await?;
                 match crate::handlers::svpc::process_scout_req(
                     api,
-                    machine_id.try_into().map_err(CarbideError::from)?,
+                    host_machine.id,
+                    host_machine.current_version(),
+                    check_scout_handout_identity,
                 )
                 .await
                 {
                     Ok(action) => (action, None),
+                    Err(error @ CarbideError::PermissionDeniedError(_)) => return Err(error.into()),
                     Err(e) => {
                         tracing::error!(
                             machine_id = %machine_id,
@@ -445,11 +591,14 @@ pub(crate) async fn forge_agent_control(
                 txn.commit().await?;
                 match crate::handlers::svpc::process_scout_req(
                     api,
-                    machine_id.try_into().map_err(CarbideError::from)?,
+                    host_machine.id,
+                    host_machine.current_version(),
+                    check_scout_handout_identity,
                 )
                 .await
                 {
                     Ok(action) => (action, None),
+                    Err(error @ CarbideError::PermissionDeniedError(_)) => return Err(error.into()),
                     Err(error) => {
                         tracing::error!(
                             machine_id = %machine_id,
@@ -470,11 +619,14 @@ pub(crate) async fn forge_agent_control(
                 txn.commit().await?;
                 match crate::handlers::svpc::process_scout_req(
                     api,
-                    machine_id.try_into().map_err(CarbideError::from)?,
+                    host_machine.id,
+                    host_machine.current_version(),
+                    check_scout_handout_identity,
                 )
                 .await
                 {
                     Ok(action) => (action, None),
+                    Err(error @ CarbideError::PermissionDeniedError(_)) => return Err(error.into()),
                     Err(error) => {
                         tracing::error!(
                             machine_id = %machine_id,
@@ -489,6 +641,7 @@ pub(crate) async fn forge_agent_control(
             ManagedHostState::HostReprovision {
                 reprovision_state:
                     HostReprovisionState::WaitingForScoutUpgrade {
+                        firmware_type,
                         task_json,
                         deadline,
                         delivered_at,
@@ -503,6 +656,7 @@ pub(crate) async fn forge_agent_control(
                     InstanceState::HostReprovision {
                         reprovision_state:
                             HostReprovisionState::WaitingForScoutUpgrade {
+                                firmware_type,
                                 task_json,
                                 deadline,
                                 delivered_at,
@@ -518,17 +672,15 @@ pub(crate) async fn forge_agent_control(
                     .map_err(|error| {
                         CarbideError::from(db::DatabaseError::query("scout poll timestamp", error))
                     })?;
-                let now = chrono::Utc::now();
                 let delivery_deadline = *started_at + FIRMWARE_UPGRADE_SCOUT_DELIVERY_TIMEOUT;
                 // The controller may not have observed the preceding poll yet.
-                let contact = machine
+                let previous_contact = machine
                     .status
                     .last_scout_contact_time
-                    .filter(|contact| *contact > *started_at && *contact <= delivery_deadline)
-                    .or_else(|| {
-                        (poll_time > *started_at && poll_time <= delivery_deadline)
-                            .then_some(poll_time)
-                    });
+                    .filter(|contact| *contact > *started_at && *contact <= delivery_deadline);
+                let contact = previous_contact.or_else(|| {
+                    (poll_time > *started_at && poll_time <= delivery_deadline).then_some(poll_time)
+                });
                 let (active_deadline, deadline_type) = if delivered_at.is_some() {
                     (*deadline, "completion")
                 } else if let Some(contact) = contact {
@@ -539,21 +691,52 @@ pub(crate) async fn forge_agent_control(
                 } else {
                     (delivery_deadline, "delivery")
                 };
-                let action = match (
-                    serde_json::from_str::<sfu::ScoutFirmwareUpgradeTask>(task_json),
-                    active_deadline,
-                ) {
-                    (Ok(task), deadline) if now > deadline => {
+                let task = serde_json::from_str::<sfu::ScoutFirmwareUpgradeTask>(task_json);
+                let mut now = firmware_now();
+                if task.is_ok()
+                    && *firmware_type == model::firmware::FirmwareComponentType::Cx7
+                    && now <= active_deadline
+                {
+                    check_scout_handout_identity()?;
+                    // A pending Scout poll can outlive this state or its task deadline
+                    // while it waits for the controller's lock.
+                    if matches!(
+                        db::machine::lock_controller_state(
+                            &mut txn,
+                            &host_machine.id,
+                            machine.state.version,
+                        )
+                        .await?,
+                        db::ConditionalWrite::NotApplied(_)
+                    ) {
+                        return Err(Status::aborted(
+                            "scout firmware task changed before delivery",
+                        ));
+                    }
+                    now = firmware_now();
+                }
+                let action = match task {
+                    Ok(task) if now > active_deadline => {
                         tracing::info!(
                             machine_id = %machine.id,
                             upgrade_task_id = %task.upgrade_task_id,
                             deadline_type,
-                            %deadline,
+                            deadline = %active_deadline,
                             "Scout firmware upgrade deadline expired, sending no-op action to scout",
                         );
                         Action::noop()
                     }
-                    (Ok(task), _) => {
+                    Ok(task) => {
+                        if *firmware_type == model::firmware::FirmwareComponentType::Cx7 {
+                            db::nic_firmware::baseline::update(
+                                &mut txn,
+                                host_machine.id,
+                                |baseline| {
+                                    baseline.record_cx7_write();
+                                },
+                            )
+                            .await?;
+                        }
                         tracing::info!(
                             machine_id = %machine.id,
                             upgrade_task_id = %task.upgrade_task_id,
@@ -561,7 +744,7 @@ pub(crate) async fn forge_agent_control(
                         );
                         Action::FirmwareUpgrade(fac::FirmwareUpgrade { task: Some(task) })
                     }
-                    (Err(e), _) => {
+                    Err(e) => {
                         tracing::warn!(
                             error = %e,
                             "Could not deserialize firmware upgrade task, sending no-op action to scout",
@@ -569,7 +752,16 @@ pub(crate) async fn forge_agent_control(
                         Action::noop()
                     }
                 };
-                if delivered_at.is_none()
+                // The controller also infers first delivery from a timely heartbeat.
+                // A CX7 poll that returned no task cannot supply that evidence.
+                let withheld_first_delivery = *firmware_type
+                    == model::firmware::FirmwareComponentType::Cx7
+                    && matches!(action, Action::Noop(_))
+                    && delivered_at.is_none()
+                    && previous_contact.is_none()
+                    && contact.is_some();
+                if !withheld_first_delivery
+                    && delivered_at.is_none()
                     && let Some(contact) = contact
                 {
                     // Save delivery before a later retry overwrites the contact column.
@@ -606,9 +798,11 @@ pub(crate) async fn forge_agent_control(
                         ));
                     }
                 }
-                db::machine::update_scout_contact_time(&machine_id, &mut txn)
-                    .await
-                    .map_err(CarbideError::from)?;
+                if !withheld_first_delivery {
+                    db::machine::update_scout_contact_time(&machine_id, &mut txn)
+                        .await
+                        .map_err(CarbideError::from)?;
+                }
                 (action, Some(txn))
             }
 
@@ -638,6 +832,139 @@ pub(crate) async fn forge_agent_control(
     Ok(Response::new(
         ForgeAgentControlResponse::build_and_fill_legacy_fields(action)?,
     ))
+}
+
+/// When S-VPC registration is enabled, idle firmware inventory omits the machine ID
+/// so collecting firmware evidence does not register the host’s SuperNICs.
+///
+/// # Arguments
+/// * `api` - Site settings that enable S-VPC registration on ordinary inventory.
+/// * `action` - Handout selected for an idle request or its reserved check.
+fn idle_preparation_action(api: &Api, action: fac::Action) -> fac::Action {
+    match action {
+        fac::Action::MlxDeviceInfoReport(inventory)
+            if api.runtime_config.is_ewethers_enabled() && api.runtime_config.is_svpc_enabled() =>
+        {
+            fac::Action::IdleMlxDeviceInfoReport(inventory)
+        }
+        action => action,
+    }
+}
+
+/// Discovery after a firmware update must preserve the host's InfiniBand configuration.
+/// The caller's contact update holds the host row through the choice of Scout action.
+async fn host_discovery_action(
+    api: &Api,
+    txn: &mut db::Transaction<'_>,
+    host: &HostMachine,
+    state_version_changed: bool,
+) -> Result<fac::Action, Status> {
+    if state_version_changed {
+        // Keep the contact update and ask for a fresh poll. `Noop` would withdraw
+        // discovery and discard Scout's preparation while a fresh quote is pending.
+        return Ok(fac::Action::retry());
+    }
+    // Release saves NIC obligations before cleanup. Its BOM inventory still
+    // uses ordinary discovery; no firmware update has run in this lifecycle.
+    // Post-flash discovery uses the Discovery validation context instead.
+    let release_inventory = matches!(
+        host.current_state(),
+        ManagedHostState::BomValidating {
+            bom_validating_state: BomValidating::UpdatingInventory(context),
+        } if context.machine_validation_context == Some(MachineValidationContext::Cleanup)
+    );
+    if !release_inventory
+        && matches!(
+            super::nic_firmware_operation::initial::enrolled_stage(txn, host.id).await?,
+            Some(InitialNicFirmwareStage::Requalifying { .. })
+        )
+    {
+        return Ok(fac::Action::Rediscovery(fac::Discovery::default()));
+    }
+    // Ordinary discovery resets the IB cards, which re-enables their ROM.
+    Ok(fac::Action::Discovery(fac::Discovery {
+        disable_host_nic_option_rom: disable_host_nic_option_rom(api, txn, host).await?,
+    }))
+}
+
+/// BMC driver rules for GB300 trays whose host NICs keep their expansion ROM.
+const NIC_OPTION_ROM_EXEMPT_RULES: [&str; 2] = ["supermicro-gb300", "lenovo-gb300"];
+
+/// Whether Scout should disable the UEFI expansion ROM on the host's non-DPU
+/// InfiniBand cards after resetting them. The host's platform comes from its
+/// BMC exploration report, which exists before the first discovery. A host
+/// whose platform cannot be identified keeps the ROM, since it may be exempt.
+async fn disable_host_nic_option_rom(
+    api: &Api,
+    txn: &mut db::Transaction<'_>,
+    host: &HostMachine,
+) -> Result<bool, CarbideError> {
+    if !api.runtime_config.disable_host_nic_option_rom {
+        return Ok(false);
+    }
+    let Some(bmc_ip) = host.status.bmc_info.ip else {
+        tracing::warn!(machine_id = %host.id, "Keeping host NIC option ROM: no BMC address");
+        return Ok(false);
+    };
+    let endpoint = db::explored_endpoints::find_by_ips(&mut *txn, vec![bmc_ip])
+        .await?
+        .into_iter()
+        .next();
+    // The exempt rules match the service-root vendor, system manufacturer and
+    // chassis model. A report missing any of them cannot rule out an exempt tray.
+    let identity = endpoint
+        .map(|endpoint| bmc_runtime::platform_identity(&endpoint.report))
+        .filter(|identity| {
+            identity.service_root.vendor.is_some()
+                && identity
+                    .system
+                    .as_ref()
+                    .is_some_and(|system| system.manufacturer.is_some())
+                && identity
+                    .chassis
+                    .iter()
+                    .any(|chassis| chassis.model.is_some())
+        });
+    let Some(identity) = identity else {
+        tracing::warn!(
+            machine_id = %host.id,
+            %bmc_ip,
+            "Keeping host NIC option ROM: platform not identified by site exploration",
+        );
+        return Ok(false);
+    };
+    // Only boot time depends on the ROM, so invalid rules must not block discovery.
+    let rules = match api.runtime_config.driver_rules() {
+        Ok(rules) => rules,
+        Err(error) => {
+            tracing::warn!(
+                machine_id = %host.id,
+                %error,
+                "Keeping host NIC option ROM: BMC driver rules are invalid",
+            );
+            return Ok(false);
+        }
+    };
+    // Test each exempt rule's own matchers rather than the driver selection, so
+    // an override that wins every capability cannot hide a GB300 tray.
+    let exempt = rules
+        .rules()
+        .iter()
+        .filter(|rule| NIC_OPTION_ROM_EXEMPT_RULES.contains(&rule.id.as_str()))
+        .find(|rule| {
+            rule.matchers
+                .iter()
+                .all(|matcher| matcher.matches(&identity))
+        });
+    if let Some(rule) = exempt {
+        tracing::info!(
+            machine_id = %host.id,
+            rule = %rule.id,
+            "Keeping host NIC option ROM on exempt platform",
+        );
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Records reboot duration metric for a machine if applicable
@@ -713,18 +1040,37 @@ pub(crate) async fn reboot_completed(
 
     crate::api::log_machine_snapshot(&machine);
 
-    // Firmware activation uses this timestamp to leave Rebooting. Requests
-    // without a machine identity retain their behavior outside that workflow,
-    // but cannot confirm a firmware activation for another host.
-    if matches!(
-        machine.current_state(),
-        ManagedHostState::NicFirmwareUpdating { .. }
-    ) && authenticated_machine_id? != Some(machine_id)
-    {
-        return Err(CarbideError::PermissionDeniedError(
-            "NIC firmware activation reports require the authenticated host identity".into(),
+    // Core timestamps receipt. Firmware activation and the first NIC check after
+    // DPU reprovisioning both require the affected host to supply that report.
+    let identity_error = match (machine.current_state(), machine_id.host_or_dpu_id()) {
+        (ManagedHostState::NicFirmwareUpdating { .. }, _) => {
+            Some("NIC firmware activation reports require the authenticated host identity")
+        }
+        (
+            ManagedHostState::HostInit {
+                machine_state:
+                    MachineState::Discovered {
+                        skip_reboot_wait: false,
+                    },
+            },
+            HostOrDpuId::Host(host),
+        ) if db::nic_firmware::initial::is_unsubmitted_combined_check(
+            &mut txn,
+            host,
+            machine.config.dpf.used_for_ingestion,
         )
-        .into());
+        .await? =>
+        {
+            Some(
+                "post-DPU reboot reports for NIC firmware preparation require the authenticated host identity",
+            )
+        }
+        _ => None,
+    };
+    if let Some(message) = identity_error
+        && authenticated_machine_id? != Some(machine_id)
+    {
+        return Err(CarbideError::PermissionDeniedError(message.into()).into());
     }
 
     record_reboot_duration_metric(&api.metric_emitter, &machine);

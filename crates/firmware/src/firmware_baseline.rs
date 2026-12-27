@@ -56,19 +56,24 @@ pub struct FirmwareBaseline {
     /// and `Tags`. Key order, whitespace and string escapes do not count;
     /// numbers count as written, so `1.50` and `1.5` differ.
     pub content_sha256: String,
-    /// Boards with a supported `Type`, in document order.
+    /// Boards with a supported `Type` and at least one versioned component
+    /// (or versioned NVOS on a switch tray), in document order.
     pub boards: Vec<BoardSku>,
     /// The NVOS target for every switch tray, by channel. RMS installs the one
     /// switch tray `Software.NVOS` entry with the requested channel on every
-    /// switch, whichever board lists it.
+    /// switch, whichever board lists it. Entries on switch boards skipped as
+    /// unversioned are left out of this map, though they still count for
+    /// [`ManifestError::DuplicateNvos`].
     pub nvos: BTreeMap<Channel, Nvos>,
     /// Warnings in board order. Within a board: entry warnings in list order,
     /// Firmware before Software, then sorted version conflicts, then
-    /// components shared with earlier boards.
+    /// components shared with earlier boards, then skipping a board without
+    /// versioned components.
     pub warnings: Vec<ManifestWarning>,
 }
 
-/// A board from `BoardSKUs` with a supported `Type`.
+/// A board from `BoardSKUs` with a supported `Type` and at least one versioned
+/// component (or versioned NVOS).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoardSku {
     /// The device type the board's `Type` maps to.
@@ -218,6 +223,9 @@ pub enum ManifestWarningKind {
         /// The board's `Type`, trimmed.
         board_type: String,
     },
+    /// No component or subcomponent on the board (including NVOS on a switch
+    /// tray) has a version. It is skipped.
+    UnversionedBoard,
     /// A Software entry named NVOS on a board that is not a switch tray. RMS
     /// does not install it, so it is skipped.
     IgnoredNvos {
@@ -300,6 +308,7 @@ impl fmt::Display for ManifestWarningKind {
             Self::UnknownBoardType { board_type } => {
                 write!(f, "skipped the board: unsupported Type {board_type:?}")
             }
+            Self::UnversionedBoard => f.write_str("skipped the board: no component has a version"),
             Self::IgnoredNvos { location } => write!(
                 f,
                 "skipped {location}: RMS installs NVOS only from a switch tray"
@@ -375,6 +384,7 @@ impl FirmwareBaseline {
 
         let mut parser = Parser {
             vr_nvl72: manifest.product_name.eq_ignore_ascii_case("VR-NVL72"),
+            seen_known_board: false,
             nvos: BTreeMap::new(),
             flashed: BTreeMap::new(),
             warnings: Vec::new(),
@@ -383,18 +393,10 @@ impl FirmwareBaseline {
         for (index, board) in milestone.board_skus.iter().enumerate() {
             boards.extend(parser.board(index, board)?);
         }
-        if boards.is_empty() {
+        if !parser.seen_known_board {
             return Err(ManifestError::NoKnownBoards);
         }
-        let nvos_versioned = parser
-            .nvos
-            .values()
-            .any(|(_, nvos)| has_version(nvos.version.as_deref(), &nvos.subcomponents));
-        let components_versioned = boards
-            .iter()
-            .flat_map(|board| &board.components)
-            .any(|component| has_version(component.version.as_deref(), &component.subcomponents));
-        if !nvos_versioned && !components_versioned {
+        if boards.is_empty() {
             return Err(ManifestError::NoVersionedComponents);
         }
 
@@ -406,7 +408,7 @@ impl FirmwareBaseline {
             nvos: parser
                 .nvos
                 .into_iter()
-                .map(|(channel, (_, nvos))| (channel, nvos))
+                .filter_map(|(channel, (_, nvos))| nvos.map(|nvos| (channel, nvos)))
                 .collect(),
             warnings: parser.warnings,
         })
@@ -632,9 +634,13 @@ type Listing<'a> = (EntryKey<'a>, Option<&'a str>, &'a [SubComponent]);
 /// State shared across boards while parsing.
 struct Parser {
     vr_nvl72: bool,
+    /// Whether any board had a supported `Type`, even if skipped as a stub.
+    seen_known_board: bool,
     /// Each channel's NVOS target, with its entry's location for
-    /// [`ManifestError::DuplicateNvos`].
-    nvos: BTreeMap<Channel, (String, Nvos)>,
+    /// [`ManifestError::DuplicateNvos`]. The `Option` is cleared when the
+    /// owning board is skipped as unversioned, so the duplicate check still
+    /// matches RMS without leaving an unversioned entry in the baseline.
+    nvos: BTreeMap<Channel, (String, Option<Nvos>)>,
     /// The first board with each Prod or Dev Firmware component, by RMS
     /// lookup key, name with `-` read as a space, and channel.
     flashed: BTreeMap<(&'static str, String, Channel), (usize, String)>,
@@ -650,7 +656,7 @@ impl Parser {
     }
 
     /// Reads `BoardSKUs[index]`. Returns `None`, with a warning, for a board
-    /// without a supported `Type`.
+    /// without a supported `Type` or without any versioned component.
     fn board(
         &mut self,
         index: usize,
@@ -666,6 +672,7 @@ impl Parser {
             self.warn(&label, ManifestWarningKind::UnknownBoardType { board_type });
             return Ok(None);
         };
+        self.seen_known_board = true;
 
         let path = format!("Milestones[0].BoardSKUs[{index}].Components");
         let on_switch = device_type == RackCapabilityType::Switch;
@@ -693,6 +700,22 @@ impl Parser {
         );
         warn_conflicting_versions(&label, listings, &mut self.warnings);
         self.warn_shared_components(index, &label, &device_type, &components);
+
+        let has_versioned_component = components
+            .iter()
+            .any(|component| has_version(component.version.as_deref(), &component.subcomponents))
+            || selected_nvos
+                .iter()
+                .any(|(_, nvos)| has_version(nvos.version.as_deref(), &nvos.subcomponents));
+        if !has_versioned_component {
+            for (channel, _) in selected_nvos {
+                if let Some((_, nvos)) = self.nvos.get_mut(&channel) {
+                    *nvos = None;
+                }
+            }
+            self.warn(&label, ManifestWarningKind::UnversionedBoard);
+            return Ok(None);
+        }
 
         Ok(Some(BoardSku {
             device_type,
@@ -790,7 +813,8 @@ impl Parser {
             sku_id: nonblank(entry.sku_id.as_deref()),
             subcomponents: subcomponents(&entry.sub_components),
         };
-        self.nvos.insert(channel.clone(), (location, nvos.clone()));
+        self.nvos
+            .insert(channel.clone(), (location, Some(nvos.clone())));
         Ok(Some((channel, nvos)))
     }
 

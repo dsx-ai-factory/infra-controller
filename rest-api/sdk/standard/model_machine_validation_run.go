@@ -285,36 +285,6 @@ func (o MachineValidationRun) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *MachineValidationRun) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"validationID",
-		"machineID",
-		"startTime",
-		"name",
-		"context",
-		"status",
-		"durationToCompleteSecs",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["endTime"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "endTime")
-	}
-
 	varMachineValidationRun := _MachineValidationRun{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -327,6 +297,45 @@ func (o *MachineValidationRun) UnmarshalJSON(data []byte) (err error) {
 	*o = MachineValidationRun(varMachineValidationRun)
 
 	return err
+}
+
+func (o *MachineValidationRun) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"validationID",
+		"machineID",
+		"startTime",
+		"name",
+		"context",
+		"status",
+		"durationToCompleteSecs",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineValidationRun")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["endTime"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "endTime")
+	}
+
+	varMachineValidationRun := _MachineValidationRun{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineValidationRun)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineValidationRun(varMachineValidationRun)
+	return nil
 }
 
 type NullableMachineValidationRun struct {

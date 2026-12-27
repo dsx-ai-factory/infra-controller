@@ -202,6 +202,22 @@ async fn skip_machine_validation(
     .with_txn(txn))
 }
 
+/// The `MachineValidating` state a validation run starts in once its host is
+/// booting into it.
+pub(crate) fn first_validating_state(
+    context: String,
+    id: MachineValidationId,
+    is_enabled: bool,
+) -> MachineValidatingState {
+    MachineValidatingState::MachineValidating {
+        context,
+        id,
+        completed: 1,
+        total: 1,
+        is_enabled,
+    }
+}
+
 pub(crate) async fn handle_machine_validation_state(
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
     machine_validation: &MachineValidatingState,
@@ -223,13 +239,11 @@ pub(crate) async fn handle_machine_validation_state(
 
             let next_state = ManagedHostState::Validation {
                 validation_state: ValidationState::MachineValidation {
-                    machine_validation: MachineValidatingState::MachineValidating {
-                        context: machine_validation.context.unwrap_or_default(),
-                        id: *validation_id,
-                        completed: 1,
-                        total: 1,
-                        is_enabled: host_handler_params.machine_validation_config.enabled,
-                    },
+                    machine_validation: first_validating_state(
+                        machine_validation.context.unwrap_or_default(),
+                        *validation_id,
+                        host_handler_params.machine_validation_config.enabled,
+                    ),
                 },
             };
             Ok(StateHandlerOutcome::transition(next_state))

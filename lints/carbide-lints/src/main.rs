@@ -20,6 +20,7 @@
 
 mod borrowck_shim;
 mod txn_held_across_await;
+mod txn_lint_allow;
 mod txn_without_commit;
 
 extern crate rustc_abi;
@@ -72,7 +73,12 @@ impl Callbacks for CarbideLints {
             lints.register_lints(&[
                 txn_held_across_await::TXN_HELD_ACROSS_AWAIT,
                 txn_without_commit::TXN_WITHOUT_COMMIT,
+                txn_lint_allow::TXN_LINT_ALLOW_WITHOUT_REASON,
+                txn_lint_allow::TXN_LINT_CRATE_LEVEL_ALLOW,
             ]);
+            lints.register_early_lint_pass(Box::new(|| {
+                Box::new(txn_lint_allow::TxnLintAllow::default())
+            }));
         }));
 
         // Override the `mir_borrowck` query from rustc. This query has the right information

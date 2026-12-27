@@ -10,8 +10,8 @@ Power Shelf
 ## SYNOPSIS
 
 ```text
-nico-admin-cli power-shelf metadata show [--extended]
-[--sort-by] [-h|--help] <POWER_SHELF>
+nico-admin-cli power-shelf metadata show [-h|--help]
+<POWER_SHELF>
 ```
 
 ## DESCRIPTION
@@ -19,24 +19,6 @@ nico-admin-cli power-shelf metadata show [--extended]
 Show the Metadata of the Power Shelf
 
 ## OPTIONS
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

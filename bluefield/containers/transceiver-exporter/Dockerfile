@@ -25,11 +25,8 @@ ARG TRANSCEIVER_VERSION=1.5.0
 # Runtime base, matching the other bluefield images (carbide-fmds,
 # forge-dhcp-server, forge-dpu-agent). Declared before the first FROM so the
 # values are in scope for the runtime stage's FROM below.
-ARG CC_VERSION=v3.4.0 # NVIDIA Distroless Container version
-ARG TAG=${CC_VERSION}
-ARG IMG=nvcr.io/nvidia/distroless/cc
-ARG DEBUG_DISTROLESS=true
-ARG DISTROLESS_DEBUG_TAG=${DEBUG_DISTROLESS:+"dev"} # 'dev' provides a busybox shell
+# 'dev' provides a busybox shell.
+ARG RUNTIME_IMAGE=nvcr.io/nvidia/distroless/cc:v3.4.1-dev@sha256:2c1431fda5f8352450aae91e701c74aa4246e0d58dd913336b7578a7d222973b
 
 # ---------------------------------------------------------------------------
 # Downloader: fetch and extract the release tarball
@@ -57,7 +54,7 @@ RUN wget -q --tries=5 --timeout=300 \
 # Runtime (arm64) — NVIDIA Distroless Container
 # ---------------------------------------------------------------------------
 # NVIDIA Distroless Container
-FROM --platform=linux/arm64 ${IMG}:${TAG}-${DISTROLESS_DEBUG_TAG}
+FROM --platform=linux/arm64 ${RUNTIME_IMAGE}
 
 COPY --from=downloader --chmod=755 /dl/extract/transceiver-exporter /usr/bin/transceiver-exporter
 COPY --from=downloader /dl/extract/LICENSE.md /usr/share/licenses/transceiver-exporter/LICENSE.md

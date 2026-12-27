@@ -5,7 +5,8 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome, OpCx, PlatformError,
+    BootInterfaceSelector, BootOrder, BootOrderStatus, CurrentBootOrder, DriverOutcome,
+    OemBootOrder, OpCx, PlatformError,
 };
 use nv_redfish::core::Bmc;
 use nv_redfish::oem::lenovo::boot_manager::{BootOrderKind, LenovoBootManagerCollection};
@@ -108,6 +109,28 @@ impl<B: Bmc> BootOrder<B> for XccBootOrder {
         })
     }
 
+    /// The standard boot order, with the current and next OEM general and
+    /// network boot orders.
+    async fn current(&self, cx: &OpCx<'_, B>) -> Result<CurrentBootOrder, PlatformError> {
+        let mut current = self.standard().current(cx).await?;
+        let settings = settings(cx).await?;
+        for (kind, name) in [
+            (BootOrderKind::General, "General"),
+            (BootOrderKind::Network, "Network"),
+        ] {
+            let order = oem_boot_order(cx, &settings, kind).await?;
+            current.oem.push(OemBootOrder {
+                name: format!("{name} (current)"),
+                entries: order.current().unwrap_or_default().to_vec(),
+            });
+            current.oem.push(OemBootOrder {
+                name: format!("{name} (next)"),
+                entries: order.next().unwrap_or_default().to_vec(),
+            });
+        }
+        Ok(current)
+    }
+
     async fn set_override(
         &self,
         cx: &OpCx<'_, B>,
@@ -151,8 +174,10 @@ impl<B: Bmc> BootOrder<B> for XccBootOrder {
 #[cfg(test)]
 mod tests {
     use carbide_test_support::value_scenarios;
+    use serde_json::json;
 
     use super::*;
+    use crate::test_support::Fixture;
 
     #[test]
     fn adapter_entries_are_the_http_ipv4_options_naming_the_mac() {
@@ -189,6 +214,62 @@ mod tests {
             }
             "already listed" { order(&["Network", "Hard Disk"]) => None }
             "not reported yet" { order(&[]) => None }
+        );
+    }
+
+    /// The current boot order carries the current and next OEM general and
+    /// network boot orders beside the standard one.
+    #[tokio::test]
+    async fn current_reports_the_oem_general_and_network_boot_orders() {
+        const SYSTEM: &str = "/redfish/v1/Systems/1";
+        const SETTINGS: &str = "/redfish/v1/Systems/1/Oem/Lenovo/BootSettings";
+        let order = |id: &str, current: &[&str], next: &[&str]| {
+            json!({"@odata.id": format!("{SETTINGS}/{id}"), "Id": id, "Name": id,
+                   "BootOrderCurrent": current, "BootOrderNext": next, "BootOrderSupported": current})
+        };
+        let bmc = Fixture::new("Lenovo", "", "1", "1")
+            .document(
+                SYSTEM,
+                json!({"@odata.id": SYSTEM, "Id": "1", "Name": "1",
+                       "Boot": {"BootOrder": []},
+                       "Oem": {"Lenovo": {"BootSettings": {"@odata.id": SETTINGS}}}}),
+            )
+            .document(
+                SETTINGS,
+                json!({"@odata.id": SETTINGS, "@odata.type": "#LenovoBootManagerCollection.LenovoBootManagerCollection", "Name": "Boot Settings",
+                       "Members": (["BootOrder.BootOrder", "BootOrder.NetworkBootOrder"]
+                           .map(|id| json!({"@odata.id": format!("{SETTINGS}/{id}")})))}),
+            )
+            .document(
+                &format!("{SETTINGS}/BootOrder.BootOrder"),
+                order(
+                    "BootOrder.BootOrder",
+                    &["Hard Disk", "Network"],
+                    &["Network", "Hard Disk"],
+                ),
+            )
+            .document(
+                &format!("{SETTINGS}/BootOrder.NetworkBootOrder"),
+                order("BootOrder.NetworkBootOrder", &["PXE IPv4"], &["HTTP IPv4"]),
+            )
+            .build()
+            .await;
+        let cx = bmc.cx().await;
+
+        let current = XccBootOrder.current(&cx).await.expect("boot order reads");
+
+        let oem = |name: &str, entries: &[&str]| OemBootOrder {
+            name: name.to_string(),
+            entries: entries.iter().map(ToString::to_string).collect(),
+        };
+        assert_eq!(
+            current.oem,
+            [
+                oem("General (current)", &["Hard Disk", "Network"]),
+                oem("General (next)", &["Network", "Hard Disk"]),
+                oem("Network (current)", &["PXE IPv4"]),
+                oem("Network (next)", &["HTTP IPv4"]),
+            ]
         );
     }
 }

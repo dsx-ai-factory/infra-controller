@@ -5,6 +5,7 @@
 
 use std::fmt::Write;
 
+use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::rack::RackGroupId;
 use clap::Parser;
 use color_eyre::eyre::WrapErr;
@@ -12,7 +13,6 @@ use model::nvlink_domain::NvLinkDomainMemberType;
 use prettytable::{Table, row};
 use rpc::admin_cli::OutputFormat;
 use rpc::forge;
-use uuid::Uuid;
 
 use crate::cfg::dispatch::Dispatch;
 use crate::cfg::run::Run;
@@ -21,11 +21,6 @@ use crate::errors::CarbideCliResult;
 use crate::{async_write, async_write_table_as_csv};
 
 #[derive(Parser, Debug, Dispatch)]
-// These inherited global flags are accepted for compatibility but do not affect this command.
-#[command(defer = |cmd| cmd.mut_args(|arg| match arg.get_id().as_str() {
-    "extended" | "sort_by" => arg.hide(true),
-    _ => arg,
-}))]
 pub(crate) enum Cmd {
     /// Create immutable domain membership without configuring hardware
     #[command(
@@ -107,7 +102,7 @@ Show one declaration:
 ")]
 pub(crate) struct Show {
     /// Declaration UUID, not an observed NMX-C domain UUID; omission lists all
-    id: Option<Uuid>,
+    id: Option<NvLinkDomainId>,
     /// Filter by external rack group ID; cannot be combined with a declaration ID
     #[arg(long, conflicts_with = "id")]
     rack_group_id: Option<RackGroupId>,
@@ -167,7 +162,7 @@ pub(crate) struct Delete {
     /// Declaration UUID. A missing declaration returns an error. Deleting
     /// does not change hardware or observed NVLink domains.
     #[arg(verbatim_doc_comment)]
-    id: Uuid,
+    id: NvLinkDomainId,
 }
 
 impl Run for Delete {

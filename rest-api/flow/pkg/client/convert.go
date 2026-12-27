@@ -22,7 +22,6 @@ func rackFromProto(r *pb.Rack) *types.Rack {
 	rack := &types.Rack{
 		Info:            deviceInfoFromProto(r.GetInfo()),
 		Location:        locationFromProto(r.GetLocation()),
-		NVLDomainIDs:    uuidsFromProto(r.GetNvlDomainIds()),
 		OperationStatus: phaseFromProto(r.GetOperationStatus()),
 	}
 	if r.GetOperationStatusDetails().GetTrayCountsByType() != nil {
@@ -52,7 +51,6 @@ func componentFromProto(c *pb.Component) *types.Component {
 		Position:        positionFromProto(c.GetPosition()),
 		ComponentID:     c.GetComponentId(),
 		RackID:          uuidFromProto(c.GetRackId()),
-		NVLDomainID:     uuidFromProto(c.GetNvlDomainId()),
 		PowerState:      c.GetPowerState(),
 	}
 
@@ -144,19 +142,6 @@ func uuidsFromProto(uuids []*pb.UUID) []uuid.UUID {
 		result = append(result, uuidFromProto(u))
 	}
 	return result
-}
-
-func nvlDomainFromProto(d *pb.NVLDomain) *types.NVLDomain {
-	if d == nil {
-		return nil
-	}
-
-	domain := &types.NVLDomain{}
-	if id := d.GetIdentifier(); id != nil {
-		domain.ID = uuidFromProto(id.GetId())
-		domain.Name = id.GetName()
-	}
-	return domain
 }
 
 func taskFromProto(t *pb.Task) *types.Task {
@@ -303,7 +288,6 @@ func rackToProto(r *types.Rack) *pb.Rack {
 	}
 	// OperationStatus and its details are deliberately omitted: this conversion builds a
 	// CreateExpectedRack request, while Flow owns the derived response field.
-	rack.NvlDomainIds = uuidsToProto(r.NVLDomainIDs)
 
 	if len(r.Components) > 0 {
 		rack.Components = make([]*pb.Component, 0, len(r.Components))
@@ -327,7 +311,6 @@ func componentToProto(c *types.Component) *pb.Component {
 		Position:        positionToProto(&c.Position),
 		ComponentId:     c.ComponentID,
 		RackId:          uuidToProto(c.RackID),
-		NvlDomainId:     uuidToProto(c.NVLDomainID),
 	}
 
 	if len(c.BMCs) > 0 {
@@ -407,37 +390,6 @@ func uuidToProto(id uuid.UUID) *pb.UUID {
 		return nil
 	}
 	return &pb.UUID{Id: id.String()}
-}
-
-func uuidsToProto(ids []uuid.UUID) []*pb.UUID {
-	result := make([]*pb.UUID, 0, len(ids))
-	for _, id := range ids {
-		result = append(result, uuidToProto(id))
-	}
-	return result
-}
-
-func nvlDomainToProto(d *types.NVLDomain) *pb.NVLDomain {
-	if d == nil {
-		return nil
-	}
-
-	return &pb.NVLDomain{
-		Identifier: &pb.Identifier{
-			Id:   uuidToProto(d.ID),
-			Name: d.Name,
-		},
-	}
-}
-
-func identifierToProto(id *types.Identifier) *pb.Identifier {
-	if id == nil {
-		return nil
-	}
-	return &pb.Identifier{
-		Id:   uuidToProto(id.ID),
-		Name: id.Name,
-	}
 }
 
 func paginationToProto(p *types.Pagination) *pb.Pagination {

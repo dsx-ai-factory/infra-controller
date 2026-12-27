@@ -203,7 +203,7 @@ fn group(id: &str) -> ExpectedRackGroup {
 }
 
 #[crate::sqlx_test]
-async fn legacy_members_require_positions_only_when_replaced(
+async fn members_can_be_replaced_without_positions(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = pool.txn_begin().await?;
@@ -223,13 +223,10 @@ async fn legacy_members_require_positions_only_when_replaced(
     update(&mut txn, &legacy).await?;
     let mut replacement = legacy.clone();
     replacement.racks[0].members[0].id = "replacement".into();
-    assert!(matches!(
-        update(&mut txn, &replacement).await,
-        Err(DatabaseError::InvalidArgument(_))
-    ));
+    update(&mut txn, &replacement).await?;
     assert_eq!(
-        find_by_rack_group_id(&mut txn, &legacy.rack_group_id).await?,
-        Some(legacy)
+        find_by_rack_group_id(&mut txn, &replacement.rack_group_id).await?,
+        Some(replacement.clone())
     );
     replacement.racks[0].members[0].position = Some(0);
     update(&mut txn, &replacement).await?;
@@ -260,7 +257,9 @@ async fn expected_rack_group_persistence(
         vec![expected.clone()]
     );
     // Declaration is independent of device discovery and rack ingestion.
-    create(&mut txn, &group("group-a")).await?;
+    let mut other = group("group-a");
+    other.racks.clear();
+    create(&mut txn, &other).await?;
     assert_eq!(
         find_ids(&mut txn).await?,
         vec![RackGroupId::new("group-a"), RackGroupId::new("group-b")]
@@ -313,5 +312,37 @@ async fn expected_rack_group_persistence(
         delete(&mut txn, &expected.rack_group_id).await,
         Err(DatabaseError::NotFoundError { .. })
     ));
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn concurrent_rack_group_claims_have_one_owner(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    async fn claim(pool: &sqlx::PgPool, id: &str) -> DatabaseResult<()> {
+        let mut txn = pool.txn_begin().await?;
+        create(&mut txn, &group(id)).await?;
+        txn.commit().await?;
+        Ok(())
+    }
+
+    let results = tokio::join!(claim(&pool, "first"), claim(&pool, "second"));
+    let (owner, loser, error) = match results {
+        (Ok(()), Err(error)) => ("first", "second", error),
+        (Err(error), Ok(())) => ("second", "first", error),
+        other => panic!("expected exactly one owner: {other:?}"),
+    };
+    let message = format!("rack rack-01 already belongs to expected rack group {owner}");
+    assert!(matches!(error, DatabaseError::InvalidArgument(reason) if reason == message));
+    let mut txn = pool.txn_begin().await?;
+    let mut empty = group(loser);
+    empty.racks.clear();
+    create(&mut txn, &empty).await?;
+    let error = update(&mut txn, &group(loser)).await.unwrap_err();
+    assert!(matches!(error, DatabaseError::InvalidArgument(reason) if reason == message));
+    assert_eq!(
+        find_by_rack_group_id(&mut txn, &empty.rack_group_id).await?,
+        Some(empty)
+    );
     Ok(())
 }

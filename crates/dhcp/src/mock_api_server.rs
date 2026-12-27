@@ -477,7 +477,7 @@ fn normalized_mac_key(mac_address: &str) -> String {
 impl Drop for MockAPIServer {
     // Stop the Hyper server
     fn drop(&mut self) {
-        let _ = self.tx.take().expect("missing tx").send(());
+        self.tx.take().expect("missing tx").send(()).ok();
         self.handle.abort();
     }
 }

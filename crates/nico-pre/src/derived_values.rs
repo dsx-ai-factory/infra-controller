@@ -224,20 +224,24 @@ pub(crate) fn derive(sd: &SiteDef, control_plane_dpu: bool) -> Derived {
         addresses: addresses(prefix),
     };
     let s = &n.segments;
-    let mut segments = vec![
-        seg(
-            "admin".into(),
-            &s.admin.prefix,
-            s.admin.gateway,
-            s.admin.mtu,
-        ),
-        seg(
-            "controlPlaneOob".into(),
-            &s.control_plane_oob.prefix,
-            s.control_plane_oob.gateway,
-            s.control_plane_oob.mtu,
-        ),
-    ];
+    let mut segments = vec![seg(
+        "admin".into(),
+        &s.admin.prefix,
+        s.admin.gateway,
+        s.admin.mtu,
+    )];
+    segments.extend(
+        s.control_plane_oob_labelled()
+            .into_iter()
+            .map(|(suffix, o)| {
+                seg(
+                    format!("controlPlaneOob{suffix}"),
+                    &o.prefix,
+                    o.gateway,
+                    o.mtu,
+                )
+            }),
+    );
     segments.extend(s.managed_host_bmc.iter().map(|b| {
         seg(
             format!("managedHostBmc {}", b.switch_name),
@@ -327,14 +331,14 @@ pub(crate) fn json(d: &Derived) -> eyre::Result<String> {
 /// The text form: one section per kind of value.
 pub(crate) fn text(d: &Derived) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "derived values for {}", d.site);
-    let _ = writeln!(out, "\nsite controllers");
+    writeln!(out, "derived values for {}", d.site).ok();
+    writeln!(out, "\nsite controllers").ok();
     for c in &d.site_controllers {
-        let _ = write!(out, "  nodeId {} {}:", c.node_id, c.host_name);
+        write!(out, "  nodeId {} {}:", c.node_id, c.host_name).ok();
         if d.control_plane_dpu {
             let show =
                 |v: Option<IpAddr>| v.map_or("outside the prefix".to_string(), |v| v.to_string());
-            let _ = writeln!(
+            writeln!(
                 out,
                 " ASN {} (the builder renders {}), DPU loopback {}, control-plane /31 DPU {} host {}",
                 c.asn.map_or("?".to_string(), |a| a.to_string()),
@@ -342,20 +346,22 @@ pub(crate) fn text(d: &Derived) -> String {
                 show(c.dpu_loopback),
                 show(c.dpu_address),
                 show(c.host_address)
-            );
+            )
+            .ok();
         } else if c.tor_peers.is_empty() {
-            let _ = writeln!(out, " no control-plane DPU, no ToR peers stated");
+            writeln!(out, " no control-plane DPU, no ToR peers stated").ok();
         } else {
-            let _ = writeln!(
+            writeln!(
                 out,
                 " no control-plane DPU, ToR peers {}",
                 c.tor_peers.join(", ")
-            );
+            )
+            .ok();
         }
     }
     let a = &d.asns;
-    let _ = writeln!(out, "\nASNs");
-    let _ = writeln!(
+    writeln!(out, "\nASNs").ok();
+    writeln!(
         out,
         "  MetalLB {}; range {}-{}; reserved in range {}",
         a.metallb,
@@ -366,16 +372,18 @@ pub(crate) fn text(d: &Derived) -> String {
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(", ")
-    );
-    let _ = writeln!(
+    )
+    .ok();
+    writeln!(
         out,
         "  per-DPU pool {} for {} DPUs ({:+} spare)",
         a.per_dpu_pool, a.dpus, a.spare
-    );
+    )
+    .ok();
     let l = &d.loopbacks;
-    let _ = writeln!(out, "\nloopbacks");
+    writeln!(out, "\nloopbacks").ok();
     if d.control_plane_dpu {
-        let _ = writeln!(
+        writeln!(
             out,
             "  control-plane DPUs: {} holds {} addresses for {} needed{}",
             l.control_plane_prefix,
@@ -384,39 +392,44 @@ pub(crate) fn text(d: &Derived) -> String {
             l.control_plane_used
                 .as_ref()
                 .map_or(String::new(), |u| format!("; taken {u}"))
-        );
+        )
+        .ok();
     } else {
-        let _ = writeln!(out, "  control-plane DPUs: none");
+        writeln!(out, "  control-plane DPUs: none").ok();
     }
     match &l.managed_pool {
         Some(m) => {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "  managed DPUs: {} holds {} addresses for {} DPUs",
                 m.stated_as, m.capacity, l.dpus
-            );
+            )
+            .ok();
         }
         None => {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "  managed DPUs: network.pools.dpuLoopback not stated (the TOML's [pools.lo-ip] is read by the check)"
-            );
+            )
+            .ok();
         }
     }
-    let _ = writeln!(
+    writeln!(
         out,
         "\nsegments (the reserved block is the TOML table's `reserve_first`, not read here)"
-    );
+    )
+    .ok();
     for s in &d.segments {
-        let _ = writeln!(
+        writeln!(
             out,
             "  {}: {} gateway {} mtu {} ({} addresses)",
             s.name, s.prefix, s.gateway, s.mtu, s.addresses
-        );
+        )
+        .ok();
     }
-    let _ = writeln!(out, "\nservice VIPs");
+    writeln!(out, "\nservice VIPs").ok();
     for v in &d.service_vips {
-        let _ = writeln!(
+        writeln!(
             out,
             "  {} {} {}",
             v.source,
@@ -426,7 +439,8 @@ pub(crate) fn text(d: &Derived) -> String {
                 (Some(p), false) => format!("OUTSIDE {p}"),
                 (None, _) => "no pool stated for its family".to_string(),
             }
-        );
+        )
+        .ok();
     }
     out
 }
@@ -438,6 +452,41 @@ mod tests {
     use crate::fixture::Example;
     use crate::harness::Ctx;
     use crate::register::Register;
+
+    /// A site with several control-plane OOB segments lists each, named by its prefix; one
+    /// segment keeps the name `controlPlaneOob`.
+    #[test]
+    fn control_plane_oob_segments_are_named_by_prefix_when_there_are_several() {
+        let names = |ex: &Example| {
+            let sd = crate::sitedef::load(&ex.path("site-def.yaml")).expect("loads");
+            derive(&sd, true)
+                .segments
+                .into_iter()
+                .filter(|s| s.name.starts_with("controlPlaneOob"))
+                .map(|s| (s.name, s.prefix))
+                .collect::<Vec<_>>()
+        };
+        let one = Example::new();
+        assert_eq!(
+            names(&one),
+            [("controlPlaneOob".to_string(), "10.10.248.48/28".to_string())]
+        );
+        let two = Example::new();
+        two.splice("site-def.yaml", "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]", "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }, { prefix: 10.10.249.48/28, gateway: 10.10.249.62, mtu: 1500 }]");
+        assert_eq!(
+            names(&two),
+            [
+                (
+                    "controlPlaneOob[10.10.248.48/28]".to_string(),
+                    "10.10.248.48/28".to_string()
+                ),
+                (
+                    "controlPlaneOob[10.10.249.48/28]".to_string(),
+                    "10.10.249.48/28".to_string()
+                ),
+            ]
+        );
+    }
 
     /// The values for the example copy `ex`, and what `check` observes on the same copy.
     fn derive_and_observe(ex: &Example, check: &str) -> (Derived, String) {

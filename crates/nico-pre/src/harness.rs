@@ -106,7 +106,56 @@ impl Check {
 
 /// Runs a table against a site. `only` non-empty restricts to those ids;
 /// `skip` removes ids. Each check gets its own row whatever happens inside it.
+///
+/// On a terminal, one line per check goes to the controlling terminal as the check starts, so a
+/// run through slow SSH hops shows which check it is in. The report is printed only after the
+/// last check. The lines go to `/dev/tty`, as the password prompts do, so they show when the
+/// output is piped to `tee` and never reach the report, a file or a pipe; with no controlling
+/// terminal there are none.
 pub(crate) fn run(checks: &[Check], ctx: &Ctx, only: &[String], skip: &[String]) -> Vec<Row> {
+    use std::io::Write as _;
+    // The unit tests run checklists too; their progress is not for the developer's terminal.
+    let mut tty = if cfg!(test) {
+        None
+    } else {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/tty")
+            .ok()
+    };
+    run_with_progress(checks, ctx, only, skip, &mut |n, total, id| {
+        if let Some(tty) = tty.as_mut() {
+            writeln!(tty, "[{n}/{total}] {id}").ok();
+        }
+    })
+}
+
+/// `run`, calling `progress(position, total, id)` just before each selected check runs.
+fn run_with_progress(
+    checks: &[Check],
+    ctx: &Ctx,
+    only: &[String],
+    skip: &[String],
+    progress: &mut dyn FnMut(usize, usize, &str),
+) -> Vec<Row> {
+    let mut rows = argument_rows(checks, only, skip);
+    let selected: Vec<&Check> = checks
+        .iter()
+        .filter(|c| only.is_empty() || only.iter().any(|o| o == c.id))
+        .filter(|c| !skip.iter().any(|s| s == c.id))
+        .collect();
+    let total = selected.len();
+    for (i, c) in selected.into_iter().enumerate() {
+        progress(i + 1, total, c.id);
+        rows.push(run_one(c, ctx));
+    }
+    rows
+}
+
+/// The tool errors in `--only` and `--skip` against `checks`: an id that names no check, and an id
+/// in both lists. A wrapper that selects among the checks by scope calls this with the whole
+/// table, so an argument error is reported whatever the scope leaves out.
+pub(crate) fn argument_rows(checks: &[Check], only: &[String], skip: &[String]) -> Vec<Row> {
     // An id that names no check is a tool error, not a quiet no-op: a misspelled
     // `--only` would otherwise run nothing and exit 0.
     let mut rows: Vec<Row> = only
@@ -131,13 +180,6 @@ pub(crate) fn run(checks: &[Check], ctx: &Ctx, only: &[String], skip: &[String])
         )
         .with_fix("drop it from one of the two lists")
     }));
-    rows.extend(
-        checks
-            .iter()
-            .filter(|c| only.is_empty() || only.iter().any(|o| o == c.id))
-            .filter(|c| !skip.iter().any(|s| s == c.id))
-            .map(|c| run_one(c, ctx)),
-    );
     rows
 }
 
@@ -280,5 +322,60 @@ mod tests {
             "an id in both lists is a tool error"
         );
         assert!(rows[0].observed.contains("both"));
+    }
+
+    #[test]
+    fn progress_is_reported_before_each_selected_check_runs() {
+        use std::sync::Mutex;
+        static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        fn first(_: &Ctx) -> eyre::Result<Outcome> {
+            EVENTS.lock().unwrap().push("ran t.a".into());
+            Ok(Outcome::Pass("ok".into()))
+        }
+        fn second(_: &Ctx) -> eyre::Result<Outcome> {
+            EVENTS.lock().unwrap().push("ran t.b".into());
+            Ok(Outcome::Pass("ok".into()))
+        }
+        fn third(_: &Ctx) -> eyre::Result<Outcome> {
+            EVENTS.lock().unwrap().push("ran t.c".into());
+            Ok(Outcome::Pass("ok".into()))
+        }
+        let table = [
+            Check {
+                id: "t.a",
+                expected: "a",
+                detail: "",
+                run: Some(first),
+            },
+            Check {
+                id: "t.b",
+                expected: "b",
+                detail: "",
+                run: Some(second),
+            },
+            Check {
+                id: "t.c",
+                expected: "c",
+                detail: "",
+                run: Some(third),
+            },
+        ];
+        let sd = crate::sitedef::parse(include_str!("../examples/site-def.yaml")).unwrap();
+        let dec = crate::gate::effective_decisions(&sd, Register::builtin());
+        let ctx = ctx_for(&sd, &dec);
+        run_with_progress(
+            &table,
+            &ctx,
+            &[],
+            &["t.b".to_string()],
+            &mut |n, total, id| {
+                EVENTS.lock().unwrap().push(format!("{n}/{total} {id}"));
+            },
+        );
+        assert_eq!(
+            *EVENTS.lock().unwrap(),
+            ["1/2 t.a", "ran t.a", "2/2 t.c", "ran t.c"],
+            "a skipped check is neither counted nor announced; each line precedes its check"
+        );
     }
 }

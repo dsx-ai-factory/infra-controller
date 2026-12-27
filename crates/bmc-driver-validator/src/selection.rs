@@ -164,11 +164,12 @@ impl Selection {
             if selecting.is_empty() {
                 note.push_str("; no compiled rule selects this driver");
             } else {
-                let _ = write!(
+                write!(
                     note,
                     "; compiled for rule {}, which does not match this BMC",
                     selecting.join(", ")
-                );
+                )
+                .ok();
             }
         }
         note

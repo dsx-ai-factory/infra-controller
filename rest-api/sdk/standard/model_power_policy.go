@@ -146,19 +146,32 @@ func (o PowerPolicy) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *PowerPolicy) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varPowerPolicy := _PowerPolicy{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varPowerPolicy)
+
+	if err != nil {
+		return err
+	}
+
+	*o = PowerPolicy(varPowerPolicy)
+
+	return err
+}
+
+func (o *PowerPolicy) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"status",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into PowerPolicy")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -174,17 +187,13 @@ func (o *PowerPolicy) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varPowerPolicy := _PowerPolicy{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varPowerPolicy)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varPowerPolicy)
 	if err != nil {
 		return err
 	}
 
 	*o = PowerPolicy(varPowerPolicy)
-
-	return err
+	return nil
 }
 
 type NullablePowerPolicy struct {

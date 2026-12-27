@@ -395,6 +395,7 @@ func testAuditSetupSchema(t *testing.T, dbSession *cdb.Session) {
 }
 
 func Test_Audit(t *testing.T) {
+	t.Setenv("NO_AUDIT", "false")
 	cfg := common.GetTestConfig()
 
 	dbSession := cdbu.GetTestDBSession(t, true)
@@ -412,8 +413,8 @@ func Test_Audit(t *testing.T) {
 
 	srv := InitAPIServer(cfg, dbSession, tc, tnc, scp, nil)
 
-	// Larger than the 5 MiB Echo captures by default, within the API body limit.
-	largeName := strings.Repeat("a", 6<<20)
+	// The JSON envelope and value together fill the 10 MB request limit.
+	largeName := strings.Repeat("a", 10_000_000-len(`{"name":""}`))
 
 	tests := []struct {
 		name    string
@@ -429,14 +430,14 @@ func Test_Audit(t *testing.T) {
 			},
 		},
 		{
-			name:    "records a valid body larger than the Echo default capture in full",
+			name:    "records a valid body at the request limit in full",
 			orgName: "auditlargebody",
 			body:    []byte(`{"name":"` + largeName + `"}`),
 			check: func(t *testing.T, body map[string]interface{}) {
 				assert.NotContains(t, body, "jsonParseFailed")
 				name, ok := body["name"].(string)
 				require.True(t, ok)
-				assert.Equal(t, len(largeName), len(name))
+				assert.Equal(t, largeName, name)
 			},
 		},
 	}
@@ -461,9 +462,11 @@ func Test_Audit(t *testing.T) {
 }
 
 func Test_BodyLimit(t *testing.T) {
+	t.Setenv("NO_AUDIT", "false")
 	cfg := common.GetTestConfig()
 	dbSession := cdbu.GetTestDBSession(t, true)
 	defer dbSession.Close()
+	testAuditSetupSchema(t, dbSession)
 
 	tc := &tmocks.Client{}
 	tnc := &tmocks.NamespaceClient{}
@@ -482,7 +485,7 @@ func Test_BodyLimit(t *testing.T) {
 	}{
 		{
 			name:       "rejects a sized body over the limit",
-			body:       bytes.NewReader(make([]byte, cutil.MaxRequestBodyBytes+1)),
+			body:       bytes.NewReader(make([]byte, 10_000_001)),
 			wantStatus: http.StatusRequestEntityTooLarge,
 		},
 		{
@@ -492,12 +495,12 @@ func Test_BodyLimit(t *testing.T) {
 		},
 		{
 			name:       "rejects a chunked body over the limit",
-			body:       io.MultiReader(bytes.NewReader(make([]byte, cutil.MaxRequestBodyBytes+1))),
+			body:       io.MultiReader(bytes.NewReader(make([]byte, 10_000_001))),
 			wantStatus: http.StatusRequestEntityTooLarge,
 		},
 		{
 			name:       "accepts a chunked body at the limit",
-			body:       io.MultiReader(bytes.NewReader(make([]byte, cutil.MaxRequestBodyBytes))),
+			body:       io.MultiReader(bytes.NewReader(make([]byte, 10_000_000))),
 			wantStatus: http.StatusUnauthorized,
 		},
 	}

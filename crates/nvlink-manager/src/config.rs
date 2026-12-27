@@ -146,8 +146,8 @@ pub struct SwitchReachabilityConfig {
     #[serde(default = "SwitchReachabilityConfig::default_nvos_port")]
     pub nvos_port: u16,
 
-    /// TCP port probed on primary switches for the NMX-T telemetry listener.
-    /// Defaults to 9352.
+    /// TCP port probed for NMX-T reachability on primary switches.
+    /// Defaults to the NMX-T management port, `9351`.
     #[serde(default = "SwitchReachabilityConfig::default_nmx_t_port")]
     pub nmx_t_port: u16,
 
@@ -181,7 +181,7 @@ impl SwitchReachabilityConfig {
     }
 
     pub const fn default_nmx_t_port() -> u16 {
-        9352
+        9351
     }
 
     pub const fn default_max_concurrent_switches() -> std::num::NonZeroUsize {
@@ -523,7 +523,7 @@ mod test {
         assert_eq!(defaults.run_interval, std::time::Duration::from_secs(60));
         assert_eq!(defaults.unreachable_alert_after.get(), 3);
         assert_eq!(defaults.probe_timeout, std::time::Duration::from_secs(10));
-        assert_eq!((defaults.nvos_port, defaults.nmx_t_port), (443, 9352));
+        assert_eq!((defaults.nvos_port, defaults.nmx_t_port), (443, 9351));
         assert_eq!(defaults.max_concurrent_switches.get(), 32);
 
         value_scenarios!(
@@ -564,6 +564,29 @@ mod test {
 
             "unknown keys are rejected" {
                 r#"{"switch_reachability": {"nmxt_port": 1}}"# => None,
+            }
+        );
+    }
+
+    #[test]
+    fn switch_reachability_management_port_defaults_and_overrides() {
+        value_scenarios!(
+            run = |json: &str| {
+                serde_json::from_str::<NvLinkConfig>(json)
+                    .unwrap()
+                    .switch_reachability
+                    .nmx_t_port
+            };
+            "omitted section uses the management port" {
+                r#"{}"# => 9351,
+            }
+
+            "omitted port uses the management port" {
+                r#"{"switch_reachability": {"enabled": true}}"# => 9351,
+            }
+
+            "explicit port is preserved" {
+                r#"{"switch_reachability": {"nmx_t_port": 9352}}"# => 9352,
             }
         );
     }

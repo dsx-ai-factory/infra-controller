@@ -9,11 +9,7 @@ nico-admin-cli-machine-show - Display Machine information
 ## SYNOPSIS
 
 ```text
-nico-admin-cli machine show [--help] [-a|--all]
-[-d|--dpus] [-h|--hosts]
-[-t|--instance-type-id] [-c|--history-count]
-[--max-width] [--columns] [--extended]
-[--sort-by] [MACHINE]
+nico-admin-cli machine show [OPTIONS] [MACHINE]
 ```
 
 ## DESCRIPTION
@@ -73,17 +69,9 @@ column in the table's normal order. The unlabeled health-flag column
 header text to select by. An unmatched COLUMN is ignored with a warning
 listing the valid headers for this invocation.
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
 `--sort-by <SORT_BY> [default: primary-id]`
 
-Sort output by specified field
+Sort list output by the specified field
 
 *Possible values:*
 

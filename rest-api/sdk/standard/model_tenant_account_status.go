@@ -43,15 +43,8 @@ func (v *TenantAccountStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := TenantAccountStatus(value)
-	for _, existing := range AllowedTenantAccountStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid TenantAccountStatus", value)
+	*v = TenantAccountStatus(value)
+	return nil
 }
 
 // NewTenantAccountStatusFromValue returns a pointer to a valid TenantAccountStatus

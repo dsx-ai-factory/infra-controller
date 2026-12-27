@@ -86,7 +86,7 @@ func (in *instanceRun) labels(scope []int, remove bool) (time.Time, error) {
 		out, err := in.send("labels", http.MethodPatch, "machine/"+host.RestID, map[string]any{"labels": labels}, 0, host.ID)
 		last = out.RepliedAt
 		if err != nil {
-			err = errors.Join(err, in.refresh())
+			err = errors.Join(err, in.refreshOnce(in.end))
 			return last, err
 		}
 	}
@@ -102,12 +102,27 @@ func (in *instanceRun) settleLabel(host CohortHost, op uint64, remove bool, afte
 	ctx, cancel := context.WithDeadline(in.ctx, until)
 	defer cancel()
 	unsettled := instanceIssue("label read-back window ended without fresh absence proof")
+	var lastPending error
+	pause := func() error {
+		err := waitInstance(ctx, in.t.cfg.Probe.PollSeconds, in.healthStop)
+		if err != nil && !errors.Is(err, errSafetyStop) && in.ctx.Err() == nil && time.Now().Before(in.end) {
+			return errors.Join(unsettled, lastPending)
+		}
+		return err
+	}
 	for {
 		if !time.Now().Before(until) && in.ctx.Err() == nil && time.Now().Before(in.end) {
-			return unsettled
+			return errors.Join(unsettled, lastPending)
 		}
-		if err := in.refresh(until); err != nil {
-			return err
+		if err := in.refreshOnce(until); err != nil {
+			if !isPending(err) {
+				return err
+			}
+			lastPending = err
+			if err = pause(); err != nil {
+				return err
+			}
+			continue
 		}
 		row := in.latest.rest[host.ID]
 		if row.RestMachine == nil || row.ID != host.RestID {
@@ -128,10 +143,7 @@ func (in *instanceRun) settleLabel(host CohortHost, op uint64, remove bool, afte
 				return in.w.SettleLabel(in.ctx, op, proof)
 			}
 		}
-		if err := waitInstance(ctx, in.t.cfg.Probe.PollSeconds, in.healthStop); err != nil {
-			if !errors.Is(err, errSafetyStop) && in.ctx.Err() == nil && time.Now().Before(in.end) {
-				return unsettled
-			}
+		if err := pause(); err != nil {
 			return err
 		}
 	}

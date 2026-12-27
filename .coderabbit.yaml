@@ -32,6 +32,18 @@ reviews:
         Use the conventional commit format `type(scope): Summary`, with an
         optional scope and `!` before the colon for a breaking change. The title
         becomes the squash commit subject.
+    custom_checks:
+      - name: "Pull request scope"
+        mode: "warning"
+        uses_linked_issues: false
+        instructions: >-
+          Read the "Pull request scope" section of AGENTS.md at the repository
+          root and apply it to this pull request. Classify each changed path
+          into its review domain using that section's table and rules. Fail when
+          the pull request touches more than two domains: name each domain with
+          its changed paths and propose separate pull requests, ordered so
+          providers land before their consumers. Separate commits within this
+          pull request are not a split. Pass otherwise.
   tools:
     # Its only finding here is CKV_OPENAPI_5 on spec.yaml, attached to unrelated comments.
     checkov:
@@ -80,7 +92,9 @@ reviews:
         Do not request unrelated fixes, speculative hardening, style rewrites,
         or documentation that only repeats names or types. Report missing docs
         when needed to use a supported interface correctly: behavior, constraints,
-        defaults, side effects, errors, or valid command examples. Request a test
+        defaults, side effects, errors, or valid command examples. Do not report
+        missing docs on a pull request that links the documentation pull request
+        covering them. Request a test
         only for a specific changed contract or failure boundary not protected
         by retained coverage; name the regression it catches. Do not repeat
         compiler, formatter, or linter diagnostics already reported by CI.

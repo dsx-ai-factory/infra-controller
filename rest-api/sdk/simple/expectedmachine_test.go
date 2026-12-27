@@ -255,13 +255,18 @@ func TestExpectedMachineFromStandard(t *testing.T) {
 	}{
 		{
 			name:     "BMC credential retention is read",
-			response: standard.ExpectedMachine{RetainBmcCredentials: true},
+			response: standard.ExpectedMachine{RetainBmcCredentials: standard.PtrBool(true)},
 			want:     ExpectedMachine{RetainBmcCredentials: true},
 		},
 		{
 			name:     "DPU policy is read",
-			response: standard.ExpectedMachine{DpuPolicy: "Ignore"},
+			response: standard.ExpectedMachine{DpuPolicy: standard.PtrString("Ignore")},
 			want:     ExpectedMachine{DpuPolicy: "Ignore"},
+		},
+		{
+			name:     "older server omitting DPU policy and BMC credential retention defaults cleanly",
+			response: standard.ExpectedMachine{},
+			want:     ExpectedMachine{RetainBmcCredentials: false, DpuPolicy: ""},
 		},
 	}
 	for _, tt := range tests {

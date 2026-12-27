@@ -92,10 +92,11 @@ func TestDpuMachineUnmarshalJSON(t *testing.T) {
 		require.Equal(t, "dpu-vni", machine.DpuNetworkConfig.VniDevice)
 	})
 
-	t.Run("requires schema fields", func(t *testing.T) {
+	t.Run("tolerates omitted schema fields from older servers", func(t *testing.T) {
 		withoutState := strings.Replace(response, "\t\t\"state\": \"Ready\",\n", "", 1)
 
 		var machine DpuMachine
-		require.Error(t, json.Unmarshal([]byte(withoutState), &machine))
+		require.NoError(t, json.Unmarshal([]byte(withoutState), &machine))
+		require.Empty(t, machine.State)
 	})
 }

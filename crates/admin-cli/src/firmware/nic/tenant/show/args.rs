@@ -24,8 +24,7 @@ the firmware subcommand. JSON/YAML returns one object with tenant_org_id, \
 profile_id, and config_version; an unset profile is null. Table/CSV returns Tenant \
 Org ID, Tenant Version, and Profile ID, with an empty profile cell when unset. \
 Output defaults to stdout. --output requires a path that does not exist and \
-creates it before the read, even if the read fails. --sort-by and --extended \
-have no effect.",
+creates it before the read, even if the read fails.",
     after_long_help = "\
 EXAMPLES:
 

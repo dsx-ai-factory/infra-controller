@@ -12,7 +12,7 @@ nico-admin-cli-machine-validation-tests-show - Show tests
 nico-admin-cli machine-validation tests show
 [-t|--test-id] [-p|--platforms]
 [-c|--contexts] [--show-un-verfied] [--extended]
-[--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -39,25 +39,11 @@ List unverfied tests also.
 
 `--extended`
 
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+Include additional details in the output
 
 `-h, --help`
 
-Print help (see a summary with '-h')
+Print help
 
 ---
 

@@ -38,6 +38,10 @@ pub enum LoopManager {
     MachineValidationManager,
     /// The managed-host-state republisher's MQTT sweep (`nico-api`).
     ManagedHostStateRepublisher,
+    /// The attestation message publisher's MQTT pass (`nico-api`).
+    AttestationPublisher,
+    /// The attestation message republisher's MQTT sweep (`nico-api`).
+    AttestationRepublisher,
     /// The BMC endpoint discovery pass (`nico-hardware-health`).
     HealthDiscovery,
 }

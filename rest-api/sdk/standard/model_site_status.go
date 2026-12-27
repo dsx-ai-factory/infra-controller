@@ -41,15 +41,8 @@ func (v *SiteStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := SiteStatus(value)
-	for _, existing := range AllowedSiteStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid SiteStatus", value)
+	*v = SiteStatus(value)
+	return nil
 }
 
 // NewSiteStatusFromValue returns a pointer to a valid SiteStatus

@@ -1103,7 +1103,10 @@ impl MachineCreator {
     // TODO(txn_held_across_await):
     // There's a false positive with the way the function is rewritten by the tracing::instrument
     // macro, the lint needs fixing to detect this.
-    #[allow(txn_held_across_await)]
+    #[allow(
+        txn_held_across_await,
+        reason = "false positive from tracing::instrument macro rewrite; tracked in TODO above"
+    )]
     #[tracing::instrument(skip_all, name = "ingest_dpu")]
     // Prepared loopbacks and ASN attach after all host interfaces exist.
     // An existing row needs no insertion.

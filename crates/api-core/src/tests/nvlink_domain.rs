@@ -58,8 +58,9 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
     let lifecycle = domain.status.as_ref().unwrap().lifecycle.as_ref().unwrap();
     assert_eq!(lifecycle.state, r#"{"state":"created"}"#);
     assert!(domain.deleted.is_none());
-    let id = domain.id.as_ref().unwrap().value.parse().unwrap();
-    let snapshot = db::nvlink_domain::lifecycle::find_snapshot(&pool, id)
+    let id: carbide_uuid::nvlink::NvLinkDomainId =
+        domain.id.as_ref().unwrap().value.parse().unwrap();
+    let snapshot = db::nvlink_domain::lifecycle::find_snapshot(&pool, &id)
         .await
         .unwrap()
         .unwrap();
@@ -102,9 +103,7 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
     for ids in [
         vec![],
         vec![domain.id.clone().unwrap(); env.api.runtime_config.max_find_by_ids as usize + 1],
-        vec![rpc::common::Uuid {
-            value: "invalid".into(),
-        }],
+        vec![rpc::common::Uuid { value: " ".into() }],
     ] {
         assert_eq!(
             env.api
@@ -119,7 +118,7 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
         .delete_nv_link_domain(Request::new(lookup.clone()))
         .await
         .unwrap();
-    let deleting = db::nvlink_domain::lifecycle::find_snapshot(&pool, id)
+    let deleting = db::nvlink_domain::lifecycle::find_snapshot(&pool, &id)
         .await
         .unwrap()
         .unwrap();
@@ -148,7 +147,16 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
             &env.api.instrumentation,
         )
         .processor_id("domain-api-test".into())
-        .services(Arc::new(NvLinkDomainStateHandlerServices { db_pool: pool }))
+        .services(Arc::new(NvLinkDomainStateHandlerServices {
+            db_pool: pool,
+            rack_profiles: Default::default(),
+            firmware_object_fetcher: Arc::new(reqwest::Client::new()),
+            credential_manager: env.test_credential_manager.clone(),
+            rack_firmware_update_manager: None,
+            nvos_update_manager: None,
+            component_manager: None,
+            switch_mtls_services: Vec::new(),
+        }))
         .state_handler(Arc::new(NvLinkDomainStateHandler))
         .build_for_manual_iterations(CancellationToken::new())
         .unwrap();
@@ -186,4 +194,90 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
         observed.state_reason.unwrap().outcome,
         forge::ControllerStateOutcome::Transition as i32
     );
+}
+
+#[crate::sqlx_test()]
+async fn domain_status_reports_discovered_members(pool: sqlx::PgPool) {
+    use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
+    use carbide_uuid::switch::{SwitchId, SwitchIdSource, SwitchType};
+
+    let env = create_test_env(pool.clone()).await;
+    let host = MachineId::new(MachineIdSource::Tpm, [1; 32], MachineType::Host);
+    let switch = SwitchId::new(SwitchIdSource::Tpm, [2; 32], SwitchType::NvLink);
+    sqlx::raw_sql(
+        r#"INSERT INTO expected_rack_groups (rack_group_id, topology, racks)
+        VALUES ('group', 'topology', '[{"rack_id":"rack","members":[]}]');
+        INSERT INTO racks (id) VALUES ('rack');"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO machines (id, dpf, rack_id, slot_number, controller_state)
+        VALUES ($1, '{}', 'rack', 1, '{\"state\":\"ready\"}')",
+    )
+    .bind(host)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO switches (id, name, config, rack_id, slot_number, controller_state)
+        VALUES ($1, 'switch', '{}', 'rack', 2, '{\"state\":\"created\"}')",
+    )
+    .bind(switch)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let member = |slot, kind: &str| forge::NvLinkDomainMember {
+        rack_index: Some(0),
+        slot_index: Some(slot),
+        component_type: kind.into(),
+    };
+    let created = env
+        .api
+        .create_nv_link_domain(Request::new(forge::CreateNvLinkDomainRequest {
+            rack_group_id: Some("group".parse().unwrap()),
+            name: None,
+            // Slot 3 is undiscovered and contributes no ID.
+            members: vec![
+                member(1, "Compute"),
+                member(2, "Switch"),
+                member(3, "Compute"),
+            ],
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let fetched = env
+        .api
+        .get_nv_link_domain(Request::new(forge::NvLinkDomainRequest {
+            id: created.id.clone(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let listed = env
+        .api
+        .find_nv_link_domains_by_ids(Request::new(forge::NvLinkDomainsByIdsRequest {
+            ids: vec![created.id.unwrap()],
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .domains;
+    use forge::nv_link_domain_discovered_member::Tray;
+    let expected = vec![
+        forge::NvLinkDomainDiscoveredMember {
+            member: Some(member(1, "Compute")),
+            tray: Some(Tray::MachineId(host)),
+        },
+        forge::NvLinkDomainDiscoveredMember {
+            member: Some(member(2, "Switch")),
+            tray: Some(Tray::SwitchId(switch)),
+        },
+    ];
+    for domain in [fetched, listed.into_iter().next().unwrap()] {
+        assert_eq!(domain.status.unwrap().discovered_members, expected);
+    }
 }

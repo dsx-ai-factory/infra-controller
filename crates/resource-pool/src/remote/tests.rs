@@ -36,6 +36,7 @@ use crate::grpc::test_server::{
     Fault, FaultProvider, Gate, MalformedResponse, TestServer, bounded, pool, provider,
 };
 use crate::grpc::{GrpcResourcePoolBackend, GrpcResourcePoolError};
+use crate::provider::ResourcePoolProvider;
 use crate::value::ResourcePoolEligibility;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -159,15 +160,19 @@ impl Harness {
         }
     }
 
-    // Recreate the coordinator while sharing its database, provider, client,
-    // and work-lock manager.
+    // Most restarts reuse the gRPC client. A recovery test can supply another
+    // client for the same provider while keeping Core's database and locks.
     fn restarted(&self) -> RemoteResourcePool {
+        self.restarted_with(self.client.clone())
+    }
+
+    fn restarted_with(&self, provider: ResourcePoolProvider) -> RemoteResourcePool {
         RemoteResourcePool::new(
             self.database.clone(),
             carbide_instrument::Instrumentation::noop(),
             self.work_locks.clone(),
             self.request.pool.authority_id.clone(),
-            self.client.clone(),
+            provider,
         )
     }
 
@@ -287,6 +292,8 @@ fn assignment(record: &ResourcePoolAllocation) -> &AllocationAssignment {
     value
 }
 
+/// A lost gRPC allocation reply leaves durable intent without a result. A direct
+/// provider on restart recovers the same assignment without allocating again.
 #[carbide_macros::sqlx_test]
 async fn lost_reply_and_restart_recover_one_assignment(database: PgPool) -> TestResult {
     let gate = Arc::new(Gate::default());
@@ -309,12 +316,22 @@ async fn lost_reply_and_restart_recover_one_assignment(database: PgPool) -> Test
         () = bounded(gate.entered.notified()) => {}
     }
     let committed = harness.fault.committed.lock().unwrap().clone().unwrap();
-    assert_eq!(harness.saved().await.state, AllocationState::Pending);
+    let pending_record = harness.saved().await;
+    assert_eq!(pending_record.state, AllocationState::Pending);
+    assert!(matches!(
+        &pending_record.source,
+        AllocationSource::Remote { result: None, .. }
+    ));
+    assert_eq!(committed.operation, Some(wire::operation(&pending_record)?));
     // The caller dies after provider commitment, bypassing normal abandonment.
     drop(pending);
-    let restarted = harness.restarted();
+    let restarted = harness.restarted_with(ResourcePoolProvider::in_process(
+        ResourcePoolBackendKind::Grpc,
+        harness.fault.clone(),
+    )?);
     bounded(restarted.reconcile(harness.request.request_id, &harness.cancel)).await?;
     let saved = harness.saved().await;
+    assert_eq!(saved.allocation_id, pending_record.allocation_id);
     assert_eq!(saved.state, AllocationState::Pending);
     assert_eq!(assignment(&saved).allocation_id, committed.allocation_id);
     let recovered = bounded(restarted.allocate_exact(
@@ -516,6 +533,8 @@ async fn lost_cancel_reply_is_confirmed_after_restart(database: PgPool) -> TestR
     Ok(())
 }
 
+/// A gRPC reservation remains held during pending cleanup. An in-process
+/// restart confirms cleanup of the same saved Core request without reallocating.
 #[carbide_macros::sqlx_test]
 async fn pending_cleanup_survives_restart_and_keeps_the_reservation(
     database: PgPool,
@@ -594,7 +613,10 @@ async fn pending_cleanup_survives_restart_and_keeps_the_reservation(
         matches!(error, GrpcResourcePoolError::Rpc(status) if status.code() == Code::FailedPrecondition)
     );
     drop(restarted);
-    let restarted = harness.restarted();
+    let restarted = harness.restarted_with(ResourcePoolProvider::in_process(
+        ResourcePoolBackendKind::Grpc,
+        harness.fault.clone(),
+    )?);
     // `Cancel` still returns `Pending`. The provider finishes cleanup before
     // the following `Recover`, and this iteration must save that confirmation.
     complete_before_recover.store(true, Ordering::SeqCst);
@@ -611,6 +633,8 @@ async fn pending_cleanup_survives_restart_and_keeps_the_reservation(
     );
     assert_eq!(harness.fault.cancel_calls.load(Ordering::SeqCst), 3);
     assert_eq!(harness.fault.recover_calls.load(Ordering::SeqCst), 2);
+    // Only the original grant and rejected competing request attempted allocation.
+    assert_eq!(harness.fault.allocation_calls.load(Ordering::SeqCst), 2);
     drop(restarted);
     harness.stop().await;
     Ok(())

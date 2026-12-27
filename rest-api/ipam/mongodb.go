@@ -11,18 +11,23 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 const dbIndex = `prefix.cidr`
 const versionKey = `version`
 
+// MongoConfig selects the prefix collection and MongoDB driver v2 client options.
 type MongoConfig struct {
-	DatabaseName       string
-	CollectionName     string
+	// DatabaseName is the database containing the prefix collection.
+	DatabaseName string
+	// CollectionName is the collection in which CIDRs must be unique.
+	CollectionName string
+	// MongoClientOptions uses `go.mongodb.org/mongo-driver/v2/mongo/options`.
 	MongoClientOptions *options.ClientOptions
 }
 
@@ -31,19 +36,37 @@ type mongodb struct {
 	lock sync.RWMutex
 }
 
+// NewMongo opens storage on MongoDB 4.4 or later. It checks the connection and
+// ensures the unique CIDR index using `ctx` before returning usable storage.
+// Initialization failures return nil storage and the original error.
 func NewMongo(ctx context.Context, config MongoConfig) (Storage, error) {
-	return newMongo(ctx, config)
+	storage, err := newMongo(ctx, config)
+	if err != nil {
+		// A nil `*mongodb` inside `Storage` would leave a non-nil interface.
+		return nil, err
+	}
+	return storage, nil
 }
 
 func (m *mongodb) Name() string {
 	return "mongodb"
 }
 
-func newMongo(ctx context.Context, config MongoConfig) (*mongodb, error) {
-	m, err := mongo.Connect(ctx, config.MongoClientOptions)
+func newMongo(ctx context.Context, config MongoConfig) (_ *mongodb, err error) {
+	m, err := mongo.Connect(config.MongoClientOptions)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			// Give `Disconnect` its own 10-second driver budget; `ctx` may already
+			// be canceled. Cleanup is best effort so the initialization error
+			// survives. The budget is not a hard wall-clock bound.
+			cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = m.Disconnect(cleanup)
+		}
+	}()
 
 	err = m.Ping(ctx, nil)
 	if err != nil {

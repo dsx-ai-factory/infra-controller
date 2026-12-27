@@ -20,7 +20,6 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::task::JoinSet;
 
 use super::super::MachineUpdateManager;
-use super::super::nic_firmware::NicFirmwareUpdate;
 use super::*;
 use crate::tests::wait_for_blocked_query;
 
@@ -637,22 +636,27 @@ async fn completed_events_follow_the_manager_cleanup_commit(pool: sqlx::PgPool) 
     Ok(())
 }
 
-/// A persisted NIC workflow excludes host admission while an update slot stays unused.
+/// Host firmware skips an active NIC operation and a combined claim that
+/// commits after discovery, even when both hosts would fit in the batch.
 #[crate::sqlx_test]
 async fn nic_work_excludes_host_admission_even_with_spare_capacity(
     pool: sqlx::PgPool,
 ) -> TestResult {
+    use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
+    use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
+
     let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
     let operation = model::test_support::nic_firmware::operation();
     let nic_state = ManagedHostState::NicFirmwareUpdating { operation };
     let occupied = outdated_host(&pool, 6, nic_state).await?;
     let candidate = outdated_host(&pool, 7, ManagedHostState::Ready).await?;
+    let claimed = outdated_host(&pool, 8, ManagedHostState::Ready).await?;
     let mut updater = updater("2.0", &test_meter)?;
     let config = Arc::make_mut(&mut updater.config);
     config.firmware_global.instance_updates_manual_tagging = false;
     config
         .machine_updater
-        .max_concurrent_machine_updates_absolute = Some(3);
+        .max_concurrent_machine_updates_absolute = Some(4);
     config
         .machine_updater
         .max_concurrent_machine_updates_percent = None;
@@ -668,22 +672,140 @@ async fn nic_work_excludes_host_admission_even_with_spare_capacity(
     let manager = MachineUpdateManager::new_with_modules(
         pool.clone(),
         config,
-        vec![Box::new(updater), Box::new(NicFirmwareUpdate)],
+        vec![Box::new(updater)],
         locks.clone(),
         carbide_instrument::Instrumentation::new(test_meter.meter()),
     );
 
     let requested_after = Utc::now();
-    manager.run_single_iteration().await?;
+    // Hold the DPU claim's reservation write uncommitted. Both the manager's
+    // pass snapshot and its host firmware batch read still see an available host.
+    let mut claim = pool.txn_begin().await?;
+    db::nic_firmware::baseline::update(&mut claim, claimed, |baseline| {
+        baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
+        baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+            cards: Vec::new(),
+            submitted: Vec::new(),
+        });
+    })
+    .await?;
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(claim.as_mut())
+        .await?;
+    {
+        let pass = manager.run_single_iteration();
+        tokio::pin!(pass);
+        tokio::select! {
+            result = &mut pass => panic!("admission finished before the reservation committed: {result:?}"),
+            _ = wait_for_blocked_query(&pool, pid, "SET host_reprovisioning_requested = $2") => {},
+        }
+        claim.commit().await?;
+        pass.await?;
+    }
 
     assert_eq!(request_and_completion(&pool, occupied).await?, (None, true));
+    assert_eq!(request_and_completion(&pool, claimed).await?, (None, true));
+    assert_eq!(
+        db::nic_firmware::idle::in_progress(&pool).await?,
+        HashSet::from([claimed])
+    );
     let discovered: HashSet<_> = db::host_machine_update::find_upgrade_needed(&pool, false, false)
         .await?
         .into_iter()
         .map(|update| update.id)
         .collect();
-    assert_eq!(discovered, HashSet::from([occupied]));
+    assert_eq!(discovered, HashSet::from([occupied, claimed]));
     let (request, complete) = request_and_completion(&pool, candidate).await?;
+    assert_automated_request(request, requested_after)?;
+    assert!(!complete);
+    drop(manager);
+    drop(locks);
+    tasks.shutdown().await;
+    Ok(())
+}
+
+/// A new manager must count an idle NIC reservation after disablement, including
+/// the rediscovery interval with no active firmware operation.
+#[crate::sqlx_test]
+async fn disabled_nic_updates_still_reserve_capacity_for_other_modules(
+    pool: sqlx::PgPool,
+) -> TestResult {
+    use model::machine::MachineState;
+    use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
+    use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
+
+    let meter = carbide_utils::test_support::test_meter::TestMeter::default();
+    let occupied = outdated_host(
+        &pool,
+        8,
+        ManagedHostState::HostInit {
+            machine_state: MachineState::WaitingForDiscovery,
+        },
+    )
+    .await?;
+    let peer = outdated_host(&pool, 9, ManagedHostState::Ready).await?;
+    let mut txn = pool.txn_begin().await?;
+    db::nic_firmware::baseline::update(&mut txn, occupied, |baseline| {
+        baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
+        baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+            cards: Vec::new(),
+            submitted: Vec::new(),
+        });
+    })
+    .await?;
+    // Only the peer needs host firmware, so the positive control cannot select
+    // the former NIC owner when the slot becomes available.
+    sqlx::query("UPDATE explored_endpoints SET exploration_report = jsonb_set(exploration_report, '{Versions,bmc}', to_jsonb($2::text)) WHERE address=$1")
+        .bind(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 8)))
+        .bind("2.0")
+        .execute(txn.as_mut()).await?;
+    txn.commit().await?;
+    let mut updater = updater("2.0", &meter)?;
+    let config = Arc::make_mut(&mut updater.config);
+    config.firmware_global.instance_updates_manual_tagging = false;
+    config.firmware_global.nic_firmware_updates_enabled = false;
+    config
+        .machine_updater
+        .max_concurrent_machine_updates_absolute = Some(1);
+    config
+        .machine_updater
+        .max_concurrent_machine_updates_percent = None;
+    let config = updater.config.clone();
+    let mut tasks = JoinSet::new();
+    let locks = db::work_lock_manager::start(
+        &mut tasks,
+        pool.clone(),
+        Default::default(),
+        carbide_instrument::Instrumentation::noop(),
+    )
+    .await?;
+    let manager = MachineUpdateManager::new_with_modules(
+        pool.clone(),
+        config,
+        vec![Box::new(updater)],
+        locks.clone(),
+        carbide_instrument::Instrumentation::new(meter.meter()),
+    );
+    manager.run_single_iteration().await?;
+    assert_eq!(request_and_completion(&pool, peer).await?, (None, true));
+    assert_eq!(
+        db::nic_firmware::idle::in_progress(&pool).await?,
+        HashSet::from([occupied])
+    );
+
+    // The lifecycle test proves the controller's Ready transition. Here release
+    // its saved reservation to isolate the manager's capacity input and retry.
+    let mut txn = pool.txn_begin().await?;
+    db::nic_firmware::baseline::update(&mut txn, occupied, |baseline| {
+        baseline.idle_update = None;
+        baseline.initial_preparation = None;
+    })
+    .await?;
+    db::machine::update_state(&mut txn, &occupied, &ManagedHostState::Ready).await?;
+    txn.commit().await?;
+    let requested_after = Utc::now();
+    manager.run_single_iteration().await?;
+    let (request, complete) = request_and_completion(&pool, peer).await?;
     assert_automated_request(request, requested_after)?;
     assert!(!complete);
     drop(manager);

@@ -72,7 +72,7 @@ type Site struct {
 	// Machine counts by status for the Site. Populated on Site list requests when includeMachineStats is true; null otherwise. Sites with no Machines or Allocations return zeroed statistics when requested
 	MachineStats NullableSiteMachineStats `json:"machineStats"`
 	// GPU counts grouped by GPU type for the Site. Populated on Site list requests when includeGpuStats is true; null otherwise. Sites without GPUs return an empty array when requested
-	GpuStats []MachineGPUStats `json:"gpuStats"`
+	GpuStats []MachineGPUStats `json:"gpuStats,omitempty"`
 }
 
 type _Site Site
@@ -81,7 +81,7 @@ type _Site Site
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewSite(id string, name string, description NullableString, org string, infrastructureProviderId string, siteControllerVersion NullableString, siteAgentVersion NullableString, registrationToken NullableString, registrationTokenExpiration NullableTime, serialConsoleHostname NullableString, isSerialConsoleEnabled bool, serialConsoleIdleTimeout NullableInt32, serialConsoleMaxSessionLength NullableInt32, isOnline bool, status SiteStatus, statusHistory []StatusDetail, created time.Time, updated time.Time, location NullableSiteLocation, contact NullableSiteContact, capabilities SiteCapabilities, machineStats NullableSiteMachineStats, gpuStats []MachineGPUStats) *Site {
+func NewSite(id string, name string, description NullableString, org string, infrastructureProviderId string, siteControllerVersion NullableString, siteAgentVersion NullableString, registrationToken NullableString, registrationTokenExpiration NullableTime, serialConsoleHostname NullableString, isSerialConsoleEnabled bool, serialConsoleIdleTimeout NullableInt32, serialConsoleMaxSessionLength NullableInt32, isOnline bool, status SiteStatus, statusHistory []StatusDetail, created time.Time, updated time.Time, location NullableSiteLocation, contact NullableSiteContact, capabilities SiteCapabilities, machineStats NullableSiteMachineStats) *Site {
 	this := Site{}
 	this.Id = id
 	this.Name = name
@@ -105,7 +105,6 @@ func NewSite(id string, name string, description NullableString, org string, inf
 	this.Contact = contact
 	this.Capabilities = capabilities
 	this.MachineStats = machineStats
-	this.GpuStats = gpuStats
 	return &this
 }
 
@@ -699,19 +698,17 @@ func (o *Site) SetMachineStats(v SiteMachineStats) {
 	o.MachineStats.Set(&v)
 }
 
-// GetGpuStats returns the GpuStats field value
-// If the value is explicit nil, the zero value for []MachineGPUStats will be returned
+// GetGpuStats returns the GpuStats field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *Site) GetGpuStats() []MachineGPUStats {
 	if o == nil {
 		var ret []MachineGPUStats
 		return ret
 	}
-
 	return o.GpuStats
 }
 
-// GetGpuStatsOk returns a tuple with the GpuStats field value
-// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
+// GetGpuStatsOk returns a tuple with the GpuStats field value if set, nil otherwise
+// and a boolean to check if the value has been set.
 func (o *Site) GetGpuStatsOk() ([]MachineGPUStats, bool) {
 	if o == nil || IsNil(o.GpuStats) {
 		return nil, false
@@ -719,7 +716,16 @@ func (o *Site) GetGpuStatsOk() ([]MachineGPUStats, bool) {
 	return o.GpuStats, true
 }
 
-// SetGpuStats sets field value
+// HasGpuStats returns a boolean if a field has been set.
+func (o *Site) HasGpuStats() bool {
+	if o != nil && !IsNil(o.GpuStats) {
+		return true
+	}
+
+	return false
+}
+
+// SetGpuStats gets a reference to the given []MachineGPUStats and assigns it to the GpuStats field.
 func (o *Site) SetGpuStats(v []MachineGPUStats) {
 	o.GpuStats = v
 }
@@ -759,14 +765,28 @@ func (o Site) ToMap() (map[string]interface{}, error) {
 	toSerialize["contact"] = o.Contact.Get()
 	toSerialize["capabilities"] = o.Capabilities
 	toSerialize["machineStats"] = o.MachineStats.Get()
-	toSerialize["gpuStats"] = o.GpuStats
+	if o.GpuStats != nil {
+		toSerialize["gpuStats"] = o.GpuStats
+	}
 	return toSerialize, nil
 }
 
 func (o *Site) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varSite := _Site{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varSite)
+
+	if err != nil {
+		return err
+	}
+
+	*o = Site(varSite)
+
+	return err
+}
+
+func (o *Site) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -782,11 +802,12 @@ func (o *Site) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into Site")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -827,22 +848,15 @@ func (o *Site) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["machineStats"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "machineStats")
 	}
-	if _, exists := allProperties["gpuStats"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "gpuStats")
-	}
 
 	varSite := _Site{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varSite)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varSite)
 	if err != nil {
 		return err
 	}
 
 	*o = Site(varSite)
-
-	return err
+	return nil
 }
 
 type NullableSite struct {

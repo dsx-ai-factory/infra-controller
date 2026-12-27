@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use ::rpc::forge::forge_server::Forge;
@@ -38,7 +38,6 @@ use common::api_fixtures::instance::{
     single_interface_network_config_with_vpc_prefix,
 };
 use common::api_fixtures::tenant::create_fixture_tenant;
-use common::api_fixtures::tpm_attestation::{CA_CERT_SERIALIZED, EK_CERT_SERIALIZED};
 use common::api_fixtures::{
     TestEnvOverrides, create_managed_host, create_managed_host_with_config, create_test_env,
     create_test_env_with_overrides, get_config, inject_machine_measurements,
@@ -93,6 +92,7 @@ use crate::test_support::fixture_config::{FixtureDefault as _, ManagedHostConfig
 use crate::test_support::network_segment::{
     FIXTURE_TENANT_NETWORK_SEGMENT_GATEWAYS, FIXTURE_TENANT_ORG_ID, create_tenant_network_segment,
 };
+use crate::test_support::tpm::TEST_TPM;
 use crate::tests::common;
 use crate::tests::common::api_fixtures::instance::single_interface_network_config_with_vfs;
 use crate::tests::common::api_fixtures::rpc_instance::RpcInstance;
@@ -278,7 +278,9 @@ async fn test_allocate_and_release_instance_impl(
     assert!(!fetched_instance.observations.network.is_empty());
     assert!(fetched_instance.use_custom_pxe_on_boot);
 
-    let _ = db::instance::use_custom_ipxe_on_next_boot(&mh.host().id, false, &mut txn).await;
+    db::instance::use_custom_ipxe_on_next_boot(&mh.host().id, false, &mut txn)
+        .await
+        .ok();
     let snapshot = mh.snapshot(&mut txn).await;
     let fetched_instance = snapshot.instance.unwrap();
     txn.commit().await.unwrap();
@@ -360,9 +362,9 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
     // set the NRAS Verifier Mock Verifier to satisfy requests, but we'll later
     // flip it to fail them
     let mut overrides = TestEnvOverrides::with_config(config);
-    let nras_should_fail_parsing_flag = Arc::new(AtomicBool::new(false));
+    let nras_appraisal_status = Arc::new(Mutex::new(nras::EarStatus::Affirming));
 
-    overrides.nras_should_fail_parsing = Some(nras_should_fail_parsing_flag.clone());
+    overrides.nras_appraisal_status = Some(nras_appraisal_status.clone());
 
     let env = create_test_env_with_overrides(pool, overrides).await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
@@ -373,7 +375,7 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
         .id;
     // add CA cert to pass attestation process
     let add_ca_request = tonic::Request::new(TpmCaCert {
-        ca_cert: CA_CERT_SERIALIZED.to_vec(),
+        ca_cert: TEST_TPM.ca_cert().to_vec(),
     });
 
     let inserted_cert = env
@@ -383,7 +385,7 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
         .expect("Failed to add CA cert")
         .into_inner();
 
-    let mh = create_managed_host_with_ek(&env, &EK_CERT_SERIALIZED).await;
+    let mh = create_managed_host_with_ek(&env, TEST_TPM.ek_cert()).await;
 
     let mut txn = env.db_txn().await;
     //let dpu_loopback_ip = dpu::loopback_ip(&mut txn, &dpu_machine_id).await;
@@ -439,11 +441,11 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
 
     // Do SPDM attestation: first to failed, then to success
     let mut txn = env.db_txn().await;
-    nras_should_fail_parsing_flag.store(true, Ordering::Relaxed);
+    *nras_appraisal_status.lock().unwrap() = nras::EarStatus::Contraindicated;
 
     spdm_attestation_run_to_failed_then_to_success(
         &env,
-        nras_should_fail_parsing_flag.clone(),
+        nras_appraisal_status.clone(),
         &mh,
         &mut txn,
         |job_id| ManagedHostState::PreAssignedMeasuring {
@@ -513,7 +515,9 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
     assert!(!fetched_instance.observations.network.is_empty());
     assert!(fetched_instance.use_custom_pxe_on_boot);
 
-    let _ = db::instance::use_custom_ipxe_on_next_boot(&mh.host().id, false, &mut txn).await;
+    db::instance::use_custom_ipxe_on_next_boot(&mh.host().id, false, &mut txn)
+        .await
+        .ok();
     let snapshot = mh.snapshot(&mut txn).await;
 
     let fetched_instance = snapshot.instance.unwrap();
@@ -689,7 +693,7 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
 
     // now re-add the ca cert
     let add_ca_request = tonic::Request::new(TpmCaCert {
-        ca_cert: CA_CERT_SERIALIZED.to_vec(),
+        ca_cert: TEST_TPM.ca_cert().to_vec(),
     });
 
     env.api
@@ -700,11 +704,11 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
     // perform SPDM attestation, set up the NRAS Verifier Mock
     // to fail
     let mut txn = env.db_txn().await;
-    nras_should_fail_parsing_flag.store(true, Ordering::Relaxed);
+    *nras_appraisal_status.lock().unwrap() = nras::EarStatus::Contraindicated;
 
     spdm_attestation_run_to_failed_then_to_success(
         &env,
-        nras_should_fail_parsing_flag,
+        nras_appraisal_status,
         &mh,
         &mut txn,
         |job_id| ManagedHostState::PostAssignedMeasuring {
@@ -2720,7 +2724,9 @@ async fn test_allocate_and_release_instance_vpc_prefix_id(
     assert!(!fetched_instance.observations.network.is_empty());
     assert!(fetched_instance.use_custom_pxe_on_boot);
 
-    let _ = db::instance::use_custom_ipxe_on_next_boot(&mh.id, false, &mut txn).await;
+    db::instance::use_custom_ipxe_on_next_boot(&mh.id, false, &mut txn)
+        .await
+        .ok();
     let snapshot = mh.snapshot(&mut txn).await;
 
     let fetched_instance = snapshot.instance.unwrap();
@@ -6741,11 +6747,17 @@ async fn test_service_vpc_coordinator_serializes_with_default_force_delete(
     else {
         panic!("activation must write both service configurations");
     };
+    // Reads still see the empty committed membership, but the host try-lock
+    // waits for its table lock before SKIP LOCKED can inspect the row. Releasing
+    // both locks at commit makes that first host admission succeed.
+    sqlx::query("LOCK TABLE machines IN EXCLUSIVE MODE")
+        .execute(activation.as_mut())
+        .await?;
     let activation_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(activation.as_pgconn())
         .await?;
 
-    // Start the public default decision and verify it waits for activation's Machine row lock.
+    // Observe the initial try-lock, not the isolated wait of a rejected attempt.
     let api = env.api.clone();
     let host_id = fixture.instance_snapshot.machine_id;
     let pending_force_delete = TestTaskHandle::new(tokio::spawn(async move {
@@ -6754,36 +6766,70 @@ async fn test_service_vpc_coordinator_serializes_with_default_force_delete(
         )))
         .await
     }));
-    wait_for_blocked_query(&env.pool, activation_pid, "SELECT row_to_json(m.*)").await;
+    wait_for_blocked_query(
+        &env.pool,
+        activation_pid,
+        "SELECT id FROM machines WHERE id = $1 FOR UPDATE SKIP LOCKED",
+    )
+    .await;
+    let waiter_pool = env.pool.clone();
+    let instance_id = fixture.instance_id;
+    let next_instance_owner = TestTaskHandle::new(tokio::spawn(async move {
+        let mut txn = waiter_pool.begin().await?;
+        sqlx::query("SELECT id FROM instances WHERE id = $1 FOR UPDATE")
+            .bind(instance_id)
+            .execute(txn.as_mut())
+            .await?;
+        Ok::<_, sqlx::Error>(txn)
+    }));
+    wait_for_blocked_query(
+        &env.pool,
+        activation_pid,
+        "SELECT id FROM instances WHERE id = $1 FOR UPDATE",
+    )
+    .await;
     activation.commit().await?;
-    let retry_required = join_test_task(pending_force_delete, "default force deletion")
-        .await
-        .expect_err("newly committed endpoints require a fresh Instance-before-Machine lock order");
-    assert_eq!(retry_required.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(
-        retry_required.message(),
-        "service VPC endpoints changed during force deletion; retry the request"
-    );
-
-    // Reload activation's committed Instance configuration to prove the retry wrote no removal.
-    let active = db::instance::find_by_id(&env.pool, fixture.instance_id)
+    // The first admitted attempt now discovers the committed endpoint. It must
+    // release the host and retry with Instance-before-Machine locks internally.
+    let mut retained_instance = join_test_task(next_instance_owner, "next Instance owner").await?;
+    let instance_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(retained_instance.as_mut())
+        .await?;
+    wait_for_blocked_query(
+        &env.pool,
+        instance_pid,
+        "SELECT id FROM instances WHERE id = $1 FOR UPDATE",
+    )
+    .await;
+    let mut probe = env.pool.begin().await?;
+    assert!(db::machine::try_lock_by_id_for_update(probe.as_mut(), &host_id).await?);
+    assert!(matches!(
+        db::machine::try_lock_host_interfaces(probe.as_mut(), &host_id).await?,
+        db::machine::InterfaceAdmission::Acquired
+    ));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('tenant_prefix_overlap:checks', 0))",
+        )
+        .fetch_one(probe.as_mut())
         .await?
-        .expect("the retry retains the active Instance");
-    assert!(active.deleted.is_none());
-    assert_eq!(active.config.extension_services, fixture.extension_config);
+    );
+    probe.rollback().await?;
+    // The retry has released its entire first attempt. Activation remains
+    // live and exact; no soft-delete marker or partial termination escaped.
+    let waiting = db::instance::find_by_id(&env.pool, fixture.instance_id)
+        .await?
+        .unwrap();
+    assert!(waiting.deleted.is_none());
+    assert_eq!(waiting.config.network, network);
+    assert_eq!(waiting.config.extension_services, fixture.extension_config);
+    assert_eq!(waiting.network_config_version, activation_versions.network);
     assert_eq!(
-        active.extension_services_config_version,
+        waiting.extension_services_config_version,
         activation_versions.extension_services
     );
-    assert_eq!(active.network_config_version, activation_versions.network);
-    assert_eq!(active.config.network, network);
-
-    // Retry from committed endpoints so force deletion can lock the Instance before its Machine.
-    let pending = env
-        .api
-        .admin_force_delete_machine(Request::new(service_vpc_force_delete_request(
-            host_id, false,
-        )))
+    retained_instance.rollback().await?;
+    let pending = join_test_task(pending_force_delete, "default force deletion")
         .await?
         .into_inner();
     assert!(!pending.all_done);
@@ -6895,7 +6941,12 @@ async fn test_service_vpc_coordinator_serializes_with_orphan_force_delete(
         )))
         .await
     }));
-    wait_for_blocked_query(&env.pool, activation_pid, "SELECT row_to_json(m.*)").await;
+    wait_for_blocked_query(
+        &env.pool,
+        activation_pid,
+        "SELECT id FROM machines WHERE id = $1 FOR UPDATE",
+    )
+    .await;
     activation.commit().await?;
     let response = join_test_task(pending_force_delete, "orphan force deletion")
         .await?

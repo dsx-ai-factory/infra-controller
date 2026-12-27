@@ -7,6 +7,33 @@
 {{- if hasKey .Values.extraEnv "CREDS_MANAGER_CLIENT_KEY_PATH" }}
 {{- fail "configure CREDS_MANAGER_CLIENT_KEY_PATH through chart values, not extraEnv" }}
 {{- end }}
+{{- range $name := list "SITE_AUTH_MODE" "SITE_AUTH_ALLOWED_IDENTITIES" "SITE_AUTH_CLIENT_CA_FILE" }}
+{{- if hasKey $.Values.extraEnv $name }}
+{{- fail (printf "configure %s through authorization values, not extraEnv" $name) }}
+{{- end }}
+{{- end }}
+{{- if not (has .Values.authorization.mode (list "DISABLED" "AUDIT" "ENFORCE")) }}
+{{- fail "authorization.mode must be DISABLED, AUDIT or ENFORCE" }}
+{{- end }}
+{{- if and .Values.authorization.clientCaSecretName .Values.authorization.clientCaFile }}
+{{- fail "authorization.clientCaSecretName and clientCaFile are mutually exclusive" }}
+{{- end }}
+{{/*
+The callers are signed by global.certificate.issuerRef, the same issuer that
+signs this listener, so the ca.crt beside the serving certificate in /etc/tls
+already verifies them and needs no Secret of its own. Only usable while this
+chart issues that certificate; a Secret supplied from outside need not carry a
+ca.crt at all. Either authorization value overrides it.
+*/}}
+{{- $clientCaFile := .Values.authorization.clientCaFile }}
+{{- if .Values.authorization.clientCaSecretName }}
+{{- $clientCaFile = "/etc/client-ca/ca.crt" }}
+{{- else if and (empty $clientCaFile) .Values.certificate.enabled }}
+{{- $clientCaFile = "/etc/tls/ca.crt" }}
+{{- end }}
+{{- if and (ne .Values.authorization.mode "DISABLED") (empty $clientCaFile) }}
+{{- fail (printf "authorization.mode %s needs authorization.clientCaSecretName or authorization.clientCaFile to verify callers, since certificate.enabled is false and the chart has no issued CA to fall back on, or DISABLED to serve them unauthenticated" .Values.authorization.mode) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -65,6 +92,12 @@ spec:
               value: /etc/credsmgr-client/tls.crt
             - name: CREDS_MANAGER_CLIENT_KEY_PATH
               value: /etc/credsmgr-client/tls.key
+            - name: SITE_AUTH_MODE
+              value: {{ .Values.authorization.mode | quote }}
+            - name: SITE_AUTH_ALLOWED_IDENTITIES
+              value: {{ include "nico-rest-site-manager.allowedIdentities" . | fromYamlArray | join "," | quote }}
+            - name: SITE_AUTH_CLIENT_CA_FILE
+              value: {{ $clientCaFile | quote }}
           {{- with .Values.extraEnv }}
             {{- range $k, $v := . }}
             - name: {{ $k }}
@@ -81,6 +114,11 @@ spec:
             - name: credsmgr-ca
               mountPath: /etc/credsmgr-ca
               readOnly: true
+            {{- if .Values.authorization.clientCaSecretName }}
+            - name: client-ca
+              mountPath: /etc/client-ca
+              readOnly: true
+            {{- end }}
             - name: tmp
               mountPath: /tmp
           resources:
@@ -114,6 +152,16 @@ spec:
             items:
               - key: {{ .Values.credsManagerCa.key }}
                 path: ca.crt
+        {{- if .Values.authorization.clientCaSecretName }}
+        # The CA that signs the callers of the Site routes. It is the client
+        # issuer's CA, which need not be the one that signs Site credentials.
+        - name: client-ca
+          secret:
+            secretName: {{ .Values.authorization.clientCaSecretName | quote }}
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
         # Site Manager skips its own cert issuance while `args.tlsCertPath` and
         # `args.tlsKeyPath` are set. Clearing either one sends it back to
         # writing /tmp/mgr.cert, so keep this writable alongside the read-only

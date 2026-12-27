@@ -176,7 +176,7 @@ pub(super) fn generate_token() -> String {
     let bytes: [u8; 16] = rng.random();
     bytes.iter().fold(String::with_capacity(32), |mut acc, b| {
         use std::fmt::Write as _;
-        let _ = write!(acc, "{b:02x}");
+        write!(acc, "{b:02x}").ok();
         acc
     })
 }

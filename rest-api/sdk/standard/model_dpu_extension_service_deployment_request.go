@@ -28,6 +28,8 @@ type DpuExtensionServiceDeploymentRequest struct {
 	DpuExtensionServiceId string `json:"dpuExtensionServiceId"`
 	// Version of the DPU Extension Service to deploy
 	Version string `json:"version"`
+	// VPC IDs in registered service-interface order. Supported for demand-driven DpfHelmChart services and FNN VPCs. VPCs must be `Ready` for a new attachment or reattachment and must belong to the Instance's Site. A new attachment to a VPC owned by another Tenant requires the Instance Tenant's effective `crossTenantInterfaceCreation` capability at that Site. A new attachment must match the service's registered interface requirements. Omission, null, or an empty array preserves the selection on an existing attachment. An existing deployment whose status is not `Terminating` can retain its selection after capability revocation when `serviceVpcIds` is unchanged, omitted, null, or empty. Reattaching a `Terminating` deployment to another Tenant's VPC requires the effective capability even when `serviceVpcIds` is omitted, null, or empty. A nonempty selection must match the existing selection. A different selection returns 400 while the deployment remains in the Instance GET response. To change VPCs, remove the deployment and wait until it disappears from that response before retrying reattachment. Service VPCs do not add tenant OS interfaces and do not need to appear in vpcId or secondaryVpcIds.
+	ServiceVpcIds []string `json:"serviceVpcIds,omitempty"`
 }
 
 type _DpuExtensionServiceDeploymentRequest DpuExtensionServiceDeploymentRequest
@@ -99,6 +101,38 @@ func (o *DpuExtensionServiceDeploymentRequest) SetVersion(v string) {
 	o.Version = v
 }
 
+// GetServiceVpcIds returns the ServiceVpcIds field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *DpuExtensionServiceDeploymentRequest) GetServiceVpcIds() []string {
+	if o == nil {
+		var ret []string
+		return ret
+	}
+	return o.ServiceVpcIds
+}
+
+// GetServiceVpcIdsOk returns a tuple with the ServiceVpcIds field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *DpuExtensionServiceDeploymentRequest) GetServiceVpcIdsOk() ([]string, bool) {
+	if o == nil || IsNil(o.ServiceVpcIds) {
+		return nil, false
+	}
+	return o.ServiceVpcIds, true
+}
+
+// HasServiceVpcIds returns a boolean if a field has been set.
+func (o *DpuExtensionServiceDeploymentRequest) HasServiceVpcIds() bool {
+	if o != nil && !IsNil(o.ServiceVpcIds) {
+		return true
+	}
+
+	return false
+}
+
+// SetServiceVpcIds gets a reference to the given []string and assigns it to the ServiceVpcIds field.
+func (o *DpuExtensionServiceDeploymentRequest) SetServiceVpcIds(v []string) {
+	o.ServiceVpcIds = v
+}
+
 func (o DpuExtensionServiceDeploymentRequest) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
@@ -111,32 +145,13 @@ func (o DpuExtensionServiceDeploymentRequest) ToMap() (map[string]interface{}, e
 	toSerialize := map[string]interface{}{}
 	toSerialize["dpuExtensionServiceId"] = o.DpuExtensionServiceId
 	toSerialize["version"] = o.Version
+	if o.ServiceVpcIds != nil {
+		toSerialize["serviceVpcIds"] = o.ServiceVpcIds
+	}
 	return toSerialize, nil
 }
 
 func (o *DpuExtensionServiceDeploymentRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"dpuExtensionServiceId",
-		"version",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varDpuExtensionServiceDeploymentRequest := _DpuExtensionServiceDeploymentRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -149,6 +164,37 @@ func (o *DpuExtensionServiceDeploymentRequest) UnmarshalJSON(data []byte) (err e
 	*o = DpuExtensionServiceDeploymentRequest(varDpuExtensionServiceDeploymentRequest)
 
 	return err
+}
+
+func (o *DpuExtensionServiceDeploymentRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"dpuExtensionServiceId",
+		"version",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into DpuExtensionServiceDeploymentRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varDpuExtensionServiceDeploymentRequest := _DpuExtensionServiceDeploymentRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuExtensionServiceDeploymentRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = DpuExtensionServiceDeploymentRequest(varDpuExtensionServiceDeploymentRequest)
+	return nil
 }
 
 type NullableDpuExtensionServiceDeploymentRequest struct {

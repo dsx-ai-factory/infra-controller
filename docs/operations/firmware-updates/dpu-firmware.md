@@ -131,6 +131,8 @@ update. Use a host-level request for this migration. Requests that already
 started under `Bf3`, including partial requests, continue under the verified
 source deployment. A later complete request can perform the migration.
 
+Changing an existing DPF-ingested BF4 host between generic BF4 and Astra is [unsupported](../../provisioning/expected-machine-interfaces.md#change-bf4-deployment-class). Preserve whether the host's Expected Machine declaration has an interface entry with `nic_type` set to exactly `"CX9"`. Managed-host reset does not reconcile Astra NIC hardware configuration or persisted Astra DPA interfaces. DPU reprovisioning does not move a BF4 `DPUNode` between the generic BF4 and Astra deployments. The compatibility check defers an unstarted request on an unassigned `Ready` host when the `DPUNode` labels do not match the selected deployment. Reprovisioning on an assigned host starts without this check. When DPF reprovisioning that has already started finds mismatched labels, NICo moves the host to a failed state with a `DpfProvisioning` failure cause instead of deferring the request.
+
 ### Reprovisioning and verification
 
 The installation mechanism depends on how the DPU is managed and on platform

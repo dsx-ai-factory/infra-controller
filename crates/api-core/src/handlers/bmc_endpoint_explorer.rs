@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 
 use ::rpc::forge as rpc;
 use ::rpc::model::machine::machine_id::try_parse_machine_id;
-use bmc_platform::LockdownDesiredState;
+use bmc_platform::{IpAddressFamily, LockdownDesiredState};
 use carbide_machine_controller::config::MachineStateHandlerSiteConfig;
 use carbide_machine_controller::platform_config;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
@@ -30,7 +30,6 @@ use carbide_uuid::machine::{HostMachineId, HostMachineIdSubtype, MachineId, Mach
 use db::WithTransaction;
 use db::db_read::DbReader;
 use db::machine_interface::{MachineInterfaces, find_by_ip};
-use libredfish::RoleId;
 use mac_address::MacAddress;
 use model::expected_entity::ExpectedEntity;
 use model::machine::machine_search_config::MachineSearchConfig;
@@ -557,8 +556,11 @@ pub(crate) async fn enable_infinite_boot(
     let (bmc_addr, bmc_mac_address) = resolve_bmc_interface(api, &bmc_endpoint_request).await?;
     let machine_interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);
 
+    let report =
+        db::explored_endpoints::find_report_by_ip(&api.database_connection, bmc_addr.ip()).await?;
+
     api.bmc_client
-        .enable_infinite_boot(bmc_addr, &machine_interface)
+        .enable_infinite_boot(bmc_addr, &machine_interface, report.as_ref())
         .await
         .map_err(|e| CarbideError::internal(e.to_string()))?;
 
@@ -595,9 +597,15 @@ pub(crate) async fn is_infinite_boot_enabled(
     let (bmc_addr, bmc_mac_address) = resolve_bmc_interface(api, &bmc_endpoint_request).await?;
     let machine_interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);
 
+    let report = db::explored_endpoints::find_by_ips(&api.database_connection, vec![bmc_addr.ip()])
+        .await?
+        .into_iter()
+        .next()
+        .map(|explored| explored.report);
+
     let is_enabled = api
         .bmc_client
-        .is_infinite_boot_enabled(bmc_addr, &machine_interface)
+        .is_infinite_boot_enabled(bmc_addr, &machine_interface, report.as_ref())
         .await
         .map_err(|e| CarbideError::internal(e.to_string()))?;
 
@@ -721,9 +729,14 @@ pub(crate) async fn machine_setup(
                 oem_manager_profiles: Default::default(),
                 ..api.runtime_config.machine_state_handler_site_config()
             };
-            platform_config::apply_through_drivers(&bmc, &site_config, boot_interface.as_ref())
-                .await
-                .map_err(|e| CarbideError::internal(e.to_string()))?;
+            platform_config::apply_through_drivers(
+                &bmc,
+                &site_config,
+                boot_interface.as_ref(),
+                IpAddressFamily::Ipv4,
+            )
+            .await
+            .map_err(|e| CarbideError::internal(e.to_string()))?;
         }
         None => {
             api.bmc_client
@@ -830,9 +843,13 @@ pub(crate) async fn set_dpu_first_boot_order(
     };
     match api.connect_drivers(&access).await? {
         Some(bmc) => {
-            platform_config::configure_boot_order_through_drivers(&bmc, &boot_interface)
-                .await
-                .map_err(|e| CarbideError::internal(e.to_string()))?;
+            platform_config::configure_boot_order_through_drivers(
+                &bmc,
+                &boot_interface,
+                IpAddressFamily::Ipv4,
+            )
+            .await
+            .map_err(|e| CarbideError::internal(e.to_string()))?;
         }
         None => {
             api.bmc_client
@@ -1013,17 +1030,16 @@ pub(crate) async fn explore(
         .map(Into::into);
 
     let report = api
-        .endpoint_explorer
-        .explore_endpoint(
+        .endpoint_exploration_service
+        .explore_manual_endpoint(
             bmc_addr,
             &machine_interface,
             expected.as_ref(),
             None,
             boot_interface.as_ref(),
-            Box::new(|| api.endpoint_explorer.load_sitewide_bmc_password()),
         )
         .await
-        .map_err(|e| CarbideError::internal(e.to_string()))?;
+        .map_err(CarbideError::from)?;
 
     Ok(tonic::Response::new(report.into()))
 }
@@ -1289,18 +1305,17 @@ pub(crate) async fn create_bmc_user(
 
     let endpoint_address = &bmc_endpoint_request.ip_address;
 
-    let role: RoleId = match req
+    let role = match req
         .create_role_id
         .as_deref()
         .unwrap_or("Administrator")
         .to_lowercase()
         .as_str()
     {
-        "administrator" => RoleId::Administrator,
-        "operator" => RoleId::Operator,
-        "readonly" => RoleId::ReadOnly,
-        "noaccess" => RoleId::NoAccess,
-        _ => RoleId::Administrator,
+        "operator" => "Operator",
+        "readonly" => "ReadOnly",
+        "noaccess" => "NoAccess",
+        _ => "Administrator",
     };
 
     tracing::info!(
@@ -1450,9 +1465,7 @@ pub(crate) async fn probe_bmc_vendor(
 
     tracing::info!(bmc_address = %bmc_addr, %vendor, "Probed BMC vendor");
 
-    Ok(Response::new(rpc::ProbeBmcVendorResponse {
-        vendor: vendor.to_string(),
-    }))
+    Ok(Response::new(rpc::ProbeBmcVendorResponse { vendor }))
 }
 
 async fn do_create_bmc_user(
@@ -1460,7 +1473,7 @@ async fn do_create_bmc_user(
     request: &rpc::BmcEndpointRequest,
     create_username: &str,
     create_password: &str,
-    create_role_id: RoleId,
+    create_role_id: &str,
 ) -> Result<Response<()>, Status> {
     let (bmc_addr, bmc_mac_address) = resolve_bmc_interface(api, request).await?;
     let machine_interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);

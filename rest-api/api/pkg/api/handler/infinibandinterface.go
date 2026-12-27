@@ -338,6 +338,7 @@ func (gaibih GetAllInfiniBandInterfaceHandler) Handle(c echo.Context) error {
 		SiteIDs:                siteIDs,
 		InstanceIDs:            instanceIDs,
 		InfiniBandPartitionIDs: infiniBandPartitionIDs,
+		TenantIDs:              []uuid.UUID{tenant.ID},
 		Statuses:               statuses,
 	}
 

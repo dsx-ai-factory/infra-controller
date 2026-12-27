@@ -24,18 +24,22 @@ mod lockdown;
 mod settings;
 mod storage;
 
-use bmc_platform::Capability;
+use std::time::SystemTime;
+
+use bmc_platform::{Capability, PlatformError};
 pub(in crate::checks) use lockdown::{enable_lockdown, lift_lockdown};
 use nv_redfish::resource::{PowerState, ResetType};
 
 use super::context::CheckCx;
-use super::errors::failed;
+use super::errors::{describe, failed};
 use super::model::{Check, CheckId, Needs, Outcome, Step};
+use super::ops::{Attempt, SETTLE_POLL_INTERVAL, SETTLE_TIMEOUT, poll};
 
 pub(super) const BIOS: CheckId = CheckId::new(Capability::Bios, "apply");
 pub(super) const BOOT_ORDER: CheckId = CheckId::new(Capability::BootOrder, "configure");
 pub(super) const CONSOLE: CheckId = CheckId::new(Capability::Console, "setup");
 pub(super) const POWER_CYCLE: CheckId = CheckId::new(Capability::Power, "cycle");
+pub(super) const RESTART_LOGGED: CheckId = CheckId::new(Capability::Power, "restarted_since");
 pub(super) const STORAGE_ERASE: CheckId =
     CheckId::new(Capability::Storage, "decommission_controller");
 pub(super) const STORAGE_VOLUME: CheckId = CheckId::new(Capability::Storage, "create_volume");
@@ -49,6 +53,7 @@ pub(super) fn checks() -> Vec<Check> {
             .needs(&[Needs::BootInterface]),
         Check::apply(CONSOLE, run!(settings::console_setup)),
         Check::apply(POWER_CYCLE, run!(cycle_power)).once(),
+        Check::apply(RESTART_LOGGED, run!(restart_logged)).once(),
         // Erases the boot controller's drives, as NICo's cleanup does first.
         Check::apply(STORAGE_ERASE, run!(storage::erase_boot_controller))
             .once()
@@ -87,4 +92,39 @@ async fn cycle_power(cx: &CheckCx<'_>) -> Step {
         )),
     }
     Ok(format!("{}; {}", away?, back?))
+}
+
+/// Force-restarts the host, as NICo's reboots do, and waits for the power
+/// driver to report a restart since the request. The drivers' restart
+/// messages are those a `ForceRestart` produces, so the host is powered on
+/// first rather than restarted from off.
+async fn restart_logged(cx: &CheckCx<'_>) -> Step {
+    let bmc = cx.bmc();
+    let power = bmc.power()?;
+    // Reads the log first, so a platform that reports no restarts is
+    // reported unsupported without restarting the host.
+    power
+        .restarted_since(SystemTime::now())
+        .await
+        .map_err(failed("restarted_since"))?;
+    cx.power_on().await?;
+    let since = SystemTime::now();
+    let restarted = cx.set_power(ResetType::ForceRestart).await?;
+    let logged = poll(
+        cx,
+        SETTLE_TIMEOUT,
+        SETTLE_POLL_INTERVAL,
+        async || match power.restarted_since(since).await {
+            Ok(Some(logged)) => Attempt::Done(logged),
+            Ok(None) => Attempt::NotYet("no restart is logged since the request".to_string()),
+            Err(error @ PlatformError::Unsupported) => Attempt::Failed(error.into()),
+            Err(error) => Attempt::NotYet(describe("restarted_since", &error)),
+        },
+    )
+    .await?;
+    let delay = logged.duration_since(since).unwrap_or_default();
+    Ok(format!(
+        "{restarted}; the restart is logged {}s after the request",
+        delay.as_secs()
+    ))
 }

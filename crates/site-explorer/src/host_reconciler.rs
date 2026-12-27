@@ -215,7 +215,7 @@ impl HostReconciler {
         let mac_addresses = report.host_mac_addresses_for_predicted_machine(machine_data);
         let declared_primary = machine_data.and_then(|data| data.declared_primary_mac());
 
-        let mut _admin_admission = None;
+        let _admin_admission;
         let mut txn = self.txn_begin().await?;
         let (machine_id, predicted_id): (HostMachineId, _) =
             match find_zero_dpu_host(txn.as_pgconn(), bmc_interface.mac_address, &mac_addresses)
@@ -234,7 +234,7 @@ impl HostReconciler {
             txn.rollback().await?;
             #[cfg(feature = "test-support")]
             self.predicted_host_admission_requested.notify_one();
-            _admin_admission = Some(db::machine_interface::admin_lock_admission().await);
+            _admin_admission = db::machine_interface::admin_lock_admission().await;
             txn = self.txn_begin().await?;
             if !matches!(
                 find_zero_dpu_host(txn.as_pgconn(), bmc_interface.mac_address, &mac_addresses)

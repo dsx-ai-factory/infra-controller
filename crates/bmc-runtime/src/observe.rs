@@ -152,6 +152,7 @@ pub(crate) fn driver_unavailable(
 #[cfg(test)]
 mod tests {
     use bmc_drivers::Driver;
+    use bmc_platform::UnreachableCause;
     use carbide_instrument::testing::{MetricsCapture, capture_logs, capture_logs_async};
 
     use super::*;
@@ -169,7 +170,14 @@ mod tests {
         let cases = [
             ("ok", Ok(()), false),
             ("unsupported", Err(PlatformError::Unsupported), false),
-            ("error", Err(PlatformError::Unreachable), true),
+            (
+                "error",
+                Err(PlatformError::Unreachable {
+                    cause: UnreachableCause::Other,
+                    message: "connection reset".to_string(),
+                }),
+                true,
+            ),
             (
                 "error",
                 Err(PlatformError::from_http_response(500, "internal error")),
@@ -207,7 +215,10 @@ mod tests {
             if let Some(failure) = failures.first() {
                 assert_eq!(failure.field("operation"), Some("power.set"));
                 assert_eq!(failure.field("bmc"), Some("192.0.2.10:443"));
-                assert_eq!(failure.field("error"), Some("BMC is unreachable"));
+                assert_eq!(
+                    failure.field("error"),
+                    Some("BMC is unreachable: the transport failed: connection reset")
+                );
             }
         }
     }

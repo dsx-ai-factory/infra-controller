@@ -479,9 +479,10 @@ pub async fn serve(fake: Arc<FakeProbe>) -> (SocketAddr, CancellationToken) {
     let stop = CancellationToken::new();
     let shutdown = stop.clone();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, router)
+        axum::serve(listener, router)
             .with_graceful_shutdown(async move { shutdown.cancelled().await })
-            .await;
+            .await
+            .ok();
     });
     (addr, stop)
 }

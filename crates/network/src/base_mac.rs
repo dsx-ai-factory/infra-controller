@@ -45,11 +45,12 @@ impl From<MacAddress> for BaseMac {
 impl fmt::Display for BaseMac {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let bytes = self.0.bytes();
-        let _ = write!(
+        write!(
             f,
             "{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5]
-        );
+        )
+        .ok();
         Ok(())
     }
 }

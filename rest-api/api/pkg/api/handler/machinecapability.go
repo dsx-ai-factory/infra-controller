@@ -211,7 +211,17 @@ func (gamch GetAllMachineCapabilityHandler) Handle(c echo.Context) error {
 
 	// Get Machine Capabilities
 	mcDAO := cdbm.NewMachineCapabilityDAO(gamch.dbSession)
-	mcs, total, err := mcDAO.GetAllDistinct(ctx, nil, mids, nil, capabilityType, name, frequency, capacity, vendor, count, deviceType, inactiveDevices, pageRequest.Offset, pageRequest.Limit, pageRequest.OrderBy)
+	mcs, total, err := mcDAO.GetAllDistinct(ctx, nil, cdbm.MachineCapabilityFilterInput{
+		MachineIDs:      mids,
+		CapabilityType:  capabilityType,
+		Name:            name,
+		Frequency:       frequency,
+		Capacity:        capacity,
+		Vendor:          vendor,
+		Count:           count,
+		DeviceType:      deviceType,
+		InactiveDevices: inactiveDevices,
+	}, cdbp.PageInput{Offset: pageRequest.Offset, Limit: pageRequest.Limit, OrderBy: pageRequest.OrderBy})
 	if err != nil {
 		logger.Error().Err(err).Msg("error getting Machine Capabilities from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Machine Capabilities, DB error", nil)

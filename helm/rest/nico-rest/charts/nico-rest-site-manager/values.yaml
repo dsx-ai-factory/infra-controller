@@ -92,10 +92,69 @@ certificate:
 rbac:
   create: true
 
+# Callers of the Site routes are authenticated by the SPIFFE workload URI in
+# their client certificate. The credentials route stays authenticated by its
+# OTP, because a Site bootstrapping itself has no certificate yet, and the
+# probe and metrics routes stay open.
+authorization:
+  # -- ENFORCE rejects callers that are not allowed; AUDIT logs
+  # and stills serves them; DISABLED serves the Site routes to anyone.
+  # AUDIT and ENFORCE need a client CA.
+  # Callers reached from outside this release need an entry in
+  # additionalIdentities before ENFORCE will serve them; AUDIT first if unsure.
+  mode: ENFORCE
+  # -- Exact SPIFFE workload URIs allowed to call the Site routes. Empty allows
+  # the derived nico-rest-api and nico-rest-workflow client identities.
+  allowedIdentities: []
+  # -- Also allow the nico-rest-site-agent bootstrap hook, which creates a Site
+  # through an administrative route. Only applies to the derived list above. Set
+  # false where no site-agent is installed in this namespace.
+  allowSiteAgentBootstrap: true
+  # -- Extra SPIFFE workload URIs to allow alongside whichever list above is in
+  # effect, for callers in other releases that neither this chart nor the parent
+  # can derive, or for a site-agent installed in another namespace.
+  additionalIdentities: []
+  # -- Secret holding the ca.crt of the issuer that signs caller certificates;
+  # mounted read-only. Mutually exclusive with clientCaFile. Needed only when
+  # the callers are signed by an issuer other than the one that signs this
+  # chart's certificate, whose ca.crt is used by default.
+  clientCaSecretName: ""
+  # -- Path to a bundle in an existing mount; use clientCaSecretName for a
+  # separate Secret. Both empty uses /etc/tls/ca.crt, the CA beside the serving
+  # certificate, which is required unless mode is DISABLED or certificate is
+  # disabled.
+  clientCaFile: ""
+
 # -- Extra container environment, name->value. Mainly for OTEL_* variables:
 # the binary exports traces when OTEL_EXPORTER_OTLP_ENDPOINT (or the traces
 # specific endpoint) is set and otherwise only forwards trace context.
 extraEnv: {}
+
+# A standing client identity for operator tooling that reaches the Site routes
+# directly, such as helm-prereqs/renew-site-agent-temporal-cert.sh. On by default
+# because that tooling is break-glass: discovering it has no credential during an
+# incident, when the remedy is a helm upgrade against an unhealthy cluster, costs
+# more than the credential does. It is readable by anyone who can read Secrets
+# here, but so is nico-rest-api's client certificate, which carries the same
+# authority for 90 days against this one's 7. Issuing it also adds its identity to
+# the allowlist, since the two are useless apart. Disable it where no operator
+# runs those scripts.
+operatorCertificate:
+  enabled: true
+  # -- Empty uses global.certificate.issuerRef for the chart.
+  issuerRef: {}
+  secretName: site-manager-operator-tls
+  # -- Far shorter than the workload certificates, because Site Manager has no
+  # revocation path: the allowlist is read once at startup, so a short lifetime is
+  # what bounds a stolen copy. The scripts read the Secret on every run, so there
+  # is nothing to reload. Not shorter still, because this is break-glass tooling
+  # and it should outlive a cert-manager outage long enough to be usable.
+  duration: 168h
+  renewBefore: 48h
+  # -- Empty derives spiffe://<global.spiffe.trustDomain>/<namespace>/operator/site-roll.
+  # The path is not /sa/ like the workload identities, because no ServiceAccount
+  # presents this one.
+  spiffeID: ""
 
 # A separate, client-only identity; the serving certificate is not used for admission.
 clientCertificate:

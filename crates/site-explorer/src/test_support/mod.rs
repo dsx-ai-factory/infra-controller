@@ -29,7 +29,7 @@ pub use mock_endpoint_explorer::{MockEndpointExplorationBlocker, MockEndpointExp
 pub use test_site_explorer::TestSiteExplorer;
 
 /// Exports populated exploration gauges through the production callbacks.
-/// These per-iteration samples can disappear before a live catalogue scrape.
+/// These per-iteration gauge samples can disappear before a live catalogue scrape.
 pub fn exploration_metric_exposition() -> String {
     use std::collections::HashMap;
 

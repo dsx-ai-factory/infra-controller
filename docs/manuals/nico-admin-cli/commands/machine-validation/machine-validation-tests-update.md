@@ -13,11 +13,11 @@ case
 nico-admin-cli machine-validation tests update <--test-id>
 <--version> [--contexts] [--img-name]
 [--execute-in-host] [--container-arg] [--description]
-[--command] [--args] [--extended]
-[--extra-err-file] [--extra-output-file]
-[--external-config-file] [--pre-condition] [--timeout]
-[--supported-platforms] [--custom-tags] [--components]
-[--is-enabled] [--sort-by] [-h|--help]
+[--command] [--args] [--extra-err-file]
+[--extra-output-file] [--external-config-file]
+[--pre-condition] [--timeout] [--supported-platforms]
+[--custom-tags] [--components] [--is-enabled]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -68,14 +68,6 @@ Command
 
 Command args
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
 `--extra-err-file <EXTRA_ERR_FILE>`
 
 Command output error file
@@ -118,19 +110,9 @@ Enable the test
 >
 > - false
 
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with '-h')
+Print help
 
 ---
 

@@ -29,7 +29,7 @@ type TenantAccountSiteCapability struct {
 	// Whether TargetedInstanceCreation is enabled for the Tenant Account default or listed Sites. When true, Tenant Admins with a Ready Tenant Account on the Site's Infrastructure Provider may create Instances by Machine ID and perform related privileged actions on that Site.
 	TargetedInstanceCreation bool `json:"targetedInstanceCreation"`
 	// Whether cross-Tenant Interface creation is enabled for the Tenant Account default or listed Sites. When true, non-primary Instance Interfaces may select another Tenant's VPC or VPC Prefix on that Site.
-	CrossTenantInterfaceCreation bool `json:"crossTenantInterfaceCreation"`
+	CrossTenantInterfaceCreation *bool `json:"crossTenantInterfaceCreation,omitempty"`
 }
 
 type _TenantAccountSiteCapability TenantAccountSiteCapability
@@ -38,11 +38,10 @@ type _TenantAccountSiteCapability TenantAccountSiteCapability
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewTenantAccountSiteCapability(siteIds []string, targetedInstanceCreation bool, crossTenantInterfaceCreation bool) *TenantAccountSiteCapability {
+func NewTenantAccountSiteCapability(siteIds []string, targetedInstanceCreation bool) *TenantAccountSiteCapability {
 	this := TenantAccountSiteCapability{}
 	this.SiteIds = siteIds
 	this.TargetedInstanceCreation = targetedInstanceCreation
-	this.CrossTenantInterfaceCreation = crossTenantInterfaceCreation
 	return &this
 }
 
@@ -102,28 +101,36 @@ func (o *TenantAccountSiteCapability) SetTargetedInstanceCreation(v bool) {
 	o.TargetedInstanceCreation = v
 }
 
-// GetCrossTenantInterfaceCreation returns the CrossTenantInterfaceCreation field value
+// GetCrossTenantInterfaceCreation returns the CrossTenantInterfaceCreation field value if set, zero value otherwise.
 func (o *TenantAccountSiteCapability) GetCrossTenantInterfaceCreation() bool {
-	if o == nil {
+	if o == nil || IsNil(o.CrossTenantInterfaceCreation) {
 		var ret bool
 		return ret
 	}
-
-	return o.CrossTenantInterfaceCreation
+	return *o.CrossTenantInterfaceCreation
 }
 
-// GetCrossTenantInterfaceCreationOk returns a tuple with the CrossTenantInterfaceCreation field value
+// GetCrossTenantInterfaceCreationOk returns a tuple with the CrossTenantInterfaceCreation field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *TenantAccountSiteCapability) GetCrossTenantInterfaceCreationOk() (*bool, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.CrossTenantInterfaceCreation) {
 		return nil, false
 	}
-	return &o.CrossTenantInterfaceCreation, true
+	return o.CrossTenantInterfaceCreation, true
 }
 
-// SetCrossTenantInterfaceCreation sets field value
+// HasCrossTenantInterfaceCreation returns a boolean if a field has been set.
+func (o *TenantAccountSiteCapability) HasCrossTenantInterfaceCreation() bool {
+	if o != nil && !IsNil(o.CrossTenantInterfaceCreation) {
+		return true
+	}
+
+	return false
+}
+
+// SetCrossTenantInterfaceCreation gets a reference to the given bool and assigns it to the CrossTenantInterfaceCreation field.
 func (o *TenantAccountSiteCapability) SetCrossTenantInterfaceCreation(v bool) {
-	o.CrossTenantInterfaceCreation = v
+	o.CrossTenantInterfaceCreation = &v
 }
 
 func (o TenantAccountSiteCapability) MarshalJSON() ([]byte, error) {
@@ -138,34 +145,13 @@ func (o TenantAccountSiteCapability) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["siteIds"] = o.SiteIds
 	toSerialize["targetedInstanceCreation"] = o.TargetedInstanceCreation
-	toSerialize["crossTenantInterfaceCreation"] = o.CrossTenantInterfaceCreation
+	if !IsNil(o.CrossTenantInterfaceCreation) {
+		toSerialize["crossTenantInterfaceCreation"] = o.CrossTenantInterfaceCreation
+	}
 	return toSerialize, nil
 }
 
 func (o *TenantAccountSiteCapability) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteIds",
-		"targetedInstanceCreation",
-		"crossTenantInterfaceCreation",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varTenantAccountSiteCapability := _TenantAccountSiteCapability{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -178,6 +164,37 @@ func (o *TenantAccountSiteCapability) UnmarshalJSON(data []byte) (err error) {
 	*o = TenantAccountSiteCapability(varTenantAccountSiteCapability)
 
 	return err
+}
+
+func (o *TenantAccountSiteCapability) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"siteIds",
+		"targetedInstanceCreation",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into TenantAccountSiteCapability")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varTenantAccountSiteCapability := _TenantAccountSiteCapability{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTenantAccountSiteCapability)
+	if err != nil {
+		return err
+	}
+
+	*o = TenantAccountSiteCapability(varTenantAccountSiteCapability)
+	return nil
 }
 
 type NullableTenantAccountSiteCapability struct {

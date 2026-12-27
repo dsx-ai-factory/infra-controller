@@ -15,21 +15,30 @@
  * limitations under the License.
  */
 
-//! The platform settings through libredfish's `machine_setup` and
-//! `set_boot_order_dpu_first`, and the choice between it and the drivers by
-//! the site's `bmc_backend`.
+//! Adapt platform configuration to the site's selected libredfish client.
 
 use std::collections::BTreeMap;
 
 use bmc_backend::{idrac_outcome, platform_error};
-use bmc_platform::{BiosSettings, DriverOutcome, ManagerSettings, PlatformError, PlatformIdentity};
+use bmc_platform::{
+    BiosSettings, DriverOutcome, IpAddressFamily, ManagerSettings, PlatformError, PlatformIdentity,
+};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::libredfish::dpu_bios::is_dpu_bios_attributes_not_ready;
-use libredfish::{BiosProfileVendor, Redfish, RedfishError};
+use libredfish::{BiosProfileVendor, HttpBootFamily, Redfish, RedfishError};
 use serde_json::Value;
 
 use super::DpuSettings;
 use crate::config::MachineStateHandlerSiteConfig;
+
+/// Translate at the adapter boundary; the selected libredfish backend owns
+/// its firmware support and returns `NotSupported` for an unimplemented family.
+fn http_boot_family(family: IpAddressFamily) -> HttpBootFamily {
+    match family {
+        IpAddressFamily::Ipv4 => HttpBootFamily::Ipv4,
+        IpAddressFamily::Ipv6 => HttpBootFamily::Ipv6,
+    }
+}
 
 /// See [`super::apply`].
 pub(super) async fn apply(
@@ -37,16 +46,24 @@ pub(super) async fn apply(
     site_config: &MachineStateHandlerSiteConfig,
     boot_interface: Option<&BootInterfaceTarget>,
     expected_dpu_count: usize,
+    family: IpAddressFamily,
 ) -> Result<DriverOutcome, PlatformError> {
-    call_machine_setup_and_handle_no_dpu_error(
-        client,
-        boot_interface,
-        expected_dpu_count,
-        site_config,
-    )
-    .await
-    .map(idrac_outcome)
-    .map_err(platform_error)
+    let setup = |target| {
+        client.machine_setup_for_http_boot(
+            target,
+            &site_config.bios_profiles,
+            site_config.selected_profile,
+            &site_config.oem_manager_profiles,
+            http_boot_family(family),
+        )
+    };
+    let result = match boot_interface {
+        Some(target) => target.run(|bi| setup(Some(bi))).await,
+        None => setup(None).await,
+    };
+    handle_no_dpu_error(result, expected_dpu_count, "machine_setup")
+        .map(idrac_outcome)
+        .map_err(platform_error)
 }
 
 /// See [`super::configure_boot_order`].
@@ -54,9 +71,12 @@ pub(super) async fn configure_boot_order(
     client: &dyn Redfish,
     boot_interface: &BootInterfaceTarget,
     expected_dpu_count: usize,
+    family: IpAddressFamily,
 ) -> Result<DriverOutcome, PlatformError> {
-    set_boot_order_dpu_first_and_handle_no_dpu_error(client, boot_interface, expected_dpu_count)
-        .await
+    let result = boot_interface
+        .run(|bi| client.set_http_boot_first(bi, http_boot_family(family)))
+        .await;
+    handle_no_dpu_error(result, expected_dpu_count, "set_boot_order_dpu_first")
         .map(idrac_outcome)
         .map_err(platform_error)
 }
@@ -65,58 +85,12 @@ pub(super) async fn configure_boot_order(
 pub(super) async fn boot_order_in_effect(
     client: &dyn Redfish,
     boot_interface: &BootInterfaceTarget,
+    family: IpAddressFamily,
 ) -> Result<bool, PlatformError> {
     boot_interface
-        .run(|bi| client.is_boot_order_setup(bi))
+        .run(|bi| client.is_http_boot_first(bi, http_boot_family(family)))
         .await
         .map_err(platform_error)
-}
-
-/// Call [`Redfish::machine_setup`], but ignore any [`RedfishError::NoDpu`] if we expect there to
-/// be no DPUs on the host. Returns `Ok(Some(job_id))` when the vendor (e.g. Dell) creates a BIOS
-/// config job that must complete before configuring boot order; `Ok(None)` when no job to wait for.
-async fn call_machine_setup_and_handle_no_dpu_error(
-    redfish_client: &dyn Redfish,
-    boot_interface: Option<&BootInterfaceTarget>,
-    expected_dpu_count: usize,
-    site_config: &MachineStateHandlerSiteConfig,
-) -> Result<Option<String>, RedfishError> {
-    let setup_result = match boot_interface {
-        Some(target) => {
-            target
-                .run(|bi| {
-                    redfish_client.machine_setup(
-                        Some(bi),
-                        &site_config.bios_profiles,
-                        site_config.selected_profile,
-                        &site_config.oem_manager_profiles,
-                    )
-                })
-                .await
-        }
-        None => {
-            redfish_client
-                .machine_setup(
-                    None,
-                    &site_config.bios_profiles,
-                    site_config.selected_profile,
-                    &site_config.oem_manager_profiles,
-                )
-                .await
-        }
-    };
-    handle_no_dpu_error(setup_result, expected_dpu_count, "machine_setup")
-}
-
-async fn set_boot_order_dpu_first_and_handle_no_dpu_error(
-    redfish_client: &dyn Redfish,
-    boot_interface: &BootInterfaceTarget,
-    expected_dpu_count: usize,
-) -> Result<Option<String>, RedfishError> {
-    let setup_result = boot_interface
-        .run(|bi| redfish_client.set_boot_order_dpu_first(bi))
-        .await;
-    handle_no_dpu_error(setup_result, expected_dpu_count, "set_boot_order_dpu_first")
 }
 
 /// Treat `Err(RedfishError::NoDpu)` as `Ok(None)` *only* when the host is
@@ -147,10 +121,16 @@ fn handle_no_dpu_error(
 pub(super) async fn in_effect(
     client: &dyn Redfish,
     boot_interface: Option<&BootInterfaceTarget>,
+    family: IpAddressFamily,
 ) -> Result<bool, PlatformError> {
+    let family = http_boot_family(family);
     match boot_interface {
-        Some(target) => target.run(|bi| client.is_bios_setup(Some(bi))).await,
-        None => client.is_bios_setup(None).await,
+        Some(target) => {
+            target
+                .run(|bi| client.is_bios_setup_for_http_boot(Some(bi), family))
+                .await
+        }
+        None => client.is_bios_setup_for_http_boot(None, family).await,
     }
     .map_err(platform_error)
 }
@@ -214,14 +194,234 @@ mod tests {
     use std::collections::HashMap;
 
     use bmc_platform::{ServiceRootIdentity, SystemIdentity};
-    use carbide_redfish::libredfish::test_support::{RedfishSim, RedfishSimAction};
+    use carbide_instrument::testing::MetricsCapture;
+    use carbide_redfish::libredfish::test_support::{
+        RedfishSim, RedfishSimAction, instrument_client,
+    };
     use carbide_redfish::libredfish::{RedfishAuth, RedfishClientPool};
     use carbide_secrets::credentials::{CredentialKey, CredentialType};
-    use libredfish::BiosProfileType;
     use libredfish::model::service_root::RedfishVendor;
+    use libredfish::standard::RedfishStandard;
+    use libredfish::{BiosProfileType, BootInterfaceRef, RedfishFuture};
+    use model::machine_boot_interface::MachineBootInterface;
     use serde_json::json;
 
     use super::*;
+    use crate::platform_config;
+
+    async fn simulated_client(sim: &RedfishSim) -> Box<dyn libredfish::Redfish> {
+        sim.create_client(
+            "test-host",
+            None,
+            RedfishAuth::Key(CredentialKey::HostRedfish {
+                credential_type: CredentialType::SiteDefault,
+            }),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Answers only the requested NIC and family; different jobs and
+    /// readiness results distinguish BIOS setup from persistent boot order.
+    struct HttpBootClient {
+        target: MachineBootInterface,
+        family: HttpBootFamily,
+    }
+
+    impl HttpBootClient {
+        fn check_target(&self, target: Option<BootInterfaceRef<'_>>, family: HttpBootFamily) {
+            assert_eq!(family, self.family);
+            assert!(matches!(
+                target,
+                Some(BootInterfaceRef::Pair { mac_address, interface_id })
+                    if mac_address == self.target.mac_address && interface_id == self.target.interface_id
+            ));
+        }
+    }
+
+    impl Redfish for HttpBootClient {
+        fn std_redfish(&self) -> &RedfishStandard {
+            unreachable!("family-aware operations must reach the selected client")
+        }
+
+        fn machine_setup_for_http_boot<'a>(
+            &'a self,
+            target: Option<BootInterfaceRef<'a>>,
+            _bios_profiles: &'a BiosProfileVendor,
+            _selected_profile: BiosProfileType,
+            _manager_profiles: &'a BiosProfileVendor,
+            family: HttpBootFamily,
+        ) -> RedfishFuture<'a, Result<Option<String>, RedfishError>> {
+            self.check_target(target, family);
+            Box::pin(async { Ok(Some("bios-job".into())) })
+        }
+
+        fn is_bios_setup_for_http_boot<'a>(
+            &'a self,
+            target: Option<BootInterfaceRef<'a>>,
+            family: HttpBootFamily,
+        ) -> RedfishFuture<'a, Result<bool, RedfishError>> {
+            self.check_target(target, family);
+            Box::pin(async { Ok(false) })
+        }
+
+        fn set_http_boot_first<'a>(
+            &'a self,
+            target: BootInterfaceRef<'a>,
+            family: HttpBootFamily,
+        ) -> RedfishFuture<'a, Result<Option<String>, RedfishError>> {
+            self.check_target(Some(target), family);
+            Box::pin(async { Ok(Some("order-job".into())) })
+        }
+
+        fn is_http_boot_first<'a>(
+            &'a self,
+            target: BootInterfaceRef<'a>,
+            family: HttpBootFamily,
+        ) -> RedfishFuture<'a, Result<bool, RedfishError>> {
+            self.check_target(Some(target), family);
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    /// Each controller operation must return its own result from the selected
+    /// client and record it under the same metric label used before family selection.
+    #[tokio::test]
+    async fn http_boot_forwards_the_target_and_family_under_existing_operation_labels() {
+        let config = MachineStateHandlerSiteConfig::test_default();
+        let nic = MachineBootInterface {
+            mac_address: "02:00:00:00:00:02".parse().unwrap(),
+            interface_id: "NIC.2".into(),
+        };
+        let target = BootInterfaceTarget::Pair(nic.clone());
+
+        // IPv4 keeps its existing metric series; an explicit IPv6 request
+        // must reach the selected backend rather than the trait default.
+        for (family, expected) in [
+            (IpAddressFamily::Ipv4, HttpBootFamily::Ipv4),
+            (IpAddressFamily::Ipv6, HttpBootFamily::Ipv6),
+        ] {
+            let metrics = MetricsCapture::owned();
+            let client = instrument_client(
+                Box::new(HttpBootClient {
+                    target: nic.clone(),
+                    family: expected,
+                }),
+                metrics.instrumentation().clone(),
+            );
+            let bmc = client.into();
+            let check_operation = |operation| {
+                assert_eq!(
+                    metrics.histogram_count_delta(
+                        "carbide_external_call_duration_milliseconds",
+                        &[
+                            ("backend", "redfish"),
+                            ("operation", operation),
+                            ("outcome", "ok")
+                        ],
+                    ),
+                    1,
+                    "{family:?}: {operation}",
+                );
+            };
+
+            let bios = platform_config::apply(&bmc, &config, Some(&target), 0, family)
+                .await
+                .unwrap();
+            assert_eq!(
+                platform_config::vendor_job_id(&bios).unwrap().as_str(),
+                "bios-job"
+            );
+            check_operation("machine_setup");
+            assert!(
+                !platform_config::in_effect(&bmc, &config, Some(&target), family)
+                    .await
+                    .unwrap()
+            );
+            check_operation("is_bios_setup");
+            let order = platform_config::configure_boot_order(&bmc, &target, 0, family)
+                .await
+                .unwrap();
+            assert_eq!(
+                platform_config::vendor_job_id(&order).unwrap().as_str(),
+                "order-job"
+            );
+            check_operation("set_boot_order_dpu_first");
+            assert!(
+                platform_config::boot_order_in_effect(&bmc, &target, family)
+                    .await
+                    .unwrap()
+            );
+            check_operation("is_boot_order_setup");
+        }
+    }
+
+    /// The simulator inherits libredfish's default unsupported IPv6 response.
+    /// A missing NIC or a declared zero-DPU host does not turn that response
+    /// into successful setup, even when the existing IPv4 settings are ready.
+    #[tokio::test]
+    async fn ipv6_requests_do_not_use_legacy_ipv4_operations() {
+        let sim = RedfishSim::default();
+        let metrics = MetricsCapture::owned();
+        let bmc = instrument_client(
+            simulated_client(&sim).await,
+            metrics.instrumentation().clone(),
+        )
+        .into();
+        sim.set_is_bios_setup(true);
+        sim.set_is_boot_order_setup(true);
+        let config = MachineStateHandlerSiteConfig::test_default();
+        let target = BootInterfaceTarget::MacOnly("02:00:00:00:00:01".parse().unwrap());
+        let family = IpAddressFamily::Ipv6;
+        let start = sim.timepoint();
+
+        for (operation, result) in [
+            (
+                "machine_setup",
+                platform_config::apply(&bmc, &config, None, 0, family)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "is_bios_setup",
+                platform_config::in_effect(&bmc, &config, None, family)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "set_boot_order_dpu_first",
+                platform_config::configure_boot_order(&bmc, &target, 0, family)
+                    .await
+                    .map(drop),
+            ),
+            (
+                "is_boot_order_setup",
+                platform_config::boot_order_in_effect(&bmc, &target, family)
+                    .await
+                    .map(drop),
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(PlatformError::Unsupported)),
+                "{operation}: {result:?}"
+            );
+            assert_eq!(
+                metrics.histogram_count_delta(
+                    "carbide_external_call_duration_milliseconds",
+                    &[
+                        ("backend", "redfish"),
+                        ("operation", operation),
+                        ("outcome", "unsupported")
+                    ],
+                ),
+                1,
+                "{operation}",
+            );
+        }
+        assert!(sim.actions_since(&start).all_hosts().is_empty());
+        assert!(sim.platform_actions().is_empty());
+    }
 
     /// A profile applies to the BMCs whose service root vendor names its
     /// vendor key and whose system model, with spaces made underscores, names
@@ -331,20 +531,9 @@ mod tests {
 
         let sim = RedfishSim::default();
         let timepoint = sim.timepoint();
-        let client = sim
-            .create_client(
-                "test-host",
-                None,
-                RedfishAuth::Key(CredentialKey::HostRedfish {
-                    credential_type: CredentialType::SiteDefault,
-                }),
-                None,
-            )
-            .await
-            .unwrap();
+        let bmc = simulated_client(&sim).await.into();
 
-        let result =
-            call_machine_setup_and_handle_no_dpu_error(client.as_ref(), None, 1, &config).await;
+        let result = platform_config::apply(&bmc, &config, None, 1, IpAddressFamily::Ipv4).await;
 
         assert!(result.is_ok());
 

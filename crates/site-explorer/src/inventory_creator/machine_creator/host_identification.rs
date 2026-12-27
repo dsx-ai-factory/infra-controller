@@ -174,6 +174,40 @@ impl MachineCreator {
         (managed_hosts, boot_interfaces, unmatched_reports)
     }
 
+    /// Puts the primary DPU first when the report can resolve it.
+    pub(crate) fn order_reported_dpus(
+        report: &EndpointExplorationReport,
+        dpus: &mut [ExploredDpu],
+        declared_primary: Option<MacAddress>,
+        all_dpus_ready: bool,
+    ) -> bool {
+        // An absent earlier-slot DPU could be the automatic primary.
+        if !all_dpus_ready {
+            return declared_primary.is_some_and(|mac| {
+                report.find_interface_id_for_mac(mac).is_some()
+                    && dpus
+                        .iter()
+                        .filter(|dpu| dpu.host_pf_mac_address == Some(mac))
+                        .count()
+                        == 1
+                    && Self::apply_report_selection(dpus, mac) == ReportSelectionOrdering::Applied
+            });
+        }
+        if dpus.is_empty() {
+            return false;
+        }
+        Self::assign_host_chassis_ids(report, dpus);
+        if let Some(selection) = report.select_host_primary_interface(dpus, declared_primary) {
+            return Self::apply_report_selection(dpus, selection.mac_address)
+                == ReportSelectionOrdering::Applied;
+        }
+        if dpus.len() > 1 && Self::sort_dpus_by_redfish_chassis_id(dpus).is_ok() {
+            return true;
+        }
+        Self::sort_dpus_by_redfish_serial(dpus);
+        true
+    }
+
     /// Resolves host/DPU grouping and primary-interface selection, borrowing the report.
     ///
     /// Returns `None` when the selected boot MAC does not match the discovered DPUs.
@@ -387,9 +421,10 @@ impl MachineCreator {
         dpus: &mut [ExploredDpu],
     ) -> Option<HostPrimaryInterfaceSelection> {
         dpus.sort_by_key(|dpu| {
-            dpu.report.systems[0]
-                .serial_number
-                .as_deref()
+            dpu.report
+                .systems
+                .first()
+                .and_then(|system| system.serial_number.as_deref())
                 .unwrap_or("")
                 .to_lowercase()
         });
@@ -596,6 +631,61 @@ mod tests {
     /// Returns the locally administered MAC used by fallback ordering tests.
     fn fallback_ordering_mac(last_byte: u8) -> MacAddress {
         MacAddress::new([0x02, 0, 0, 0, 0, last_byte])
+    }
+
+    #[test]
+    fn report_and_ingestion_choose_the_same_uefi_primary_when_declared_mac_is_absent() {
+        let mac = fallback_ordering_mac;
+        let mut dpus = vec![
+            chassis_ordering_dpu(None, Some(1)),
+            chassis_ordering_dpu(None, Some(2)),
+        ];
+        dpus[1].bmc_ip = "192.0.2.2".parse().unwrap();
+        let report = EndpointExplorationReport {
+            systems: vec![ComputerSystem {
+                ethernet_interfaces: [
+                    (1, "PciRoot(0x0)/Pci(0x2,0x0)"),
+                    (2, "PciRoot(0x0)/Pci(0x1,0x0)"),
+                ]
+                .into_iter()
+                .map(|(index, path)| model::site_explorer::EthernetInterface {
+                    id: Some(format!("NIC.{index}")),
+                    mac_address: Some(mac(index)),
+                    uefi_device_path: Some(path.parse().unwrap()),
+                    ..Default::default()
+                })
+                .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let endpoint = crate::test_support::explored_endpoint(report);
+        let declared_primary = Some(mac(3));
+        let mut reported_dpus = dpus.clone();
+        assert!(MachineCreator::order_reported_dpus(
+            &endpoint.report,
+            &mut reported_dpus,
+            declared_primary,
+            true,
+        ));
+
+        let (ingested_host, selection) = MachineCreator::build_managed_host(
+            &endpoint,
+            dpus,
+            HostDpuPolicy::Manage,
+            declared_primary,
+            &mut HostBootInterfaces::new(),
+            &mut SiteExplorationMetrics::new(),
+            &carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("the missing declared MAC lets ingestion use the UEFI ordering");
+        let selection = selection.unwrap();
+        assert_eq!(
+            selection.source,
+            BootInterfaceSelectionSource::RedfishUefiPci
+        );
+        assert_eq!(selection.mac_address, mac(2));
+        assert_eq!(reported_dpus[0].bmc_ip, ingested_host.dpus[0].bmc_ip);
     }
 
     #[test]

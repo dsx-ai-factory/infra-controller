@@ -42,6 +42,7 @@ urlencoding = { workspace = true }
 [dev-dependencies]
 axum = { workspace = true }
 bytes = { workspace = true }
+carbide-instrument = { path = "../instrument", features = ["test-support"] }
 carbide-test-support = { path = "../test-support" }
 glob = { workspace = true }
 http = { workspace = true }

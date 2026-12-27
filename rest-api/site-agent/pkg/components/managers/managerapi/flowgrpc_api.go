@@ -19,7 +19,7 @@ type FlowGrpcInterface interface {
 	Start()
 	CreateGrpcClient() error
 	GetGrpcClient() *client.FlowGrpcClient
-	UpdateGrpcClientState(err error)
+	UpdateGrpcClientState(ctx context.Context, err error)
 	RegisterSubscriber() error
 	GetState() []string
 	GetGrpcClientVersion() int64

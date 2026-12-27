@@ -1372,9 +1372,9 @@ mod lifecycle_tests {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let worker = tokio::task::spawn_blocking(move || {
-            let _ = started_tx.send(());
+            started_tx.send(()).ok();
             // Dropping the sender also releases the worker if an assertion fails.
-            let _ = release_rx.recv();
+            release_rx.recv().ok();
         });
         (started_rx, release_tx, worker)
     }

@@ -35,7 +35,8 @@ elif [[ "${1:-}" == "--base" ]]; then
 
 	git diff --no-renames --diff-filter=A --name-only -z \
 		"${base_revision}...HEAD" \
-		-- ':(top,glob)crates/api-db/migrations/*.sql' >"${migration_list}"
+		-- ':(top,glob)crates/api-db/migrations/*.sql' \
+		':(top,glob)crates/resource-pool-postgres/migrations/*.sql' >"${migration_list}"
 
 	while IFS= read -r -d '' migration_file; do
 		migration_files+=("${migration_file}")
@@ -54,12 +55,12 @@ for migration_file in "${migration_files[@]}"; do
 	timestamp="${filename%%_*}"
 
 	if [[ ! "${filename}" =~ ^[0-9]{14}_.+\.sql$ ]]; then
-		message="New Core database migration ${migration_file} must use the YYYYMMDDhhmmss_description.sql filename format."
+		message="New database migration ${migration_file} must use the YYYYMMDDhhmmss_description.sql filename format."
 		printf '::error title=Invalid migration filename::%s\n' \
 			"$(escape_workflow_data "${message}")"
 		failed=1
 	elif [[ "${timestamp}" =~ ^[0-9]{10}0000$ ]]; then
-		message="New Core database migration ${migration_file} must use a fully populated YYYYMMDDhhmmss timestamp; replace the trailing 0000 minute/second placeholder."
+		message="New database migration ${migration_file} must use a fully populated YYYYMMDDhhmmss timestamp; replace the trailing 0000 minute/second placeholder."
 		printf '::error title=Placeholder migration timestamp::%s\n' \
 			"$(escape_workflow_data "${message}")"
 		failed=1

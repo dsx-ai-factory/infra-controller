@@ -674,7 +674,7 @@ mod coverage_tests {
             Some(MlxValueType::Boolean(false))
         );
 
-        let _ = std::fs::remove_file(&yaml_path);
-        let _ = std::fs::remove_file(&json_path);
+        std::fs::remove_file(&yaml_path).ok();
+        std::fs::remove_file(&json_path).ok();
     }
 }

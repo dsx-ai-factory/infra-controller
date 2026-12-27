@@ -26,8 +26,8 @@ use tokio::sync::mpsc::WeakSender;
 /// `component` metric label. Each variant renders to the exact value the
 /// counter (and the queue-depth gauge) has always reported.
 ///
-/// The set is closed: every construction site in the tree passes one of these
-/// three, so the label is a framework `#[label]` rather than a free `&str`.
+/// The set is closed: every construction site in the tree passes one of these,
+/// so the label is a framework `#[label]` rather than a free `&str`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, LabelValue)]
 pub enum PublishComponent {
     /// The BMS DSX Exchange publisher (`carbide-rack`).
@@ -36,6 +36,10 @@ pub enum PublishComponent {
     ManagedHost,
     /// The periodic managed-host state republisher (`carbide-api-core`).
     ManagedHostRepublish,
+    /// The publisher of new attestation messages (`carbide-api-core`).
+    Attestation,
+    /// The periodic attestation message republisher (`carbide-api-core`).
+    AttestationRepublish,
 }
 
 /// The outcome of a publish attempt, as the bounded `status` metric label. Each
@@ -533,6 +537,8 @@ mod tests {
                 PublishComponent::Bms => "bms".to_string(),
                 PublishComponent::ManagedHost => "managed_host".to_string(),
                 PublishComponent::ManagedHostRepublish => "managed_host_republish".to_string(),
+                PublishComponent::Attestation => "attestation".to_string(),
+                PublishComponent::AttestationRepublish => "attestation_republish".to_string(),
             }
         );
     }

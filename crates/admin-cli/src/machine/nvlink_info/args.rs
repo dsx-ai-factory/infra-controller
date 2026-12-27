@@ -43,7 +43,7 @@ pub(crate) struct NvlinkInfoArgs {
 
 #[derive(Parser, Debug)]
 #[command(
-    long_about = "Deprecated compatibility command. The NICo NVLink partition manager populates and repairs the NVLink info of a managed machine automatically, so manual population is no longer required. This command always returns an unsupported-operation error and does not contact Redfish, NMX-C, or the database. MACHINE_ID, --update-db, --extended, and --sort-by are all ignored and retained only for command-line compatibility. Use `nico-admin-cli machine nvlink-info show` to inspect the current NVLink info.",
+    long_about = "Deprecated compatibility command. The NICo NVLink partition manager populates and repairs the NVLink info of a managed machine automatically, so manual population is no longer required. This command always returns an unsupported-operation error and does not contact Redfish, NMX-C, or the database. MACHINE_ID and --update-db are ignored and retained only for command-line compatibility. Use `nico-admin-cli machine nvlink-info show` to inspect the current NVLink info.",
     after_long_help = "\
 EXAMPLES:
 

@@ -66,15 +66,8 @@ func (v *PowerReadError) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := PowerReadError(value)
-	for _, existing := range AllowedPowerReadErrorEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid PowerReadError", value)
+	*v = PowerReadError(value)
+	return nil
 }
 
 // NewPowerReadErrorFromValue returns a pointer to a valid PowerReadError

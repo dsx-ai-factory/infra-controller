@@ -46,7 +46,7 @@
 use carbide_credential_rotation::{
     BmcEndpoint, BmcRotationTick, RotateOutcome, rotate_bmc, rotate_dpu_bmc_service,
 };
-use carbide_uuid::machine::{AsMachineId, MachineId, MachineIdSubtypeTrait};
+use carbide_uuid::machine::{AsMachineId, MachineIdSubtypeTrait};
 use model::machine::ManagedHostStateSnapshot;
 use sqlx::PgConnection;
 use state_controller::state_handler::StateHandlerError;
@@ -147,10 +147,10 @@ pub(crate) async fn should_enter_bmc_rotation(
     services: &MachineStateHandlerServices,
     mh: &ManagedHostStateSnapshot,
 ) -> Result<bool, StateHandlerError> {
-    if mh.host_snapshot.config.dpf.used_for_ingestion && !services.site_config.dpf_enabled {
+    if !mh.site_allows_bmc_rotation(services.site_config.dpf_enabled) {
         return Ok(false);
     }
-    if bmc_rotation_force_requested(mh) {
+    if mh.forced_bmc_machine_ids().next().is_some() {
         return Ok(true);
     }
     Ok(services.site_config.bmc_rotation_enabled && bmc_rotation_needed(services, mh).await?)
@@ -223,36 +223,6 @@ pub(crate) async fn rotate_managed_host_bmcs(
     tick
 }
 
-/// The machines under this managed host (the host machine and each DPU machine)
-/// that carry a pending operator force-converge request. Each such machine owns
-/// exactly one BMC, so the flag's location names the target device -- no MAC is
-/// needed in the request payload.
-/// `true` when an operator has recorded a force-converge request against the host
-/// machine or any of its DPU machines. Presence alone drives entry into
-/// `RotatingBmc`.
-pub(crate) fn bmc_rotation_force_requested(mh: &ManagedHostStateSnapshot) -> bool {
-    mh.host_snapshot.bmc_credential_rotation_requested
-        || mh
-            .dpu_snapshots
-            .iter()
-            .any(|machine| machine.bmc_credential_rotation_requested)
-}
-
-/// The machine ids carrying a pending force-converge request, so the controller
-/// can clear exactly those rows once the forced tick settles.
-fn forced_bmc_machine_ids(mh: &ManagedHostStateSnapshot) -> impl Iterator<Item = MachineId> + '_ {
-    mh.host_snapshot
-        .bmc_credential_rotation_requested
-        .then(|| mh.host_snapshot.id.into())
-        .into_iter()
-        .chain(
-            mh.dpu_snapshots
-                .iter()
-                .filter(|machine| machine.bmc_credential_rotation_requested)
-                .map(|machine| machine.id.into()),
-        )
-}
-
 /// Clear the one-shot force-converge flag on exactly the machines that carried a
 /// pending request *in this snapshot*, writing into the caller's transaction so
 /// the clear commits atomically with the state transition.
@@ -266,7 +236,7 @@ pub(crate) async fn clear_forced_bmc_requests(
     txn: &mut PgConnection,
     mh: &ManagedHostStateSnapshot,
 ) -> Result<(), StateHandlerError> {
-    for machine_id in forced_bmc_machine_ids(mh) {
+    for machine_id in mh.forced_bmc_machine_ids() {
         db::machine::clear_bmc_credential_rotation_requested(&mut *txn, &machine_id).await?;
     }
     Ok(())

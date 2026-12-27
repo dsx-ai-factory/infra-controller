@@ -32,8 +32,7 @@ accepted as input.
 
 Output defaults to stdout. --output requires a path that does not exist; the \
 file is created before the operation, even if the operation later fails. Delete \
-writes no bytes but still creates a requested output file. --sort-by and \
---extended have no effect on these commands.",
+writes no bytes but still creates a requested output file.",
     after_long_help = "\
 EXAMPLES:
 

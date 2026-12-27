@@ -81,6 +81,7 @@ fn host_override(model: &str, version: &str) -> HostFirmwareConfig {
 /// Three hosts, two switches and one shelf include missing dependencies without
 /// losing the healthy peers. The third host and its rack stay outside selections.
 struct FirmwareContextFixture {
+    domain_id: carbide_uuid::nvlink::NvLinkDomainId,
     rack_id: RackId,
     profile_id: RackProfileId,
     hosts: [HostMachineId; 3],
@@ -178,6 +179,57 @@ async fn seed_firmware_context(
         Some(&profile_id),
         &rack_config("old"),
         None,
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO expected_rack_groups (rack_group_id, topology, racks) VALUES ($1, 'test', $2)",
+    )
+    .bind("firmware-context-group")
+    .bind(serde_json::json!([{"rack_id": rack_id, "members": []}]))
+    .execute(&mut *txn)
+    .await?;
+    let domain_id = carbide_uuid::nvlink::NvLinkDomainId::new("firmware-context-group");
+    db::nvlink_domain::lifecycle::create(
+        &mut txn,
+        &model::nvlink_domain::NvLinkDomain {
+            id: domain_id.clone(),
+            rack_group_id: "firmware-context-group".parse()?,
+            name: None,
+            members: vec![model::nvlink_domain::NvLinkDomainMember {
+                rack_index: 0,
+                slot_index: 1,
+                component_type: model::nvlink_domain::NvLinkDomainMemberType::Compute,
+            }],
+        },
+    )
+    .await?;
+    sqlx::query("UPDATE nvlink_domains SET controller_state = $2 WHERE id = $1")
+        .bind(&domain_id)
+        .bind(serde_json::to_value(
+            model::nvlink_domain::NvLinkDomainState::Ready,
+        )?)
+        .execute(&mut *txn)
+        .await?;
+    db::nvlink_domain::lifecycle::update_config(
+        &mut txn,
+        &domain_id,
+        &model::nvlink_domain::NvLinkDomainConfig {
+            maintenance_requested: rack_config("old").maintenance_requested,
+            ..Default::default()
+        },
+    )
+    .await?;
+    db::nvlink_domain::lifecycle::update_firmware_upgrade_jobs(
+        &mut txn,
+        &domain_id,
+        &[(
+            rack_id.clone(),
+            FirmwareUpgradeJob {
+                firmware_id: Some("frozen-object".into()),
+                ..Default::default()
+            },
+        )]
+        .into(),
     )
     .await?;
     // A Ready rack with a saved request has pending intent before admission.
@@ -377,6 +429,7 @@ async fn seed_firmware_context(
     .await?;
     txn.commit().await?;
     Ok(FirmwareContextFixture {
+        domain_id,
         rack_id,
         profile_id,
         hosts,
@@ -885,7 +938,15 @@ async fn context_snapshot_is_consistent_and_releases_its_healthy_session(
         &fixture.hosts[0],
     )
     .await?;
-    db::rack::update(&mut writer, &fixture.rack_id, &rack_config("new")).await?;
+    db::nvlink_domain::lifecycle::update_config(
+        &mut writer,
+        &fixture.domain_id,
+        &model::nvlink_domain::NvLinkDomainConfig {
+            maintenance_requested: rack_config("new").maintenance_requested,
+            ..Default::default()
+        },
+    )
+    .await?;
     db::host_firmware_config::delete(&mut writer, "Dell", "context-model").await?;
     db::host_firmware_config::upsert(&mut writer, &host_override("replacement-model", "new"))
         .await?;

@@ -15,11 +15,14 @@
  * limitations under the License.
  */
 use std::net::IpAddr;
-use std::str::FromStr;
 
 use carbide_test_harness::prelude::*;
-use mac_address::MacAddress;
-use model::site_explorer::{EndpointExplorationReport, ExploredDpu, ExploredManagedHost};
+use carbide_test_harness::test_support::fixture_config::{
+    FixtureDefault as _, ManagedHostConfigExt as _,
+};
+use model::expected_machine::{ExpectedInterface, ExpectedMachine, ExpectedMachineData};
+use model::site_explorer::{BlueFieldOperatingMode, EndpointExplorationReport};
+use model::test_support::{DpuConfig, ManagedHostConfig};
 
 #[sqlx_test]
 async fn test_find_explored_managed_hosts_by_ids(
@@ -27,55 +30,278 @@ async fn test_find_explored_managed_hosts_by_ids(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = TestHarness::builder(pool).build().await;
 
+    let dpu_ip: IpAddr = "192.0.2.11".parse()?;
+    let fallback_ip: IpAddr = "192.0.2.12".parse()?;
+    let dpu = DpuConfig::default();
+    let fallback = DpuConfig::default();
+    let host = ManagedHostConfig::default().with_dpus(vec![dpu.clone()]);
+    let host_mac = host.bmc_mac_address;
+    let underlay = env
+        .network_controller()
+        .create_underlay_segment(&env.test_domain().await)
+        .await;
+    let host_ip: IpAddr = env
+        .api()
+        .discover_dhcp(
+            rpc::forge::DhcpDiscovery::builder(host_mac, underlay.relay_address).tonic_request(),
+        )
+        .await?
+        .into_inner()
+        .address
+        .parse()?;
+
     let mut txn = env.db_txn().await;
-    let mut managed_hosts: Vec<ExploredManagedHost> = Vec::new();
-    for i in 1..6 {
-        let host_bmc_ip = IpAddr::from_str(format!("141.219.24.{i}").as_str())?;
-        let bmc_ip = IpAddr::from_str(format!("10.231.11.{i}").as_str())?;
-        let mac_address = MacAddress::from_str(format!("94:6D:AE:5F:09:C{i}").as_str())?;
-        managed_hosts.push(ExploredManagedHost {
-            host_bmc_ip,
-            dpus: vec![ExploredDpu {
-                bmc_ip,
-                host_pf_mac_address: Some(mac_address),
-                host_chassis_id: None,
-                report: EndpointExplorationReport::default().into(),
-            }],
-        });
-    }
-    db::explored_managed_host::update(&mut txn, &managed_hosts.iter().collect::<Vec<_>>()).await?;
+    db::expected_machine::create(
+        &mut txn,
+        ExpectedMachine {
+            id: None,
+            bmc_mac_address: host_mac,
+            data: ExpectedMachineData {
+                fallback_dpu_serial_numbers: vec![format!(" {}", fallback.serial)],
+                interfaces: vec![ExpectedInterface {
+                    mac_address: Some(dpu.host_mac_address),
+                    primary: Some(true),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        },
+    )
+    .await?;
+    let host_report: EndpointExplorationReport = host.into();
+    let dpu_report: EndpointExplorationReport = dpu.clone().into();
+    db::explored_endpoints::insert(host_ip, &host_report, false, &mut txn).await?;
+    db::explored_endpoints::insert(dpu_ip, &dpu_report, false, &mut txn).await?;
+    db::explored_endpoints::insert(fallback_ip, &fallback.into(), false, &mut txn).await?;
     txn.commit().await?;
 
     let id_list = env
         .api()
         .find_explored_managed_host_ids(tonic::Request::new(
-            ::rpc::site_explorer::ExploredManagedHostSearchFilter {},
+            ::rpc::site_explorer::ExploredManagedHostSearchFilter {
+                include_managed_hosts: true,
+            },
         ))
         .await
         .map(|response| response.into_inner())
         .unwrap();
-    assert_eq!(id_list.host_ids.len(), 5);
+    assert_eq!(id_list.host_ids, vec![host_ip.to_string()]);
 
-    let request = tonic::Request::new(::rpc::site_explorer::ExploredManagedHostsByIdsRequest {
+    let request = ::rpc::site_explorer::ExploredManagedHostsByIdsRequest {
         host_ids: id_list.host_ids.clone(),
-    });
+    };
 
     let host_list = env
         .api()
-        .find_explored_managed_hosts_by_ids(request)
+        .find_explored_managed_hosts_by_ids(tonic::Request::new(request.clone()))
         .await
         .map(|response| response.into_inner())
         .unwrap();
-    assert_eq!(host_list.managed_hosts.len(), 5);
+    assert_eq!(id_list.managed_host_list, Some(host_list.clone()));
+    assert_eq!(host_list.managed_hosts.len(), 1);
+    let host = &host_list.managed_hosts[0];
+    assert_eq!(host.host_bmc_ip, host_ip.to_string());
+    assert_eq!(host.dpus.len(), 2);
+    assert_eq!(host.dpu_bmc_ip, dpu_ip.to_string());
+    assert_eq!(host.dpus[0].bmc_ip, dpu_ip.to_string());
+    assert_eq!(host.dpus[1].bmc_ip, fallback_ip.to_string());
+    assert_eq!(
+        host.dpus[0].host_pf_mac_address.as_deref(),
+        Some(dpu.host_mac_address.to_string().as_str())
+    );
 
-    // validate we got endpoints with specified ids
-    let mut hosts_copy = host_list.managed_hosts;
-    for _ in 0..5 {
-        let host = hosts_copy.remove(0);
-        let host_id = host.host_bmc_ip;
-        assert!(id_list.host_ids.contains(&host_id));
+    // A second BMC with the primary's serial makes that association
+    // ambiguous. The fallback association is still useful on its own.
+    let mut txn = env.db_txn().await;
+    db::explored_endpoints::insert("192.0.2.13".parse()?, &dpu_report, false, &mut txn).await?;
+    txn.commit().await?;
+    let hosts = env
+        .api()
+        .find_explored_managed_hosts_by_ids(tonic::Request::new(request))
+        .await?
+        .into_inner()
+        .managed_hosts;
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].dpus.len(), 1);
+    assert_eq!(hosts[0].dpus[0].bmc_ip, fallback_ip.to_string());
+    assert!(hosts[0].dpu_bmc_ip.is_empty());
+    assert!(hosts[0].host_pf_mac_address.is_none());
+
+    Ok(())
+}
+
+#[sqlx_test]
+async fn reported_primary_requires_ready_dpus_or_confirmed_declaration(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    struct Case {
+        name: &'static str,
+        a_endpoint_count: u8,
+        a_part: Option<&'static str>,
+        declare_b_primary: bool,
+        b_interface_id: &'static str,
+        publish_primary: bool,
+    }
+    const DPU_PART: &str = "900-9D3B6-00CV-AA0";
+    const NIC_PART: &str = "900-9D3B4-00EN-EA0";
+    let cases = [
+        Case {
+            name: "only B is visible and its declared primary MAC has an empty interface ID",
+            a_endpoint_count: 0,
+            a_part: Some(DPU_PART),
+            declare_b_primary: true,
+            b_interface_id: "",
+            publish_primary: false,
+        },
+        Case {
+            name: "only B is visible and its declared primary MAC has a valid interface ID",
+            a_endpoint_count: 0,
+            a_part: Some(DPU_PART),
+            declare_b_primary: true,
+            b_interface_id: "NIC.B",
+            publish_primary: true,
+        },
+        Case {
+            name: "A is still in NIC mode and must switch to DPU mode",
+            a_endpoint_count: 1,
+            a_part: Some(DPU_PART),
+            declare_b_primary: false,
+            b_interface_id: "NIC.B",
+            publish_primary: false,
+        },
+        Case {
+            name: "A is already in its target NIC mode",
+            a_endpoint_count: 1,
+            a_part: Some(NIC_PART),
+            declare_b_primary: false,
+            b_interface_id: "NIC.B",
+            publish_primary: true,
+        },
+        Case {
+            name: "A is reported by serial only and matches two DPU BMCs",
+            a_endpoint_count: 2,
+            a_part: None,
+            declare_b_primary: false,
+            b_interface_id: "NIC.B",
+            publish_primary: false,
+        },
+    ];
+    let env = TestHarness::builder(pool).build().await;
+    let underlay = env
+        .network_controller()
+        .create_underlay_segment(&env.test_domain().await)
+        .await;
+    let mut fixtures = Vec::new();
+
+    for (index, case) in cases.into_iter().enumerate() {
+        let a = DpuConfig {
+            nic_mode: Some(BlueFieldOperatingMode::Nic),
+            ..DpuConfig::default()
+        };
+        let b = DpuConfig::default();
+        let host = ManagedHostConfig::default().with_dpus(vec![a.clone(), b.clone()]);
+        let host_mac = host.bmc_mac_address;
+        let host_ip: IpAddr = env
+            .api()
+            .discover_dhcp(
+                rpc::forge::DhcpDiscovery::builder(host_mac, underlay.relay_address)
+                    .tonic_request(),
+            )
+            .await?
+            .into_inner()
+            .address
+            .parse()?;
+        let mut host_report: EndpointExplorationReport = host.into();
+        host_report.chassis.clear();
+        let system = &mut host_report.systems[0];
+        system
+            .pcie_devices
+            .iter_mut()
+            .find(|device| device.serial_number.as_deref() == Some(a.serial.as_str()))
+            .expect("host inventory contains A")
+            .part_number = case.a_part.map(str::to_owned);
+        system
+            .ethernet_interfaces
+            .iter_mut()
+            .find(|interface| interface.mac_address == Some(b.host_mac_address))
+            .expect("host inventory contains B's PF")
+            .id = Some(case.b_interface_id.to_string());
+
+        let b_ip: IpAddr = format!("192.0.2.{}", 10 + index * 3).parse()?;
+        let mut txn = env.db_txn().await;
+        if case.declare_b_primary {
+            db::expected_machine::create(
+                &mut txn,
+                ExpectedMachine {
+                    id: None,
+                    bmc_mac_address: host_mac,
+                    data: ExpectedMachineData {
+                        interfaces: vec![ExpectedInterface {
+                            mac_address: Some(b.host_mac_address),
+                            primary: Some(true),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                },
+            )
+            .await?;
+        }
+        db::explored_endpoints::insert(host_ip, &host_report, false, &mut txn).await?;
+        db::explored_endpoints::insert(b_ip, &b.clone().into(), false, &mut txn).await?;
+        for copy in 0..case.a_endpoint_count {
+            let a_ip = format!("192.0.2.{}", 11 + index * 3 + usize::from(copy)).parse()?;
+            db::explored_endpoints::insert(a_ip, &a.clone().into(), false, &mut txn).await?;
+        }
+        txn.commit().await?;
+        fixtures.push((
+            case,
+            host_ip.to_string(),
+            b_ip.to_string(),
+            b.host_mac_address.to_string(),
+        ));
     }
 
+    let full_report = env
+        .api()
+        .get_site_exploration_report(tonic::Request::new(
+            rpc::forge::GetSiteExplorationRequest {},
+        ))
+        .await?
+        .into_inner();
+    for (case, host_ip, b_ip, b_mac) in fixtures {
+        let page = env
+            .api()
+            .find_explored_managed_hosts_by_ids(tonic::Request::new(
+                rpc::site_explorer::ExploredManagedHostsByIdsRequest {
+                    host_ids: vec![host_ip.clone()],
+                },
+            ))
+            .await?
+            .into_inner();
+        let [host] = page.managed_hosts.as_slice() else {
+            panic!("{}: expected one report row", case.name);
+        };
+        let from_full_report = full_report
+            .managed_hosts
+            .iter()
+            .find(|host| host.host_bmc_ip == host_ip);
+        assert_eq!(from_full_report, Some(host), "{}", case.name);
+        assert_eq!(host.dpus.len(), 1, "{}", case.name);
+        assert_eq!(host.dpus[0].bmc_ip, b_ip, "{}", case.name);
+        if case.publish_primary {
+            assert_eq!(host.dpu_bmc_ip, b_ip, "{}", case.name);
+            assert_eq!(
+                host.host_pf_mac_address.as_deref(),
+                Some(b_mac.as_str()),
+                "{}",
+                case.name
+            );
+        } else {
+            assert!(host.dpu_bmc_ip.is_empty(), "{}", case.name);
+            assert!(host.host_pf_mac_address.is_none(), "{}", case.name);
+        }
+    }
     Ok(())
 }
 

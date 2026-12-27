@@ -10,7 +10,7 @@ profile with no selections at its observed version
 ## SYNOPSIS
 
 ```text
-nico-admin-cli firmware nic profile delete [OPTIONS] --if-version-match <VERSION> <ID>
+nico-admin-cli firmware nic profile delete --if-version-match <VERSION> <ID>
 ```
 
 ## DESCRIPTION
@@ -31,8 +31,7 @@ firmware update is started.
 Delete writes no bytes to stdout or the requested output file, for every
 --format. Put --output PATH before the firmware subcommand. PATH must
 not exist and is created before deletion, even if deletion later fails;
-successful deletion leaves that file empty. --sort-by and --extended
-have no effect.
+successful deletion leaves that file empty.
 
 ## OPTIONS
 
@@ -40,24 +39,6 @@ have no effect.
 
 Original observed edit version, such as V1-T1789080000000000; keep
 unchanged when repeating this request
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

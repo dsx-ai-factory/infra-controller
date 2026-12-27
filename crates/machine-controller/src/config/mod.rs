@@ -36,6 +36,8 @@ pub use power_manager::PowerManagerOptions;
 pub struct MachineStateHandlerSiteConfig {
     pub pxe_public_base_url: String,
     pub firmware_global: FirmwareGlobal,
+    /// NIC part number and PSID pairs managed by the enabled legacy SuperNIC path.
+    pub legacy_supernic_firmware_pairs: Vec<(String, String)>,
     pub machine_state_controller: MachineStateControllerConfig,
     pub host_health: HostHealthConfig,
     /// Rack profiles used to refine DPF deployment selection from the host's rack identity.
@@ -80,6 +82,9 @@ pub struct MachineStateHandlerSiteConfig {
     /// factory-reset sub-flow and proceeds directly to `PowerCycle`.
     pub bmc_factory_reset_on_instance_termination_enabled: bool,
 
+    /// Accepted live DPU NIC versions for a combined automatic classic update.
+    /// An empty list defers a qualifying update before its first reset.
+    pub dpu_nic_firmware_update_versions: Vec<String>,
     pub dpu_enable_secure_boot: bool,
     pub restart_ovs_on_use_admin_network_change: bool,
 }
@@ -90,6 +95,7 @@ impl MachineStateHandlerSiteConfig {
         Self {
             pxe_public_base_url: "http://carbide-pxe.forge:8080".to_string(),
             firmware_global: FirmwareGlobal::test_default(),
+            legacy_supernic_firmware_pairs: Vec::new(),
             machine_state_controller: MachineStateControllerConfig::test_default(),
             host_health: HostHealthConfig::default(),
             rack_profiles: model::rack_type::RackProfileConfig::default(),
@@ -105,6 +111,7 @@ impl MachineStateHandlerSiteConfig {
             uefi_rotation_enabled: false,
             nic_lockdown_ikm_rotation_enabled: false,
             bmc_factory_reset_on_instance_termination_enabled: false,
+            dpu_nic_firmware_update_versions: Vec::new(),
             dpu_enable_secure_boot: true,
             restart_ovs_on_use_admin_network_change: false,
         }

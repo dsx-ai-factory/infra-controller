@@ -32,6 +32,7 @@ use crate::cfg::dispatch::Dispatch;
 #[derive(Parser, Debug, Dispatch)]
 pub(crate) enum Cmd {
     #[clap(about = "Show switch information")]
+    #[command(defer = crate::cfg::cli_options::show_sort_by)]
     Show(show::Args),
     #[clap(about = "List all switches")]
     List(list::Args),

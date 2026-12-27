@@ -14,6 +14,8 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common import (
+    route_query_names,
+    is_secret_field as _is_secret_field,
     camel_to_snake, resolve_ref, resolve_refs_recursive,
     classify_path, extract_id_param, detect_nested_resource_key,
     group_paths_by_tag, analyze_resource, resolve_composition,
@@ -195,35 +197,6 @@ def openapi_type_to_ansible(schema, spec):
     return {'type': 'str'}
 
 
-# Fields whose names indicate a secret value that must not be logged.  A bare
-# ``key`` segment is deliberately absent: names like public_key,
-# ssh_key_group_id, and ssh_key_ids are identifiers, not secrets, and
-# no_log=True would mask them in module results.
-_SECRET_FIELD_PATTERNS = re.compile(
-    r'(^|_)(password|passwd|secret|token|api_key|auth_token|private_key)(_|$)',
-    re.IGNORECASE,
-)
-
-# Non-secret fields whose names still match _SECRET_FIELD_PATTERNS.  These are
-# configuration values (durations, endpoints, algorithm identifiers), not
-# credentials; no_log=True would replace them with
-# VALUE_SPECIFIED_IN_NO_LOG_PARAMETER in module results.  Listed explicitly by
-# field name rather than by suffix so a new secret-looking field fails visibly
-# instead of being silently unmasked.
-_NON_SECRET_FIELDS = frozenset({
-    'id_token_signing_alg_values_supported',
-    'token_endpoint',
-    'token_ttl_seconds',
-})
-
-
-def _is_secret_field(snake_name):
-    """Return True if the field name indicates a secret value that should not be logged."""
-    if snake_name in _NON_SECRET_FIELDS:
-        return False
-    return bool(_SECRET_FIELD_PATTERNS.search(snake_name))
-
-
 # ansible-test's validate-modules no-log-needed heuristic (constants.py
 # NO_LOG_REGEX plus main.py is_potential_secret_option), replicated so the
 # generator can emit sanity ignores for non-secret key-named arguments it
@@ -231,6 +204,10 @@ def _is_secret_field(snake_name):
 _ANSIBLE_TEST_NO_LOG_REGEX = re.compile(r'(?:pass(?!ive)|secret|token|key)', re.I)
 
 
+# Fields whose names indicate a secret value that must not be logged.  A bare
+# ``key`` segment is deliberately absent: names like public_key,
+# ssh_key_group_id, and ssh_key_ids are identifiers, not secrets, and
+# no_log=True would mask them in module results.
 def _ansible_test_potential_secret(option_name):
     """Mirror ansible-test's is_potential_secret_option heuristic."""
     if not _ANSIBLE_TEST_NO_LOG_REGEX.search(option_name):
@@ -570,7 +547,7 @@ def generate_examples(module_name, tag, is_info=False, is_batch=False, has_creat
                       example_extras=None, oneof_alternatives=None,
                       required_delete=None, has_delete_by_id=False, create_example_name=None,
                       has_update=False, update_example_name=None, id_placeholder='resource_id',
-                      list_example_name=None):
+                      list_example_name=None, get_example_name=None):
     """Generate EXAMPLES string.
 
     Pass ``arg_spec`` so the examples only include parameters the module actually
@@ -593,7 +570,11 @@ def generate_examples(module_name, tag, is_info=False, is_batch=False, has_creat
     performs (create-only action modules such as task_run_resume).  Pass
     ``has_update`` with ``update_example_name`` for update-only modules (no
     create, no delete — action modules such as machine_power) so their example
-    task exercises the update instead of being empty.
+    task exercises the update instead of being empty.  Pass
+    ``list_example_name`` and ``get_example_name`` to title info tasks after a
+    nested resource's own operations, and ``id_placeholder`` when the lookup id
+    is not the resource's own ID (site_routing_profile by name,
+    tenant_routing_profile by Tenant ID).
     """
     lines = []
     full_name = 'nvidia.infra_controller.%s' % module_name
@@ -647,13 +628,13 @@ def generate_examples(module_name, tag, is_info=False, is_batch=False, has_creat
         lines.extend(_extra_lines())
         if has_get_by_id and arg_spec is not None and 'id' in arg_spec:
             lines.append('')
-            lines.append('- name: Get a specific %s by ID' % tag)
+            lines.append('- name: %s' % (get_example_name or 'Get a specific %s by ID' % tag))
             lines.append('  %s:' % full_name)
             lines.extend(_auth_lines())
             # 'id' is emitted explicitly below; exclude it here so it is never
             # a duplicate YAML key when it is also a required argument.
             lines.extend(_required_extra_lines(exclude=('id',)))
-            lines.append('    id: "{{ resource_id }}"')
+            lines.append('    id: "{{ %s }}"' % id_placeholder)
     elif is_batch:
         lines.append('- name: Batch create %s resources' % tag)
         lines.append('  %s:' % full_name)
@@ -811,6 +792,47 @@ def _lifecycle_description(tag, resource_info, has_create):
     return '%s %s.' % (verb_phrase.capitalize(), subject)
 
 
+def _lookup_id_contract(resource_info, generic_description):
+    """Return the lookup id's ``(description, example placeholder)``.
+
+    The lookup id doubles as the item path's identifier placeholder.  When
+    the item path is the collection path with ``current`` replaced by that
+    placeholder (tenant routing-profile), the id selects the parent the
+    collection otherwise resolves to the caller, so the placeholder's own
+    description replaces the generic wording.  When the placeholder is not
+    an ID-like name (machine health-report keys its item path by {source},
+    site routing-profile by {profileName}), the description says what the
+    value actually identifies.  Plain <resource>Id placeholders keep
+    ``generic_description``.
+    """
+    id_param = resource_info.get('id_param')
+    if not id_param:
+        return generic_description, 'resource_id'
+    id_param_snake = camel_to_snake(id_param)
+    id_param_desc = next(
+        (p.get('description', '') for p in resource_info.get('path_parameters', [])
+         if p.get('name') == id_param),
+        '',
+    ).strip().rstrip('.')
+    collection_path = resource_info.get('collection_path') or ''
+    item_path = resource_info.get('item_path') or ''
+    if collection_path and item_path.replace('{%s}' % id_param, 'current') == collection_path:
+        description = '%s.' % (id_param_desc or id_param_snake.replace('_', ' '))
+        parent = re.match(r'ID of (?:the )?(.+)$', id_param_desc)
+        if parent:
+            description += ' Omit it to query the current %s.' % parent.group(1)
+        return description, id_param_snake
+    if id_param_snake == 'id' or id_param_snake.endswith('_id'):
+        return generic_description, 'resource_id'
+    if id_param_desc and not id_param_desc.upper().startswith(('ID ', 'ID', 'UUID')):
+        id_semantic = id_param_desc[0].lower() + id_param_desc[1:]
+    elif not id_param_desc:
+        id_semantic = id_param_snake.replace('_', ' ')
+    else:
+        return generic_description, 'resource_id'
+    return '%s For this resource the ID is the %s.' % (generic_description, id_semantic), id_param_snake
+
+
 def generate_crud_module(resource_info, spec, overrides, version_added=None):
     """Generate the Python source for a CRUD module."""
     module_name = resource_info['module_name']
@@ -821,29 +843,9 @@ def generate_crud_module(resource_info, spec, overrides, version_added=None):
     has_delete = resource_info.get('has_delete', False)
     state_choices = ['present', 'absent'] if has_delete else ['present']
 
-    # The lookup id doubles as the item path's identifier placeholder. When
-    # that placeholder is not an ID-like name (machine health-report keys its
-    # item path by {source}), say what the value actually identifies and use
-    # it as the example placeholder; plain <resource>Id placeholders keep the
-    # generic wording.
-    id_description = 'ID of the resource. Used for lookup.'
-    id_placeholder = 'resource_id'
-    id_param = resource_info.get('id_param')
-    id_param_snake = camel_to_snake(id_param) if id_param else 'id'
-    if id_param and id_param_snake != 'id':
-        id_param_desc = next(
-            (p.get('description', '') for p in resource_info.get('path_parameters', [])
-             if p.get('name') == id_param),
-            '',
-        ).strip().rstrip('.')
-        id_semantic = None
-        if id_param_desc and not id_param_desc.upper().startswith(('ID ', 'ID', 'UUID')):
-            id_semantic = id_param_desc[0].lower() + id_param_desc[1:]
-        elif not id_param_desc:
-            id_semantic = id_param_snake.replace('_', ' ')
-        if id_semantic:
-            id_description += ' For this resource the ID is the %s.' % id_semantic
-            id_placeholder = id_param_snake
+    id_description, id_placeholder = _lookup_id_contract(
+        resource_info, 'ID of the resource. Used for lookup.',
+    )
     arg_spec['id'] = {'type': 'str', 'description': id_description}
     arg_spec['state'] = {
         'type': 'str',
@@ -1188,8 +1190,12 @@ def generate_info_module(resource_info, spec, overrides, version_added=None):
     # DELETE-only) must not expose an id lookup that would GET a path the API
     # does not serve.
     has_get_by_id = bool(resource_info.get('has_get_by_id'))
+    id_placeholder = 'resource_id'
     if has_get_by_id:
-        arg_spec['id'] = {'type': 'str', 'description': 'ID of the resource to retrieve.'}
+        id_description, id_placeholder = _lookup_id_contract(
+            resource_info, 'ID of the resource to retrieve.',
+        )
+        arg_spec['id'] = {'type': 'str', 'description': id_description}
 
     filter_fields = []
     for param in resource_info.get('list_query_params', []):
@@ -1224,10 +1230,9 @@ def generate_info_module(resource_info, spec, overrides, version_added=None):
     # Only collection filters that the item GET operation also declares may
     # accompany an id: the item endpoint does not consume collection-only
     # filters, so forwarding them could not enforce the requested filter.
-    item_query_names = {
-        camel_to_snake(param.get('name', ''))
-        for param in resource_info.get('item_query_params', [])
-    }
+    # route_query_names (shared with the Terraform backend) is the single
+    # source of which route declares which query parameter.
+    _, item_query_names = route_query_names(resource_info)
     item_filter_fields = [f for f in filter_fields if f in item_query_names]
 
     resource_config = {
@@ -1242,18 +1247,20 @@ def generate_info_module(resource_info, spec, overrides, version_added=None):
     resource_config_str = format_resource_config(resource_config)
     doc_str = generate_doc_string(module_name, tag, resource_info['description'], arg_spec, is_info=True, version_added=version_added)
     # Nested resources (rack_task under the Rack tag) would otherwise title
-    # their list example after the parent tag ("List all Rack resources");
-    # use the operation's own summary instead.
+    # their list and lookup examples after the parent tag ("List all Rack
+    # resources"); use the operations' own summaries instead.
     list_example_name = None
+    get_example_name = None
     if resource_info['module_name'] != tag_to_module_name(tag):
-        summary = (resource_info.get('description') or '').strip()
-        if summary:
-            list_example_name = summary
+        list_example_name = (resource_info.get('description') or '').strip() or None
+        get_example_name = (resource_info.get('get_summary') or '').strip() or None
     examples_str = generate_examples(
         module_name, tag, is_info=True, arg_spec=arg_spec,
         has_get_by_id=has_get_by_id,
         example_extras=overrides.get('example_extras'),
         list_example_name=list_example_name,
+        get_example_name=get_example_name,
+        id_placeholder=id_placeholder,
     )
     return_str = generate_return_doc(resource_info.get('response_schema'), spec, is_info=True)
 

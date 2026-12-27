@@ -335,6 +335,7 @@ func TestInfiniBandPartition_GetAll(t *testing.T) {
 		ctx            context.Context
 		names          []string
 		ids            []uuid.UUID
+		controllerIDs  []uuid.UUID
 		tenantIDs      []uuid.UUID
 		siteIDs        []uuid.UUID
 		orgs           []string
@@ -736,6 +737,33 @@ func TestInfiniBandPartition_GetAll(t *testing.T) {
 			wantTotalCount: totalCount / 2,
 			wantErr:        false,
 		},
+		{
+			name: "get all InfiniBandPartitions with Controller IB Partition ID filter returns success",
+			fields: fields{
+				dbSession: dbSession,
+			},
+			args: args{
+				ctx:           context.Background(),
+				controllerIDs: []uuid.UUID{*InfiniBandPartitions[3].ControllerIBPartitionID},
+			},
+			wantCount:      1,
+			wantTotalCount: 1,
+			wantFirstEntry: &InfiniBandPartitions[3],
+			wantErr:        false,
+		},
+		{
+			name: "get all InfiniBandPartitions with unknown Controller IB Partition ID filter returns none",
+			fields: fields{
+				dbSession: dbSession,
+			},
+			args: args{
+				ctx:           context.Background(),
+				controllerIDs: []uuid.UUID{uuid.New()},
+			},
+			wantCount:      0,
+			wantTotalCount: 0,
+			wantErr:        false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -747,13 +775,14 @@ func TestInfiniBandPartition_GetAll(t *testing.T) {
 				tt.args.ctx,
 				nil,
 				InfiniBandPartitionFilterInput{
-					Names:                  tt.args.names,
-					SiteIDs:                tt.args.siteIDs,
-					TenantOrgs:             tt.args.orgs,
-					TenantIDs:              tt.args.tenantIDs,
-					Statuses:               tt.args.statuses,
-					InfiniBandPartitionIDs: tt.args.ids,
-					SearchQuery:            tt.args.searchQuery,
+					Names:                    tt.args.names,
+					SiteIDs:                  tt.args.siteIDs,
+					TenantOrgs:               tt.args.orgs,
+					TenantIDs:                tt.args.tenantIDs,
+					Statuses:                 tt.args.statuses,
+					InfiniBandPartitionIDs:   tt.args.ids,
+					ControllerIBPartitionIDs: tt.args.controllerIDs,
+					SearchQuery:              tt.args.searchQuery,
 				},
 				paginator.PageInput{
 					Offset:  tt.args.offset,

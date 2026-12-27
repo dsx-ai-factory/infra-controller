@@ -31,7 +31,7 @@ type NVLinkInterface struct {
 	InstanceId string `json:"instanceId"`
 	// ID of the NVLink Logical Partition associated with this interface
 	NvLinkLogicalPartitionId string `json:"nvLinkLogicalPartitionId"`
-	// Core-reported NVLink domain UUID associated with this Interface, not the rack group ID returned by the Domain API.
+	// Core-reported NVLink domain UUID associated with this Interface. This is the NMX-C domain UUID that the Domain API reports as nmxcClusterId, not the Domain id.
 	NvLinkDomainId NullableString `json:"nvLinkDomainId"`
 	// Index of the device, used to identify the GPU associated with this Interface
 	DeviceInstance int32 `json:"deviceInstance"`
@@ -353,9 +353,21 @@ func (o NVLinkInterface) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *NVLinkInterface) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varNVLinkInterface := _NVLinkInterface{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varNVLinkInterface)
+
+	if err != nil {
+		return err
+	}
+
+	*o = NVLinkInterface(varNVLinkInterface)
+
+	return err
+}
+
+func (o *NVLinkInterface) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"instanceId",
@@ -367,11 +379,12 @@ func (o *NVLinkInterface) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into NVLinkInterface")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -387,17 +400,13 @@ func (o *NVLinkInterface) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varNVLinkInterface := _NVLinkInterface{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varNVLinkInterface)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNVLinkInterface)
 	if err != nil {
 		return err
 	}
 
 	*o = NVLinkInterface(varNVLinkInterface)
-
-	return err
+	return nil
 }
 
 type NullableNVLinkInterface struct {

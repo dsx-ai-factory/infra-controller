@@ -104,3 +104,33 @@ pub(crate) async fn for_tenant(
 
     Ok(Response::new(rpc::NvLinkPartitionList { partitions }))
 }
+
+pub(crate) async fn recreate(
+    api: &Api,
+    request: Request<rpc::RecreateNvLinkPartitionRequest>,
+) -> Result<Response<()>, Status> {
+    log_request_data(&request);
+
+    let id = request
+        .into_inner()
+        .id
+        .ok_or_else(|| CarbideError::InvalidArgument("ID must be provided".to_string()))?;
+
+    // Without its row the NMX-C partition is unknown to the partition monitor, which
+    // removes its GPUs from it and then creates a partition for them with the logical
+    // partition's current settings.
+    let mut txn = api.txn_begin().await?;
+    let deleted = db::nvl_partition::final_delete_many(&[id], &mut txn).await?;
+    if deleted.is_empty() {
+        return Err(CarbideError::NotFoundError {
+            kind: "nvlink_partition",
+            id: id.to_string(),
+        }
+        .into());
+    }
+    txn.commit().await?;
+
+    tracing::info!(nvlink_partition_id = %id, "Deleted NVLink partition record for recreation");
+
+    Ok(Response::new(()))
+}

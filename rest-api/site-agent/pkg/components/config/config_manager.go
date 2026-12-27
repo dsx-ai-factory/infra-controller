@@ -309,15 +309,29 @@ func NewElektraConfig(utMode bool) *conftypes.Config {
 	flag.StringVar(&conf.Temporal.TemporalServer, "temporalServer", os.Getenv("TEMPORAL_SERVER"), "Temporal server")
 	flag.StringVar(&conf.Temporal.TemporalInventorySchedule, "temporalInventorySchedule", os.Getenv("TEMPORAL_INVENTORY_SCHEDULE"), "Temporal Inventory schedule")
 
-	inventoryCloudPageSize := conftypes.DefaultInventoryCloudPageSize
-	if v := os.Getenv("INVENTORY_CLOUD_PAGE_SIZE"); v != "" {
-		parsed, perr := strconv.Atoi(v)
-		if perr != nil {
-			log.Fatal().Msgf("error loading config, INVENTORY_CLOUD_PAGE_SIZE %q is not a valid integer", v)
-		}
-		inventoryCloudPageSize = parsed
+	inventoryCloudPageSize, err := intFromEnv("INVENTORY_CLOUD_PAGE_SIZE", conftypes.DefaultInventoryCloudPageSize)
+	if err != nil {
+		log.Fatal().Msgf("error loading config, %v", err)
 	}
 	flag.IntVar(&conf.Temporal.InventoryCloudPageSize, "inventoryCloudPageSize", inventoryCloudPageSize, "Number of inventory items published to Cloud per Temporal workflow page")
+
+	activityPollers, err := intFromEnv("TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_POLLERS", conftypes.DefaultWorkerMaxConcurrentActivityPollers)
+	if err != nil {
+		log.Fatal().Msgf("error loading config, %v", err)
+	}
+	flag.IntVar(&conf.Temporal.WorkerMaxConcurrentActivityPollers, "temporalWorkerMaxConcurrentActivityPollers", activityPollers, "Number of concurrent Temporal activity task pollers")
+
+	workflowTaskPollers, err := intFromEnv("TEMPORAL_WORKER_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS", conftypes.DefaultWorkerMaxConcurrentWorkflowTaskPollers)
+	if err != nil {
+		log.Fatal().Msgf("error loading config, %v", err)
+	}
+	flag.IntVar(&conf.Temporal.WorkerMaxConcurrentWorkflowTaskPollers, "temporalWorkerMaxConcurrentWorkflowTaskPollers", workflowTaskPollers, "Number of concurrent Temporal workflow task pollers")
+
+	activityExecutionSize, err := intFromEnv("TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE", conftypes.DefaultWorkerMaxConcurrentActivityExecutionSize)
+	if err != nil {
+		log.Fatal().Msgf("error loading config, %v", err)
+	}
+	flag.IntVar(&conf.Temporal.WorkerMaxConcurrentActivityExecutionSize, "temporalWorkerMaxConcurrentActivityExecutionSize", activityExecutionSize, "Number of activities the Temporal worker runs at once")
 
 	// Must run before validation: flag.XxxVar sets the destination immediately, but a real
 	// CLI flag only overwrites it here, so validating first would let a bad CLI value slip
@@ -338,6 +352,11 @@ func NewElektraConfig(utMode bool) *conftypes.Config {
 	}
 
 	serr = validateInventoryCloudPageSize(conf.Temporal.InventoryCloudPageSize)
+	if serr != nil {
+		log.Fatal().Msgf("error loading config, %v", serr)
+	}
+
+	serr = validateTemporalWorkerConfig(conf.Temporal)
 	if serr != nil {
 		log.Fatal().Msgf("error loading config, %v", serr)
 	}
@@ -375,10 +394,10 @@ func validateInventorySchedule(schedule string) error {
 }
 
 // validateInventoryCloudPageSize rejects a page size Temporal cannot carry. Must be >=1 and
-// <=MaxInventoryCloudPageSize (2MB Temporal blob ceiling, see conftypes.go). The page size no
-// longer has to divide the Core fetch page evenly: every inventory now publishes through the
-// shared collector, which buffers items across Core pages instead of chunking each one on its
-// own, so a page size like 30 no longer desyncs the paging totals.
+// <=MaxInventoryCloudPageSize (2MB Temporal blob ceiling, see conftypes.go). The page size does
+// not have to divide the Core fetch page evenly: every inventory that reads it publishes through
+// the shared collector, which buffers items across Core pages, so a page size like 30 keeps the
+// paging totals consistent.
 func validateInventoryCloudPageSize(pageSize int) error {
 	if pageSize < 1 {
 		return fmt.Errorf("INVENTORY_CLOUD_PAGE_SIZE %d must be at least 1", pageSize)
@@ -388,6 +407,64 @@ func validateInventoryCloudPageSize(pageSize int) error {
 	}
 
 	return nil
+}
+
+// validateTemporalWorkerConfig rejects a Temporal worker option outside its supported range.
+// Nothing is clamped, and zero is out of range for every option.
+func validateTemporalWorkerConfig(temporal conftypes.TemporalConfig) error {
+	bounds := []struct {
+		name    string
+		flag    string
+		value   int
+		minimum int
+		maximum int
+	}{
+		{
+			name:    "TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_POLLERS",
+			flag:    "temporalWorkerMaxConcurrentActivityPollers",
+			value:   temporal.WorkerMaxConcurrentActivityPollers,
+			minimum: conftypes.MinWorkerMaxConcurrentActivityPollers,
+			maximum: conftypes.MaxWorkerMaxConcurrentActivityPollers,
+		},
+		{
+			name:    "TEMPORAL_WORKER_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS",
+			flag:    "temporalWorkerMaxConcurrentWorkflowTaskPollers",
+			value:   temporal.WorkerMaxConcurrentWorkflowTaskPollers,
+			minimum: conftypes.MinWorkerMaxConcurrentWorkflowTaskPollers,
+			maximum: conftypes.MaxWorkerMaxConcurrentWorkflowTaskPollers,
+		},
+		{
+			name:    "TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE",
+			flag:    "temporalWorkerMaxConcurrentActivityExecutionSize",
+			value:   temporal.WorkerMaxConcurrentActivityExecutionSize,
+			minimum: conftypes.MinWorkerMaxConcurrentActivityExecutionSize,
+			maximum: conftypes.MaxWorkerMaxConcurrentActivityExecutionSize,
+		},
+	}
+	// The value can come from either source, so the error names both.
+	for _, bound := range bounds {
+		if bound.value < bound.minimum || bound.value > bound.maximum {
+			return fmt.Errorf("%s (flag -%s) %d must be between %d and %d", bound.name, bound.flag, bound.value, bound.minimum, bound.maximum)
+		}
+	}
+
+	return nil
+}
+
+// intFromEnv returns the integer held by the environment variable name. An unset or empty
+// variable returns fallback.
+func intFromEnv(name string, fallback int) (int, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s %q is not a valid integer", name, value)
+	}
+
+	return parsed, nil
 }
 
 func determineEnvironment() conftypes.RunInEnvironment {

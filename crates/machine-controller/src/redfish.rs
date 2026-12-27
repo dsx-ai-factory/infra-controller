@@ -68,6 +68,18 @@ pub async fn reset_bmc(bmc: &BackendBmc) -> Result<(), PlatformError> {
     bmc.bmc_control()?.reset().await.map(drop)
 }
 
+/// When `bmc`'s system last restarted at or after `since`.
+pub(crate) async fn restarted_since(
+    bmc: &BackendBmc,
+    since: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, PlatformError> {
+    Ok(bmc
+        .power()?
+        .restarted_since(since.into())
+        .await?
+        .map(Into::into))
+}
+
 /// Resets the BMC to its factory defaults.
 pub async fn reset_bmc_to_factory_defaults(bmc: &BackendBmc) -> Result<(), PlatformError> {
     bmc.bmc_control()?

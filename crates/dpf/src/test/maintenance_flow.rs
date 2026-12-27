@@ -70,7 +70,7 @@ impl MaintenanceFlowMock {
     }
 
     fn emit_dpu(&self, dpu: DPU) {
-        let _ = self.dpu_tx.send(dpu);
+        self.dpu_tx.send(dpu).ok();
     }
 
     fn insert_node(&self, node: &DPUNode) {
@@ -147,7 +147,7 @@ impl DpuRepository for MaintenanceFlowMock {
                     _ = cancel.cancelled() => break,
                     item = stream.next() => {
                         let Some(dpu) = item else { break };
-                        let _ = handler(Arc::new(dpu)).await;
+                        handler(Arc::new(dpu)).await.ok();
                     }
                 }
             }
@@ -284,6 +284,8 @@ async fn test_node_effect_maintenance_then_ready() {
         metadata: ObjectMeta {
             name: Some("n1-hold".into()),
             namespace: Some(TEST_NS.into()),
+            uid: Some("n1-hold-uid".into()),
+            resource_version: Some("1".into()),
             annotations: Some(BTreeMap::from([(HOLD_ANNOTATION.into(), "true".into())])),
             ..Default::default()
         },
@@ -397,6 +399,8 @@ async fn test_reboot_then_node_effect_then_ready() {
         metadata: ObjectMeta {
             name: Some("n1-hold".into()),
             namespace: Some(TEST_NS.into()),
+            uid: Some("n1-hold-uid".into()),
+            resource_version: Some("1".into()),
             annotations: Some(BTreeMap::from([(HOLD_ANNOTATION.into(), "true".into())])),
             ..Default::default()
         },

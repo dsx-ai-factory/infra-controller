@@ -17,7 +17,7 @@ func MarshalAction(action eventrule.Action) (json.RawMessage, error) {
 		return nil, err
 	}
 
-	return marshalActionV1(action)
+	return marshalActionV2(action)
 }
 
 // UnmarshalAction decodes any supported persisted action into the current
@@ -32,14 +32,13 @@ func UnmarshalAction(data json.RawMessage) (eventrule.Action, error) {
 	switch version {
 	case actionVersionV1:
 		action, err = unmarshalActionV1(data)
-		if err != nil {
-			return eventrule.Action{}, err
-		}
+	case actionVersionV2:
+		action, err = unmarshalActionV2(data)
 	default:
-		return eventrule.Action{}, fmt.Errorf(
-			"unknown event action version %d",
-			version,
-		)
+		return eventrule.Action{}, &UnsupportedVersionError{Format: "event action", Version: version}
+	}
+	if err != nil {
+		return eventrule.Action{}, err
 	}
 
 	if err := action.Validate(); err != nil {

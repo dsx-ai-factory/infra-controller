@@ -27,8 +27,7 @@ the same request.
 Success writes no bytes in any --format. Global --format and --output PATH \
 must precede the firmware subcommand. Output defaults to stdout. --output \
 requires a path that does not exist; the file is created before the operation \
-and remains empty even if the clear fails. --sort-by and --extended have no \
-effect.",
+and remains empty even if the clear fails.",
     after_long_help = "\
 EXAMPLES:
 

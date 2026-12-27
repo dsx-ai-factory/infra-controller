@@ -11,8 +11,7 @@ boot is enabled
 
 ```text
 nico-admin-cli bmc-machine is-infinite-boot-enabled
-<--machine> [-r|--reboot] [--extended]
-[--sort-by] [-h|--help]
+<--machine> [-r|--reboot] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -28,24 +27,6 @@ ID of the machine to enable/query infinite boot
 `-r, --reboot`
 
 Issue reboot to apply BIOS change
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

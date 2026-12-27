@@ -11,7 +11,6 @@ import (
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 	cClient "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/grpc/client"
-	"github.com/rs/zerolog/log"
 	"go.temporal.io/sdk/temporal"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -38,7 +37,7 @@ func NewManageVPC(coreGrpcAtomicClient *cClient.CoreGrpcAtomicClient) ManageVPC 
 
 // DiscoverVPCInventory is an activity to collect VPC inventory and publish to Temporal queue
 func (mvi *ManageVPCInventory) DiscoverVPCInventory(ctx context.Context) error {
-	logger := log.With().Str("Activity", "DiscoverVPCInventory").Logger()
+	logger := activityLogger(ctx, "DiscoverVPCInventory").Logger()
 	logger.Info().Msg("Starting activity")
 	inventoryImpl := manageInventoryImpl[*corev1.VpcId, *corev1.Vpc, *corev1.VPCInventory]{
 		itemType:                          "Vpc",
@@ -127,7 +126,7 @@ func vpcPagedInventory(allItemIDs []*corev1.VpcId, pagedItems []*corev1.Vpc, inp
 
 // Function to create VPCS with NICo
 func (mv *ManageVPC) CreateVpcOnSite(ctx context.Context, request *corev1.VpcCreationRequest) (*corev1.Vpc, error) {
-	logger := log.With().Str("Activity", "CreateVpcOnSite").Logger()
+	logger := activityLogger(ctx, "CreateVpcOnSite").Logger()
 
 	logger.Info().Msg("Starting activity")
 
@@ -172,7 +171,7 @@ func (mv *ManageVPC) CreateVpcOnSite(ctx context.Context, request *corev1.VpcCre
 
 // Function to update VPCS with NICo
 func (mv *ManageVPC) UpdateVpcOnSite(ctx context.Context, request *corev1.VpcUpdateRequest) error {
-	logger := log.With().Str("Activity", "UpdateVpcOnSite").Logger()
+	logger := activityLogger(ctx, "UpdateVpcOnSite").Logger()
 
 	logger.Info().Msg("Starting activity")
 
@@ -213,7 +212,7 @@ func (mv *ManageVPC) UpdateVpcOnSite(ctx context.Context, request *corev1.VpcUpd
 
 // Function to delete VPCS with NICo
 func (mv *ManageVPC) DeleteVpcOnSite(ctx context.Context, request *corev1.VpcDeletionRequest) error {
-	logger := log.With().Str("Activity", "DeleteVpcOnSite").Logger()
+	logger := activityLogger(ctx, "DeleteVpcOnSite").Logger()
 
 	logger.Info().Msg("Starting activity")
 
@@ -253,7 +252,7 @@ func (mv *ManageVPC) DeleteVpcOnSite(ctx context.Context, request *corev1.VpcDel
 
 // UpdateVpcVirtualizationOnSite updates VPC virtualization on Site
 func (mv *ManageVPC) UpdateVpcVirtualizationOnSite(ctx context.Context, request *corev1.VpcUpdateVirtualizationRequest) error {
-	logger := log.With().Str("Activity", "UpdateVpcOnSite").Logger()
+	logger := activityLogger(ctx, "UpdateVpcVirtualizationOnSite").Logger()
 
 	logger.Info().Msg("Starting activity")
 

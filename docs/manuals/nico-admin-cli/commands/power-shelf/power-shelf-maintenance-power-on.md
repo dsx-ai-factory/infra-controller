@@ -11,8 +11,7 @@ power shelves to power on
 
 ```text
 nico-admin-cli power-shelf maintenance power-on
-<--power-shelf-id> [--reference] [--extended]
-[--sort-by] [-h|--help]
+<--power-shelf-id> [--reference] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -28,24 +27,6 @@ One or more Power Shelf IDs to drive into maintenance
 `--reference <REFERENCE>`
 
 URL of reference (ticket, issue, etc) for this maintenance request
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

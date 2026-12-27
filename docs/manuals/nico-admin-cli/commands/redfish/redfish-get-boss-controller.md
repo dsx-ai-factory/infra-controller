@@ -9,8 +9,7 @@ nico-admin-cli-redfish-get-boss-controller - Get the Boss Controller
 ## SYNOPSIS
 
 ```text
-nico-admin-cli redfish get-boss-controller [--extended]
-[--sort-by] [-h|--help]
+nico-admin-cli redfish get-boss-controller [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -19,27 +18,9 @@ Get the Boss Controller
 
 ## OPTIONS
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with '-h')
+Print help
 
 ---
 

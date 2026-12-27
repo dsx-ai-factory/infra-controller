@@ -34,6 +34,7 @@ func TestDpuExtensionServiceFromStandard(t *testing.T) {
 
 // TestDpuExtensionServiceManager_Create verifies the simple SDK sends baseline
 // intent over HTTP and retains server defaults when older callers omit the policy.
+// Responses without serviceVpcInterfaces must also decode so upgrading the SDK does not break older servers.
 func TestDpuExtensionServiceManager_Create(t *testing.T) {
 	baseline := DpuExtensionServiceDeploymentTypeBaseline
 	for _, tc := range []struct {
@@ -69,6 +70,7 @@ func TestDpuExtensionServiceManager_Create(t *testing.T) {
 				assert.NotContains(t, body, "dpuTarget")
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusCreated)
+				// Omit serviceVpcInterfaces to represent a response from a server predating service VPC support.
 				assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
 					"id": "baseline-service", "name": "baseline", "description": nil, "serviceType": tc.serviceType,
 					"deploymentType": tc.want, "dpuTarget": nil, "version": nil, "versionInfo": nil,

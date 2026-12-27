@@ -12,8 +12,7 @@ optionally its interfaces
 ```text
 nico-admin-cli switch force-delete
 [-d|--delete-interfaces] [--delete-bmc-suppressions]
-[--extended] [--sort-by] [-h|--help]
-<SWITCH_ID>
+[-h|--help] <SWITCH_ID>
 ```
 
 ## DESCRIPTION
@@ -31,24 +30,6 @@ interfaces whose MACs match the switch BMC MAC or declared NVOS MACs.
 
 Delete BMC suppressions (DHCP and Site Explorer) for the switch BMC MAC
 and declared NVOS MACs.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

@@ -9,8 +9,7 @@ nico-admin-cli-switch-show - Show switch information
 ## SYNOPSIS
 
 ```text
-nico-admin-cli switch show [--extended] [--sort-by]
-[-h|--help] [SWITCH_ID]
+nico-admin-cli switch show [OPTIONS] [SWITCH_ID]
 ```
 
 ## DESCRIPTION
@@ -19,17 +18,9 @@ Show switch information
 
 ## OPTIONS
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
 `--sort-by <SORT_BY> [default: primary-id]`
 
-Sort output by specified field
+Sort list output by the specified field
 
 *Possible values:*
 

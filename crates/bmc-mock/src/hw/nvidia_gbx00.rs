@@ -31,7 +31,7 @@ const CBC_CHASSIS_PHYSICAL_SLOT_OFFSET: u32 = 10;
 
 // NVL72 layout: eighteen compute trays in two banks, with the nine NVLink
 // switch trays between them.
-const FIRST_COMPUTE_RANGE_START: u8 = 11;
+pub(super) const FIRST_COMPUTE_RANGE_START: u8 = 11;
 const FIRST_COMPUTE_RANGE_END: u8 = 18;
 const SWITCH_RANGE_START: u8 = 19;
 const SWITCH_RANGE_END: u8 = 27;
@@ -222,6 +222,25 @@ mod tests {
                 chassis_physical_slot_number,
             } => Some((tray_index, chassis_physical_slot_number)),
             TrayPlacement::Switch { .. } => None,
+        }
+    }
+
+    #[test]
+    fn nvl72_rms_locations_use_the_first_compute_slot() {
+        for rack_type in [RackType::WiwynnGb200Nvl72, RackType::LenovoGb300Nvl72] {
+            let rack = RackInfo { rack_type };
+            for (position, location) in [
+                (6, None),
+                (11, Some((1, 0))),
+                (19, Some((9, 0))),
+                (28, Some((18, 8))),
+            ] {
+                assert_eq!(
+                    rack.placement(position).rms_location(),
+                    location,
+                    "{rack_type} U{position}"
+                );
+            }
         }
     }
 

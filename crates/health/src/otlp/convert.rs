@@ -947,7 +947,7 @@ mod tests {
     use std::time::Duration;
 
     use carbide_test_support::value_scenarios;
-    use carbide_uuid::nvlink::NvLinkDomainId;
+    use carbide_uuid::nvlink::NvLinkFabricId;
     use carbide_uuid::power_shelf::PowerShelfId;
     use carbide_uuid::rack::RackId;
     use carbide_uuid::switch::{SwitchId, SwitchIdSource, SwitchType};
@@ -1069,7 +1069,7 @@ mod tests {
 
     #[test]
     fn resource_attributes_include_machine_metadata_when_present() {
-        let domain_uuid = NvLinkDomainId::nil();
+        let domain_uuid = NvLinkFabricId::nil();
         let context = EventContext {
             endpoint_key: "42:9e:b1:bd:9d:dd".to_string(),
             addr: BmcAddr {
@@ -1155,7 +1155,7 @@ mod tests {
     fn resource_attributes_include_switch_placement_metadata_when_present() {
         let switch_id = test_switch_id("switch-a");
         let switch_id_attr = switch_id.to_string();
-        let nvlink_domain_uuid = NvLinkDomainId::new();
+        let nvlink_domain_uuid = NvLinkFabricId::new();
         let nvlink_domain_uuid_attr = nvlink_domain_uuid.to_string();
 
         let context = EventContext {
@@ -1258,7 +1258,7 @@ mod tests {
     fn switch_bmc_log_resource_keeps_endpoint_identity_and_switch_metadata() {
         let switch_id = test_switch_id("switch-bmc");
         let switch_id_attr = switch_id.to_string();
-        let nvlink_domain_uuid = NvLinkDomainId::new();
+        let nvlink_domain_uuid = NvLinkFabricId::new();
         let nvlink_domain_uuid_attr = nvlink_domain_uuid.to_string();
         let context = EventContext {
             endpoint_key: "22:33:44:55:66:77".to_string(),
@@ -1383,7 +1383,7 @@ mod tests {
             PowerShelfId::from_str("ps100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg")
                 .expect("valid power shelf id");
         let power_shelf_id_string = power_shelf_id.to_string();
-        let nvlink_domain_uuid = NvLinkDomainId::new();
+        let nvlink_domain_uuid = NvLinkFabricId::new();
         let nvlink_domain_uuid_attr = nvlink_domain_uuid.to_string();
         let context = EventContext {
             endpoint_key: "33:44:55:66:77:88".to_string(),

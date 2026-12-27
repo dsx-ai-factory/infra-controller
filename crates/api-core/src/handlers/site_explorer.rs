@@ -20,6 +20,9 @@ use std::str::FromStr;
 
 use ::rpc::forge::{self as rpc, IsBmcInManagedHostResponse};
 use bmc_drivers::Drivers;
+use carbide_site_explorer::{
+    ManagedHostReportScope, ReportedManagedHost, match_explored_managed_hosts,
+};
 use config_version::ConfigVersion;
 use db::ConditionalWrite::{Applied, NotApplied};
 use db::explored_endpoints::EndpointReportNotCurrent;
@@ -87,13 +90,30 @@ pub(crate) async fn find_explored_managed_host_ids(
 ) -> Result<Response<::rpc::site_explorer::ExploredManagedHostIdList>, Status> {
     log_request_data(&request);
 
-    let filter: model::site_explorer::ExploredManagedHostSearchFilter = request.into_inner().into();
-
-    let host_ips = db::explored_managed_host::find_ips(&api.database_connection, filter).await?;
+    let endpoints = db::explored_endpoints::find_all(api.pg_pool()).await?;
+    let managed_hosts = match_explored_managed_hosts(
+        api.pg_pool(),
+        ManagedHostReportScope::All(&endpoints),
+        &api.runtime_config.site_explorer,
+    )
+    .await?;
+    let host_ids = managed_hosts
+        .iter()
+        .map(|report| report.host.host_bmc_ip.to_string())
+        .collect();
+    let managed_host_list = request.into_inner().include_managed_hosts.then(|| {
+        ::rpc::site_explorer::ExploredManagedHostList {
+            managed_hosts: managed_hosts
+                .into_iter()
+                .map(reported_host_to_rpc)
+                .collect(),
+        }
+    });
 
     Ok(Response::new(
         ::rpc::site_explorer::ExploredManagedHostIdList {
-            host_ids: host_ips.iter().map(|ip| ip.to_string()).collect(),
+            host_ids,
+            managed_host_list,
         },
     ))
 }
@@ -124,17 +144,20 @@ pub(crate) async fn find_explored_managed_hosts_by_ids(
         );
     }
 
-    let result = db::explored_managed_host::find_by_ips(&api.database_connection, ips)
-        .await
-        .map(|ep| ::rpc::site_explorer::ExploredManagedHostList {
-            managed_hosts: ep
+    let managed_hosts = match_explored_managed_hosts(
+        api.pg_pool(),
+        ManagedHostReportScope::ByIps(ips),
+        &api.runtime_config.site_explorer,
+    )
+    .await?;
+    Ok(Response::new(
+        ::rpc::site_explorer::ExploredManagedHostList {
+            managed_hosts: managed_hosts
                 .into_iter()
-                .map(::rpc::site_explorer::ExploredManagedHost::from)
+                .map(reported_host_to_rpc)
                 .collect(),
-        })
-        .map(Response::new)?;
-
-    Ok(result)
+        },
+    ))
 }
 
 pub(crate) async fn get_site_exploration_report(
@@ -143,11 +166,37 @@ pub(crate) async fn get_site_exploration_report(
 ) -> Result<Response<::rpc::site_explorer::SiteExplorationReport>, Status> {
     log_request_data(&request);
 
-    let report = db::site_exploration_report::fetch(&mut api.db_reader()).await?;
-
-    let mut report: ::rpc::site_explorer::SiteExplorationReport = report.into();
+    let endpoints = db::explored_endpoints::find_all(api.pg_pool()).await?;
+    let managed_hosts = match_explored_managed_hosts(
+        api.pg_pool(),
+        ManagedHostReportScope::All(&endpoints),
+        &api.runtime_config.site_explorer,
+    )
+    .await?;
+    let last_run = db::site_explorer_run_status::fetch(api.pg_pool()).await?;
+    let mut report = ::rpc::site_explorer::SiteExplorationReport {
+        endpoints: endpoints.into_iter().map(Into::into).collect(),
+        managed_hosts: managed_hosts
+            .into_iter()
+            .map(reported_host_to_rpc)
+            .collect(),
+        last_run: last_run.map(Into::into),
+    };
     populate_dpf_suppression(api, &mut report.endpoints).await?;
     Ok(tonic::Response::new(report))
+}
+
+fn reported_host_to_rpc(report: ReportedManagedHost) -> ::rpc::site_explorer::ExploredManagedHost {
+    let host = report.host.into();
+    if report.has_primary_dpu {
+        host
+    } else {
+        ::rpc::site_explorer::ExploredManagedHost {
+            dpu_bmc_ip: String::new(),
+            host_pf_mac_address: None,
+            ..host
+        }
+    }
 }
 
 async fn populate_dpf_suppression(

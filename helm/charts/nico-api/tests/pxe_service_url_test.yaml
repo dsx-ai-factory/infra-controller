@@ -1,0 +1,19 @@
+suite: PXE service URL configuration
+templates:
+  - configmap.yaml
+tests:
+  - it: omits the service URL by default
+    documentIndex: 0
+    asserts:
+      - notMatchRegex:
+          path: data["nico-api-config.toml"]
+          pattern: '(?m)^nico_pxe_service_url\s*='
+
+  - it: preserves the configured service URL
+    documentIndex: 0
+    set:
+      nicoPxeServiceUrl: http://PXE.Example.test:8080/Boot/
+    asserts:
+      - matchRegex:
+          path: data["nico-api-config.toml"]
+          pattern: '(?m)^nico_pxe_service_url = "http://PXE\.Example\.test:8080/Boot/"$'

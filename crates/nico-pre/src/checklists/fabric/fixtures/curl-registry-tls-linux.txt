@@ -1,0 +1,67 @@
+== curl version
+curl 8.14.1 (aarch64-alpine-linux-musl) libcurl/8.14.1 OpenSSL/3.5.10 zlib/1.3.2 brotli/1.1.1 zstd/1.6.0 c-ares/1.34.9 libidn2/2.3.7 libpsl/0.21.5 nghttp2/1.69.0
+== trusted 401
+@@verify
+code=401
+status=0
+== trusted 404
+@@verify
+code=404
+status=0
+== wrong ca
+@@verify
+curl: (60) SSL certificate problem: unable to get local issuer certificate
+More details here: https://curl.se/docs/sslcerts.html
+
+curl failed to verify the legitimacy of the server and therefore could not
+establish a secure connection to it. To learn more about this situation and
+how to fix it, please visit the webpage mentioned above.
+code=000
+status=60
+@@peer
+*  subject: CN=registry.test
+*  issuer: CN=Test Registry CA
+== no ca
+@@verify
+curl: (60) SSL certificate problem: unable to get local issuer certificate
+More details here: https://curl.se/docs/sslcerts.html
+
+curl failed to verify the legitimacy of the server and therefore could not
+establish a secure connection to it. To learn more about this situation and
+how to fix it, please visit the webpage mentioned above.
+code=000
+status=60
+@@peer
+*  subject: CN=registry.test
+*  issuer: CN=Test Registry CA
+== wrong name
+@@verify
+curl: (60) SSL: no alternative certificate subject name matches target hostname 'localhost'
+More details here: https://curl.se/docs/sslcerts.html
+
+curl failed to verify the legitimacy of the server and therefore could not
+establish a secure connection to it. To learn more about this situation and
+how to fix it, please visit the webpage mentioned above.
+code=000
+status=60
+@@peer
+*  subject: CN=registry.test
+*  issuer: CN=Test Registry CA
+== refused
+@@verify
+curl: (7) Failed to connect to registry.test port 8445 after 0 ms: Could not connect to server
+code=000
+status=7
+@@peer
+== no such name
+@@verify
+curl: (6) Could not resolve host: registry.invalid
+code=000
+status=6
+@@peer
+== not tls
+@@verify
+curl: (35) TLS connect error: error:0A00010B:SSL routines::wrong version number
+code=000
+status=35
+@@peer

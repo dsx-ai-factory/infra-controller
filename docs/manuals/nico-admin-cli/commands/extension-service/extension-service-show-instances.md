@@ -12,12 +12,16 @@ an extension service
 ```text
 nico-admin-cli extension-service show-instances
 <-i|--service-id> [-v|--version]
-[--extended] [--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
 
-Show instances using an extension service
+Show the selected service VPC and attachment ID for each instance that
+uses the service. Without a version filter, the active attachment is
+preferred. If only terminating attachments remain, Core can return any
+retained version. A Config Status of Removing indicates asynchronous
+cleanup.
 
 ## OPTIONS
 
@@ -27,25 +31,7 @@ The extension service ID
 
 `-v, --version <VERSION>`
 
-Version string to filter by (optional)
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+Exact service version, in the form `V<number>-T<timestamp>`
 
 `-h, --help`
 
@@ -55,7 +41,7 @@ Print help (see a summary with '-h')
 
 ```sh
 nico-admin-cli extension-service show-instances --service-id 12345678-1234-5678-90ab-cdef01234567
-nico-admin-cli extension-service show-instances --service-id 12345678-1234-5678-90ab-cdef01234567 --version 1.0
+nico-admin-cli extension-service show-instances --service-id 12345678-1234-5678-90ab-cdef01234567 --version V1-T1720000000000000
 ```
 
 ---

@@ -62,10 +62,15 @@ fn disable_mtls_wait() -> SwitchControllerState {
     }
 }
 
-fn certificate_start() -> SwitchControllerState {
+/// `mtls_removed` is set only when a disable job actually removed bindings.
+fn certificate_start(mtls_removed: bool) -> SwitchControllerState {
     SwitchControllerState::Configuring {
         config_state: ConfiguringState::ConfigureCertificate {
             configure_certificate: ConfigureCertificateState::Start,
+            retry_count: 0,
+            retry_at: None,
+            mtls_removed,
+            unknown_since: None,
         },
     }
 }
@@ -149,6 +154,7 @@ async fn run_iteration(env: &ControllerEnv, mock: &Arc<MockNvSwitchManager>) {
                 db::credential_rotation::CredentialRotationType::Bmc,
             ),
             bmc_rotation_enabled: false,
+            nvos_prober: crate::common::reachable_prober(),
         },
     )
     .await;
@@ -175,6 +181,7 @@ async fn park_switch(env: &ControllerEnv, switch_id: &SwitchId) -> TestResult {
         switch_id,
         SwitchControllerState::Error {
             cause: "case finished".to_string(),
+            resume_bring_up: false,
         },
     )
     .await?;
@@ -260,7 +267,7 @@ async fn test_disable_mtls_start_skips_or_fails_without_resubmitting(
             mock: MockNvSwitchManager::default().with_mtls_disable_job(DISABLE_JOB_ID),
             iterations: 1,
             expected_submissions: 0,
-            check: |state| *state == certificate_start(),
+            check: |state| *state == certificate_start(false),
         },
         Case {
             scenario: "unsupported backend skips to certificate configuration",
@@ -268,7 +275,7 @@ async fn test_disable_mtls_start_skips_or_fails_without_resubmitting(
             mock: MockNvSwitchManager::default(),
             iterations: 1,
             expected_submissions: 0,
-            check: |state| *state == certificate_start(),
+            check: |state| *state == certificate_start(false),
         },
         Case {
             scenario: "unknown submission outcome errors and is not resubmitted",
@@ -280,7 +287,7 @@ async fn test_disable_mtls_start_skips_or_fails_without_resubmitting(
             check: |state| {
                 matches!(
                     state,
-                    SwitchControllerState::Error { cause }
+                    SwitchControllerState::Error { cause, .. }
                         if cause.contains("unknown outcome")
                             && cause.contains("certificate configuration was not attempted")
                 )
@@ -336,7 +343,7 @@ async fn test_disable_mtls_wait_outcomes_gate_certificate_configuration(
         Case {
             scenario: "completed job proceeds to certificate configuration",
             poll: completed(),
-            check: |state| *state == certificate_start(),
+            check: |state| *state == certificate_start(true),
         },
         Case {
             scenario: "failed job errors without certificate configuration",
@@ -347,7 +354,7 @@ async fn test_disable_mtls_wait_outcomes_gate_certificate_configuration(
             check: |state| {
                 matches!(
                     state,
-                    SwitchControllerState::Error { cause }
+                    SwitchControllerState::Error { cause, .. }
                         if cause.contains("ssh login failed")
                             && cause.contains("certificate configuration was not attempted")
                 )
@@ -361,7 +368,7 @@ async fn test_disable_mtls_wait_outcomes_gate_certificate_configuration(
             check: |state| {
                 matches!(
                     state,
-                    SwitchControllerState::Error { cause } if cause.contains("job expired")
+                    SwitchControllerState::Error { cause, .. } if cause.contains("job expired")
                 )
             },
         },
@@ -438,6 +445,7 @@ async fn test_certificates_are_submitted_only_after_disable_completes(
         SwitchControllerState::Configuring {
             config_state: ConfiguringState::ConfigureCertificate {
                 configure_certificate: ConfigureCertificateState::WaitForComplete { .. },
+                ..
             },
         }
     ));

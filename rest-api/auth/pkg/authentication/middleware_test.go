@@ -764,7 +764,7 @@ func TestHandlerInterface_TokenOriginRouting(t *testing.T) {
 		},
 		{
 			name:          "Unknown issuer - no handler found",
-			token:         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL3Vua25vd24uaXNzdWVyLmNvbSIsInN1YiI6InVzZXItMTIzIiwiZXhwIjo5OTk5OTk5OTk5fQ.invalid-signature", // Fake token with unknown issuer
+			token:         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL3Vua25vd24uaXNzdWVyLmNvbSIsInN1YiI6InVzZXItMTIzIiwiZXhwIjo5OTk5OTk5OTk5fQ.aW52YWxpZC1zaWduYXR1cmU", // Unknown issuer with a base64url-encoded dummy signature.
 			issuer:        "https://unknown.issuer.com",
 			shouldPass:    false,
 			expectedError: "Invalid authorization token in request", // This is what AuthProcessor returns for no handler found

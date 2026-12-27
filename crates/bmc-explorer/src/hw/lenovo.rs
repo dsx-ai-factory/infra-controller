@@ -30,9 +30,15 @@ pub const EXPECTED_BIOS_ATTRS: [BiosAttr; 14] = [
     BiosAttr::new_str("Processors_SVMMode", "Enabled"),                       // AMD
     // UEFI:
     BiosAttr::new_str("BootModes_SystemBootMode", "UEFIMode"),
-    BiosAttr::new_str("NetworkStackSettings_IPv4HTTPSupport", "Enabled"),
-    BiosAttr::new_str("NetworkStackSettings_IPv4PXESupport", "Disabled"),
-    BiosAttr::new_str("NetworkStackSettings_IPv6PXESupport", "Disabled"),
+    IPV4_HTTP,
+    IPV4_PXE,
+    IPV6_PXE,
     BiosAttr::new_str("BootModes_InfiniteBootRetry", "Enabled"),
     BiosAttr::new_str("BootModes_PreventOSChangesToBootOrder", "Enabled"),
 ];
+
+pub(super) const IPV4_BOOT_ATTRS: [BiosAttr; 3] = [IPV4_HTTP, IPV4_PXE, IPV6_PXE];
+
+const IPV4_HTTP: BiosAttr = BiosAttr::new_str("NetworkStackSettings_IPv4HTTPSupport", "Enabled");
+const IPV4_PXE: BiosAttr = BiosAttr::new_str("NetworkStackSettings_IPv4PXESupport", "Disabled");
+const IPV6_PXE: BiosAttr = BiosAttr::new_str("NetworkStackSettings_IPv6PXESupport", "Disabled");

@@ -45,7 +45,7 @@ Common causes:
 
 | Symptom | Likely cause |
 |---|---|
-| No usable GPU hosts | all matching hosts assigned, unhealthy, or failed validation. |
+| No usable GPU hosts | All matching hosts are assigned or unhealthy, have failed validation, or are [waiting for their DPUs to acknowledge the current configuration](waiting_for_network_config.md#allocation-requires-the-applied-configuration). |
 | Validation failed | DCGM, CUDA sample, SKU validation, or inventory mismatch. |
 | Tenant reports GPU problem after `Ready` | tenant OS, driver, CUDA, fabric, or workload configuration. |
 | Release is blocked | cleanup or fabric detach state has not completed. |

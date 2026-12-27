@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use carbide_uuid::nvlink::NvLinkDomainId;
 use config_version::{ConfigVersion, Versioned};
 use db::db_read::DbReader;
 use db::nvlink_domain::lifecycle;
@@ -13,7 +14,6 @@ use model::nvlink_domain::{NvLinkDomainSnapshot, NvLinkDomainState};
 use sqlx::{PgConnection, PgPool};
 use state_controller::io::StateControllerIO;
 use state_controller::metrics::NoopMetricsEmitter;
-use uuid::Uuid;
 
 use crate::NvLinkDomainStateHandlerContext;
 
@@ -23,7 +23,7 @@ pub struct NvLinkDomainStateControllerIO;
 
 #[async_trait::async_trait]
 impl StateControllerIO for NvLinkDomainStateControllerIO {
-    type ObjectId = Uuid;
+    type ObjectId = NvLinkDomainId;
     type State = NvLinkDomainSnapshot;
     type ControllerState = NvLinkDomainState;
     type MetricsEmitter = NoopMetricsEmitter;
@@ -33,25 +33,25 @@ impl StateControllerIO for NvLinkDomainStateControllerIO {
     const DB_QUEUED_OBJECTS_TABLE_NAME: &'static str = "nvlink_domain_controller_queued_objects";
     const LOG_SPAN_CONTROLLER_NAME: &'static str = "nvlink_domain_controller";
 
-    async fn list_objects(&self, pool: &PgPool) -> Result<Vec<Uuid>, DatabaseError> {
+    async fn list_objects(&self, pool: &PgPool) -> Result<Vec<NvLinkDomainId>, DatabaseError> {
         lifecycle::find_ids(pool).await
     }
 
     async fn load_object_state<DB>(
         &self,
         db: &mut DB,
-        id: &Uuid,
+        id: &NvLinkDomainId,
     ) -> Result<Option<NvLinkDomainSnapshot>, DatabaseError>
     where
         DB: Send,
         for<'db> &'db mut DB: DbReader<'db>,
     {
-        lifecycle::find_snapshot(db, *id).await
+        lifecycle::find_snapshot(db, &*id).await
     }
 
     async fn load_controller_state(
         &self,
-        _id: &Uuid,
+        _id: &NvLinkDomainId,
         state: &NvLinkDomainSnapshot,
     ) -> Result<Versioned<NvLinkDomainState>, DatabaseError> {
         Ok(state.controller_state.clone())
@@ -60,18 +60,18 @@ impl StateControllerIO for NvLinkDomainStateControllerIO {
     async fn persist_controller_state(
         &self,
         txn: &mut db::Transaction<'_>,
-        id: &Uuid,
+        id: &NvLinkDomainId,
         old_version: ConfigVersion,
         new_version: ConfigVersion,
         new_state: &NvLinkDomainState,
     ) -> Result<ConditionalWrite<(), ControllerStateNotCurrent>, DatabaseError> {
-        lifecycle::try_update_controller_state(txn, *id, old_version, new_version, new_state).await
+        lifecycle::try_update_controller_state(txn, &*id, old_version, new_version, new_state).await
     }
 
     async fn persist_state_history(
         &self,
         txn: &mut PgConnection,
-        id: &Uuid,
+        id: &NvLinkDomainId,
         new_version: ConfigVersion,
         new_state: &NvLinkDomainState,
     ) -> Result<(), DatabaseError> {
@@ -89,10 +89,10 @@ impl StateControllerIO for NvLinkDomainStateControllerIO {
     async fn persist_outcome(
         &self,
         txn: &mut PgConnection,
-        id: &Uuid,
+        id: &NvLinkDomainId,
         outcome: PersistentStateHandlerOutcome,
     ) -> Result<(), DatabaseError> {
-        lifecycle::update_controller_state_outcome(txn, *id, outcome).await
+        lifecycle::update_controller_state_outcome(txn, &*id, outcome).await
     }
 
     fn metric_state_names(state: &NvLinkDomainState) -> (&'static str, &'static str) {

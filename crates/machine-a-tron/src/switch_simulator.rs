@@ -80,13 +80,11 @@ impl SwitchLiveState {
 
 #[derive(Debug, Clone)]
 struct SwitchCallbacks {
-    state: Arc<RwLock<SwitchLiveState>>,
     mailbox: ActorMailbox<SwitchMessage>,
 }
 
 impl SwitchCallbacks {
     pub(crate) fn set_power_state(&self, reset_type: ResourceResetType) -> Result<(), ActionError> {
-        bmc_mock::validate_power_reset(self.state.read().unwrap().power_state, reset_type)?;
         self.mailbox
             .send(SwitchMessage::Bmc(BmcCommand::SetSystemPower {
                 request: reset_type,
@@ -123,9 +121,9 @@ impl Callbacks for SwitchCallbacks {
     }
 
     fn state_refresh_indication(&self) {
-        let _ = self
-            .mailbox
-            .send(SwitchMessage::Bmc(BmcCommand::StateRefreshIndication));
+        self.mailbox
+            .send(SwitchMessage::Bmc(BmcCommand::StateRefreshIndication))
+            .ok();
     }
 }
 
@@ -297,7 +295,7 @@ impl SwitchActor {
             .name(&format!("Switch {mat_id}"))
             .spawn(actor.run(self))
             .unwrap();
-        let _ = mailbox.send(SwitchMessage::Run);
+        mailbox.send(SwitchMessage::Run).ok();
 
         SwitchHandle(Arc::new(SwitchActorHandle {
             mailbox,
@@ -516,7 +514,6 @@ impl SwitchActor {
             &machine_info,
             self.app_context.clone(),
             Arc::new(SwitchCallbacks {
-                state: self.live_state.clone(),
                 mailbox: mailbox.clone(),
             }),
             Arc::new(SwitchHostname),
@@ -690,12 +687,12 @@ impl ActorCallbacks<SwitchMessage> for SwitchActor {
             }
             #[cfg(test)]
             SwitchMessage::InboxBarrier(reply) => {
-                let _ = reply.send(());
+                reply.send(()).ok();
             }
             SwitchMessage::Bmc(BmcCommand::SetSystemPower { request, reply }) => {
                 let result = self.set_system_power(request);
                 if let Some(reply) = reply {
-                    let _ = reply.send(result);
+                    reply.send(result).ok();
                 }
             }
             SwitchMessage::Bmc(BmcCommand::DeviceEffect { effect, reply }) => {
@@ -708,7 +705,7 @@ impl ActorCallbacks<SwitchMessage> for SwitchActor {
                     ))),
                 };
                 if let Some(reply) = reply {
-                    let _ = reply.send(result);
+                    reply.send(result).ok();
                 }
             }
             SwitchMessage::Bmc(BmcCommand::StateRefreshIndication) => {
@@ -804,11 +801,9 @@ impl SwitchHandle {
         self.0.mat_id
     }
 
-    /// Drive power through the guard the BMC mock uses, so an RMS power
-    /// request obeys the same rules as a Redfish one.
+    /// Drive an RMS power request through the same backend as a Redfish request.
     pub(crate) fn set_system_power(&self, request: ResourceResetType) -> Result<(), ActionError> {
         SwitchCallbacks {
-            state: self.0.live_state.clone(),
             mailbox: self.0.mailbox.clone(),
         }
         .set_power_state(request)
@@ -892,6 +887,7 @@ impl SwitchHandle {
             observed_machine_id: None,
             installed_os: OsImage::None,
             tpm_ek_certificate: None,
+            tpm_ek_private_key: None,
             hw_mac_addr_pool: Some(config::MacAddressPoolConfig {
                 base: self.0.host_info.hw_mac_addr_pool.base(),
                 host_bits: self.0.host_info.hw_mac_addr_pool.host_bits(),
@@ -916,7 +912,7 @@ impl SwitchHandle {
     }
 
     pub(crate) async fn abort_and_wait(&self) -> eyre::Result<()> {
-        let _ = self.0.mailbox.send(SwitchMessage::Stop);
+        self.0.mailbox.send(SwitchMessage::Stop).ok();
         let join_handle = self.0.join_handle.lock().unwrap().take();
         if let Some(join_handle) = join_handle {
             match join_handle.await {
@@ -1029,7 +1025,6 @@ mod tests {
         let (_, bmc) = bmc_mock::machine_router(
             &MachineInfo::Host(handle.0.host_info.clone()),
             Arc::new(SwitchCallbacks {
-                state: handle.0.live_state.clone(),
                 mailbox: handle.0.mailbox.clone(),
             }),
             handle.0.mat_id.to_string(),
@@ -1137,10 +1132,7 @@ mod tests {
             let (runner, mailbox) = Actor::new();
             let (router, bmc) = bmc_mock::machine_router(
                 &MachineInfo::Host(actor.host_info.clone()),
-                Arc::new(SwitchCallbacks {
-                    state: live.clone(),
-                    mailbox,
-                }),
+                Arc::new(SwitchCallbacks { mailbox }),
                 actor.mat_id.to_string(),
                 false,
                 Default::default(),
@@ -1179,10 +1171,10 @@ mod tests {
             .expect("reset did not stop NVOS");
             assert_eq!(system(&router).await["PowerState"], "Off");
             assert_eq!(live.read().unwrap().reboot_generation, 1);
-            // A rejected restart while off must not manufacture a second reboot.
+            // Another accepted restart while off does not add a second power drop.
             assert_eq!(
                 router.clone().oneshot(reset()).await.unwrap().status(),
-                StatusCode::BAD_REQUEST
+                StatusCode::OK
             );
             // The power drop and route removal are visible. Advance the restart
             // timer, then resume real time before polling for completion.

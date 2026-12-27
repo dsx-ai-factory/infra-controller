@@ -37,6 +37,18 @@ tests:
           value:
             - spiffe://nico.local/nico-rest/sa/nico-rest-site-agent
 
+  # The generated URI has to follow the trust domain rather than carry a
+  # hardcoded one, since nico-api authorizes this certificate by it and a Site
+  # that overrides the domain gets no render-time warning that it did not take.
+  - it: generates the uri under an overridden trust domain
+    set:
+      global.spiffe.trustDomain: example.org
+    asserts:
+      - equal:
+          path: spec.uris
+          value:
+            - spiffe://example.org/nico-rest/sa/nico-rest-site-agent
+
   - it: fully overrides uris while dnsNames falls back to the generated names
     set:
       certificate:

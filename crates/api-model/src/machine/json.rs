@@ -26,6 +26,7 @@ use itertools::Itertools;
 use mac_address::MacAddress;
 use serde::{Deserialize, Serialize};
 
+use crate::attestation::spdm::AttestationStandingWaiver;
 use crate::bmc_info::BmcInfo;
 use crate::controller_outcome::PersistentStateHandlerOutcome;
 use crate::hardware_info::{MachineInventory, MachineNvLinkInfo};
@@ -169,6 +170,34 @@ pub struct MachineSnapshotPgJson {
     pub slot_number: Option<i32>,
     #[serde(default)]
     pub tray_index: Option<i32>,
+    #[serde(default)]
+    pub attestation_standing_waiver_set_by: Option<String>,
+    #[serde(default)]
+    pub attestation_standing_waiver_set_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub attestation_standing_waiver_reason: Option<String>,
+}
+
+fn decode_attestation_standing_waiver(
+    set_by: Option<String>,
+    set_at: Option<DateTime<Utc>>,
+    reason: Option<String>,
+) -> sqlx::Result<Option<AttestationStandingWaiver>> {
+    match (set_by, set_at, reason) {
+        (None, None, None) => Ok(None),
+        (Some(set_by), Some(set_at), Some(reason)) => Ok(Some(AttestationStandingWaiver {
+            set_by,
+            set_at,
+            reason,
+        })),
+        _ => Err(sqlx::Error::ColumnDecode {
+            index: "attestation_standing_waiver_(set_by,set_at,reason)".to_string(),
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "attestation standing waiver columns must all be set or all be null",
+            )),
+        }),
+    }
 }
 
 fn desired_boot_interface_decode_error(message: impl Into<String>) -> sqlx::Error {
@@ -313,6 +342,11 @@ impl TryFrom<MachineSnapshotPgJson> for AnyMachine {
             value.boot_interface_observed_at,
             value.boot_interface_observation_assumed,
         )?;
+        let attestation_standing_waiver = decode_attestation_standing_waiver(
+            value.attestation_standing_waiver_set_by,
+            value.attestation_standing_waiver_set_at,
+            value.attestation_standing_waiver_reason,
+        )?;
 
         let version: ConfigVersion =
             value
@@ -378,6 +412,7 @@ impl TryFrom<MachineSnapshotPgJson> for AnyMachine {
                 boot_interface_selection,
                 maintenance_reference,
                 maintenance_start_time,
+                attestation_standing_waiver,
             },
             status: MachineStatus {
                 hardware_dispatch: value.hardware_dispatch,

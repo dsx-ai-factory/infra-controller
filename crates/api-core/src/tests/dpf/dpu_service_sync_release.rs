@@ -25,12 +25,17 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use ::rpc::forge as rpc;
+use carbide_dpf::DpfResourcePreconditions;
+use carbide_machine_controller::dpf::MockDpfOperations;
 use carbide_uuid::machine::{
     HostMachineId, HostMachineIdSubtypeTrait, MachineId, PredictedHostMachineId,
     StableHostMachineId,
 };
+use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
+use model::machine::{MachineState, ManagedHostState};
 use rpc::DpuServiceSyncReleaseStatus as ReleaseStatus;
 use rpc::forge_server::Forge;
 use tonic::Request;
@@ -39,6 +44,7 @@ use super::dpu_service_sync::{
     Fixture, is_outstanding, provisioned, provisioned_with_sync, request_sync,
     reset_host_to_waiting_for_ready,
 };
+use crate::test_support::builder::TestApiBuilder;
 
 fn by_machine_ids<ID: HostMachineIdSubtypeTrait>(
     ids: &[ID],
@@ -114,19 +120,61 @@ async fn allocate(fixture: &Fixture) -> carbide_uuid::instance::InstanceId {
     instance.id
 }
 
-/// The first reason this RPC exists: a site that has turned the automatic
-/// rollout off has no other way to finish one.
+/// Manual release checks DPU currency before the host's idle NIC reservation
+/// when automatic DPF sync is disabled.
 #[crate::sqlx_test]
-async fn a_site_with_sync_disabled_can_still_be_released_by_hand(pool: sqlx::PgPool) {
+async fn manual_release_with_sync_disabled_honors_the_idle_nic_reservation(pool: sqlx::PgPool) {
     let (outdated, release_fails) = unsynced();
-    let fixture = provisioned_with_sync(pool, outdated, release_fails, false).await;
-    request_sync(&fixture.pool, &fixture.mh.id).await;
+    let fixture = provisioned_with_sync(pool, outdated.clone(), release_fails, false).await;
+    let id = *fixture.mh.id;
+    // Seed the post-flash state with an idle reservation during rediscovery.
+    let mut txn = fixture.env.db_txn().await;
+    db::machine::update_state(
+        &mut txn,
+        &id,
+        &ManagedHostState::HostInit {
+            machine_state: MachineState::WaitingForDiscovery,
+        },
+    )
+    .await
+    .unwrap();
+    db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+        baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
+    })
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
 
+    request_sync(&fixture.pool, &id).await;
+    // Currency must pass before the idle reservation can decide the result.
+    outdated.store(true, Ordering::SeqCst);
+    let results = release(&fixture, by_machine_ids(&[fixture.mh.id])).await;
+    assert_eq!(results[0].1, ReleaseStatus::DeferredDpuOutdated);
+    assert!(is_outstanding(&fixture.pool, &id).await);
+    assert_eq!(fixture.calls.hold_releases.load(Ordering::SeqCst), 0);
+
+    outdated.store(false, Ordering::SeqCst);
+    let results = release(&fixture, by_machine_ids(&[fixture.mh.id])).await;
+    assert_eq!(results[0].1, ReleaseStatus::Failed);
+    assert!(results[0].2.contains("idle NIC firmware update"));
+    assert!(results[0].2.contains("retry"));
+    assert!(is_outstanding(&fixture.pool, &id).await);
+    assert_eq!(fixture.calls.hold_releases.load(Ordering::SeqCst), 0);
+
+    // Seed a Ready host with the reservation cleared and retry the same action.
+    let mut txn = fixture.env.db_txn().await;
+    db::machine::update_state(&mut txn, &id, &ManagedHostState::Ready)
+        .await
+        .unwrap();
+    db::nic_firmware::baseline::update(&mut txn, id, |baseline| baseline.idle_update = None)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
     let results = release(&fixture, by_machine_ids(&[fixture.mh.id])).await;
 
     assert_eq!(results.len(), 1);
     assert_eq!(results[0].1, ReleaseStatus::Released);
-    assert!(!is_outstanding(&fixture.pool, &fixture.mh.id).await);
+    assert!(!is_outstanding(&fixture.pool, &id).await);
     assert_eq!(fixture.calls.hold_releases.load(Ordering::SeqCst), 1);
 }
 
@@ -211,6 +259,26 @@ async fn an_outdated_dpu_is_deferred_and_never_released(pool: sqlx::PgPool) {
     .await;
     request_sync(&fixture.pool, &fixture.mh.id).await;
 
+    // If the GET fails, report its cause even though the DPU would be outdated.
+    fixture
+        .calls
+        .hold_observation_fails
+        .store(true, Ordering::SeqCst);
+    let failure = release(&fixture, by_machine_ids(&[fixture.mh.id])).await;
+    assert_eq!(failure[0].1, ReleaseStatus::Failed);
+    assert!(
+        failure[0].2.contains("maintenance GET refused"),
+        "{}",
+        failure[0].2
+    );
+    assert_eq!(fixture.calls.outdated_checks.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.calls.hold_releases.load(Ordering::SeqCst), 0);
+    assert!(is_outstanding(&fixture.pool, &fixture.mh.id).await);
+
+    fixture
+        .calls
+        .hold_observation_fails
+        .store(false, Ordering::SeqCst);
     let results = release(&fixture, by_machine_ids(&[fixture.mh.id])).await;
 
     assert_eq!(results[0].1, ReleaseStatus::DeferredDpuOutdated);
@@ -225,51 +293,136 @@ async fn an_outdated_dpu_is_deferred_and_never_released(pool: sqlx::PgPool) {
     );
 }
 
-/// Re-running is how an operator drains a worklist, so a second call must be
-/// harmless rather than an error.
+/// A successful PATCH can return after another operator has acted on the
+/// same work. Its late reply reports whether that work is still outstanding.
 #[crate::sqlx_test]
-async fn a_repeat_call_reports_not_pending_and_releases_nothing(pool: sqlx::PgPool) {
+async fn a_late_hold_release_preserves_the_newer_attempt(pool: sqlx::PgPool) {
+    let (outdated, release_fails) = unsynced();
+    let fixture = provisioned(pool, outdated, release_fails.clone()).await;
+    let id = fixture.mh.id;
+    for (newer_fails, newer_status, late_status) in [
+        // The newer caller already retired the action. A late success is harmless.
+        (false, ReleaseStatus::Released, ReleaseStatus::NotPending),
+        // The replacement is still held. The late caller must leave it retryable.
+        (true, ReleaseStatus::Failed, ReleaseStatus::Failed),
+    ] {
+        request_sync(&fixture.pool, &id).await;
+        // Delay the response to the first accepted patch. The second caller
+        // can see the open hold or a replacement that needs its own PATCH.
+        let (patched, accepted) = tokio::sync::oneshot::channel();
+        let (resume, response) = std::sync::mpsc::channel();
+        let mut delayed = MockDpfOperations::new();
+        delayed
+            .expect_is_dpu_outdated()
+            .once()
+            .returning(|_| Ok(false));
+        delayed
+            .expect_observe_maintenance_hold()
+            .once()
+            .returning(|_| {
+                Ok(Some(DpfResourcePreconditions {
+                    uid: "earlier-hold".into(),
+                    resource_version: "1".into(),
+                }))
+            });
+        delayed
+            .expect_release_observed_maintenance_hold()
+            .once()
+            .return_once(move |_, observed| {
+                assert_eq!(observed.uid, "earlier-hold");
+                assert_eq!(observed.resource_version, "1");
+                patched.send(()).unwrap();
+                response.recv_timeout(Duration::from_secs(15)).unwrap();
+                Ok(())
+            });
+        let first = TestApiBuilder::new(
+            fixture.pool.clone(),
+            fixture.env.api.common_pools.clone(),
+            fixture.env.api.work_lock_manager_handle.clone(),
+        )
+        .with_dpf_sdk(Arc::new(delayed))
+        .build();
+        let request = Request::new(by_machine_ids(&[id]));
+        let late = tokio::task::spawn_blocking(move || {
+            tokio::runtime::Handle::current().block_on(first.release_dpu_service_sync_hold(request))
+        });
+        tokio::time::timeout(Duration::from_secs(10), accepted)
+            .await
+            .unwrap()
+            .unwrap();
+
+        fixture
+            .calls
+            .hold_open
+            .store(!newer_fails, Ordering::SeqCst);
+        release_fails.store(newer_fails, Ordering::SeqCst);
+        let releases = fixture.calls.hold_releases.load(Ordering::SeqCst);
+        let newer = release(&fixture, by_machine_ids(&[id])).await;
+        assert_eq!(newer[0].1, newer_status);
+        assert_eq!(
+            fixture.calls.hold_releases.load(Ordering::SeqCst),
+            releases + usize::from(newer_fails)
+        );
+        resume.send(()).unwrap();
+        let earlier = late.await.unwrap().unwrap().into_inner();
+        assert_eq!(earlier.results[0].status(), late_status);
+        assert_eq!(is_outstanding(&fixture.pool, &id).await, newer_fails);
+    }
+
+    release_fails.store(false, Ordering::SeqCst);
+    let retry = release(&fixture, by_machine_ids(&[id])).await;
+    assert_eq!(retry[0].1, ReleaseStatus::Released);
+    assert!(!is_outstanding(&fixture.pool, &id).await);
+}
+
+/// An accepted PATCH followed by a failed database completion retries the
+/// bookkeeping from fresh hold readback and sends only one PATCH.
+#[crate::sqlx_test]
+async fn a_failed_completion_retries_without_releasing_an_open_hold(pool: sqlx::PgPool) {
     let (outdated, release_fails) = unsynced();
     let fixture = provisioned(pool, outdated, release_fails).await;
     request_sync(&fixture.pool, &fixture.mh.id).await;
 
-    let first = release(&fixture, by_machine_ids(&[fixture.mh.id])).await;
-    assert_eq!(first[0].1, ReleaseStatus::Released);
-
-    let second = release(&fixture, by_machine_ids(&[fixture.mh.id])).await;
-    assert_eq!(second[0].1, ReleaseStatus::NotPending);
-    assert_eq!(
-        fixture.calls.hold_releases.load(Ordering::SeqCst),
-        1,
-        "the second call must not re-release"
-    );
-}
-
-/// A failed release is retryable, so the work must still be owed afterwards.
-#[crate::sqlx_test]
-async fn a_failed_release_reports_failed_and_keeps_the_action(pool: sqlx::PgPool) {
-    let release_fails = Arc::new(AtomicBool::new(false));
-    let fixture = provisioned(
-        pool,
-        Arc::new(AtomicBool::new(false)),
-        release_fails.clone(),
+    // Let the initial claim commit, then reject the completion after Kubernetes
+    // accepts the PATCH. Existing history is outside this injected failure.
+    sqlx::query(
+        "ALTER TABLE machine_pending_actions
+         ADD CONSTRAINT injected_sync_completion CHECK (completed_at IS NULL) NOT VALID",
     )
-    .await;
-    request_sync(&fixture.pool, &fixture.mh.id).await;
-    release_fails.store(true, Ordering::SeqCst);
-
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
     let results = release(&fixture, by_machine_ids(&[fixture.mh.id])).await;
-
     assert_eq!(results[0].1, ReleaseStatus::Failed);
+    assert!(fixture.calls.hold_open.load(Ordering::SeqCst));
+    assert_eq!(fixture.calls.hold_releases.load(Ordering::SeqCst), 1);
     assert!(is_outstanding(&fixture.pool, &fixture.mh.id).await);
+
+    sqlx::query("ALTER TABLE machine_pending_actions DROP CONSTRAINT injected_sync_completion")
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let retry = release(&fixture, by_machine_ids(&[fixture.mh.id])).await;
+    assert_eq!(retry[0].1, ReleaseStatus::Released);
+    assert_eq!(fixture.calls.hold_observations.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.calls.hold_releases.load(Ordering::SeqCst), 1);
+    let history = db::machine_pending_action::find_all_for_machine(&fixture.pool, &fixture.mh.id)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert!(history[0].completed_at.is_some());
+    assert_eq!(
+        history[0].completed_by,
+        Some(model::machine_pending_action::MachinePendingActionActor::AdminCli)
+    );
 }
 
 /// A batch is expected to be partly inapplicable, so one entry declining must
 /// not fail the call or stop the others.
 #[crate::sqlx_test]
 async fn a_mixed_batch_reports_one_result_per_machine_in_request_order(pool: sqlx::PgPool) {
-    let outdated = Arc::new(AtomicBool::new(false));
-    let fixture = provisioned(pool, outdated.clone(), Arc::new(AtomicBool::new(false))).await;
+    let (outdated, release_fails) = unsynced();
+    let fixture = provisioned(pool, outdated, release_fails).await;
     request_sync(&fixture.pool, &fixture.mh.id).await;
 
     // The same host twice: pending on the first pass, already handled on the
@@ -280,6 +433,9 @@ async fn a_mixed_batch_reports_one_result_per_machine_in_request_order(pool: sql
     assert_eq!(results[0].0, fixture.mh.id.to_host_machine_id());
     assert_eq!(results[0].1, ReleaseStatus::Released);
     assert_eq!(results[1].1, ReleaseStatus::NotPending);
+    assert_eq!(fixture.calls.hold_observations.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.calls.outdated_checks.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.calls.hold_releases.load(Ordering::SeqCst), 1);
 }
 
 /// Naming a machine says nothing about the tenant that happens to be on it, so

@@ -144,7 +144,8 @@ pub fn bmc_vendor(r: libredfish::model::service_root::RedfishVendor) -> BMCVendo
         | RedfishVendor::NvidiaGH200
         | RedfishVendor::NvidiaGBSwitch
         | RedfishVendor::P3809
-        | RedfishVendor::VeraRubin => BMCVendor::Nvidia,
+        | RedfishVendor::VeraRubin
+        | RedfishVendor::IngrasysVeraRubin => BMCVendor::Nvidia,
         RedfishVendor::Dell => BMCVendor::Dell,
         RedfishVendor::Hpe => BMCVendor::Hpe,
         RedfishVendor::Lenovo => BMCVendor::Lenovo,

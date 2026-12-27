@@ -121,13 +121,42 @@ pub async fn find_by_ids(
     Ok(rows.into_iter().map(GroupRow::into_group).collect())
 }
 
+pub(crate) async fn check_rack_ownership(
+    conn: impl DbReader<'_>,
+    group: &ExpectedRackGroup,
+) -> DatabaseResult<()> {
+    let ids: Vec<_> = group
+        .racks
+        .iter()
+        .map(|rack| rack.rack_id.as_str())
+        .collect();
+    let query = "SELECT member->>'rack_id', rack_group_id FROM expected_rack_groups
+        CROSS JOIN LATERAL jsonb_array_elements(racks) AS member
+        WHERE rack_group_id <> $1 AND member->>'rack_id' = ANY($2)
+        ORDER BY rack_group_id, member->>'rack_id' LIMIT 1";
+    let conflict: Option<(String, RackGroupId)> = sqlx::query_as(query)
+        .bind(&group.rack_group_id)
+        .bind(ids)
+        .fetch_optional(conn)
+        .await
+        .map_err(|err| DatabaseError::query(query, err))?;
+    if let Some((rack_id, owner)) = conflict {
+        return Err(DatabaseError::InvalidArgument(format!(
+            "rack {rack_id} already belongs to expected rack group {owner}"
+        )));
+    }
+    Ok(())
+}
+
 pub async fn create(
     txn: &mut PgConnection,
     group: &ExpectedRackGroup,
 ) -> DatabaseResult<ExpectedRackGroup> {
+    lock_for_write(txn).await?;
     let query = "INSERT INTO expected_rack_groups
         (rack_group_id, topology, protocol, racks, metadata_name, metadata_description, metadata_labels)
         VALUES ($1, $2, $3, $4, $5, $6, $7)";
+    let mut insert = crate::Transaction::begin_inner(txn).await?;
     sqlx::query(query)
         .bind(&group.rack_group_id)
         .bind(group.topology.as_str())
@@ -136,7 +165,7 @@ pub async fn create(
         .bind(&group.metadata.name)
         .bind(&group.metadata.description)
         .bind(sqlx::types::Json(&group.metadata.labels))
-        .execute(&mut *txn)
+        .execute(&mut *insert)
         .await
         .map_err(|err| match err {
             sqlx::Error::Database(ref error)
@@ -149,10 +178,13 @@ pub async fn create(
             }
             _ => DatabaseError::query(query, err),
         })?;
+    check_rack_ownership(&mut insert, group).await?;
+    insert.commit().await?;
     Ok(group.clone())
 }
 
 pub async fn update(txn: &mut PgConnection, group: &ExpectedRackGroup) -> DatabaseResult<()> {
+    lock_for_write(txn).await?;
     let lock = "SELECT rack_group_id FROM expected_rack_groups WHERE rack_group_id=$1 FOR UPDATE";
     sqlx::query(lock)
         .bind(&group.rack_group_id)
@@ -162,16 +194,6 @@ pub async fn update(txn: &mut PgConnection, group: &ExpectedRackGroup) -> Databa
     if let Some(existing) = find_by_rack_group_id(&mut *txn, &group.rack_group_id).await?
         && existing.racks != group.racks
     {
-        if group
-            .racks
-            .iter()
-            .flat_map(|rack| &rack.members)
-            .any(|member| member.position.is_none())
-        {
-            return Err(DatabaseError::InvalidArgument(
-                "member position is required".into(),
-            ));
-        }
         let query = "SELECT EXISTS (SELECT 1 FROM nvlink_domains WHERE rack_group_id=$1)";
         let used: bool = sqlx::query_scalar(query)
             .bind(&group.rack_group_id)
@@ -183,6 +205,7 @@ pub async fn update(txn: &mut PgConnection, group: &ExpectedRackGroup) -> Databa
                 "delete NVLink domains before changing their rack group's racks".into(),
             ));
         }
+        check_rack_ownership(&mut *txn, group).await?;
     }
     let query = "UPDATE expected_rack_groups SET topology=$1, protocol=$2, racks=$3, metadata_name=$4, metadata_description=$5, metadata_labels=$6 WHERE rack_group_id=$7";
     let result = sqlx::query(query)
@@ -223,19 +246,23 @@ pub async fn delete(txn: &mut PgConnection, rack_group_id: &RackGroupId) -> Data
 }
 
 pub async fn clear(txn: &mut PgConnection) -> DatabaseResult<()> {
-    // Like expected-machine replacement, exclude all writers until the replacement
-    // commits. Ordinary reads remain available. Call before any replacement writes.
-    let lock = "LOCK TABLE expected_rack_groups IN SHARE ROW EXCLUSIVE MODE";
-    sqlx::query(lock)
-        .execute(&mut *txn)
-        .await
-        .map_err(|err| DatabaseError::query(lock, err))?;
+    lock_for_write(txn).await?;
     let query = "DELETE FROM expected_rack_groups";
     sqlx::query(query)
         .execute(txn)
         .await
         .map(|_| ())
         .map_err(|err| group_dependency_error(query, err))
+}
+
+async fn lock_for_write(txn: &mut PgConnection) -> DatabaseResult<()> {
+    // Serialize ownership checks and replacements, including claims on previously absent racks.
+    let lock = "LOCK TABLE expected_rack_groups IN SHARE ROW EXCLUSIVE MODE";
+    sqlx::query(lock)
+        .execute(&mut *txn)
+        .await
+        .map_err(|err| DatabaseError::query(lock, err))?;
+    Ok(())
 }
 
 fn group_dependency_error(query: &str, error: sqlx::Error) -> DatabaseError {

@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/sdk/testsuite"
 	temporalworkflow "go.temporal.io/sdk/workflow"
 
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/secret"
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	activitypkg "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/executor/temporalworkflow/activity"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/executor/temporalworkflow/common"
@@ -40,8 +41,11 @@ func testNVOSRestartWorkflow(t *testing.T) {
 		staysOn             bool
 		overrideStepPayload bool
 		wantRestart         bool
+		sameTrayCredentials bool
 	}{
 		{name: "NVOS waits for update then executes bound restart steps", wantRestart: true},
+		{name: "strict same-tray reboot uses overrides before configured compute restarts", sameTrayCredentials: true, wantRestart: true},
+		{name: "best-effort same-tray reboot uses overrides before configured compute restarts", sameTrayCredentials: true, wantRestart: true, bestEffort: true},
 		{name: "BestEffort NVOS success executes restart", bestEffort: true, wantRestart: true},
 		{name: "BestEffort NVOS failure blocks dependent restart", bestEffort: true, flashFails: true},
 		{name: "BestEffort restart failure preserves healthy compute continuation", bestEffort: true, onePowerFails: true, wantRestart: true},
@@ -59,6 +63,13 @@ func testNVOSRestartWorkflow(t *testing.T) {
 			rule.Steps = rule.Steps[:1]
 			rule.Steps[0].ComponentType = devicetypes.ComponentTypeNVSwitch
 			rule.Steps[0].Stage = 8 // continuation must follow sparse/custom stages
+			if tc.sameTrayCredentials {
+				info.PostFirmwarePowerCredentials = &secret.EncryptedData{Version: 1, KeyID: "test-key", Ciphertext: []byte("power-test-ciphertext")}
+				rule.Steps[0].PostOperation = append(rule.Steps[0].PostOperation, operationrules.ActionConfig{
+					Name:       operationrules.ActionPowerControl,
+					Parameters: map[string]any{operationrules.ParamOperation: "restart"},
+				})
+			}
 			raw, err := json.Marshal(info)
 			require.NoError(t, err)
 			req := task.ExecutionInfo{TaskID: uuid.New(), TraceID: "1234567890abcdef1234567890abcdef", RuleDefinition: rule,
@@ -90,13 +101,26 @@ func testNVOSRestartWorkflow(t *testing.T) {
 			env.RegisterActivityWithOptions(mockFirmwareControl, activity.RegisterOptions{Name: activitypkg.NameFirmwareControl})
 			env.RegisterActivityWithOptions(mockGetFirmwareStatus, activity.RegisterOptions{Name: activitypkg.NameGetFirmwareStatus})
 			env.RegisterActivityWithOptions(mockGetPowerStatus, activity.RegisterOptions{Name: activitypkg.NameGetPowerStatus})
-			// The callback signature matches the production activity's serialized target.
-			powerActivity := func(context.Context, common.Target, operations.PowerControlTaskInfo) error { return nil }
-			env.RegisterActivityWithOptions(powerActivity, activity.RegisterOptions{Name: activitypkg.NamePowerControl})
-			env.OnActivity(mockFirmwareControl, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 			var mu sync.Mutex
 			var events []string
 			polls := 0
+			// The callback signature matches the production activity's serialized target.
+			powerActivity := func(context.Context, common.Target, operations.PowerControlTaskInfo) error { return nil }
+			env.RegisterActivityWithOptions(powerActivity, activity.RegisterOptions{Name: activitypkg.NamePowerControl})
+			env.RegisterActivityWithOptions(func(_ context.Context, target common.Target, power operations.PowerControlTaskInfo) error {
+				mu.Lock()
+				defer mu.Unlock()
+				require.True(t, tc.sameTrayCredentials)
+				require.Equal(t, []string{"switch-1"}, target.Identifiers)
+				require.Equal(t, devicetypes.ComponentTypeNVSwitch, target.Type)
+				require.Equal(t, operations.PowerOperationRestart, power.Operation)
+				require.Equal(t, info.PostFirmwarePowerCredentials, power.DeviceCredentials)
+				require.Nil(t, power.CredentialOverrides)
+				require.GreaterOrEqual(t, polls, 2)
+				events = append(events, "switch-restart")
+				return nil
+			}, activity.RegisterOptions{Name: activitypkg.NamePowerControlWithCredentials})
+			env.OnActivity(mockFirmwareControl, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 			state := operations.PowerStatusOn
 			env.OnActivity(mockGetFirmwareStatus, mock.Anything, mock.Anything).Return(
 				func(_ context.Context, target common.Target) (*activitypkg.GetFirmwareStatusResult, error) {
@@ -127,6 +151,7 @@ func testNVOSRestartWorkflow(t *testing.T) {
 					}
 					require.Equal(t, req.TraceID, target.TraceID)
 					require.True(t, power.OverrideReadinessCheck)
+					require.Nil(t, power.DeviceCredentials)
 					require.GreaterOrEqual(t, polls, 2)
 					events = append(events, power.Operation.CodeString())
 					if tc.powerFails || (tc.onePowerFails && target.Identifiers[0] == "compute-1" && power.Operation == operations.PowerOperationPowerOff) {
@@ -194,6 +219,10 @@ func testNVOSRestartWorkflow(t *testing.T) {
 						if tc.onePowerFails {
 							wantEvents = wantEvents[:4]
 						}
+					}
+
+					if tc.sameTrayCredentials {
+						wantEvents = append([]string{"firmware-completed", "switch-restart"}, wantEvents[1:]...)
 					}
 					require.Equal(t, wantEvents, events)
 					require.Equal(t, report.StatusCompleted, rep.Stages[2].Status)

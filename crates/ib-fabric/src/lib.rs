@@ -2176,6 +2176,7 @@ mod tests {
             backend: None,
             remote_pool: None,
             auth: None,
+            request_timeout: IbFabricDefinition::default_request_timeout(),
             pkeys: ranges
                 .into_iter()
                 .map(|(start, end)| Range {
@@ -2576,6 +2577,7 @@ mod tests {
                         backend: None,
                         remote_pool: None,
                         auth: None,
+                        request_timeout: IbFabricDefinition::default_request_timeout(),
                     };
                     let mut fabric_data = FabricData::default();
                     let mut fabric_metrics = FabricMetrics::default();

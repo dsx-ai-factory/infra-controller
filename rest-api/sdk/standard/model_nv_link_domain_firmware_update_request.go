@@ -27,7 +27,7 @@ type NVLinkDomainFirmwareUpdateRequest struct {
 	ExecutionMode *ExecutionMode `json:"executionMode,omitempty"`
 	// ID of the Site
 	SiteId string `json:"siteId"`
-	// Target firmware input. NVLink Domain targets resolve to their member racks. For rack-scale RMS components, an omitted, null, empty, or whitespace-only value uses the owning rack profile's configured firmware object. Resolution or fetch failures are reported by the asynchronous task.
+	// Target firmware input. NVLink Domain targets resolve to their member trays. For rack-scale RMS components, an omitted, null, empty, or whitespace-only value uses the owning rack profile's configured firmware object. Resolution or fetch failures are reported by the asynchronous task.
 	Version NullableString `json:"version,omitempty"`
 	// Optional Operation Rule UUID. When set, pins every task spawned by this operation to the named rule and overrides Flow's default rule resolution.
 	RuleId *string `json:"ruleId,omitempty"`
@@ -294,27 +294,6 @@ func (o NVLinkDomainFirmwareUpdateRequest) ToMap() (map[string]interface{}, erro
 }
 
 func (o *NVLinkDomainFirmwareUpdateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varNVLinkDomainFirmwareUpdateRequest := _NVLinkDomainFirmwareUpdateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -327,6 +306,36 @@ func (o *NVLinkDomainFirmwareUpdateRequest) UnmarshalJSON(data []byte) (err erro
 	*o = NVLinkDomainFirmwareUpdateRequest(varNVLinkDomainFirmwareUpdateRequest)
 
 	return err
+}
+
+func (o *NVLinkDomainFirmwareUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"siteId",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into NVLinkDomainFirmwareUpdateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varNVLinkDomainFirmwareUpdateRequest := _NVLinkDomainFirmwareUpdateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNVLinkDomainFirmwareUpdateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = NVLinkDomainFirmwareUpdateRequest(varNVLinkDomainFirmwareUpdateRequest)
+	return nil
 }
 
 type NullableNVLinkDomainFirmwareUpdateRequest struct {

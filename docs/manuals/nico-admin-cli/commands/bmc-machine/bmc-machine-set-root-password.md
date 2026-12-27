@@ -12,8 +12,7 @@ a BMC out-of-band (for fleet rotation use `credential rotate`)
 ```text
 nico-admin-cli bmc-machine set-root-password
 [-i|--ip-address] [--mac-address]
-[-m|--machine] <--new-password> [--extended]
-[--sort-by] [-h|--help]
+[-m|--machine] <--new-password> [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -38,24 +37,6 @@ ID of the machine whose BMC root password to set
 `--new-password <NEW_PASSWORD>`
 
 New BMC root password to set
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

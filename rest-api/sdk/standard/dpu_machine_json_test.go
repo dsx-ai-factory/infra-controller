@@ -56,7 +56,7 @@ func TestDpuMachineSummary_UnmarshalJSON(t *testing.T) {
 		require.Equal(t, []any{}, response["lldpNeighbors"])
 	})
 
-	t.Run("rejects a missing required nullable field", func(t *testing.T) {
+	t.Run("accepts a missing required nullable field from older servers", func(t *testing.T) {
 		var response map[string]any
 		require.NoError(t, json.Unmarshal(payload, &response))
 		delete(response, "dpuNetworkConfig")
@@ -65,7 +65,9 @@ func TestDpuMachineSummary_UnmarshalJSON(t *testing.T) {
 		require.NoError(t, err)
 
 		var summary DpuMachineSummary
-		require.ErrorContains(t, json.Unmarshal(missingNetworkConfig, &summary), "required property dpuNetworkConfig")
+		require.NoError(t, json.Unmarshal(missingNetworkConfig, &summary))
+		require.False(t, summary.DpuNetworkConfig.IsSet())
+		require.Nil(t, summary.DpuNetworkConfig.Get())
 	})
 
 	t.Run("accepts null collections from older servers", func(t *testing.T) {
@@ -181,7 +183,7 @@ func TestDpuMachineSummary_UnmarshalJSON(t *testing.T) {
 		require.Empty(t, nsg.GetRules()[0].GetDstPrefixes())
 	})
 
-	t.Run("rejects a null required collection field", func(t *testing.T) {
+	t.Run("accepts null labels from older servers", func(t *testing.T) {
 		var response map[string]any
 		require.NoError(t, json.Unmarshal(payload, &response))
 		response["labels"] = nil
@@ -190,11 +192,15 @@ func TestDpuMachineSummary_UnmarshalJSON(t *testing.T) {
 		require.NoError(t, err)
 
 		var summary DpuMachineSummary
-		require.ErrorContains(t, json.Unmarshal(nullLabels, &summary), "required property labels")
+		require.NoError(t, json.Unmarshal(nullLabels, &summary))
+		require.Empty(t, summary.GetLabels())
 	})
 
-	t.Run("rejects a missing required non-nullable field", func(t *testing.T) {
+	t.Run("accepts a missing required non-nullable field from older servers", func(t *testing.T) {
 		var summary DpuMachineSummary
-		require.ErrorContains(t, json.Unmarshal([]byte(`{"dpuNetworkConfig":null}`), &summary), "required property id")
+		require.NoError(t, json.Unmarshal([]byte(`{"dpuNetworkConfig":null}`), &summary))
+		require.Empty(t, summary.GetId())
+		require.True(t, summary.DpuNetworkConfig.IsSet())
+		require.Nil(t, summary.DpuNetworkConfig.Get())
 	})
 }

@@ -23,7 +23,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use carbide_tls::client_config::ClientCert;
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
 use mac_address::MacAddress;
@@ -148,7 +148,7 @@ impl ApiClientWrapper {
     /// probe identifier.
     pub async fn submit_nvlink_domain_health_report(
         &self,
-        domain_id: &NvLinkDomainId,
+        domain_id: &NvLinkFabricId,
         report: health_report::HealthReport,
     ) -> Result<(), HealthError> {
         let ovrd = rpc::forge::HealthReportEntry {
@@ -321,7 +321,7 @@ fn switch_data(
             .and_then(|placement| placement.tray_index),
         nvlink_domain_uuid: switch
             .nvlink_domain_uuid
-            .filter(|domain_uuid| domain_uuid != &NvLinkDomainId::nil()),
+            .filter(|domain_uuid| domain_uuid != &NvLinkFabricId::nil()),
         endpoint_role,
         is_primary: switch.is_primary,
         nmxc_enabled: switch
@@ -353,7 +353,7 @@ fn machine_data(machine: &rpc::forge::Machine) -> MachineData {
         nvlink_domain_uuid: status
             .and_then(|status| status.nvlink_info.as_ref())
             .and_then(|info| info.domain_uuid)
-            .filter(|domain_uuid| domain_uuid != &NvLinkDomainId::nil()),
+            .filter(|domain_uuid| domain_uuid != &NvLinkFabricId::nil()),
         driver_version: unique_gpu_driver_version(discovery_info),
     }
 }
@@ -434,7 +434,7 @@ fn power_shelf_component_inventory(
             serial: None,
             nvlink_domain_uuid: power_shelf
                 .nvlink_domain_uuid
-                .filter(|domain_uuid| domain_uuid != &NvLinkDomainId::nil()),
+                .filter(|domain_uuid| domain_uuid != &NvLinkFabricId::nil()),
         }),
         bmc_mac: inventory_bmc_mac(power_shelf.bmc_info.as_ref()),
     }))
@@ -979,7 +979,7 @@ impl ApiEndpointSource {
                 serial: None,
                 nvlink_domain_uuid: power_shelf
                     .nvlink_domain_uuid
-                    .filter(|domain_uuid| domain_uuid != &NvLinkDomainId::nil()),
+                    .filter(|domain_uuid| domain_uuid != &NvLinkFabricId::nil()),
             })),
             power_shelf.rack_id.clone(),
             ApiCredentialKind::Bmc,
@@ -1234,7 +1234,7 @@ mod tests {
     use axum::http::{Request, Response};
     use carbide_test_support::{Check, check_values, value_scenarios};
     use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
-    use carbide_uuid::nvlink::NvLinkDomainId;
+    use carbide_uuid::nvlink::NvLinkFabricId;
     use carbide_uuid::power_shelf::{PowerShelfId, PowerShelfIdSource, PowerShelfType};
     use carbide_uuid::switch::{SwitchId, SwitchIdSource, SwitchType};
     use nv_redfish::bmc_http::reqwest::ClientParams as ReqwestClientParams;
@@ -1656,7 +1656,7 @@ mod tests {
 
     #[test]
     fn switch_data_uses_non_nil_api_domain() {
-        let domain = NvLinkDomainId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
+        let domain = NvLinkFabricId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
             .expect("valid domain UUID");
 
         check_values(
@@ -1668,7 +1668,7 @@ mod tests {
                 },
                 Check {
                     scenario: "nil domain is absent",
-                    input: Some(NvLinkDomainId::nil()),
+                    input: Some(NvLinkFabricId::nil()),
                     expect: None,
                 },
                 Check {
@@ -1698,7 +1698,7 @@ mod tests {
 
     #[test]
     fn machine_inventory_uses_non_nil_api_domain() {
-        let domain = NvLinkDomainId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
+        let domain = NvLinkFabricId::from_str("9f4b45ec-705a-4af4-89f7-a112bc9c8f4e")
             .expect("valid domain UUID");
 
         check_values(
@@ -1710,7 +1710,7 @@ mod tests {
                 },
                 Check {
                     scenario: "nil domain is absent",
-                    input: Some(NvLinkDomainId::nil()),
+                    input: Some(NvLinkFabricId::nil()),
                     expect: None,
                 },
                 Check {
@@ -1772,7 +1772,7 @@ mod tests {
         );
 
         let rack_id = RackId::new("RACK_1");
-        let domain = NvLinkDomainId::new();
+        let domain = NvLinkFabricId::new();
 
         check_values(
             [
@@ -1783,7 +1783,7 @@ mod tests {
                 },
                 Check {
                     scenario: "nil domain is absent",
-                    input: Some(NvLinkDomainId::nil()),
+                    input: Some(NvLinkFabricId::nil()),
                     expect: None,
                 },
                 Check {

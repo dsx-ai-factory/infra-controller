@@ -357,7 +357,9 @@ func (mskg ManageSSHKeyGroup) UpdateSSHKeyGroupsInDB(ctx context.Context, siteID
 	if len(identifiersToFetch) > 0 {
 		detailedKeysets, detailErr = mskg.getTenantKeysetDetailsFromSite(ctx, site.ID, identifiersToFetch)
 		if detailErr != nil {
+			// The keysets of the batches before the failed one are still recovered below.
 			logger.Error().Err(detailErr).Int("SSH Key Group Count", len(identifiersToFetch)).
+				Int("Retrieved SSH Key Group Count", len(detailedKeysets)).
 				Msg("failed to retrieve SSH Key Group details from Site")
 		}
 	}
@@ -386,11 +388,14 @@ func (mskg ManageSSHKeyGroup) UpdateSSHKeyGroupsInDB(ctx context.Context, siteID
 		skgsa, ok := skgIDSkgsaMap[sshKeyGroupIDStr]
 		if !ok {
 			if len(tenantKeyset.GetKeysetContent().GetPublicKeys()) == 0 {
-				if detailErr != nil || !recoverableWithoutKeys[key] {
+				if !recoverableWithoutKeys[key] {
 					continue
 				}
 				if !hasDetailedKeyset {
-					slogger.Warn().Msg("Site did not return details for recoverable SSH Key Group")
+					// A failed retrieval is already logged once for the page.
+					if detailErr == nil {
+						slogger.Warn().Msg("Site did not return details for recoverable SSH Key Group")
+					}
 					continue
 				}
 			}
@@ -513,8 +518,15 @@ func (mskg ManageSSHKeyGroup) UpdateSSHKeyGroupsInDB(ctx context.Context, siteID
 	return updatedSkgStrIDs, nil
 }
 
+// tenantKeysetDetailBatchSize is the most keyset IDs one recovery detail request
+// carries. It matches the default Cloud inventory page size and is below Core's
+// default max_find_by_ids of 100.
+const tenantKeysetDetailBatchSize = 25
+
 // getTenantKeysetDetailsFromSite retrieves keysets with their public keys from Core
-// when metadata-only inventory identifies keysets eligible for recovery.
+// when metadata-only inventory identifies keysets eligible for recovery. Requests
+// carry at most tenantKeysetDetailBatchSize IDs. A failed batch ends the retrieval,
+// and the keysets of the batches before it are returned with the error.
 func (mskg ManageSSHKeyGroup) getTenantKeysetDetailsFromSite(
 	ctx context.Context,
 	siteID uuid.UUID,
@@ -527,19 +539,45 @@ func (mskg ManageSSHKeyGroup) getTenantKeysetDetailsFromSite(
 
 	stc, err := mskg.siteClientPool.GetClientByID(siteID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to retrieve Temporal client for Site: %w", err)
+		return detailedKeysets, fmt.Errorf("failed to retrieve Temporal client for Site: %w", err)
 	}
 
+	for batch := range slices.Chunk(identifiers, tenantKeysetDetailBatchSize) {
+		response, err := getTenantKeysetDetailBatch(ctx, stc, batch)
+		if err != nil {
+			return detailedKeysets, err
+		}
+
+		for _, detailedKeyset := range response.GetKeyset() {
+			detailedIdentifier := detailedKeyset.GetKeysetIdentifier()
+			if detailedKeyset == nil || detailedIdentifier == nil || detailedKeyset.GetVersion() == "" {
+				log.Warn().Str("Site ID", siteID.String()).Msg("skipping incomplete Tenant keyset entry returned by Core")
+				continue
+			}
+			detailedKeysets[getTenantKeysetKey(detailedIdentifier)] = detailedKeyset
+		}
+	}
+
+	return detailedKeysets, nil
+}
+
+// getTenantKeysetDetailBatch retrieves one batch of keysets with their public keys
+// from Core. Each batch has its own cwutil.WorkflowContextTimeout.
+func getTenantKeysetDetailBatch(
+	ctx context.Context,
+	stc client.Client,
+	batch []*corev1.TenantKeysetIdentifier,
+) (*corev1.TenantKeySetList, error) {
+	workflowContext, cancel := context.WithTimeout(ctx, cwutil.WorkflowContextTimeout)
+	defer cancel()
+
 	requestJSON, err := protojson.Marshal(&corev1.TenantKeysetsByIdsRequest{
-		KeysetIds:      identifiers,
+		KeysetIds:      batch,
 		IncludeKeyData: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode Tenant keyset request: %w", err)
 	}
-
-	workflowContext, cancel := context.WithTimeout(ctx, cwutil.WorkflowContextTimeout)
-	defer cancel()
 
 	run, err := stc.ExecuteWorkflow(
 		workflowContext,
@@ -571,16 +609,7 @@ func (mskg ManageSSHKeyGroup) getTenantKeysetDetailsFromSite(
 		return nil, fmt.Errorf("failed to decode Tenant keyset response: %w", err)
 	}
 
-	for _, detailedKeyset := range response.GetKeyset() {
-		detailedIdentifier := detailedKeyset.GetKeysetIdentifier()
-		if detailedKeyset == nil || detailedIdentifier == nil || detailedKeyset.GetVersion() == "" {
-			log.Warn().Str("Site ID", siteID.String()).Msg("skipping incomplete Tenant keyset entry returned by Core")
-			continue
-		}
-		detailedKeysets[getTenantKeysetKey(detailedIdentifier)] = detailedKeyset
-	}
-
-	return detailedKeysets, nil
+	return &response, nil
 }
 
 // getSSHKeyGroupRecoveryState resolves the Tenant, Group and Site association state

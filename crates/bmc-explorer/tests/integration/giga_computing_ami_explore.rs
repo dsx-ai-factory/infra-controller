@@ -17,8 +17,11 @@
 use bmc_explorer::hw::HwType;
 use bmc_explorer::nv_generate_exploration_report;
 use bmc_explorer::test_support::detect_hw_type;
+use bmc_mock::injection::{Action, Rule, Selector};
 use bmc_mock::test_support;
+use carbide_network::ip::IpAddressFamily;
 use model::site_explorer::{EndpointType, InternalLockdownStatus};
+use serde_json::json;
 use tokio::test;
 
 use crate::common;
@@ -65,4 +68,39 @@ async fn explore_giga_computing_ami() {
         "host_interface=true, auth_none=true, cred_bootstrap=true; \
          KCS not exposed via Redfish on this platform (state unknown)"
     );
+}
+
+/// Giga's IPv4 boot profile disables IPv6 HTTP. That value is not a
+/// requirement for an IPv6 request just because the BIOS exposes the setting.
+#[test]
+async fn giga_checks_its_ipv4_boot_profile_only_for_ipv4() {
+    let h = test_support::giga_computing_ami_bmc().await;
+    h.state.injection.upsert(Rule {
+        id: "giga-ipv6-http-drift".into(),
+        selector: Selector::OdataId("/redfish/v1/Systems/Self/Bios".into()),
+        action: Action::JsonMerge(json!({"Attributes":{"NWSK007":"Enabled"}})),
+        remaining: None,
+    });
+    for (family, expected_diff) in [
+        (IpAddressFamily::Ipv4, Some(("Disabled", "Enabled"))),
+        (IpAddressFamily::Ipv6, None),
+    ] {
+        let config = bmc_explorer::Config {
+            boot_address_family: family,
+            ..common::explorer_config()
+        };
+        let report = nv_generate_exploration_report(h.service_root.clone(), &config)
+            .await
+            .expect("Giga setup report");
+        let status = report.machine_setup_status.expect("Giga setup status");
+        assert_eq!(
+            status
+                .diffs
+                .iter()
+                .find(|diff| diff.key == "NWSK007")
+                .map(|diff| (diff.expected.as_str(), diff.actual.as_str())),
+            expected_diff,
+            "{family:?}"
+        );
+    }
 }

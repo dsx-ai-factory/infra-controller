@@ -16,9 +16,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
-	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 	"github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/api"
 	"github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/types"
 )
@@ -31,14 +29,13 @@ var (
 	// ErrSiteNotFound is returned when a site is not found in Site Manager.
 	ErrSiteNotFound = errors.New("requested Site was not found in Site Manager")
 
-	// siteManagerClient sends every request to Site Manager.
+	// siteManagerClient sends every request to Site Manager. Until
+	// ConfigureClient replaces its transport, it does not verify the endpoint
+	// and presents no identity.
 	siteManagerClient = &SiteManagerClient{
 		client: http.Client{
-			Timeout: siteManagerTimeout,
-			Transport: otelhttp.NewTransport(&http.Transport{
-				// Disable certificate verification since Site Manager is an in-cluster server.
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-			}, otelhttp.WithPropagators(cotel.Propagator())),
+			Timeout:   siteManagerTimeout,
+			Transport: newTransport(&tls.Config{InsecureSkipVerify: true}), //nolint:gosec // replaced by ConfigureClient
 		},
 	}
 

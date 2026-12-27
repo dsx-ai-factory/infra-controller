@@ -44,13 +44,13 @@ type VPC struct {
 	// Network virtualization type of the VPC. Flat VPCs hold instances on zero-DPU hosts (or hosts with their DPU in NIC mode); their interfaces are bound to underlay (HostInband) network segments and NICo does not drive their data plane.
 	NetworkVirtualizationType NullableString `json:"networkVirtualizationType"`
 	// Whether this VPC uses SLAAC allocation mode for instance IPv6 interfaces. When true, Core allocates a `/64` to each interface that includes IPv6 and retains the prefix without assigning a concrete IPv6 host address. This value is fixed when the VPC is created. The DPU sends router advertisements (RAs) on routed FNN interfaces. With SLAAC enabled, it sends them only when the interface prefix is exactly a `/64`.
-	SlaacEnabled bool `json:"slaacEnabled"`
+	SlaacEnabled *bool `json:"slaacEnabled,omitempty"`
 	// Routing profile type for the VPC. Populated when Site has Native Networking enabled and network virtualization type is `FNN`.
 	RoutingProfile NullableString `json:"routingProfile"`
 	// External power provisioning resource group associated with the VPC.
-	PowerResourceGroup NullableString `json:"powerResourceGroup"`
+	PowerResourceGroup NullableString `json:"powerResourceGroup,omitempty"`
 	// Routing-profile properties set directly on the VPC. Unset properties inherit from the named routing profile.
-	RoutingProfileOverrides NullableVpcRoutingProfileOverrides `json:"routingProfileOverrides"`
+	RoutingProfileOverrides NullableVpcRoutingProfileOverrides `json:"routingProfileOverrides,omitempty"`
 	// Fully resolved routing profile last reported by Core for the VPC. This property is included only when the requesting Tenant has effective TargetedInstanceCreation permission for the VPC's Site.
 	EffectiveRoutingProfile *VpcEffectiveRoutingProfile `json:"effectiveRoutingProfile,omitempty"`
 	// Explicitly requested VNI for the VPC if one was requested at creation time
@@ -81,7 +81,7 @@ type _VPC VPC
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewVPC(id string, name string, description NullableString, org string, infrastructureProviderId string, tenantId string, siteId string, controllerVpcId NullableString, networkVirtualizationType NullableString, slaacEnabled bool, routingProfile NullableString, powerResourceGroup NullableString, routingProfileOverrides NullableVpcRoutingProfileOverrides, requestedVni NullableInt32, vni NullableInt32, networkSecurityGroupId NullableString, networkSecurityGroupPropagationDetails NullableNetworkSecurityGroupPropagationDetails, nvLinkLogicalPartitionId NullableString, labels map[string]string, status VpcStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *VPC {
+func NewVPC(id string, name string, description NullableString, org string, infrastructureProviderId string, tenantId string, siteId string, controllerVpcId NullableString, networkVirtualizationType NullableString, routingProfile NullableString, requestedVni NullableInt32, vni NullableInt32, networkSecurityGroupId NullableString, networkSecurityGroupPropagationDetails NullableNetworkSecurityGroupPropagationDetails, nvLinkLogicalPartitionId NullableString, labels map[string]string, status VpcStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *VPC {
 	this := VPC{}
 	this.Id = id
 	this.Name = name
@@ -92,10 +92,7 @@ func NewVPC(id string, name string, description NullableString, org string, infr
 	this.SiteId = siteId
 	this.ControllerVpcId = controllerVpcId
 	this.NetworkVirtualizationType = networkVirtualizationType
-	this.SlaacEnabled = slaacEnabled
 	this.RoutingProfile = routingProfile
-	this.PowerResourceGroup = powerResourceGroup
-	this.RoutingProfileOverrides = routingProfileOverrides
 	this.RequestedVni = requestedVni
 	this.Vni = vni
 	this.NetworkSecurityGroupId = networkSecurityGroupId
@@ -339,28 +336,36 @@ func (o *VPC) SetNetworkVirtualizationType(v string) {
 	o.NetworkVirtualizationType.Set(&v)
 }
 
-// GetSlaacEnabled returns the SlaacEnabled field value
+// GetSlaacEnabled returns the SlaacEnabled field value if set, zero value otherwise.
 func (o *VPC) GetSlaacEnabled() bool {
-	if o == nil {
+	if o == nil || IsNil(o.SlaacEnabled) {
 		var ret bool
 		return ret
 	}
-
-	return o.SlaacEnabled
+	return *o.SlaacEnabled
 }
 
-// GetSlaacEnabledOk returns a tuple with the SlaacEnabled field value
+// GetSlaacEnabledOk returns a tuple with the SlaacEnabled field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *VPC) GetSlaacEnabledOk() (*bool, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.SlaacEnabled) {
 		return nil, false
 	}
-	return &o.SlaacEnabled, true
+	return o.SlaacEnabled, true
 }
 
-// SetSlaacEnabled sets field value
+// HasSlaacEnabled returns a boolean if a field has been set.
+func (o *VPC) HasSlaacEnabled() bool {
+	if o != nil && !IsNil(o.SlaacEnabled) {
+		return true
+	}
+
+	return false
+}
+
+// SetSlaacEnabled gets a reference to the given bool and assigns it to the SlaacEnabled field.
 func (o *VPC) SetSlaacEnabled(v bool) {
-	o.SlaacEnabled = v
+	o.SlaacEnabled = &v
 }
 
 // GetRoutingProfile returns the RoutingProfile field value
@@ -389,18 +394,16 @@ func (o *VPC) SetRoutingProfile(v string) {
 	o.RoutingProfile.Set(&v)
 }
 
-// GetPowerResourceGroup returns the PowerResourceGroup field value
-// If the value is explicit nil, the zero value for string will be returned
+// GetPowerResourceGroup returns the PowerResourceGroup field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *VPC) GetPowerResourceGroup() string {
-	if o == nil || o.PowerResourceGroup.Get() == nil {
+	if o == nil || IsNil(o.PowerResourceGroup.Get()) {
 		var ret string
 		return ret
 	}
-
 	return *o.PowerResourceGroup.Get()
 }
 
-// GetPowerResourceGroupOk returns a tuple with the PowerResourceGroup field value
+// GetPowerResourceGroupOk returns a tuple with the PowerResourceGroup field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *VPC) GetPowerResourceGroupOk() (*string, bool) {
@@ -410,23 +413,40 @@ func (o *VPC) GetPowerResourceGroupOk() (*string, bool) {
 	return o.PowerResourceGroup.Get(), o.PowerResourceGroup.IsSet()
 }
 
-// SetPowerResourceGroup sets field value
+// HasPowerResourceGroup returns a boolean if a field has been set.
+func (o *VPC) HasPowerResourceGroup() bool {
+	if o != nil && o.PowerResourceGroup.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetPowerResourceGroup gets a reference to the given NullableString and assigns it to the PowerResourceGroup field.
 func (o *VPC) SetPowerResourceGroup(v string) {
 	o.PowerResourceGroup.Set(&v)
 }
 
-// GetRoutingProfileOverrides returns the RoutingProfileOverrides field value
-// If the value is explicit nil, the zero value for VpcRoutingProfileOverrides will be returned
+// SetPowerResourceGroupNil sets the value for PowerResourceGroup to be an explicit nil
+func (o *VPC) SetPowerResourceGroupNil() {
+	o.PowerResourceGroup.Set(nil)
+}
+
+// UnsetPowerResourceGroup ensures that no value is present for PowerResourceGroup, not even an explicit nil
+func (o *VPC) UnsetPowerResourceGroup() {
+	o.PowerResourceGroup.Unset()
+}
+
+// GetRoutingProfileOverrides returns the RoutingProfileOverrides field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *VPC) GetRoutingProfileOverrides() VpcRoutingProfileOverrides {
-	if o == nil || o.RoutingProfileOverrides.Get() == nil {
+	if o == nil || IsNil(o.RoutingProfileOverrides.Get()) {
 		var ret VpcRoutingProfileOverrides
 		return ret
 	}
-
 	return *o.RoutingProfileOverrides.Get()
 }
 
-// GetRoutingProfileOverridesOk returns a tuple with the RoutingProfileOverrides field value
+// GetRoutingProfileOverridesOk returns a tuple with the RoutingProfileOverrides field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *VPC) GetRoutingProfileOverridesOk() (*VpcRoutingProfileOverrides, bool) {
@@ -436,9 +456,28 @@ func (o *VPC) GetRoutingProfileOverridesOk() (*VpcRoutingProfileOverrides, bool)
 	return o.RoutingProfileOverrides.Get(), o.RoutingProfileOverrides.IsSet()
 }
 
-// SetRoutingProfileOverrides sets field value
+// HasRoutingProfileOverrides returns a boolean if a field has been set.
+func (o *VPC) HasRoutingProfileOverrides() bool {
+	if o != nil && o.RoutingProfileOverrides.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetRoutingProfileOverrides gets a reference to the given NullableVpcRoutingProfileOverrides and assigns it to the RoutingProfileOverrides field.
 func (o *VPC) SetRoutingProfileOverrides(v VpcRoutingProfileOverrides) {
 	o.RoutingProfileOverrides.Set(&v)
+}
+
+// SetRoutingProfileOverridesNil sets the value for RoutingProfileOverrides to be an explicit nil
+func (o *VPC) SetRoutingProfileOverridesNil() {
+	o.RoutingProfileOverrides.Set(nil)
+}
+
+// UnsetRoutingProfileOverrides ensures that no value is present for RoutingProfileOverrides, not even an explicit nil
+func (o *VPC) UnsetRoutingProfileOverrides() {
+	o.RoutingProfileOverrides.Unset()
 }
 
 // GetEffectiveRoutingProfile returns the EffectiveRoutingProfile field value if set, zero value otherwise.
@@ -604,6 +643,7 @@ func (o *VPC) SetNvLinkLogicalPartitionId(v string) {
 }
 
 // GetLabels returns the Labels field value
+// If the value is explicit nil, the zero value for map[string]string will be returned
 func (o *VPC) GetLabels() map[string]string {
 	if o == nil {
 		var ret map[string]string
@@ -614,9 +654,9 @@ func (o *VPC) GetLabels() map[string]string {
 }
 
 // GetLabelsOk returns a tuple with the Labels field value
-// and a boolean to check if the value has been set.
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *VPC) GetLabelsOk() (map[string]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Labels) {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
@@ -742,10 +782,16 @@ func (o VPC) ToMap() (map[string]interface{}, error) {
 	toSerialize["siteId"] = o.SiteId
 	toSerialize["controllerVpcId"] = o.ControllerVpcId.Get()
 	toSerialize["networkVirtualizationType"] = o.NetworkVirtualizationType.Get()
-	toSerialize["slaacEnabled"] = o.SlaacEnabled
+	if !IsNil(o.SlaacEnabled) {
+		toSerialize["slaacEnabled"] = o.SlaacEnabled
+	}
 	toSerialize["routingProfile"] = o.RoutingProfile.Get()
-	toSerialize["powerResourceGroup"] = o.PowerResourceGroup.Get()
-	toSerialize["routingProfileOverrides"] = o.RoutingProfileOverrides.Get()
+	if o.PowerResourceGroup.IsSet() {
+		toSerialize["powerResourceGroup"] = o.PowerResourceGroup.Get()
+	}
+	if o.RoutingProfileOverrides.IsSet() {
+		toSerialize["routingProfileOverrides"] = o.RoutingProfileOverrides.Get()
+	}
 	if !IsNil(o.EffectiveRoutingProfile) {
 		toSerialize["effectiveRoutingProfile"] = o.EffectiveRoutingProfile
 	}
@@ -763,9 +809,21 @@ func (o VPC) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *VPC) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varVPC := _VPC{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varVPC)
+
+	if err != nil {
+		return err
+	}
+
+	*o = VPC(varVPC)
+
+	return err
+}
+
+func (o *VPC) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"name",
@@ -773,8 +831,6 @@ func (o *VPC) UnmarshalJSON(data []byte) (err error) {
 		"infrastructureProviderId",
 		"tenantId",
 		"siteId",
-		"slaacEnabled",
-		"labels",
 		"status",
 		"statusHistory",
 		"created",
@@ -782,11 +838,12 @@ func (o *VPC) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into VPC")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -806,12 +863,6 @@ func (o *VPC) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["routingProfile"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "routingProfile")
 	}
-	if _, exists := allProperties["powerResourceGroup"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "powerResourceGroup")
-	}
-	if _, exists := allProperties["routingProfileOverrides"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "routingProfileOverrides")
-	}
 	if _, exists := allProperties["requestedVni"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "requestedVni")
 	}
@@ -827,19 +878,18 @@ func (o *VPC) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["nvLinkLogicalPartitionId"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "nvLinkLogicalPartitionId")
 	}
+	if _, exists := allProperties["labels"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "labels")
+	}
 
 	varVPC := _VPC{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varVPC)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVPC)
 	if err != nil {
 		return err
 	}
 
 	*o = VPC(varVPC)
-
-	return err
+	return nil
 }
 
 type NullableVPC struct {

@@ -100,7 +100,18 @@ func (target *APIVpcRouteTarget) FromDBModel(dbTarget cdbm.VpcRouteTarget) {
 	*target = APIVpcRouteTarget{ASN: dbTarget.ASN, VNI: vni, VniSelf: dbTarget.VniSelf}
 }
 
-// APIVpcRouteTargets is a collection of API route targets with DB conversion behavior.
+// FromProto populates an API route target from its protobuf representation.
+func (target *APIVpcRouteTarget) FromProto(protoTarget *corev1.RouteTarget) {
+	*target = APIVpcRouteTarget{}
+	if protoTarget == nil {
+		return
+	}
+	target.ASN = protoTarget.GetAsn()
+	target.VNI = protoTarget.Vni
+	target.VniSelf = protoTarget.GetVniSelf()
+}
+
+// APIVpcRouteTargets is a collection of API route targets with proto and DB conversion behavior.
 type APIVpcRouteTargets []APIVpcRouteTarget
 
 // Validate checks that every route target selects exactly one unambiguous VNI source.
@@ -125,6 +136,17 @@ func (targets *APIVpcRouteTargets) FromDBModel(dbTargets []cdbm.VpcRouteTarget) 
 	for _, dbTarget := range dbTargets {
 		target := APIVpcRouteTarget{}
 		target.FromDBModel(dbTarget)
+		*targets = append(*targets, target)
+	}
+}
+
+// FromProto populates route targets from their protobuf representation.
+// Nil input is normalized to an allocated empty slice.
+func (targets *APIVpcRouteTargets) FromProto(protoTargets []*corev1.RouteTarget) {
+	*targets = make(APIVpcRouteTargets, 0, len(protoTargets))
+	for _, protoTarget := range protoTargets {
+		target := APIVpcRouteTarget{}
+		target.FromProto(protoTarget)
 		*targets = append(*targets, target)
 	}
 }

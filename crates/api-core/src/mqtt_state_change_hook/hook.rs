@@ -174,7 +174,7 @@ mod tests {
     #[async_trait::async_trait]
     impl MqttPublisher for SignalingPublisher {
         async fn publish(&self, topic: &str, payload: Vec<u8>) -> Result<(), MqtteaClientError> {
-            let _ = self.sender.send((topic.to_string(), payload));
+            self.sender.send((topic.to_string(), payload)).ok();
             Ok(())
         }
     }
@@ -290,8 +290,8 @@ mod tests {
         impl MqttPublisher for GatedPublisher {
             async fn publish(&self, _: &str, _: Vec<u8>) -> Result<(), MqtteaClientError> {
                 // Wait for gate to open
-                let _ = self.gate.clone().wait_for(|&open| open).await;
-                let _ = self.tx.send(());
+                self.gate.clone().wait_for(|&open| open).await.ok();
+                self.tx.send(()).ok();
                 Ok(())
             }
         }

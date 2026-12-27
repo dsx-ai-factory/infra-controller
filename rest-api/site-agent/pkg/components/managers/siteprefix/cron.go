@@ -15,8 +15,6 @@ import (
 const (
 	// InventoryCarbidePageSize is the number of items to fetch from Carbide API per page
 	InventoryCarbidePageSize = 100
-	// InventoryCloudPageSize is the number of items to send to cloud per Temporal workflow page
-	InventoryCloudPageSize = 25
 )
 
 // RegisterCron - register cron

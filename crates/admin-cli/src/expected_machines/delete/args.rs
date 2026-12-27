@@ -30,6 +30,10 @@ Delete an expected machine by BMC MAC address:
 Delete an expected machine by id:
     $ nico-admin-cli expected-machine delete --id 12345678-1234-5678-90ab-cdef01234567
 
+Delete an expected machine even if a machine or explored endpoint still exists for its BMC MAC:
+    $ nico-admin-cli expected-machine delete 00:11:22:33:44:55 \
+    --allow-delete-with-actual-inventory
+
 ")]
 pub(crate) struct Args {
     #[clap(
@@ -42,6 +46,12 @@ pub(crate) struct Args {
         help = "ID (UUID) of the expected machine to delete. Provide exactly one of this ID or the BMC MAC address."
     )]
     id: Option<Uuid>,
+
+    #[clap(
+        long,
+        help = "Allow removal even if a machine or explored endpoint still exists for the BMC MAC."
+    )]
+    allow_delete_with_actual_inventory: bool,
 }
 
 impl TryFrom<Args> for ::rpc::forge::ExpectedMachineRequest {
@@ -67,10 +77,12 @@ impl TryFrom<Args> for ::rpc::forge::ExpectedMachineRequest {
                 id: Some(::rpc::common::Uuid {
                     value: id.to_string(),
                 }),
+                allow_delete_with_actual_inventory: args.allow_delete_with_actual_inventory,
             }),
             (Some(mac), None) => Ok(Self {
                 bmc_mac_address: mac.to_string(),
                 id: None,
+                allow_delete_with_actual_inventory: args.allow_delete_with_actual_inventory,
             }),
         }
     }
