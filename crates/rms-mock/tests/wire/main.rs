@@ -28,4 +28,5 @@ mod common;
 mod firmware;
 mod grpc;
 mod lifecycle;
+mod nvlink;
 mod nvos;

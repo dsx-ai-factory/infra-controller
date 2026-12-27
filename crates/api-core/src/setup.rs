@@ -765,10 +765,19 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     {
         nmxc_builder = nmxc_builder.tls(tls);
     }
-    let nmxc_client_pool = nmxc_builder
-        .build()
-        .map_err(|e| eyre::eyre!("failed to build NMX-C client pool: {e}"))?;
-    let shared_nmxc_pool: Arc<dyn libnmxc::NmxcPool> = Arc::new(nmxc_client_pool);
+    let shared_nmxc_pool: Arc<dyn libnmxc::NmxcPool> = match nvlink_config.backend {
+        carbide_nvlink_manager::config::NvlinkBackend::NmxC => Arc::new(
+            nmxc_builder
+                .build()
+                .map_err(|e| eyre::eyre!("failed to build NMX-C client pool: {e}"))?,
+        ),
+        carbide_nvlink_manager::config::NvlinkBackend::Rms => {
+            let rms = rms_client.clone().ok_or_else(|| {
+                eyre::eyre!("nvlink_config.backend = \"rms\" requires rms.api_url to be set")
+            })?;
+            Arc::new(carbide_nvlink_manager::rms_backend::RmsNmxcPool::new(rms))
+        }
+    };
 
     // Node-auth (Scout / DPU-agent bearer JWT, #355) preflight. Run before any
     // DPF resource creation below, so a misconfiguration (the

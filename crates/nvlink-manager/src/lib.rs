@@ -23,6 +23,7 @@ mod metrics;
 pub mod nmx_c_endpoint;
 pub mod nvlink;
 mod rack_alert;
+pub mod rms_backend;
 mod switch_cert_monitor;
 mod switch_reachability;
 

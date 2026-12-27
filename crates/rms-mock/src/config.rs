@@ -46,6 +46,17 @@ pub struct RmsMockConfig {
     /// names no `Id` is attributed to the first; an empty list is an empty
     /// catalog.
     pub firmware_object_ids: Vec<String>,
+
+    /// The NVLink domain UUID `GetNvlinkClusterInfo` reports. Clients reject
+    /// the nil UUID.
+    pub nvlink_domain_id: String,
+
+    /// UIDs of the GPUs in the simulated NVLink domain, four to a compute node.
+    pub nvlink_gpu_uids: Vec<u64>,
+
+    /// The largest `multicast_groups_limit` a partition create accepts; a
+    /// larger one fails with `RESOURCE_EXHAUSTED`.
+    pub nvlink_max_multicast_groups_limit: u32,
 }
 
 /// Which node-level jobs fail. A selected job still reports running before
@@ -65,6 +76,9 @@ impl Default for RmsMockConfig {
             min_terminal_retention_secs: 3_600,
             faults: FaultConfig::default(),
             firmware_object_ids: vec!["rms-mock-fw-1.0.0".to_string()],
+            nvlink_domain_id: "6b1d5f0e-3a43-4a6c-9d3a-0c6f5e2f9a01".to_string(),
+            nvlink_gpu_uids: (1..=8).map(|n| 0x1000 + n).collect(),
+            nvlink_max_multicast_groups_limit: u32::MAX,
         }
     }
 }
