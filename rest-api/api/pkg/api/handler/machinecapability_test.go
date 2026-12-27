@@ -94,6 +94,7 @@ func TestGetAllMachineCapabilityHandler_Handle(t *testing.T) {
 		pageNumber      *int
 		pageSize        *int
 		orderBy         *string
+		extraQuery      url.Values
 	}
 	tests := []struct {
 		name                string
@@ -101,6 +102,7 @@ func TestGetAllMachineCapabilityHandler_Handle(t *testing.T) {
 		args                args
 		user                *cdbm.User
 		wantRespCode        int
+		wantMessage         string
 		wantRespCount       int
 		wantType            *cdbm.MachineCapabilityType
 		wantName            *string
@@ -230,12 +232,37 @@ func TestGetAllMachineCapabilityHandler_Handle(t *testing.T) {
 				siteID:     cutil.GetPtr(st2.ID),
 				deviceType: cutil.GetPtr("DPU"),
 				count:      cutil.GetPtr(2),
+				pageNumber: cutil.GetPtr(1),
+				pageSize:   cutil.GetPtr(10),
 			},
 			user:           ipu,
 			wantRespCode:   http.StatusOK,
 			wantRespCount:  1,
 			wantDeviceType: cutil.GetPtr(cdbm.MachineCapabilityDeviceTypeDPU),
 			wantCount:      cutil.GetPtr(2),
+		},
+		{
+			name: "reject lowercase devicetype",
+			org:  ipOrg,
+			args: args{
+				siteID:     cutil.GetPtr(st2.ID),
+				extraQuery: url.Values{"devicetype": {"DPU"}},
+			},
+			user:         ipu,
+			wantRespCode: http.StatusBadRequest,
+			wantMessage:  "unknown query parameter specified in request: devicetype",
+		},
+		{
+			name: "reject unknown query parameter alongside a valid filter",
+			org:  ipOrg,
+			args: args{
+				siteID:     cutil.GetPtr(st2.ID),
+				deviceType: cutil.GetPtr("DPU"),
+				extraQuery: url.Values{"unexpected": {"value"}},
+			},
+			user:         ipu,
+			wantRespCode: http.StatusBadRequest,
+			wantMessage:  "unknown query parameter specified in request: unexpected",
 		},
 		{
 			name: "success retrieving & filtering by inactive devices",
@@ -259,6 +286,9 @@ func TestGetAllMachineCapabilityHandler_Handle(t *testing.T) {
 			e := echo.New()
 
 			q := url.Values{}
+			for key, values := range tt.args.extraQuery {
+				q[key] = values
+			}
 			if tt.args.siteID != nil {
 				q.Set("siteId", tt.args.siteID.String())
 			}
@@ -319,6 +349,9 @@ func TestGetAllMachineCapabilityHandler_Handle(t *testing.T) {
 			assert.Equal(t, tt.wantRespCode, rec.Code)
 			if tt.wantRespCode != rec.Code {
 				t.Logf("response body: %s", rec.Body.String())
+			}
+			if tt.wantMessage != "" {
+				assert.Contains(t, rec.Body.String(), tt.wantMessage)
 			}
 			if rec.Code != http.StatusOK {
 				return

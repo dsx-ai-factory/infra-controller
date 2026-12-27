@@ -1248,8 +1248,31 @@ GET /v2/org/{org}/nico/subnet/{subnetId} removed the enum value `VPC` from the p
 GET /v2/org/{org}/nico/vpc-prefix removed the enum value `VPC` from the property `items/` of the `query` request parameter `includeRelation`
 GET /v2/org/{org}/nico/vpc-prefix/{vpcPrefixId} removed the enum value `VPC` from the property `items/` of the `query` request parameter `includeRelation`
 
+# VPC Prefix and Subnet responses have no tenant field, so includeRelation=Tenant returns nothing extra.
+GET /v2/org/{org}/nico/subnet removed the enum value `Tenant` from the property `items/` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/subnet/{subnetId} removed the enum value `Tenant` from the property `items/` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/vpc-prefix removed the enum value `Tenant` from the property `items/` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/vpc-prefix/{vpcPrefixId} removed the enum value `Tenant` from the property `items/` of the `query` request parameter `includeRelation`
+
 # InfiniBand interface responses have no site field, so includeRelation=Site returns nothing extra.
 GET /v2/org/{org}/nico/infiniband-interface removed the enum value `Site` from the property `items/` of the `query` request parameter `includeRelation`
+
+# oasdiff v1.39 reports the same includeRelation corrections above as `items` instead of `items/`.
+GET /v2/org/{org}/nico/infiniband-partition removed the enum value `VPC` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/infiniband-partition/{infiniBandPartitionId} removed the enum value `VPC` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/instance removed the enum value `Allocation` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/instance removed the enum value `VPC` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/instance/{instanceId} removed the enum value `Allocation` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/instance/{instanceId} removed the enum value `VPC` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/subnet removed the enum value `VPC` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/subnet/{subnetId} removed the enum value `VPC` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/vpc-prefix removed the enum value `VPC` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/vpc-prefix/{vpcPrefixId} removed the enum value `VPC` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/subnet removed the enum value `Tenant` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/subnet/{subnetId} removed the enum value `Tenant` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/vpc-prefix removed the enum value `Tenant` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/vpc-prefix/{vpcPrefixId} removed the enum value `Tenant` from the property `items` of the `query` request parameter `includeRelation`
+GET /v2/org/{org}/nico/infiniband-interface removed the enum value `Site` from the property `items` of the `query` request parameter `includeRelation`
 
 # The API already rejects values outside these enums and types.
 GET /v2/org/{org}/nico/infiniband-partition the `query` request parameter `status` was restricted to a list of enum values

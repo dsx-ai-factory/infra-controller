@@ -143,10 +143,14 @@ func TestQueryParameterContract(t *testing.T) {
 		"get-all-instance-infiniband-interface": {"includeRelation": {cdbm.SiteRelationName}},
 		"get-all-nvlink-interface":              {"includeRelation": {cdbm.SiteRelationName}},
 		"get-all-instance-nvlink-interface":     {"includeRelation": {cdbm.SiteRelationName}},
+		// APIVpcPrefix and APISubnet have no tenant field.
+		// Deleted is never stored; a deleted VPC Prefix row is removed instead.
+		"get-all-vpc-prefix": {"includeRelation": {cdbm.TenantRelationName}, "status": {cdbm.VpcPrefixStatusDeleted}},
+		"get-vpc-prefix":     {"includeRelation": {cdbm.TenantRelationName}},
+		"get-all-subnet":     {"includeRelation": {cdbm.TenantRelationName}},
+		"get-subnet":         {"includeRelation": {cdbm.TenantRelationName}},
 		// BootCompleted is a power status that never becomes the aggregated Instance status.
 		"get-all-instance": {"status": {cdbm.InstancePowerStatusBootCompleted}},
-		// Deleted is never stored; a deleted VPC Prefix row is removed instead.
-		"get-all-vpc-prefix": {"status": {cdbm.VpcPrefixStatusDeleted}},
 	}
 
 	// pageRequest.Validate rejects an orderBy value that fails this match

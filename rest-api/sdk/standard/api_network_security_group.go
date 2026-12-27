@@ -438,7 +438,7 @@ func (r ApiGetAllNetworkSecurityGroupRequest) OrderBy(orderBy string) ApiGetAllN
 	return r
 }
 
-// Include counts for the number objects that have attached the Network Security Group
+// Include the counts of directly attached VPCs and instances, their combined total, and whether the network security group is in use.
 func (r ApiGetAllNetworkSecurityGroupRequest) IncludeAttachmentStats(includeAttachmentStats bool) ApiGetAllNetworkSecurityGroupRequest {
 	r.includeAttachmentStats = &includeAttachmentStats
 	return r
@@ -638,7 +638,7 @@ func (r ApiGetNetworkSecurityGroupRequest) IncludeRelation(includeRelation []str
 	return r
 }
 
-// Include counts for the number objects that have attached the Network Security Group
+// Include the counts of directly attached VPCs and instances, their combined total, and whether the network security group is in use.
 func (r ApiGetNetworkSecurityGroupRequest) IncludeAttachmentStats(includeAttachmentStats bool) ApiGetNetworkSecurityGroupRequest {
 	r.includeAttachmentStats = &includeAttachmentStats
 	return r

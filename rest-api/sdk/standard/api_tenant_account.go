@@ -312,7 +312,7 @@ func (r ApiGetAllTenantAccountRequest) TenantId(tenantId string) ApiGetAllTenant
 	return r
 }
 
-// Filter Tenant Accounts by Status. Can be specified multiple times to filter on more than one Status.
+// Filter tenant accounts by status. Repeat the parameter to match any of several statuses. An empty status value returns HTTP 400.
 func (r ApiGetAllTenantAccountRequest) Status(status []string) ApiGetAllTenantAccountRequest {
 	r.status = &status
 	return r

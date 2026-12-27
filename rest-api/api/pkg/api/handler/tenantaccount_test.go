@@ -1632,6 +1632,15 @@ func TestTenantAccountHandler_GetAll(t *testing.T) {
 			expectedAllocationCount:       1,
 		},
 		{
+			name:                          "error when status is empty",
+			reqOrgName:                    ipOrg1,
+			user:                          ipUser,
+			queryInfrastructureProviderID: cutil.GetPtr(ip1.ID.String()),
+			queryStatus:                   cutil.GetPtr(""),
+			expectedErr:                   true,
+			expectedStatus:                http.StatusBadRequest,
+		},
+		{
 			name:                          "error when a repeated status value is invalid",
 			reqOrgName:                    ipOrg1,
 			user:                          ipUser,

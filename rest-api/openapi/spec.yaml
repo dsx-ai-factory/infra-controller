@@ -736,7 +736,7 @@ paths:
                 - Error
           in: query
           name: status
-          description: Filter Tenant Accounts by Status. Can be specified multiple times to filter on more than one Status.
+          description: Filter tenant accounts by status. Repeat the parameter to match any of several statuses. An empty status value returns HTTP 400.
           style: form
           explode: true
         - schema:
@@ -5072,7 +5072,6 @@ paths:
               type: string
               enum:
                 - Vpc
-                - Tenant
                 - IPBlock
                 - Site
           in: query
@@ -5201,7 +5200,6 @@ paths:
               type: string
               enum:
                 - Vpc
-                - Tenant
                 - IPBlock
                 - Site
           in: query
@@ -5373,7 +5371,6 @@ paths:
               type: string
               enum:
                 - Vpc
-                - Tenant
                 - IPv4Block
                 - IPv6Block
                 - Site
@@ -5548,7 +5545,6 @@ paths:
               type: string
               enum:
                 - Vpc
-                - Tenant
                 - IPv4Block
                 - IPv6Block
                 - Site
@@ -15354,7 +15350,7 @@ paths:
             type: string
           in: query
           name: deviceType
-          description: Filter Capabilities by Device Type
+          description: Filter capabilities by exact device type, such as DPU, SpectrumX, or NVLink.
         - schema:
             $ref: '#/components/schemas/PageNumber'
             example: 1
@@ -19924,7 +19920,7 @@ paths:
             type: boolean
           in: query
           name: includeAttachmentStats
-          description: Include counts for the number objects that have attached the Network Security Group
+          description: Include the counts of directly attached VPCs and instances, their combined total, and whether the network security group is in use.
       tags:
         - Network Security Group
     post:
@@ -20022,7 +20018,7 @@ paths:
             type: boolean
           in: query
           name: includeAttachmentStats
-          description: Include counts for the number objects that have attached the Network Security Group
+          description: Include the counts of directly attached VPCs and instances, their combined total, and whether the network security group is in use.
       tags:
         - Network Security Group
     patch:

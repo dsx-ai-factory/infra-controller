@@ -1241,7 +1241,7 @@ func (r ApiGetAllMachineCapabilitiesRequest) Count(count int32) ApiGetAllMachine
 	return r
 }
 
-// Filter Capabilities by Device Type
+// Filter capabilities by exact device type, such as DPU, SpectrumX, or NVLink.
 func (r ApiGetAllMachineCapabilitiesRequest) DeviceType(deviceType string) ApiGetAllMachineCapabilitiesRequest {
 	r.deviceType = &deviceType
 	return r
