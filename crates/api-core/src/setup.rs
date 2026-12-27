@@ -408,6 +408,15 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
                     carbide_config.rms.client_key.clone(),
                     carbide_config.rms.enforce_tls,
                 );
+                // The RMS NVLink backend relays a domain's GPU and partition lists, which can
+                // exceed tonic's 4 MiB default. An operator-set size still wins.
+                if carbide_config.nvlink_config.as_ref().is_some_and(|c| {
+                    c.backend == carbide_nvlink_manager::config::NvlinkBackend::Rms
+                }) {
+                    rms_client_config
+                        .max_decoding_message_size
+                        .get_or_insert(usize::MAX);
+                }
                 let audit_log_filter = dynamic_settings.log_filter.clone();
                 rms_observability::configure(
                     &mut rms_client_config,
