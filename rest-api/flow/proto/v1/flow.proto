@@ -1430,13 +1430,22 @@ message GetEventRuleRequest {
     UUID rule_id = 1;
 }
 
+// Selects an effective rule for exactly one target. External Rack IDs are
+// resolved against active inventory, including when they look like UUIDs.
+// Upgrade Flow before callers use rack_external_id; older servers do not
+// support that target.
 message GetEffectiveEventRuleRequest {
     // Required. Must be registered by Flow. Supported value:
     // "hardware.leak.detected".
     string event_type = 1;
     oneof target {
+        // Canonical Flow Rack UUID.
         UUID rack_id = 2;
+        // Canonical Flow Component UUID.
         UUID component_id = 3;
+        // Exact external Rack ID. Must be nonempty valid UTF-8 without NUL bytes.
+        // Missing or retired Racks return NotFound. No UUID or name fallback.
+        string rack_external_id = 4;
     }
 }
 

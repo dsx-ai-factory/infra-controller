@@ -9690,6 +9690,10 @@ func (x *GetEventRuleRequest) GetRuleId() *UUID {
 	return nil
 }
 
+// Selects an effective rule for exactly one target. External Rack IDs are
+// resolved against active inventory, including when they look like UUIDs.
+// Upgrade Flow before callers use rack_external_id; older servers do not
+// support that target.
 type GetEffectiveEventRuleRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Required. Must be registered by Flow. Supported value:
@@ -9699,6 +9703,7 @@ type GetEffectiveEventRuleRequest struct {
 	//
 	//	*GetEffectiveEventRuleRequest_RackId
 	//	*GetEffectiveEventRuleRequest_ComponentId
+	//	*GetEffectiveEventRuleRequest_RackExternalId
 	Target        isGetEffectiveEventRuleRequest_Target `protobuf_oneof:"target"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -9766,21 +9771,40 @@ func (x *GetEffectiveEventRuleRequest) GetComponentId() *UUID {
 	return nil
 }
 
+func (x *GetEffectiveEventRuleRequest) GetRackExternalId() string {
+	if x != nil {
+		if x, ok := x.Target.(*GetEffectiveEventRuleRequest_RackExternalId); ok {
+			return x.RackExternalId
+		}
+	}
+	return ""
+}
+
 type isGetEffectiveEventRuleRequest_Target interface {
 	isGetEffectiveEventRuleRequest_Target()
 }
 
 type GetEffectiveEventRuleRequest_RackId struct {
+	// Canonical Flow Rack UUID.
 	RackId *UUID `protobuf:"bytes,2,opt,name=rack_id,json=rackId,proto3,oneof"`
 }
 
 type GetEffectiveEventRuleRequest_ComponentId struct {
+	// Canonical Flow Component UUID.
 	ComponentId *UUID `protobuf:"bytes,3,opt,name=component_id,json=componentId,proto3,oneof"`
+}
+
+type GetEffectiveEventRuleRequest_RackExternalId struct {
+	// Exact external Rack ID. Must be nonempty valid UTF-8 without NUL bytes.
+	// Missing or retired Racks return NotFound. No UUID or name fallback.
+	RackExternalId string `protobuf:"bytes,4,opt,name=rack_external_id,json=rackExternalId,proto3,oneof"`
 }
 
 func (*GetEffectiveEventRuleRequest_RackId) isGetEffectiveEventRuleRequest_Target() {}
 
 func (*GetEffectiveEventRuleRequest_ComponentId) isGetEffectiveEventRuleRequest_Target() {}
+
+func (*GetEffectiveEventRuleRequest_RackExternalId) isGetEffectiveEventRuleRequest_Target() {}
 
 // Policy-list filters combine with AND before pagination. The original v1 fields
 // keep their numbers; older servers can ignore the added name and bound filters.
@@ -20568,12 +20592,13 @@ const file_flow_proto_rawDesc = "" +
 	"\n" +
 	"\b_enabled\"8\n" +
 	"\x13GetEventRuleRequest\x12!\n" +
-	"\arule_id\x18\x01 \x01(\v2\b.v1.UUIDR\x06ruleId\"\x9b\x01\n" +
+	"\arule_id\x18\x01 \x01(\v2\b.v1.UUIDR\x06ruleId\"\xc7\x01\n" +
 	"\x1cGetEffectiveEventRuleRequest\x12\x1d\n" +
 	"\n" +
 	"event_type\x18\x01 \x01(\tR\teventType\x12#\n" +
 	"\arack_id\x18\x02 \x01(\v2\b.v1.UUIDH\x00R\x06rackId\x12-\n" +
-	"\fcomponent_id\x18\x03 \x01(\v2\b.v1.UUIDH\x00R\vcomponentIdB\b\n" +
+	"\fcomponent_id\x18\x03 \x01(\v2\b.v1.UUIDH\x00R\vcomponentId\x12*\n" +
+	"\x10rack_external_id\x18\x04 \x01(\tH\x00R\x0erackExternalIdB\b\n" +
 	"\x06target\"\x80\x02\n" +
 	"\x15ListEventRulesRequest\x12\"\n" +
 	"\n" +
@@ -22756,6 +22781,7 @@ func file_flow_proto_init() {
 	file_flow_proto_msgTypes[108].OneofWrappers = []any{
 		(*GetEffectiveEventRuleRequest_RackId)(nil),
 		(*GetEffectiveEventRuleRequest_ComponentId)(nil),
+		(*GetEffectiveEventRuleRequest_RackExternalId)(nil),
 	}
 	file_flow_proto_msgTypes[109].OneofWrappers = []any{}
 	file_flow_proto_msgTypes[113].OneofWrappers = []any{
