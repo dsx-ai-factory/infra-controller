@@ -50,7 +50,7 @@ func NewCreateAttestationProfileHandler(dbSession *cdb.Session, scp *sc.ClientPo
 // @Param request body model.APIAttestationProfileCreateRequest true "Attestation profile"
 // @Success 201 {object} model.APIAttestationProfile
 // @Router /v2/org/{org}/nico/attestation/profile [post]
-func (h CreateAttestationProfileHandler) Handle(c echo.Context) error {
+func (caph CreateAttestationProfileHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("AttestationProfile", "Create", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -71,7 +71,7 @@ func (h CreateAttestationProfileHandler) Handle(c echo.Context) error {
 	}
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
-		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+		Ctx: ctx, Logger: logger, DBSession: caph.dbSession, SCP: caph.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
 	})
 	if apiErr != nil {
 		return apiErr.Send(c)
@@ -118,7 +118,7 @@ func NewGetAllAttestationProfileHandler(dbSession *cdb.Session, scp *sc.ClientPo
 // @Param orderBy query string false "HARDWARE_CLASS_ASC or HARDWARE_CLASS_DESC; HARDWARE_CLASS_ASC when omitted"
 // @Success 200 {array} model.APIAttestationProfile
 // @Router /v2/org/{org}/nico/attestation/profile [get]
-func (h GetAllAttestationProfileHandler) Handle(c echo.Context) error {
+func (gaaph GetAllAttestationProfileHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("AttestationProfile", "GetAll", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -152,7 +152,7 @@ func (h GetAllAttestationProfileHandler) Handle(c echo.Context) error {
 	}
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
-		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+		Ctx: ctx, Logger: logger, DBSession: gaaph.dbSession, SCP: gaaph.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
 	})
 	if apiErr != nil {
 		return apiErr.Send(c)
@@ -217,7 +217,7 @@ func NewGetAttestationProfileHandler(dbSession *cdb.Session, scp *sc.ClientPool)
 // @Param siteId query string true "ID of the Site"
 // @Success 200 {object} model.APIAttestationProfile
 // @Router /v2/org/{org}/nico/attestation/profile/{hardwareClass} [get]
-func (h GetAttestationProfileHandler) Handle(c echo.Context) error {
+func (gaph GetAttestationProfileHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("AttestationProfile", "Get", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -239,7 +239,7 @@ func (h GetAttestationProfileHandler) Handle(c echo.Context) error {
 	}
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
-		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+		Ctx: ctx, Logger: logger, DBSession: gaph.dbSession, SCP: gaph.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
 	})
 	if apiErr != nil {
 		return apiErr.Send(c)
@@ -283,7 +283,7 @@ func NewUpdateAttestationProfileHandler(dbSession *cdb.Session, scp *sc.ClientPo
 // @Param request body model.APIAttestationProfileUpdateRequest true "Attestation profile update"
 // @Success 200 {object} model.APIAttestationProfile
 // @Router /v2/org/{org}/nico/attestation/profile/{hardwareClass} [patch]
-func (h UpdateAttestationProfileHandler) Handle(c echo.Context) error {
+func (uaph UpdateAttestationProfileHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("AttestationProfile", "Update", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -305,7 +305,7 @@ func (h UpdateAttestationProfileHandler) Handle(c echo.Context) error {
 	}
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
-		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+		Ctx: ctx, Logger: logger, DBSession: uaph.dbSession, SCP: uaph.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
 	})
 	if apiErr != nil {
 		return apiErr.Send(c)
@@ -350,7 +350,7 @@ func NewDeleteAttestationProfileHandler(dbSession *cdb.Session, scp *sc.ClientPo
 // @Param acknowledgeFallbackImpact query boolean false "Required to delete the any profile"
 // @Success 204
 // @Router /v2/org/{org}/nico/attestation/profile/{hardwareClass} [delete]
-func (h DeleteAttestationProfileHandler) Handle(c echo.Context) error {
+func (daph DeleteAttestationProfileHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("AttestationProfile", "Delete", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -372,7 +372,7 @@ func (h DeleteAttestationProfileHandler) Handle(c echo.Context) error {
 	}
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
-		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+		Ctx: ctx, Logger: logger, DBSession: daph.dbSession, SCP: daph.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
 	})
 	if apiErr != nil {
 		return apiErr.Send(c)
@@ -410,7 +410,7 @@ func NewGetAttestationCoverageHandler(dbSession *cdb.Session, scp *sc.ClientPool
 // @Param siteId query string true "ID of the Site"
 // @Success 200 {object} model.APIAttestationCoverage
 // @Router /v2/org/{org}/nico/attestation/coverage [get]
-func (h GetAttestationCoverageHandler) Handle(c echo.Context) error {
+func (gach GetAttestationCoverageHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("AttestationCoverage", "Get", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -431,7 +431,7 @@ func (h GetAttestationCoverageHandler) Handle(c echo.Context) error {
 	}
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
-		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: siteQuery.SiteID,
+		Ctx: ctx, Logger: logger, DBSession: gach.dbSession, SCP: gach.scp, Org: org, User: dbUser, SiteID: siteQuery.SiteID,
 	})
 	if apiErr != nil {
 		return apiErr.Send(c)
@@ -477,7 +477,7 @@ func NewGetAllAttestationJobHandler(dbSession *cdb.Session, scp *sc.ClientPool) 
 // @Param orderBy query string false "Only JOB_ID_ASC is supported"
 // @Success 200 {object} model.APIAttestationJobList
 // @Router /v2/org/{org}/nico/attestation/job [get]
-func (h GetAllAttestationJobHandler) Handle(c echo.Context) error {
+func (gaajh GetAllAttestationJobHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("AttestationJob", "GetAll", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -507,7 +507,7 @@ func (h GetAllAttestationJobHandler) Handle(c echo.Context) error {
 	}
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
-		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+		Ctx: ctx, Logger: logger, DBSession: gaajh.dbSession, SCP: gaajh.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
 	})
 	if apiErr != nil {
 		return apiErr.Send(c)
@@ -550,7 +550,7 @@ func NewGetAttestationJobHandler(dbSession *cdb.Session, scp *sc.ClientPool) Get
 // @Param siteId query string true "ID of the Site"
 // @Success 200 {object} model.APIAttestationJob
 // @Router /v2/org/{org}/nico/attestation/job/{jobId} [get]
-func (h GetAttestationJobHandler) Handle(c echo.Context) error {
+func (gajh GetAttestationJobHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("AttestationJob", "Get", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -572,7 +572,7 @@ func (h GetAttestationJobHandler) Handle(c echo.Context) error {
 	}
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
-		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+		Ctx: ctx, Logger: logger, DBSession: gajh.dbSession, SCP: gajh.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
 	})
 	if apiErr != nil {
 		return apiErr.Send(c)
@@ -618,7 +618,7 @@ func NewAttestationJobActionHandler(dbSession *cdb.Session, scp *sc.ClientPool) 
 // @Param request body model.APIAttestationJobActionRequest true "Site of the job and the action to apply"
 // @Success 202 {object} model.APIMessageResponse
 // @Router /v2/org/{org}/nico/attestation/job/{jobId}/action [post]
-func (h AttestationJobActionHandler) Handle(c echo.Context) error {
+func (ajah AttestationJobActionHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("AttestationJobAction", "Create", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -640,7 +640,7 @@ func (h AttestationJobActionHandler) Handle(c echo.Context) error {
 	}
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
-		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+		Ctx: ctx, Logger: logger, DBSession: ajah.dbSession, SCP: ajah.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
 	})
 	if apiErr != nil {
 		return apiErr.Send(c)
@@ -806,7 +806,7 @@ func NewGetMachineAttestationStatusHandler(dbSession *cdb.Session, scp *sc.Clien
 // @Param redfishTimeoutSecs query integer false "Bound on the whole assessment in seconds, 1-35; 30 when omitted"
 // @Success 200 {object} model.APIMachineAttestationStatus
 // @Router /v2/org/{org}/nico/machine/{machineId}/attestation/status [get]
-func (h GetMachineAttestationStatusHandler) Handle(c echo.Context) error {
+func (gmash GetMachineAttestationStatusHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("MachineAttestation", "GetStatus", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -827,7 +827,7 @@ func (h GetMachineAttestationStatusHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Machine Attestation status request data", err)
 	}
 
-	stc, siteID, apiErr := resolveAttestationMachine(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.MachineID, nil)
+	stc, siteID, apiErr := resolveAttestationMachine(ctx, logger, gmash.dbSession, gmash.scp, org, dbUser, apiReq.MachineID, nil)
 	if apiErr != nil {
 		return apiErr.Send(c)
 	}
@@ -874,7 +874,7 @@ func NewGetAllMachineAttestationStatusHandler(dbSession *cdb.Session, scp *sc.Cl
 // @Param orderBy query string false "Only MACHINE_ID_ASC is supported"
 // @Success 200 {object} model.APIAttestationFleetPage
 // @Router /v2/org/{org}/nico/attestation/status [get]
-func (h GetAllMachineAttestationStatusHandler) Handle(c echo.Context) error {
+func (gamash GetAllMachineAttestationStatusHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("MachineAttestation", "GetAllStatus", c)
 	if handlerSpan != nil {
 		defer handlerSpan.End()
@@ -904,7 +904,7 @@ func (h GetAllMachineAttestationStatusHandler) Handle(c echo.Context) error {
 	}
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
-		Ctx: ctx, Logger: logger, DBSession: h.dbSession, SCP: h.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+		Ctx: ctx, Logger: logger, DBSession: gamash.dbSession, SCP: gamash.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
 	})
 	if apiErr != nil {
 		return apiErr.Send(c)
