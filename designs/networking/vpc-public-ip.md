@@ -560,9 +560,9 @@ While the hold lasts:
 
 - A create by another VPC that supplies the address is refused with "address 203.0.113.25 was released a short while ago and cannot be taken yet".
 - The pool skips the address.
-- The VPC that had the address can take it again at once, without the reuse delay. The new public IP is left out of every DPU's config until no DPU is left on the hold, and reads `pending`, "waiting for DPU fm100ds... to drop the address". Otherwise the old DPU and the new one could both announce and translate the address for a while.
+- The VPC that had the address can take it again at once by naming it in the create, without the reuse delay. The new public IP is left out of every DPU's config until no DPU is left on the hold, and reads `pending`, "waiting for DPU fm100ds... to drop the address". Otherwise the old DPU and the new one could both announce and translate the address for a while.
 
-A released internet link is held the same way. Its VLAN and /31 go to no other link until the DPU reports a version above the one at the release. Two links with one /31 would give the leaf's internet VRF two peers at one address.
+A released internet link is held the same way. Its VLAN and /31 go to no other link until the DPU reports a version above the one at the release. Two links with one /31 would give the leaf's internet VRF two peers at one address. A released internet slot is held the same way: when a VPC no longer needs its slot, the slot on each GW DPU of the group goes to no other VPC until that GW DPU reports a version above the one at the release.
 
 A DPU that never reports again stays on its holds until the operator records it fenced with `nico-admin-cli dpu fenced`, once it is powered off or its uplinks are shut (section 3.7 of [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). Removing its machine from the site does not take it off a hold, because it may still announce the address. A fenced DPU can come back with the last configuration it applied, so it is reprovisioned before it returns, or kept off its uplinks until it has reported a config from Core.
 
@@ -693,6 +693,7 @@ Per public IP and NAT gateway: the state and the message, which names the DPU an
 - Rules per DPU: two per public IP and three per VPC with distributed egress. A tray DPU carries only its own instance's rules, so nothing on it grows with the size of the site. Rule indexes stay below 65535, the highest NVUE accepts.
 - Egress addresses: one per tray DPU and VPC with distributed egress. About 4,000 hosts in one such VPC need a /20 of egress space.
 - The leaf holds one /32 per public IP and per egress address on its ports.
+- Core: a DPU's report writes only its time unless it applied a new version, so steady reports from every DPU cost one row update each. Building a DPU's GW config takes a few queries per VPC and per segment in use, whatever the number of public IPs.
 - GW placement: a GW DPU carries at most `gw_max_vpcs_per_dpu` routing instances for GW VPCs, and every public IP of those VPCs. The site's GW VPC capacity is `gw_max_vpcs_per_dpu` times the number of groups. A VPC with a public IP takes one internet slot on each GW DPU of its group, so the slots of a GW DPU need only cover the VPCs of one group.
 
 ### 4.4 Acceptance Criteria
