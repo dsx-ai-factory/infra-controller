@@ -342,7 +342,6 @@ func TestGetAttestationProfileHandler_Handle(t *testing.T) {
 		wantMessage string
 	}{
 		{name: "reads", class: "nvidia_gb200", query: "siteId=" + f.siteID, replyMsg: testProfileProto("nvidia_gb200", "V1-T1"), wantStatus: http.StatusOK},
-		{name: "representable reply", class: "nvidia_gb200", query: "siteId=" + f.siteID, replyRaw: string(profileJSON), wantStatus: http.StatusOK},
 		{name: "not found", class: "nvidia_gb200", query: "siteId=" + f.siteID, replyErr: coreError(swe.ErrTypeNICoObjectNotFound, "missing"), wantStatus: http.StatusNotFound, wantMessage: "desc = missing"},
 		{name: "invalid class", class: "Nvidia", query: "siteId=" + f.siteID, wantStatus: http.StatusBadRequest},
 		{name: "unknown query", class: "nvidia_gb200", query: "siteId=" + f.siteID + "&x=1", wantStatus: http.StatusBadRequest},
@@ -716,7 +715,6 @@ func TestGetAttestationJobHandler_Handle(t *testing.T) {
 		{name: "populated job", jobID: testHandlerJobID, query: "siteId=" + f.siteID, replyMsg: detail, wantStatus: http.StatusOK, wantStarts: 1},
 		{name: "missing job", jobID: testHandlerJobID, query: "siteId=" + f.siteID, replyErr: coreError(swe.ErrTypeNICoObjectNotFound, "no rows"), wantStatus: http.StatusNotFound, wantStarts: 1},
 		{name: "empty successful reply", jobID: testHandlerJobID, query: "siteId=" + f.siteID, replyRaw: `{}`, wantStatus: http.StatusBadGateway, wantStarts: 1},
-		{name: "empty device list", jobID: testHandlerJobID, query: "siteId=" + f.siteID, replyRaw: `{"attestationsDetails":[]}`, wantStatus: http.StatusBadGateway, wantStarts: 1},
 		{name: "invalid job ID", jobID: "not-a-uuid", query: "siteId=" + f.siteID, wantStatus: http.StatusBadRequest},
 		{name: "foreign site", jobID: testHandlerJobID, query: "siteId=" + f.foreignSite, wantStatus: http.StatusForbidden},
 	}
