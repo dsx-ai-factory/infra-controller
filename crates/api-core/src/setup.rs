@@ -2661,6 +2661,19 @@ async fn initialize_and_start_controllers<'a>(
         .state_handler(Arc::new(crate::vpc_peering_controller::VpcPeeringDeletion))
         .build_and_spawn(join_set, cancel_token.clone())?;
 
+    StateController::<crate::public_ip_controller::PublicIpLifecycle>::builder()
+        .database(
+            db_pool.clone(),
+            work_lock_manager_handle.clone(),
+            &api_service.instrumentation,
+        )
+        .processor_id(state_controller_id.clone())
+        .services(Arc::new(db_pool.clone()))
+        .state_handler(Arc::new(
+            crate::public_ip_controller::PublicIpLifecycle::from_config(carbide_config),
+        ))
+        .build_and_spawn(join_set, cancel_token.clone())?;
+
     StateController::<VpcPrefixStateControllerIO>::builder()
         .database(
             db_pool.clone(),

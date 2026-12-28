@@ -22,10 +22,10 @@ use carbide_uuid::vpc::VpcId;
 use rpc::common::{RouteTarget, RouteTargets};
 use rpc::forge::forge_server::Forge;
 use rpc::forge::{
-    CreateTenantRequest, ManagedHostNetworkConfigRequest, ManagedHostNetworkConfigResponse,
-    Metadata, PublicIpCreationRequest, PublicIpDeletionRequest, PublicIpMapping, PublicIpState,
-    PublicIpsByIdsRequest, VpcChangeRoutingProfileRequest, VpcRoutingProfileOverrides,
-    VpcUpdateRequest, VpcVirtualizationType,
+    CreateTenantRequest, GwObjectState, ManagedHostNetworkConfigRequest,
+    ManagedHostNetworkConfigResponse, Metadata, PublicIpCreationRequest, PublicIpDeletionRequest,
+    PublicIpMapping, PublicIpState, PublicIpsByIdsRequest, VpcChangeRoutingProfileRequest,
+    VpcRoutingProfileOverrides, VpcUpdateRequest, VpcVirtualizationType,
 };
 use tonic::{Code, Request};
 
@@ -34,8 +34,8 @@ use crate::test_support::network_segment::FIXTURE_TENANT_ORG_ID;
 use crate::tests::common::api_fixtures::instance::single_interface_network_config_with_vfs;
 use crate::tests::common::api_fixtures::tenant::create_fixture_tenant;
 use crate::tests::common::api_fixtures::{
-    TestEnv, TestEnvOverrides, TestManagedHost, create_managed_host,
-    create_test_env_with_overrides, get_config,
+    GwReport, TestEnv, TestEnvOverrides, TestManagedHost, create_managed_host,
+    create_test_env_with_overrides, get_config, network_configured_with_gw_report,
 };
 use crate::tests::common::rpc_builder::VpcCreationRequest;
 
@@ -167,6 +167,52 @@ async fn ipv4_on_segment(
         .and_then(|interface| interface.ip_addrs.values().find(|ip| ip.is_ipv4()))
         .expect("an IPv4 address")
         .to_string()
+}
+
+/// The public IP's state and the message that says why.
+async fn public_ip_status(env: &TestEnv, id: PublicIpId) -> (PublicIpState, String) {
+    let public_ip = env
+        .api
+        .find_public_ips_by_ids(Request::new(PublicIpsByIdsRequest {
+            public_ip_ids: vec![id],
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .public_ips
+        .remove(0);
+    let status = public_ip.status.expect("status");
+    (status.state(), status.message)
+}
+
+/// Runs two passes: the processor requeues a transition at once, and the pass after it records
+/// why the object is in its new state.
+async fn run_public_ip_controller(env: &TestEnv) {
+    let mut controller = state_controller::controller::StateController::<
+        crate::public_ip_controller::PublicIpLifecycle,
+    >::builder()
+    .database(
+        env.pool.clone(),
+        env.api.work_lock_manager_handle.clone(),
+        &env.api.instrumentation,
+    )
+    .processor_id("public-ip-controller-test".to_string())
+    .services(std::sync::Arc::new(env.pool.clone()))
+    .state_handler(std::sync::Arc::new(
+        crate::public_ip_controller::PublicIpLifecycle::from_config(&env.api.runtime_config),
+    ))
+    .build_for_manual_iterations(tokio_util::sync::CancellationToken::new())
+    .unwrap();
+    controller.run_single_iteration_ext(true).await;
+    controller.run_single_iteration_ext(true).await;
+}
+
+fn reports(state: GwObjectState, message: &str) -> GwReport {
+    GwReport {
+        state,
+        message: message.to_string(),
+        applied_version: None,
+    }
 }
 
 async fn link_count(env: &TestEnv) -> i64 {
@@ -548,5 +594,186 @@ async fn a_vpc_with_a_public_ip_cannot_override_its_route_target_imports(
 
     delete_public_ip(&env, public_ip).await;
     env.api.update_vpc(import_a_route_target()).await?;
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn a_public_ip_follows_what_its_dpu_reports(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = tray_env(pool, "198.51.100.0/29").await;
+    let (vpc_id, segment_id) = fnn_segment(&env).await;
+    let host = create_managed_host(&env).await;
+    let instance = host
+        .instance_builer(&env)
+        .tenant_org(FIXTURE_TENANT_ORG_ID)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let dpu = host.dpu().id;
+    let reserved = create_public_ip(&env, vpc_id, "203.0.113.16/32", None).await?;
+    let public_ip = create_public_ip(&env, vpc_id, "203.0.113.18/32", Some(instance.id)).await?;
+
+    run_public_ip_controller(&env).await;
+    assert_eq!(
+        public_ip_status(&env, reserved).await,
+        (
+            PublicIpState::Pending,
+            "not attached to an instance".to_string()
+        )
+    );
+    assert_eq!(
+        public_ip_status(&env, public_ip).await,
+        (
+            PublicIpState::Pending,
+            format!("DPU {dpu} has not reported it yet")
+        )
+    );
+
+    network_configured_with_gw_report(&env, &dpu, reports(GwObjectState::Ready, "")).await;
+    run_public_ip_controller(&env).await;
+    assert_eq!(
+        public_ip_status(&env, public_ip).await,
+        (PublicIpState::Ready, String::new())
+    );
+
+    network_configured_with_gw_report(
+        &env,
+        &dpu,
+        reports(GwObjectState::Error, "nat rule rejected"),
+    )
+    .await;
+    run_public_ip_controller(&env).await;
+    assert_eq!(
+        public_ip_status(&env, public_ip).await,
+        (
+            PublicIpState::Error,
+            format!("DPU {dpu}: nat rule rejected")
+        )
+    );
+
+    network_configured_with_gw_report(&env, &dpu, reports(GwObjectState::Pending, "")).await;
+    run_public_ip_controller(&env).await;
+    assert_eq!(
+        public_ip_status(&env, public_ip).await,
+        (
+            PublicIpState::Pending,
+            format!("DPU {dpu} has not staged it yet")
+        )
+    );
+    Ok(())
+}
+
+/// A report counts only against the GW config version Core sent last. One against an earlier
+/// version describes rows that may lack the public IP.
+#[crate::sqlx_test]
+async fn a_report_against_an_earlier_version_is_not_stored(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = tray_env(pool, "198.51.100.0/29").await;
+    let (vpc_id, segment_id) = fnn_segment(&env).await;
+    let host = create_managed_host(&env).await;
+    let instance = host
+        .instance_builer(&env)
+        .tenant_org(FIXTURE_TENANT_ORG_ID)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let dpu = host.dpu().id;
+    let earlier = dpu_config(&env, &host).await.gw_config_version;
+    let public_ip = create_public_ip(&env, vpc_id, "203.0.113.18/32", Some(instance.id)).await?;
+
+    network_configured_with_gw_report(
+        &env,
+        &dpu,
+        GwReport {
+            applied_version: earlier,
+            ..reports(GwObjectState::Ready, "")
+        },
+    )
+    .await;
+    run_public_ip_controller(&env).await;
+    assert_eq!(
+        public_ip_status(&env, public_ip).await,
+        (
+            PublicIpState::Pending,
+            format!("DPU {dpu} has not reported it yet")
+        )
+    );
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn a_quiet_dpu_leaves_the_state_and_says_since_when(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = tray_env(pool, "198.51.100.0/29").await;
+    let (vpc_id, segment_id) = fnn_segment(&env).await;
+    let host = create_managed_host(&env).await;
+    let instance = host
+        .instance_builer(&env)
+        .tenant_org(FIXTURE_TENANT_ORG_ID)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let dpu = host.dpu().id;
+    let public_ip = create_public_ip(&env, vpc_id, "203.0.113.18/32", Some(instance.id)).await?;
+    network_configured_with_gw_report(&env, &dpu, reports(GwObjectState::Ready, "")).await;
+    run_public_ip_controller(&env).await;
+
+    sqlx::query(
+        "UPDATE dpu_gw_configs SET reported_at = '2026-12-20T09:14:05Z' WHERE dpu_machine_id = $1",
+    )
+    .bind(dpu)
+    .execute(&env.pool)
+    .await?;
+    run_public_ip_controller(&env).await;
+    assert_eq!(
+        public_ip_status(&env, public_ip).await,
+        (
+            PublicIpState::Ready,
+            format!("not confirmed since 2026-12-20T09:14:05Z: DPU {dpu} stopped reporting")
+        )
+    );
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn a_public_ip_pending_too_long_says_so(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = tray_env(pool, "198.51.100.0/29").await;
+    let (vpc_id, segment_id) = fnn_segment(&env).await;
+    let host = create_managed_host(&env).await;
+    let instance = host
+        .instance_builer(&env)
+        .tenant_org(FIXTURE_TENANT_ORG_ID)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let dpu = host.dpu().id;
+    let reserved = create_public_ip(&env, vpc_id, "203.0.113.16/32", None).await?;
+    let public_ip = create_public_ip(&env, vpc_id, "203.0.113.18/32", Some(instance.id)).await?;
+
+    // Both pending and unchanged since well before the time limit.
+    sqlx::query(
+        "UPDATE public_ips SET controller_state_version = 'V1-T1666644937952268',
+            version = 'V1-T1666644937952268'",
+    )
+    .execute(&env.pool)
+    .await?;
+    run_public_ip_controller(&env).await;
+    assert_eq!(
+        public_ip_status(&env, public_ip).await,
+        (
+            PublicIpState::Pending,
+            format!("DPU {dpu} has not reported it yet, for longer than expected")
+        )
+    );
+    // An address without a target has no time limit.
+    assert_eq!(
+        public_ip_status(&env, reserved).await.1,
+        "not attached to an instance"
+    );
     Ok(())
 }

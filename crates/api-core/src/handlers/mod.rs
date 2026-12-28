@@ -48,6 +48,7 @@ pub(super) mod extension_service;
 pub(super) mod finder;
 pub(super) mod firmware;
 pub(super) mod firmware_baseline;
+mod gw_object_report;
 pub(super) mod gw_slot;
 pub(super) mod health;
 pub(super) mod host_reprovisioning;

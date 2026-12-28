@@ -24,11 +24,12 @@ use carbide_uuid::instance::InstanceId;
 use carbide_uuid::public_ip::PublicIpId;
 use config_version::ConfigVersion;
 use ipnetwork::{IpNetwork, Ipv4Network};
+use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::public_ip::{NewPublicIp, PublicIp, PublicIpSearchFilter, PublicIpState};
 use sqlx::{PgConnection, QueryBuilder};
 
 use crate::db_read::DbReader;
-use crate::{DatabaseError, DatabaseResult};
+use crate::{ConditionalWrite, ControllerStateNotCurrent, DatabaseError, DatabaseResult};
 
 const ADDRESS_UNIQUE: &str = "public_ips_address_key";
 const TARGET_UNIQUE: &str = "public_ips_vpc_target_key";
@@ -52,7 +53,8 @@ pub async fn create(value: NewPublicIp, txn: &mut PgConnection) -> DatabaseResul
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)
         RETURNING id, vpc_id, address, target_instance_id, release_with_instance, state,
-            name, description, labels, version, created_at, updated_at
+            controller_state_version, controller_state_outcome, name, description, labels,
+            version, created_at, updated_at
     "#;
 
     sqlx::query_as(query)
@@ -126,7 +128,8 @@ pub async fn find_by_ids(
     public_ip_ids: &[PublicIpId],
 ) -> DatabaseResult<Vec<PublicIp>> {
     let query = "SELECT id, vpc_id, address, target_instance_id, release_with_instance, state,
-        name, description, labels, version, created_at, updated_at
+        controller_state_version, controller_state_outcome, name, description, labels, version,
+        created_at, updated_at
         FROM public_ips WHERE id = ANY($1) ORDER BY id";
     sqlx::query_as(query)
         .bind(public_ip_ids)
@@ -140,7 +143,8 @@ pub async fn find_by_id_for_update(
     public_ip_id: PublicIpId,
 ) -> DatabaseResult<Option<PublicIp>> {
     let query = "SELECT id, vpc_id, address, target_instance_id, release_with_instance, state,
-        name, description, labels, version, created_at, updated_at
+        controller_state_version, controller_state_outcome, name, description, labels, version,
+        created_at, updated_at
         FROM public_ips WHERE id = $1 FOR UPDATE";
     sqlx::query_as(query)
         .bind(public_ip_id)
@@ -159,6 +163,56 @@ pub async fn delete(
         .fetch_optional(txn)
         .await
         .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// Every public IP, for the controller's periodic pass.
+pub async fn find_all_ids(db: impl DbReader<'_>) -> DatabaseResult<Vec<PublicIpId>> {
+    let query = "SELECT id FROM public_ips ORDER BY id";
+    sqlx::query_scalar(query)
+        .fetch_all(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// Moves the public IP to `state` if its controller state is still at `expected`.
+pub async fn try_update_state(
+    txn: &mut PgConnection,
+    public_ip_id: PublicIpId,
+    expected: ConfigVersion,
+    new: ConfigVersion,
+    state: PublicIpState,
+) -> DatabaseResult<ConditionalWrite<(), ControllerStateNotCurrent>> {
+    let query = "UPDATE public_ips
+        SET state = $3, controller_state_version = $4, updated_at = now()
+        WHERE id = $1 AND controller_state_version = $2 RETURNING id";
+    let updated: Option<PublicIpId> = sqlx::query_scalar(query)
+        .bind(public_ip_id)
+        .bind(expected)
+        .bind(state)
+        .bind(new)
+        .fetch_optional(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(match updated {
+        Some(_) => ConditionalWrite::Applied(()),
+        None => ConditionalWrite::NotApplied(ControllerStateNotCurrent),
+    })
+}
+
+/// Stores the outcome of the controller's last pass, which the status message comes from.
+pub async fn update_controller_state_outcome(
+    txn: &mut PgConnection,
+    public_ip_id: PublicIpId,
+    outcome: PersistentStateHandlerOutcome,
+) -> DatabaseResult<()> {
+    let query = "UPDATE public_ips SET controller_state_outcome = $2 WHERE id = $1";
+    sqlx::query(query)
+        .bind(public_ip_id)
+        .bind(sqlx::types::Json(outcome))
+        .execute(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(())
 }
 
 /// Serializes address allocation from the site's public IP pool until the transaction ends.

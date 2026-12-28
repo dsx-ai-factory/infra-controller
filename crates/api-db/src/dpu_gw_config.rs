@@ -78,6 +78,26 @@ pub async fn settle(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
+/// Records that the DPU applied `applied`, if that is the number Core would send it now, and
+/// returns whether it was. A report against an older number describes rows the DPU no longer
+/// gets and is not stored.
+pub async fn record_applied(
+    txn: &mut PgConnection,
+    dpu_machine_id: &DpuMachineId,
+    applied: i64,
+) -> DatabaseResult<bool> {
+    let query = "UPDATE dpu_gw_configs
+        SET applied_version = $2, reported_at = now(), updated_at = now()
+        WHERE dpu_machine_id = $1 AND version = $2";
+    sqlx::query(query)
+        .bind(dpu_machine_id)
+        .bind(applied)
+        .execute(txn)
+        .await
+        .map(|result| result.rows_affected() == 1)
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 #[cfg(test)]
 mod tests {
     use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
@@ -108,6 +128,29 @@ mod tests {
         }
         // Returning to digest "a" still takes a new number.
         assert_eq!(seen, vec![2, 2, 3, 4]);
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn only_the_current_number_is_recorded_as_applied(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dpu = dpu();
+        let mut txn = crate::Transaction::begin(&pool).await?;
+        let locked = lock(txn.as_pgconn(), &dpu).await?;
+        assert_eq!(settle(txn.as_pgconn(), &dpu, &locked, "a").await?, 2);
+        assert!(!record_applied(txn.as_pgconn(), &dpu, 1).await?);
+        assert!(record_applied(txn.as_pgconn(), &dpu, 2).await?);
+        txn.commit().await?;
+
+        let (applied, reported): (Option<i64>, bool) = sqlx::query_as(
+            "SELECT applied_version, reported_at IS NOT NULL FROM dpu_gw_configs
+            WHERE dpu_machine_id = $1",
+        )
+        .bind(dpu)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!((applied, reported), (Some(2), true));
         Ok(())
     }
 }

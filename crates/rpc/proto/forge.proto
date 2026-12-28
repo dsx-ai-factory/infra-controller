@@ -6582,6 +6582,32 @@ message PublicIpMapping {
   string private_address = 3;
 }
 
+// The objects a GW DPU or a tray DPU renders from gw_vpcs or tray_internet_links.
+enum GwObjectKind {
+  GW_OBJECT_KIND_UNSPECIFIED = 0;
+  GW_OBJECT_KIND_PUBLIC_IP = 1;
+}
+
+enum GwObjectState {
+  GW_OBJECT_STATE_UNSPECIFIED = 0;
+  // Rendered; HBN has not reported staging its NAT rules yet.
+  GW_OBJECT_STATE_PENDING = 1;
+  // HBN staged its NAT rules in hardware.
+  GW_OBJECT_STATE_READY = 2;
+  // HBN refused its NAT rules and the agent no longer renders them.
+  GW_OBJECT_STATE_ERROR = 3;
+}
+
+// What the agent reports for one object it renders.
+message GwObjectStatus {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  GwObjectKind kind = 1;
+  string id = 2;
+  GwObjectState state = 3;
+  // HBN's error, or why the state is not known.
+  string message = 4;
+}
+
 // Resolved network state for one service interface on the receiving DPU.
 message ManagedHostServiceInterfaceConfig {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
@@ -7849,6 +7875,11 @@ message DpuNetworkStatus {
   // Missing or malformed identities, duplicate identities, invalid NSG metadata, or a malformed
   // service-network generation discard the complete service report without rejecting host acknowledgement.
   optional ServiceVpcNetworkStatusObservation service_vpc_network_observation = 20;
+  // The gw_config_version whose gw_vpcs or tray_internet_links the agent applied. Unset by an
+  // agent that renders neither.
+  optional uint64 applied_gw_config_version = 21;
+  // One status per GW object the agent renders at applied_gw_config_version.
+  repeated GwObjectStatus gw_objects = 22;
 }
 
 // Reports every distinct service interface in one successfully reconciled response.

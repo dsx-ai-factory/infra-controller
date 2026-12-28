@@ -2505,6 +2505,7 @@ pub(in crate::tests) async fn network_configured_with_health_and_ext_services(
         extension_services_state,
         None,
         NetworkStatusClient::Legacy,
+        None,
     )
     .await
     .unwrap();
@@ -2554,6 +2555,7 @@ pub(in crate::tests) async fn try_network_configured_with_lldp(
         None,
         Some(lldp),
         NetworkStatusClient::FingerprintAware,
+        None,
     )
     .await
 }
@@ -2571,6 +2573,7 @@ pub(in crate::tests) async fn try_network_configured_with_lldp_fingerprint(
         None,
         Some(lldp),
         NetworkStatusClient::FingerprintOverride(fingerprint),
+        None,
     )
     .await
 }
@@ -2587,8 +2590,37 @@ pub(in crate::tests) async fn try_legacy_network_configured_with_lldp(
         None,
         Some(lldp),
         NetworkStatusClient::Legacy,
+        None,
     )
     .await
+}
+
+/// What the fake agent reports about the GW objects in the config it fetched.
+pub(in crate::tests) struct GwReport {
+    pub state: rpc::forge::GwObjectState,
+    pub message: String,
+    /// Reported in place of the GW config version the agent fetched.
+    pub applied_version: Option<u64>,
+}
+
+/// Fake an iteration of forge-dpu-agent that renders the public IPs of the GW config it fetched
+/// and reports each of them with `report`.
+pub(in crate::tests) async fn network_configured_with_gw_report(
+    env: &TestEnv,
+    dpu_machine_id: &DpuMachineId,
+    report: GwReport,
+) {
+    report_network_status(
+        env,
+        dpu_machine_id,
+        None,
+        None,
+        None,
+        NetworkStatusClient::Legacy,
+        Some(report),
+    )
+    .await
+    .unwrap();
 }
 
 enum NetworkStatusClient {
@@ -2606,6 +2638,7 @@ async fn report_network_status(
     extension_services_state: Option<rpc::forge::DpuExtensionServiceDeploymentStatus>,
     lldp: Option<rpc::forge::LldpReport>,
     client: NetworkStatusClient,
+    gw_report: Option<GwReport>,
 ) -> Result<(), tonic::Status> {
     let network_config = env
         .api
@@ -2739,6 +2772,36 @@ async fn report_network_status(
         _ => None,
     };
 
+    // HBN's outcome is one result for all NAT rules on a DPU, so every public IP the DPU renders
+    // reports the same state.
+    let (applied_gw_config_version, gw_objects) = match gw_report {
+        None => (None, Vec::new()),
+        Some(report) => {
+            let public_ips = network_config
+                .gw_vpcs
+                .iter()
+                .flat_map(|gw_vpc| &gw_vpc.public_ips)
+                .chain(
+                    network_config
+                        .tray_internet_links
+                        .iter()
+                        .flat_map(|link| &link.public_ips),
+                );
+            let statuses = public_ips
+                .map(|mapping| rpc::forge::GwObjectStatus {
+                    kind: rpc::forge::GwObjectKind::PublicIp as i32,
+                    id: mapping.id.map(|id| id.to_string()).unwrap_or_default(),
+                    state: report.state as i32,
+                    message: report.message.clone(),
+                })
+                .collect();
+            (
+                report.applied_version.or(network_config.gw_config_version),
+                statuses,
+            )
+        }
+    };
+
     let status = rpc::forge::DpuNetworkStatus {
         dpu_machine_id: Some(*dpu_machine_id),
         dpu_agent_version: Some(dpu::TEST_DPU_AGENT_VERSION.to_string()),
@@ -2761,6 +2824,8 @@ async fn report_network_status(
         lldp,
         lldp_snapshot_fingerprint,
         service_vpc_network_observation: None,
+        applied_gw_config_version,
+        gw_objects,
     };
     tracing::trace!(
         network_config_version = %status.network_config_version.as_ref().unwrap(),

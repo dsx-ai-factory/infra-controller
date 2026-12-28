@@ -67,7 +67,7 @@ use crate::api::{Api, log_machine_id, log_request_data};
 use crate::cfg::file::VpcIsolationBehaviorType;
 use crate::handlers::astra::{get_astra_config, process_astra_config_status};
 use crate::handlers::utils::{StateHandlerWakeupFailed, WakeupTrigger, convert_and_log_machine_id};
-use crate::handlers::{extension_service, gw_slot, lldp, tray_internet};
+use crate::handlers::{extension_service, gw_object_report, gw_slot, lldp, tray_internet};
 use crate::vpc_dpu_loopback::{LoopbackInterface, RenderLoopbacks};
 use crate::{CarbideError, cfg, ethernet_virtualization};
 
@@ -1747,6 +1747,8 @@ async fn process_dpu_network_status(
         .await?;
     }
 
+    let changed_public_ips = gw_object_report::record(&mut txn, &dpu_machine_id, &request).await?;
+
     // Isolate LLDP so rejection does not roll back operational status.
     let mut lldp_error = None;
     if let Some(lldp) = request.lldp.take() {
@@ -1777,6 +1779,7 @@ async fn process_dpu_network_status(
     }
 
     txn.commit().await?;
+    crate::public_ip_controller::wake(&api.database_connection, changed_public_ips).await;
 
     // Read upgrade inputs after committing the report. A concurrent report may
     // already have persisted a later observation than the one in this request.

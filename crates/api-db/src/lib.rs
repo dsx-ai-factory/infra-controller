@@ -52,6 +52,7 @@ pub mod expected_switch;
 pub mod explored_endpoints;
 pub mod extension_service;
 pub mod firmware_baseline;
+pub mod gw_object_report;
 pub mod gw_slot;
 pub mod hardware_class_attesters;
 pub mod hardware_dispatch;

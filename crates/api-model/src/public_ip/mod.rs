@@ -32,6 +32,7 @@ use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Row};
 
 use crate::ConfigValidationError;
+use crate::controller_outcome::PersistentStateHandlerOutcome;
 use crate::metadata::Metadata;
 
 /// The IPv4 dummy address of RFC 7600. GW DPUs route NAT gateway addresses through it, so no
@@ -78,6 +79,9 @@ pub struct PublicIp {
     pub config: PublicIpConfig,
     pub metadata: Metadata,
     pub status: PublicIpStatus,
+    /// When the controller last moved `status.state`. The object's `version` does not move with
+    /// it.
+    pub state_version: ConfigVersion,
     pub version: ConfigVersion,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -140,12 +144,22 @@ impl<'r> FromRow<'r, PgRow> for PublicIp {
             release_with_instance: row.try_get("release_with_instance")?,
         };
         let state: PublicIpState = row.try_get("state")?;
-        let message = match (state, config.target_instance_id, config.address) {
-            (PublicIpState::Pending, None, _) => "not attached to an instance",
-            (PublicIpState::Pending, Some(_), IpNetwork::V6(_)) => {
-                "only IPv4 public IPs are rendered"
+        let outcome: Option<sqlx::types::Json<PersistentStateHandlerOutcome>> =
+            row.try_get("controller_state_outcome")?;
+        // The controller's last pass says why the public IP waits. Before its first pass only
+        // what the row itself shows is known.
+        let message = match outcome.map(|outcome| outcome.0) {
+            Some(PersistentStateHandlerOutcome::Wait { reason, .. }) => reason,
+            Some(PersistentStateHandlerOutcome::Error { err, .. }) => err,
+            Some(_) => String::new(),
+            None => match (state, config.target_instance_id, config.address) {
+                (PublicIpState::Pending, None, _) => "not attached to an instance",
+                (PublicIpState::Pending, Some(_), IpNetwork::V6(_)) => {
+                    "only IPv4 public IPs are rendered"
+                }
+                _ => "",
             }
-            _ => "",
+            .to_string(),
         };
 
         Ok(Self {
@@ -156,10 +170,8 @@ impl<'r> FromRow<'r, PgRow> for PublicIp {
                 description: row.try_get("description")?,
                 labels: labels.0,
             },
-            status: PublicIpStatus {
-                state,
-                message: message.to_string(),
-            },
+            status: PublicIpStatus { state, message },
+            state_version: row.try_get("controller_state_version")?,
             version: row.try_get("version")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,

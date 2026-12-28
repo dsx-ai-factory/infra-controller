@@ -389,6 +389,15 @@ pub struct CarbideConfig {
     /// L3 VNI interface.
     #[serde(default)]
     pub gw_l3vni_vlans: Option<GwL3VniVlans>,
+    /// How long a DPU's last report confirms the public IPs it renders. A public IP keeps its
+    /// state when the report is older, and its status says since when it is not confirmed.
+    /// Default is 3m.
+    #[serde(
+        default = "default_gw_report_stale_after",
+        deserialize_with = "deserialize_duration",
+        serialize_with = "as_std_duration"
+    )]
+    pub gw_report_stale_after: std::time::Duration,
 
     /// An ASN allocated for tenants to use
     /// when they peer with the DPU.
@@ -3506,6 +3515,10 @@ fn default_gw_group() -> String {
 
 fn default_gw_max_vpcs_per_dpu() -> u32 {
     DEFAULT_GW_MAX_VPCS_PER_DPU
+}
+
+fn default_gw_report_stale_after() -> std::time::Duration {
+    std::time::Duration::from_secs(3 * 60)
 }
 
 /// A sub-interface of a GW DPU uplink that the operator provisions once,
