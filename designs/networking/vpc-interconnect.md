@@ -216,6 +216,7 @@ An attachment is created with the VPC, the peer ASN and the remote prefixes:
 
 ```text
 nico-admin-cli interconnect-attachment create \
+  --tenant-org-id acme \
   --vpc 9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10 \
   --peer-asn 65010 \
   --remote-prefix 172.16.0.0/16 \
@@ -226,6 +227,7 @@ The command sends an `InterconnectAttachmentCreationRequest`:
 
 ```json
 {
+  "tenant_organization_id": "acme",
   "vpc_id": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10",
   "peer_asn": 65010,
   "remote_prefixes": ["172.16.0.0/16"],
@@ -403,7 +405,7 @@ Core refuses an attachment when:
 6. A remote prefix lies outside `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` and `100.64.0.0/10`. The interconnect carries only private remote space.
 7. A remote prefix overlaps a configured deny prefix or site fabric prefix.
 8. A remote prefix overlaps stored address space: a VPC prefix or network segment prefix of any VPC, a site prefix, or a remote prefix of an attachment in another VPC. Attachments that are being deleted still count.
-9. The VPC does not exist, or it shares address space with another VPC. A GW DPU carries every VPC that holds a slot on it and takes routes from interconnect peers, so a VPC with a reused prefix gets no slot.
+9. The VPC does not exist, is not owned by `tenant_organization_id` (`INVALID_ARGUMENT`), or shares address space with another VPC. A GW DPU carries every VPC that holds a slot on it and takes routes from interconnect peers, so a VPC with a reused prefix gets no slot.
 10. The VPC holds no GW slot yet and every GW group is at `gw_max_vpcs_per_dpu`. The error is `RESOURCE_EXHAUSTED` and says a GW group must be added.
 11. A GW DPU of the VPC's group has no free interconnect slot. The error is `FAILED_PRECONDITION` and names the DPU.
 
@@ -508,6 +510,7 @@ message InterconnectAttachmentCreationRequest {
   uint32 peer_asn = 4;
   Metadata metadata = 5;
   repeated string remote_prefixes = 6;
+  string tenant_organization_id = 7;       // the caller's organization; must own the VPC
 }
 ```
 
@@ -543,6 +546,7 @@ Each step is one or more pull requests. Each pull request touches at most two of
 
 ### 4.1 Security
 
+- **A VPC of another tenant.** The request names the caller's organization, and Core refuses it unless that organization owns the VPC, the same check instance and network security group creates make.
 - **Route targets are never caller input.** The request names a VPC, a peer ASN and prefixes. Core derives the VPC's own route target and its GW route target from site configuration and the VPC's VNI, and the GW DPU renders the VPC with those targets only. Nothing an attachment adds reaches a shared routing instance from the GW DPU.
 - **A peered VPC learns the peer's routes.** The GW DPUs export under the GW route target, which only the VPC's own DPUs import. Core refuses to start with GW DPUs and no `[gw_route_target]`, and with an `asn` that could make a GW route target equal a VPC's own target.
 - **A peer announces addresses it was not vetted for, or addresses inside the site.** Core refuses remote prefixes that are public, that overlap any VPC, segment or site prefix, or that another VPC's attachment already holds. The GW DPU filters to exactly the accepted list and drops a default route and the VPC's own space.
@@ -566,7 +570,7 @@ A GW DPU carries at most `gw_max_vpcs_per_dpu` routing instances for GW VPCs, on
 3. Instances in the VPC reach the customer's prefixes and the customer reaches the instances, through either GW DPU of the group.
 4. The customer learns only the VPC's prefixes.
 5. A prefix outside `remote_prefixes`, a default route, or a prefix inside the VPC's own space from the customer is dropped.
-6. A public remote prefix, one that overlaps address space in use at the site, and a peer ASN that is reserved or one of the site's own are refused at create.
+6. A public remote prefix, one that overlaps address space in use at the site, a peer ASN that is reserved or one of the site's own, and a VPC that the named organization does not own are refused at create.
 7. Taking one session down keeps traffic flowing through the other GW DPU of the group, and the status names the DPU whose session is down.
 8. A deleted attachment reads `deleting` and keeps its slots until every GW DPU of its group dropped it. Its slots are then assigned to a new attachment.
 9. A VPC with an attachment cannot be deleted, and existing FNN tests pass unchanged.
