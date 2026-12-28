@@ -510,9 +510,8 @@ func TestRackPowerState_UnmarshalJSON(t *testing.T) {
 	}
 }
 
-// testComponentSchema compiles the published contract once per conversion table,
-// so model expectations cannot silently drift from the OpenAPI component schemas.
-func testComponentSchema(t *testing.T, path string) *jsonschema.Schema {
+// testOpenAPIPointer compiles one JSON pointer in the published OpenAPI document.
+func testOpenAPIPointer(t *testing.T, pointer string) *jsonschema.Schema {
 	t.Helper()
 	var document map[string]any
 	require.NoError(t, yaml.Unmarshal(openapi.Spec, &document))
@@ -521,9 +520,14 @@ func testComponentSchema(t *testing.T, path string) *jsonschema.Schema {
 	compiler.AssertFormat()
 	const specURL = "file:///openapi-spec.json"
 	require.NoError(t, compiler.AddResource(specURL, document))
-
-	schema, err := compiler.Compile(specURL + "#/components/schemas/" + path)
-
+	schema, err := compiler.Compile(specURL + pointer)
 	require.NoError(t, err)
 	return schema
+}
+
+// testComponentSchema compiles one component schema so model expectations
+// cannot silently drift from the published contract.
+func testComponentSchema(t *testing.T, path string) *jsonschema.Schema {
+	t.Helper()
+	return testOpenAPIPointer(t, "#/components/schemas/"+path)
 }

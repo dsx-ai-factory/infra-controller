@@ -9,14 +9,11 @@ import (
 	"time"
 
 	"github.com/go-ozzo/ozzo-validation/v4"
-	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
-	"gopkg.in/yaml.v3"
 
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
-	"github.com/NVIDIA/infra-controller/rest-api/openapi"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
 
@@ -28,20 +25,6 @@ func allowlist(matchers ...APIComponentIDMatch) *APIAttesterSelection {
 
 func exact(s string) APIComponentIDMatch  { return APIComponentIDMatch{Exact: &s} }
 func prefix(s string) APIComponentIDMatch { return APIComponentIDMatch{Prefix: &s} }
-
-func testOpenAPIPointer(t *testing.T, pointer string) *jsonschema.Schema {
-	t.Helper()
-	var document map[string]any
-	require.NoError(t, yaml.Unmarshal(openapi.Spec, &document))
-	compiler := jsonschema.NewCompiler()
-	compiler.DefaultDraft(jsonschema.Draft2020)
-	compiler.AssertFormat()
-	const specURL = "file:///openapi-spec.json"
-	require.NoError(t, compiler.AddResource(specURL, document))
-	schema, err := compiler.Compile(specURL + pointer)
-	require.NoError(t, err)
-	return schema
-}
 
 func TestAttestationMachineIDParameterPattern(t *testing.T) {
 	schema := testOpenAPIPointer(t, "#/paths/~1v2~1org~1{org}~1nico~1machine~1{machineId}~1attestation~1job/parameters/1/schema")
