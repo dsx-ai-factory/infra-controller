@@ -24,8 +24,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::envelope::{job_not_found, matched_or_not, node_batch, requested_job};
-use crate::jobs::JobState;
+use crate::envelope::{matched_or_not, node_batch};
 use crate::{RmsMock, rms};
 
 /// The SOT firmware object document a request carries.
@@ -87,42 +86,6 @@ pub(crate) async fn apply_firmware_object(
     }))
 }
 
-/// Report progress of a firmware job, parent or child. A job this process
-/// never issued is `RETURN_CODE_FAILURE`, as the proto specifies.
-#[allow(clippy::unused_async)] // needs async for `rack_manager_impl!` macro support
-pub(crate) async fn get_firmware_job_status(
-    mock: &RmsMock,
-    request: tonic::Request<rms::GetFirmwareJobStatusRequest>,
-) -> Result<tonic::Response<rms::GetFirmwareJobStatusResponse>, tonic::Status> {
-    let job_id = requested_job(&request.get_ref().job_id)?;
-    let status = match mock.observe_job(&job_id) {
-        Ok(status) => status,
-        Err(error) if error.code() == tonic::Code::NotFound => {
-            return Ok(tonic::Response::new(rms::GetFirmwareJobStatusResponse {
-                status: rms::ReturnCode::Failure as i32,
-                error_message: job_not_found(&job_id),
-                job_id: job_id.into(),
-                ..Default::default()
-            }));
-        }
-        Err(error) => return Err(error),
-    };
-
-    Ok(tonic::Response::new(rms::GetFirmwareJobStatusResponse {
-        status: rms::ReturnCode::Success as i32,
-        job_id: job_id.into(),
-        job_state: job_state(status.state) as i32,
-        state_description: describe(status.state).to_owned(),
-        rack_id: status.rack_id.unwrap_or_default(),
-        node_id: status.node_id.unwrap_or_default(),
-        error_code: error_code(status.state) as i32,
-        error_message: status.error_message.unwrap_or_default(),
-        result_json: String::new(),
-        created_at: None,
-        updated_at: None,
-    }))
-}
-
 /// The SOT document of a request: a JSON object, or `INVALID_ARGUMENT`.
 /// Any object is accepted, since nothing is installed from it.
 pub(crate) fn sot_document(config_json: &str) -> Result<SotDocument, tonic::Status> {
@@ -153,32 +116,6 @@ pub(crate) fn object_id(catalog: &[String], document: &SotDocument) -> String {
         .or_else(|| catalog.first().map(String::as_str))
         .unwrap_or_default()
         .to_owned()
-}
-
-/// The `FirmwareJobState` for a job state; never `Unspecified`.
-fn job_state(state: JobState) -> rms::FirmwareJobState {
-    match state {
-        JobState::Running => rms::FirmwareJobState::Running,
-        JobState::Completed => rms::FirmwareJobState::Completed,
-        JobState::Failed => rms::FirmwareJobState::Failed,
-    }
-}
-
-fn describe(state: JobState) -> &'static str {
-    match state {
-        JobState::Running => "installing firmware",
-        JobState::Completed => "firmware update completed",
-        JobState::Failed => "firmware update failed",
-    }
-}
-
-/// Set only once the job has an outcome.
-fn error_code(state: JobState) -> rms::FirmwareUpdateError {
-    match state {
-        JobState::Running => rms::FirmwareUpdateError::Unspecified,
-        JobState::Completed => rms::FirmwareUpdateError::Success,
-        JobState::Failed => rms::FirmwareUpdateError::TaskFailed,
-    }
 }
 
 #[cfg(test)]
