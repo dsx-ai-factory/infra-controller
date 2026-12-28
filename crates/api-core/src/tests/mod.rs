@@ -47,6 +47,7 @@ mod firmware_baseline;
 mod firmware_component_manager;
 mod host_bmc_firmware_test;
 mod host_firmware_config;
+mod host_reprovisioning;
 mod host_state_find;
 mod ib_fabric_monitor;
 mod ib_instance;
