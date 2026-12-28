@@ -20,34 +20,12 @@ import (
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
 
-// validationErrorPrintableASCII is the machineId validation message.
-const validationErrorPrintableASCII = "must be nonempty printable ASCII"
-
 // Rule sets shared by the attestation request DTOs.
 var (
 	requiredUUIDRules          = []validation.Rule{validation.Required.Error(validationErrorValueRequired), validationis.UUID.Error(validationErrorInvalidUUID)}
 	requiredHardwareClassRules = []validation.Rule{validation.Required.Error(validationErrorValueRequired), validation.By(validateHardwareClass)}
 	requiredVersionRules       = []validation.Rule{validation.Required.Error(validationErrorValueRequired), validation.By(util.ValidateNoNUL)}
 )
-
-// errAttestationMachineID is the machineId validation failure.
-var errAttestationMachineID = errors.New(validationErrorPrintableASCII)
-
-// validateAttestationMachineID accepts a nonempty ID of printable ASCII
-// (0x20-0x7E), which also rules out invalid UTF-8. Core owns the full machine
-// ID syntax.
-func validateAttestationMachineID(value interface{}) error {
-	id, _ := value.(string)
-	if id == "" {
-		return errAttestationMachineID
-	}
-	for i := range len(id) {
-		if id[i] < 0x20 || id[i] > 0x7E {
-			return errAttestationMachineID
-		}
-	}
-	return nil
-}
 
 // APIAttestationSiteQuery selects the Site for a site-scoped read.
 type APIAttestationSiteQuery struct {
@@ -1032,7 +1010,7 @@ type APIMachineAttestationTriggerRequest struct {
 // Validate checks the request before any lookup.
 func (r *APIMachineAttestationTriggerRequest) Validate() error {
 	return validation.Errors{
-		"machineId": validation.Validate(r.MachineID, validation.By(validateAttestationMachineID)),
+		"machineId": validation.Validate(r.MachineID, validation.Required, validationis.PrintableASCII),
 		"redfishTimeoutSecs": validation.Validate(r.RedfishTimeoutSecs,
 			validation.NotNil.Error(validationErrorValueRequired),
 			validation.By(util.Uint32PtrRange(1, MachineAttestationTriggerMaxRedfishTimeoutSecs)),
@@ -1202,7 +1180,7 @@ type APIMachineAttestationStatusRequest struct {
 // Validate checks the request before any lookup.
 func (r *APIMachineAttestationStatusRequest) Validate() error {
 	return validation.Errors{
-		"machineId": validation.Validate(r.MachineID, validation.By(validateAttestationMachineID)),
+		"machineId": validation.Validate(r.MachineID, validation.Required, validationis.PrintableASCII),
 		"redfishTimeoutSecs": validation.Validate(r.RedfishTimeoutSecs,
 			validation.By(util.Uint32PtrRange(1, MachineAttestationStatusMaxRedfishTimeoutSecs)),
 		),
