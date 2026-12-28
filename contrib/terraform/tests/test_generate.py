@@ -410,6 +410,57 @@ class TestGenerate:
         assert '"selector": schema.StringAttribute{' in code
         assert 'queryParams.Set("selector", data.Selector.ValueString())' in code
         assert 'r.client.Delete(ctx, apiPath, nil, queryParams)' in code
+        assert '"strconv"' not in code
+
+    def test_delete_query_params_keep_their_schema_type(self, tmp_path):
+        """A boolean or numeric DELETE query is formatted from that type.
+
+        Reusing a bool already declared on the update body, or synthesizing
+        a DELETE-only number from its schema, must not call ValueString.
+        """
+        spec = _spec()
+        spec['paths']['/v2/org/{org}/nico/vpc/{id}']['patch'] = {
+            'tags': ['VPC'],
+            'requestBody': {'content': {'application/json': {'schema': _obj({
+                'name': {'type': 'string'},
+                'acknowledgeFallbackImpact': {'type': 'boolean'},
+            })}}},
+            'responses': {'200': {'content': {'application/json': {'schema': _obj(
+                {'id': {'type': 'string'}, 'name': {'type': 'string'}},
+            )}}}},
+        }
+        spec['paths']['/v2/org/{org}/nico/vpc/{id}']['delete']['parameters'] = [
+            {'name': 'acknowledgeFallbackImpact', 'in': 'query', 'schema': {'type': 'boolean'}},
+            {'name': 'generation', 'in': 'query', 'schema': {'type': 'integer'}},
+            {'name': 'weight', 'in': 'query', 'schema': {'type': 'number'}},
+        ]
+        root, out, generated = self._run(tmp_path, spec)
+        with open(os.path.join(out, 'resource_vpc.go')) as f:
+            code = f.read()
+        assert '"strconv"' in code
+        assert 'strconv.FormatBool(data.AcknowledgeFallbackImpact.ValueBool())' in code
+        assert '"generation": schema.Int64Attribute{' in code
+        assert 'strconv.FormatInt(data.Generation.ValueInt64(), 10)' in code
+        assert '"weight": schema.Float64Attribute{' in code
+        assert "strconv.FormatFloat(data.Weight.ValueFloat64(), 'f', -1, 64)" in code
+        query_lines = [line for line in code.splitlines() if 'queryParams.Set(' in line]
+        assert query_lines
+        assert all('ValueString()' not in line for line in query_lines)
+
+    def test_delete_query_id_uses_computed_id(self, tmp_path):
+        spec = _spec()
+        item = spec['paths'].pop('/v2/org/{org}/nico/vpc/{id}')
+        spec['paths']['/v2/org/{org}/nico/vpc/{name}'] = item
+        item['get']['responses']['200']['content']['application/json']['schema']['properties'].pop('id')
+        item['delete']['parameters'] = [
+            {'name': 'id', 'in': 'query', 'schema': {'type': 'string'}},
+        ]
+        _, out, _ = self._run(tmp_path, spec)
+        with open(os.path.join(out, 'resource_vpc.go')) as f:
+            code = f.read()
+        assert 'queryParams.Set("id", data.Id.ValueString())' in code
+        assert code.count('tfsdk:"id"') == 1
+        assert '"strconv"' not in code
 
     def test_update_addresses_resource_from_prior_state(self, tmp_path):
         """Update resolves the path from prior state (the plan's computed id

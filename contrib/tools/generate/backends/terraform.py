@@ -1086,6 +1086,27 @@ def go_path_params(item_path, resource_info, source_var='data'):
 # Resource file generation
 # ---------------------------------------------------------------------------
 
+def _delete_query_assignment(qname, field):
+    """One queryParams.Set for a DELETE query parameter.
+
+    Query values are strings on the wire. A non-string attribute has to be
+    formatted; calling ValueString on a bool or number does not compile.
+    """
+    pn = field['pascal_name']
+    present = '!data.%s.IsNull() && !data.%s.IsUnknown()' % (pn, pn)
+    kind = field['tf_attr_type']
+    if kind == 'bool':
+        expr = 'strconv.FormatBool(data.%s.ValueBool())' % pn
+    elif kind == 'int64':
+        expr = 'strconv.FormatInt(data.%s.ValueInt64(), 10)' % pn
+    elif kind == 'float64':
+        expr = "strconv.FormatFloat(data.%s.ValueFloat64(), 'f', -1, 64)" % pn
+    else:
+        present += ' && data.%s.ValueString() != ""' % pn
+        expr = 'data.%s.ValueString()' % pn
+    return 'if %s { queryParams.Set("%s", %s) }' % (present, qname, expr)
+
+
 def generate_resource_file(resource_info, spec, overrides):
     resource_name = resource_info['resource_name']
     resource_pascal = snake_to_pascal(resource_name)
@@ -1242,8 +1263,16 @@ def generate_resource_file(resource_info, spec, overrides):
         qname = param.get('name', '')
         sname = safe_tf_name(camel_to_snake(qname))
         delete_query_params.append((qname, sname))
-        _synth_field(sname, snake_to_pascal(sname), qname,
-                     param.get('description') or ('Delete parameter: %s.' % sname))
+        # A field already carried by the request body keeps that type. A
+        # DELETE-only parameter takes its type from the query schema.
+        if sname in field_snake_names or sname == 'id':
+            continue
+        prop = dict(param.get('schema') or {'type': 'string'})
+        if not prop.get('description'):
+            prop['description'] = param.get('description') or ('Delete parameter: %s.' % sname)
+        field_snake_names.add(sname)
+        fields.append(analyze_field(qname, prop, spec, resource_pascal, []))
+        fields[-1].update({'in_create': False, 'in_update': False, 'in_response': False, 'required': False})
 
     # DELETE-only body fields (instance destroy carries
     # machineHealthIssue/isRepairTenant) must be configurable: merge them
@@ -1521,7 +1550,19 @@ def generate_resource_file(resource_info, spec, overrides):
     # on every lookup) joins the path scope in the composite import ID:
     # importing by UUID alone would leave the first Read unable to address
     # the resource.
+    fields_by_snake = {f['snake_name']: f for f in fields}
+    # The generated model always declares id as a computed string, even
+    # when none of the request or response schemas declares an id field.
+    fields_by_snake['id'] = {'pascal_name': 'Id', 'tf_attr_type': 'string'}
+    literal_query_params = overrides.get('delete_query_literals', {})
+    delete_query_needs_strconv = has_delete and any(
+        fields_by_snake.get(sname, {}).get('tf_attr_type') in ('bool', 'int64', 'float64')
+        for qname, sname in delete_query_params
+        if qname not in literal_query_params
+    )
     std_imports = ['"context"', '"fmt"', '"net/url"']
+    if delete_query_needs_strconv:
+        std_imports.append('"strconv"')
     if _has_json_object(fields):
         std_imports.append('"encoding/json"')
     # The JSON-equality comparison (reflect.DeepEqual) runs only for
@@ -1810,15 +1851,11 @@ func (r *{rp}Resource) Update(ctx context.Context, req resource.UpdateRequest, r
         # measured-boot selector takes ApprovalId while the stored UUID
         # rides in the DELETE path.
         del_body_lines.append('queryParams := url.Values{}')
-        literal_query_params = overrides.get('delete_query_literals', {})
         for qname, sname in delete_query_params:
-            pn = snake_to_pascal(sname)
             if qname in literal_query_params:
                 del_body_lines.append('queryParams.Set("%s", "%s")' % (qname, literal_query_params[qname]))
             else:
-                del_body_lines.append(
-                    'if !data.%s.IsNull() && !data.%s.IsUnknown() && data.%s.ValueString() != "" {'
-                    ' queryParams.Set("%s", data.%s.ValueString()) }' % (pn, pn, pn, qname, pn))
+                del_body_lines.append(_delete_query_assignment(qname, fields_by_snake[sname]))
         del_body_lines.append('err := r.client.Delete(ctx, apiPath, %s, queryParams)' % body_expr)
 
         delete_method = safe_format('''\
