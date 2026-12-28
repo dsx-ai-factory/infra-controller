@@ -99,6 +99,7 @@ impl InternalRBACRules {
         x.perm("FindPublicIpIds", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("FindPublicIpsByIds", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("DeletePublicIp", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("MarkDpuFenced", vec![ForgeAdminCLI]);
         x.perm("CreateVpcPrefix", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("SearchVpcPrefixes", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("GetVpcPrefixes", vec![ForgeAdminCLI, SiteAgent]);

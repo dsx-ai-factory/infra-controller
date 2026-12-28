@@ -138,6 +138,9 @@ service Forge {
   rpc FindPublicIpIds(PublicIpSearchFilter) returns (PublicIpIdList);
   rpc FindPublicIpsByIds(PublicIpsByIdsRequest) returns (PublicIpList);
   rpc DeletePublicIp(PublicIpDeletionRequest) returns (PublicIpDeletionResult);
+  // Records that a DPU is powered off or cut off from its uplinks, so Core stops waiting for it to
+  // drop released public addresses, internet links and GW slots.
+  rpc MarkDpuFenced(MarkDpuFencedRequest) returns (MarkDpuFencedResponse);
 
   // VPC peering
   rpc CreateVpcPeering(VpcPeeringCreationRequest) returns (VpcPeering);
@@ -13675,6 +13678,12 @@ message PublicIpDeletionRequest {
 message PublicIpDeletionResult {
   PublicIp public_ip = 1;
 }
+
+message MarkDpuFencedRequest {
+  common.MachineId dpu_machine_id = 1;
+}
+
+message MarkDpuFencedResponse {}
 
 // A site-level prefix that may contain VPC address space.
 message SitePrefix {

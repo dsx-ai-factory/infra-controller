@@ -46,9 +46,10 @@ pub(super) async fn record(
         tracing::warn!(%dpu_machine_id, applied, "ignoring an applied GW config version Core never sent");
         return Ok(Vec::new());
     };
-    if !db::dpu_gw_config::record_applied(txn, dpu_machine_id, applied).await? {
+    let Some(new_number) = db::dpu_gw_config::record_applied(txn, dpu_machine_id, applied).await?
+    else {
         return Ok(Vec::new());
-    }
+    };
     let mut reports = Vec::with_capacity(status.gw_objects.len());
     for object in &status.gw_objects {
         // A newer agent may report kinds this Core does not know.
@@ -63,9 +64,22 @@ pub(super) async fn record(
         }
     }
     let changed = db::gw_object_report::replace_for_dpu(txn, dpu_machine_id, &reports).await?;
-    Ok(changed
+    let mut public_ips: Vec<PublicIpId> = changed
         .into_iter()
         .filter(|(kind, _)| *kind == GwObjectKind::PublicIp)
         .map(|(_, id)| PublicIpId::from(id))
-        .collect())
+        .collect();
+    // What was released before the applied config was built is gone from the DPU now. Steady
+    // reports of the same number skip this, so they write nothing else.
+    if new_number {
+        let dropped = db::public_address_hold::leave(txn, dpu_machine_id, Some(applied)).await?;
+        db::tray_internet_link::remove_released(txn, dpu_machine_id, Some(applied)).await?;
+        db::gw_slot::remove_released(txn, dpu_machine_id, Some(applied)).await?;
+        // The public IPs on those addresses may have been waiting for this DPU.
+        let waiting = db::public_ip::find_ids_by_vpc_addresses(&mut *txn, &dropped).await?;
+        public_ips.extend(waiting);
+        public_ips.sort();
+        public_ips.dedup();
+    }
+    Ok(public_ips)
 }

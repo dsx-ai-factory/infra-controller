@@ -933,8 +933,12 @@ async fn render_network_config(
 
     let gw_dpu = gw_slot::find_gw_dpu(&api.runtime_config, &dpu_machine_id);
     // Locked before the GW rows are read, so a change that commits after this point is in a
-    // later version.
-    let gw_config_lock = if gw_dpu.is_some() || api.runtime_config.tray_internet.is_some() {
+    // later version. A GW DPU taken out of the configuration keeps getting versions, so the
+    // slots and addresses that wait for it are let go once it applied one without them.
+    let gw_config_lock = if gw_dpu.is_some()
+        || api.runtime_config.tray_internet.is_some()
+        || db::dpu_gw_config::exists(&mut txn, &dpu_machine_id).await?
+    {
         Some(db::dpu_gw_config::lock(&mut txn, &dpu_machine_id).await?)
     } else {
         None

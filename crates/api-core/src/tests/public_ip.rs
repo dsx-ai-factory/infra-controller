@@ -30,6 +30,7 @@ use crate::test_support::network_segment::FIXTURE_TENANT_ORG_ID;
 use crate::tests::common::api_fixtures::tenant::create_fixture_tenant;
 use crate::tests::common::api_fixtures::{
     TestEnv, TestEnvOverrides, create_managed_host, create_test_env_with_overrides, get_config,
+    run_public_ip_controller,
 };
 use crate::tests::common::rpc_builder::{VpcCreationRequest, VpcDeletionRequest};
 
@@ -262,16 +263,42 @@ async fn a_public_ip_without_an_address_comes_from_the_pool_and_can_go_with_its_
     let mut txn = env.db_txn().await;
     db::instance::delete(instance.id, txn.as_mut()).await?;
     txn.commit().await?;
+    let find_first = || {
+        Request::new(PublicIpsByIdsRequest {
+            public_ip_ids: vec![first.id.expect("id")],
+        })
+    };
+    let deleting = env
+        .api
+        .find_public_ips_by_ids(find_first())
+        .await?
+        .into_inner();
+    assert_eq!(
+        deleting.public_ips[0]
+            .status
+            .as_ref()
+            .expect("status")
+            .state(),
+        PublicIpState::Deleting
+    );
+    run_public_ip_controller(&env).await;
     let left = env
         .api
-        .find_public_ips_by_ids(Request::new(PublicIpsByIdsRequest {
-            public_ip_ids: vec![first.id.expect("id")],
-        }))
+        .find_public_ips_by_ids(find_first())
         .await?
         .into_inner()
         .public_ips;
     assert!(left.is_empty(), "{left:?}");
-    // Its address is back in the pool.
+    // The pool gives the address again once the reuse delay has passed.
+    let held = env
+        .api
+        .create_public_ip(public_ip_request(vpc_id, "", None, false))
+        .await
+        .expect_err("released less than public_address_reuse_delay ago");
+    assert_eq!(held.code(), Code::ResourceExhausted, "{held}");
+    sqlx::query("UPDATE public_address_holds SET released_at = now() - interval '10 minutes'")
+        .execute(&env.pool)
+        .await?;
     let again = env
         .api
         .create_public_ip(public_ip_request(vpc_id, "", None, false))
@@ -357,6 +384,14 @@ async fn a_vpc_is_not_deleted_while_it_has_public_ips(
         deleted.status.expect("status").state(),
         PublicIpState::Deleting
     );
+    // A DPU may still announce the address until the public IP is gone.
+    let refused = env
+        .api
+        .delete_vpc(VpcDeletionRequest::builder().id(vpc_id).tonic_request())
+        .await
+        .expect_err("the public IP is still deleting");
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+    run_public_ip_controller(&env).await;
     env.api
         .delete_vpc(VpcDeletionRequest::builder().id(vpc_id).tonic_request())
         .await?;

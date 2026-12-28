@@ -65,6 +65,7 @@ const (
 	Forge_FindPublicIpIds_FullMethodName                                    = "/forge.Forge/FindPublicIpIds"
 	Forge_FindPublicIpsByIds_FullMethodName                                 = "/forge.Forge/FindPublicIpsByIds"
 	Forge_DeletePublicIp_FullMethodName                                     = "/forge.Forge/DeletePublicIp"
+	Forge_MarkDpuFenced_FullMethodName                                      = "/forge.Forge/MarkDpuFenced"
 	Forge_CreateVpcPeering_FullMethodName                                   = "/forge.Forge/CreateVpcPeering"
 	Forge_FindVpcPeeringIds_FullMethodName                                  = "/forge.Forge/FindVpcPeeringIds"
 	Forge_FindVpcPeeringsByIds_FullMethodName                               = "/forge.Forge/FindVpcPeeringsByIds"
@@ -701,6 +702,9 @@ type ForgeClient interface {
 	FindPublicIpIds(ctx context.Context, in *PublicIpSearchFilter, opts ...grpc.CallOption) (*PublicIpIdList, error)
 	FindPublicIpsByIds(ctx context.Context, in *PublicIpsByIdsRequest, opts ...grpc.CallOption) (*PublicIpList, error)
 	DeletePublicIp(ctx context.Context, in *PublicIpDeletionRequest, opts ...grpc.CallOption) (*PublicIpDeletionResult, error)
+	// Records that a DPU is powered off or cut off from its uplinks, so Core stops waiting for it to
+	// drop released public addresses, internet links and GW slots.
+	MarkDpuFenced(ctx context.Context, in *MarkDpuFencedRequest, opts ...grpc.CallOption) (*MarkDpuFencedResponse, error)
 	// VPC peering
 	CreateVpcPeering(ctx context.Context, in *VpcPeeringCreationRequest, opts ...grpc.CallOption) (*VpcPeering, error)
 	FindVpcPeeringIds(ctx context.Context, in *VpcPeeringSearchFilter, opts ...grpc.CallOption) (*VpcPeeringIdList, error)
@@ -2402,6 +2406,16 @@ func (c *forgeClient) DeletePublicIp(ctx context.Context, in *PublicIpDeletionRe
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(PublicIpDeletionResult)
 	err := c.cc.Invoke(ctx, Forge_DeletePublicIp_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) MarkDpuFenced(ctx context.Context, in *MarkDpuFencedRequest, opts ...grpc.CallOption) (*MarkDpuFencedResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MarkDpuFencedResponse)
+	err := c.cc.Invoke(ctx, Forge_MarkDpuFenced_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -7908,6 +7922,9 @@ type ForgeServer interface {
 	FindPublicIpIds(context.Context, *PublicIpSearchFilter) (*PublicIpIdList, error)
 	FindPublicIpsByIds(context.Context, *PublicIpsByIdsRequest) (*PublicIpList, error)
 	DeletePublicIp(context.Context, *PublicIpDeletionRequest) (*PublicIpDeletionResult, error)
+	// Records that a DPU is powered off or cut off from its uplinks, so Core stops waiting for it to
+	// drop released public addresses, internet links and GW slots.
+	MarkDpuFenced(context.Context, *MarkDpuFencedRequest) (*MarkDpuFencedResponse, error)
 	// VPC peering
 	CreateVpcPeering(context.Context, *VpcPeeringCreationRequest) (*VpcPeering, error)
 	FindVpcPeeringIds(context.Context, *VpcPeeringSearchFilter) (*VpcPeeringIdList, error)
@@ -9305,6 +9322,9 @@ func (UnimplementedForgeServer) FindPublicIpsByIds(context.Context, *PublicIpsBy
 }
 func (UnimplementedForgeServer) DeletePublicIp(context.Context, *PublicIpDeletionRequest) (*PublicIpDeletionResult, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeletePublicIp not implemented")
+}
+func (UnimplementedForgeServer) MarkDpuFenced(context.Context, *MarkDpuFencedRequest) (*MarkDpuFencedResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method MarkDpuFenced not implemented")
 }
 func (UnimplementedForgeServer) CreateVpcPeering(context.Context, *VpcPeeringCreationRequest) (*VpcPeering, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateVpcPeering not implemented")
@@ -11691,6 +11711,24 @@ func _Forge_DeletePublicIp_Handler(srv interface{}, ctx context.Context, dec fun
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).DeletePublicIp(ctx, req.(*PublicIpDeletionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_MarkDpuFenced_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MarkDpuFencedRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).MarkDpuFenced(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_MarkDpuFenced_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).MarkDpuFenced(ctx, req.(*MarkDpuFencedRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -21574,6 +21612,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeletePublicIp",
 			Handler:    _Forge_DeletePublicIp_Handler,
+		},
+		{
+			MethodName: "MarkDpuFenced",
+			Handler:    _Forge_MarkDpuFenced_Handler,
 		},
 		{
 			MethodName: "CreateVpcPeering",

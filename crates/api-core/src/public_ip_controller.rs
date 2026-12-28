@@ -86,7 +86,7 @@ impl GwKind for PublicIpKind {
     }
 
     fn state(object: &PublicIp) -> Versioned<PublicIpState> {
-        Versioned::new(object.status.state, object.state_version)
+        Versioned::new(object.controller_state, object.state_version)
     }
 
     fn config_version(object: &PublicIp) -> ConfigVersion {
@@ -128,6 +128,15 @@ impl GwKind for PublicIpKind {
                 "only IPv4 public IPs are rendered".to_string(),
             ));
         }
+        // The VPC took back an address it released. No DPU renders it until the DPU that had it
+        // dropped it, or both would translate it for a while.
+        if let Some(dpu) =
+            db::public_address_hold::holding_dpu(&mut *txn, object.config.address, None).await?
+        {
+            return Ok(Renderers::None(format!(
+                "waiting for DPU {dpu} to drop the address"
+            )));
+        }
         let vpc_id = object.config.vpc_id;
         if placement.public_ips == PublicIpPlacement::Gw {
             return placement.internet_slot_holders(txn, vpc_id).await;
@@ -145,5 +154,25 @@ impl GwKind for PublicIpKind {
         } else {
             Renderers::Dpus(dpus)
         })
+    }
+
+    fn deleted(object: &PublicIp) -> bool {
+        object.deleted.is_some()
+    }
+
+    async fn drop_wait(
+        txn: &mut PgConnection,
+        object: &PublicIp,
+    ) -> Result<Option<String>, DatabaseError> {
+        let address = object.config.address;
+        Ok(
+            db::public_address_hold::holding_dpu(txn, address, Some(object.config.vpc_id))
+                .await?
+                .map(|dpu| format!("waiting for DPU {dpu} to drop {}", address.ip())),
+        )
+    }
+
+    async fn remove(txn: &mut PgConnection, id: PublicIpId) -> Result<(), DatabaseError> {
+        db::public_ip::delete(txn, id).await.map(|_| ())
     }
 }

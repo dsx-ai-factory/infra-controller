@@ -19,6 +19,7 @@ use ::rpc::errors::RpcDataConversionError;
 use ::rpc::forge as rpc;
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::vpc::VpcId;
+use chrono::{DateTime, Utc};
 use db::ObjectColumnFilter;
 use db::vpc::VpcRowLock;
 use ipnetwork::{IpNetwork, Ipv4Network};
@@ -115,9 +116,13 @@ pub(crate) async fn create(
         }
         check_target(&mut txn, instance_id, vpc_id, &tenant_organization_id).await?;
     }
+    // Address holds are written and read under this lock, so no other VPC takes an address
+    // before its release committed the hold.
+    db::public_ip::lock(&mut txn).await?;
+    let reuse_cutoff = reuse_cutoff(config);
+    db::public_address_hold::remove_ended(&mut txn, reuse_cutoff).await?;
     if let Some(pool) = pool {
-        db::public_ip::lock(&mut txn).await?;
-        let address = db::public_ip::lowest_free_address(&mut txn, pool)
+        let address = db::public_ip::lowest_free_address(&mut txn, pool, reuse_cutoff)
             .await?
             .ok_or_else(|| {
                 CarbideError::ResourceExhausted(format!(
@@ -125,6 +130,19 @@ pub(crate) async fn create(
                 ))
             })?;
         new_public_ip.config.address = IpNetwork::V4(Ipv4Network::from(address));
+    } else if db::public_address_hold::keeps_from(
+        &mut txn,
+        new_public_ip.config.address,
+        vpc_id,
+        reuse_cutoff,
+    )
+    .await?
+    {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "address {} was released a short while ago and cannot be taken yet",
+            new_public_ip.config.address.ip()
+        ))
+        .into());
     }
     let public_ip = db::public_ip::create(new_public_ip, &mut txn)
         .await
@@ -197,15 +215,32 @@ pub(crate) async fn delete(
         .ok_or(CarbideError::MissingArgument("id"))?;
 
     let mut txn = api.txn_begin().await?;
+    // The same order as a create: the link lock, then the pool lock that address holds are
+    // written under.
+    db::tray_internet_link::lock(&mut txn).await?;
+    db::public_ip::lock(&mut txn).await?;
     let current = db::public_ip::find_by_id_for_update(&mut txn, id)
         .await?
         .ok_or_else(|| CarbideError::NotFoundError {
             kind: "public ip",
             id: id.to_string(),
         })?;
-    // The row goes at once and the reply says deleting: no DPU renders a public IP before the
-    // lifecycle step, so nothing has to drop it first.
-    db::public_ip::delete(&mut txn, id).await?;
+    if current.deleted.is_some() {
+        txn.commit().await?;
+        return Ok(Response::new(rpc::PublicIpDeletionResult {
+            public_ip: Some(rpc::PublicIp::from(current)),
+        }));
+    }
+    db::public_ip::mark_deleted(&mut txn, id).await?;
+    // The DPUs that rendered the address may still translate and announce it. The hold keeps it
+    // from other VPCs until they applied a config without it.
+    db::public_address_hold::hold(
+        &mut txn,
+        current.config.address,
+        current.config.vpc_id,
+        current.config.target_instance_id,
+    )
+    .await?;
     // Both run in either placement, so links and slots from before a placement
     // change still go with their last public IP.
     if let Some(instance_id) = current.config.target_instance_id {
@@ -214,6 +249,7 @@ pub(crate) async fn delete(
     }
     gw_slot::release_internet_slots_if_unused(&mut txn, current.config.vpc_id).await?;
     txn.commit().await?;
+    crate::public_ip_controller::wake(&api.database_connection, [id]).await;
 
     let mut public_ip = current;
     public_ip.status = PublicIpStatus {
@@ -223,6 +259,14 @@ pub(crate) async fn delete(
     Ok(Response::new(rpc::PublicIpDeletionResult {
         public_ip: Some(rpc::PublicIp::from(public_ip)),
     }))
+}
+
+/// Holds made after this time still keep their address from other VPCs.
+fn reuse_cutoff(config: &CarbideConfig) -> DateTime<Utc> {
+    chrono::TimeDelta::from_std(config.public_address_reuse_delay)
+        .ok()
+        .and_then(|delay| Utc::now().checked_sub_signed(delay))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
 }
 
 /// Refuses a VPC whose routing may already carry a default route from a

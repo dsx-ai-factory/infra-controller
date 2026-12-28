@@ -36,6 +36,7 @@ pub(super) mod domain;
 pub(super) mod dpa;
 pub(super) mod dpf;
 pub(super) mod dpu;
+pub(super) mod dpu_fence;
 pub(super) mod dpu_remediation;
 pub(super) mod dpu_service_sync;
 mod expected_component_patch;

@@ -187,6 +187,15 @@ pub(crate) trait GwKind: std::fmt::Debug + Send + Sync + 'static {
         txn: &mut PgConnection,
         object: &Self::Object,
     ) -> Result<Renderers, DatabaseError>;
+    /// The owner deleted the object.
+    fn deleted(object: &Self::Object) -> bool;
+    /// What a deleted object still waits for before its row can go, or `None` once every DPU
+    /// that rendered it dropped it.
+    async fn drop_wait(
+        txn: &mut PgConnection,
+        object: &Self::Object,
+    ) -> Result<Option<String>, DatabaseError>;
+    async fn remove(txn: &mut PgConnection, id: Self::Id) -> Result<(), DatabaseError>;
 }
 
 #[derive(Debug)]
@@ -438,14 +447,24 @@ impl<K: GwKind> StateHandler for GwLifecycle<K> {
         ctx: &mut StateHandlerContext<Self>,
     ) -> Result<StateHandlerOutcome<K::State>, StateHandlerError> {
         let current: Phase = (*controller_state).into();
-        if current == Phase::Deleting {
-            return Ok(StateHandlerOutcome::do_nothing());
+        if current != Phase::Deleting && K::deleted(state) {
+            return Ok(StateHandlerOutcome::transition(Phase::Deleting.into()));
         }
         let mut txn = ctx
             .services
             .txn_begin()
             .await
             .map_err(StateHandlerError::from_transaction)?;
+        if current == Phase::Deleting {
+            return Ok(match K::drop_wait(&mut txn, state).await? {
+                Some(reason) => StateHandlerOutcome::wait(reason),
+                None => {
+                    K::remove(&mut txn, *object_id).await?;
+                    StateHandlerOutcome::deleted()
+                }
+            }
+            .with_txn(txn));
+        }
         let Reported { phase, reason } = self.reported(&mut txn, *object_id, state).await?;
         Ok(match phase {
             Some(phase) if phase != current => StateHandlerOutcome::transition(phase.into()),

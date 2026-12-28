@@ -482,6 +482,13 @@ impl Forge for Api {
         crate::handlers::public_ip::delete(self, request).await
     }
 
+    async fn mark_dpu_fenced(
+        &self,
+        request: Request<rpc::MarkDpuFencedRequest>,
+    ) -> Result<Response<rpc::MarkDpuFencedResponse>, Status> {
+        crate::handlers::dpu_fence::mark_dpu_fenced(self, request).await
+    }
+
     async fn create_vpc_prefix(
         &self,
         request: Request<rpc::VpcPrefixCreationRequest>,

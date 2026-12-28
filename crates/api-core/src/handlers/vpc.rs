@@ -1111,6 +1111,7 @@ async fn routing_change_admission<'a>(
     })
 }
 
+/// Deleting public IPs count too: a DPU may still announce their addresses.
 async fn has_public_ips(txn: &mut PgConnection, vpc_id: VpcId) -> Result<bool, CarbideError> {
     let public_ip_ids = db::public_ip::find_ids(
         txn,

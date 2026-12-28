@@ -2603,6 +2603,28 @@ pub(in crate::tests) struct GwReport {
     pub applied_version: Option<u64>,
 }
 
+/// Runs two passes: the processor requeues a transition at once, and the pass after it records
+/// why the object is in its new state.
+pub(in crate::tests) async fn run_public_ip_controller(env: &TestEnv) {
+    let mut controller = state_controller::controller::StateController::<
+        crate::public_ip_controller::PublicIpLifecycle,
+    >::builder()
+    .database(
+        env.pool.clone(),
+        env.api.work_lock_manager_handle.clone(),
+        &env.api.instrumentation,
+    )
+    .processor_id("public-ip-controller-test".to_string())
+    .services(std::sync::Arc::new(env.pool.clone()))
+    .state_handler(std::sync::Arc::new(
+        crate::public_ip_controller::PublicIpLifecycle::from_config(&env.api.runtime_config),
+    ))
+    .build_for_manual_iterations(tokio_util::sync::CancellationToken::new())
+    .unwrap();
+    controller.run_single_iteration_ext(true).await;
+    controller.run_single_iteration_ext(true).await;
+}
+
 /// Fake an iteration of forge-dpu-agent that renders the public IPs of the GW config it fetched
 /// and reports each of them with `report`.
 pub(in crate::tests) async fn network_configured_with_gw_report(

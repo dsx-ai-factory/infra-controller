@@ -22,6 +22,8 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::public_ip::PublicIpId;
+use carbide_uuid::vpc::VpcId;
+use chrono::{DateTime, Utc};
 use config_version::ConfigVersion;
 use ipnetwork::{IpNetwork, Ipv4Network};
 use model::controller_outcome::PersistentStateHandlerOutcome;
@@ -53,8 +55,8 @@ pub async fn create(value: NewPublicIp, txn: &mut PgConnection) -> DatabaseResul
         )
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)
         RETURNING id, vpc_id, address, target_instance_id, release_with_instance, state,
-            controller_state_version, controller_state_outcome, name, description, labels,
-            version, created_at, updated_at
+            controller_state_version, controller_state_outcome, deleted, name, description,
+            labels, version, created_at, updated_at
     "#;
 
     sqlx::query_as(query)
@@ -110,9 +112,17 @@ pub async fn find_ids(
         query.push(" AND target_instance_id = ");
         query.push_bind(target_instance_id);
     }
-    if let Some(state) = state {
-        query.push(" AND state = ");
-        query.push_bind(state);
+    // A deleted public IP reads deleting from its delete request, before the controller moves
+    // it there.
+    match state {
+        Some(PublicIpState::Deleting) => {
+            query.push(" AND deleted IS NOT NULL");
+        }
+        Some(state) => {
+            query.push(" AND deleted IS NULL AND state = ");
+            query.push_bind(state);
+        }
+        None => {}
     }
     query.push(" ORDER BY id");
 
@@ -128,8 +138,8 @@ pub async fn find_by_ids(
     public_ip_ids: &[PublicIpId],
 ) -> DatabaseResult<Vec<PublicIp>> {
     let query = "SELECT id, vpc_id, address, target_instance_id, release_with_instance, state,
-        controller_state_version, controller_state_outcome, name, description, labels, version,
-        created_at, updated_at
+        controller_state_version, controller_state_outcome, deleted, name, description, labels,
+        version, created_at, updated_at
         FROM public_ips WHERE id = ANY($1) ORDER BY id";
     sqlx::query_as(query)
         .bind(public_ip_ids)
@@ -143,12 +153,57 @@ pub async fn find_by_id_for_update(
     public_ip_id: PublicIpId,
 ) -> DatabaseResult<Option<PublicIp>> {
     let query = "SELECT id, vpc_id, address, target_instance_id, release_with_instance, state,
-        controller_state_version, controller_state_outcome, name, description, labels, version,
-        created_at, updated_at
+        controller_state_version, controller_state_outcome, deleted, name, description, labels,
+        version, created_at, updated_at
         FROM public_ips WHERE id = $1 FOR UPDATE";
     sqlx::query_as(query)
         .bind(public_ip_id)
         .fetch_optional(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// Records the delete request. The row stays until every DPU that rendered the public IP dropped
+/// it, and the controller removes it.
+pub async fn mark_deleted(txn: &mut PgConnection, public_ip_id: PublicIpId) -> DatabaseResult<()> {
+    let query = "UPDATE public_ips SET deleted = now(), updated_at = now()
+        WHERE id = $1 AND deleted IS NULL";
+    sqlx::query(query)
+        .bind(public_ip_id)
+        .execute(txn)
+        .await
+        .map(|_| ())
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// Whether the VPC has a public IP that is not deleted.
+pub async fn vpc_has_public_ips(txn: &mut PgConnection, vpc_id: VpcId) -> DatabaseResult<bool> {
+    let query = "SELECT EXISTS (SELECT 1 FROM public_ips WHERE vpc_id = $1 AND deleted IS NULL)";
+    sqlx::query_scalar(query)
+        .bind(vpc_id)
+        .fetch_one(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// The public IPs, deleted or not, with one of the addresses in its VPC. Looked up through the
+/// VPC, since the address index covers only public IPs that are not deleted.
+pub async fn find_ids_by_vpc_addresses(
+    db: impl DbReader<'_>,
+    addresses: &[(IpNetwork, VpcId)],
+) -> DatabaseResult<Vec<PublicIpId>> {
+    if addresses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (ips, vpcs): (Vec<IpNetwork>, Vec<VpcId>) = addresses.iter().copied().unzip();
+    let query = "SELECT DISTINCT p.id FROM public_ips p
+        JOIN UNNEST($1::inet[], $2::uuid[]) AS held(address, vpc_id)
+            ON p.vpc_id = held.vpc_id AND p.address = held.address
+        ORDER BY p.id";
+    sqlx::query_scalar(query)
+        .bind(ips)
+        .bind(vpcs)
+        .fetch_all(db)
         .await
         .map_err(|error| DatabaseError::query(query, error))
 }
@@ -225,20 +280,23 @@ pub async fn lock(txn: &mut PgConnection) -> DatabaseResult<()> {
         .map_err(|error| DatabaseError::query(query, error))
 }
 
-/// Returns the lowest address of `pool` that no public IP holds, leaving out the pool's first
-/// and last address. Call it under [`lock`], in the transaction that stores the public IP.
+/// Returns the lowest address of `pool` that no public IP holds and no hold keeps, leaving out
+/// the pool's first and last address. A hold keeps its address while a DPU is on it or until
+/// `reuse_cutoff`. Call it under [`lock`], in the transaction that stores the public IP.
 pub async fn lowest_free_address(
     txn: &mut PgConnection,
     pool: Ipv4Network,
+    reuse_cutoff: DateTime<Utc>,
 ) -> DatabaseResult<Option<Ipv4Addr>> {
     let query = "SELECT address FROM public_ips";
-    let used: HashSet<IpAddr> = sqlx::query_scalar::<_, IpNetwork>(query)
-        .fetch_all(txn)
+    let mut used: HashSet<IpAddr> = sqlx::query_scalar::<_, IpNetwork>(query)
+        .fetch_all(&mut *txn)
         .await
         .map_err(|error| DatabaseError::query(query, error))?
         .into_iter()
         .map(|address| address.ip())
         .collect();
+    used.extend(crate::public_address_hold::active_addresses(txn, reuse_cutoff).await?);
     let edges = if pool.prefix() < 31 {
         vec![pool.network(), pool.broadcast()]
     } else {
@@ -249,20 +307,28 @@ pub async fn lowest_free_address(
         .find(|address| !edges.contains(address) && !used.contains(&IpAddr::V4(*address))))
 }
 
-/// Deletes the public IPs that are released with `instance_id`. Public IPs that only target it
-/// stay reserved.
+/// Deletes the public IPs that are released with `instance_id` and puts their addresses on hold,
+/// as a delete of each would. Public IPs that only target it stay reserved. Call it under
+/// [`crate::tray_internet_link::lock`], before the instance's links are released.
 pub async fn release_for_instance(
     txn: &mut PgConnection,
     instance_id: InstanceId,
 ) -> DatabaseResult<Vec<PublicIpId>> {
-    let query = "DELETE FROM public_ips
-        WHERE target_instance_id = $1 AND release_with_instance
-        RETURNING id";
-    sqlx::query_scalar(query)
+    lock(&mut *txn).await?;
+    let query = "UPDATE public_ips SET deleted = now(), updated_at = now()
+        WHERE target_instance_id = $1 AND release_with_instance AND deleted IS NULL
+        RETURNING id, vpc_id, address";
+    let released: Vec<(PublicIpId, VpcId, IpNetwork)> = sqlx::query_as(query)
         .bind(instance_id)
-        .fetch_all(txn)
+        .fetch_all(&mut *txn)
         .await
-        .map_err(|error| DatabaseError::query(query, error))
+        .map_err(|error| DatabaseError::query(query, error))?;
+    let mut ids = Vec::with_capacity(released.len());
+    for (id, vpc_id, address) in released {
+        crate::public_address_hold::hold(&mut *txn, address, vpc_id, Some(instance_id)).await?;
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 #[cfg(test)]
@@ -380,12 +446,34 @@ mod tests {
         );
         txn.commit().await?;
 
-        let left: HashSet<PublicIpId> = find_ids(&pool, PublicIpSearchFilter::default())
-            .await?
-            .into_iter()
-            .collect();
-        assert_eq!(left, HashSet::from([kept_id, other_id]));
+        let deleting = PublicIpSearchFilter {
+            state: Some(PublicIpState::Deleting),
+            ..Default::default()
+        };
+        assert_eq!(find_ids(&pool, deleting).await?, vec![released_id]);
+        let pending: HashSet<PublicIpId> = find_ids(
+            &pool,
+            PublicIpSearchFilter {
+                state: Some(PublicIpState::Pending),
+                ..Default::default()
+            },
+        )
+        .await?
+        .into_iter()
+        .collect();
+        assert_eq!(pending, HashSet::from([kept_id, other_id]));
 
+        // The released address is on hold, away from other VPCs.
+        let mut txn = crate::Transaction::begin(&pool).await?;
+        assert!(
+            crate::public_address_hold::keeps_from(
+                txn.as_pgconn(),
+                "203.0.113.10/32".parse()?,
+                second_vpc_id,
+                Utc::now() - chrono::Duration::minutes(5),
+            )
+            .await?
+        );
         Ok(())
     }
 
@@ -395,21 +483,59 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let vpc_id = insert_vpc(&pool, "vpc-a").await;
         let site_pool: Ipv4Network = "203.0.113.16/30".parse()?;
+        let cutoff = Utc::now() - chrono::Duration::minutes(5);
 
         let mut txn = crate::Transaction::begin(&pool).await?;
         lock(txn.as_pgconn()).await?;
         assert_eq!(
-            lowest_free_address(txn.as_pgconn(), site_pool).await?,
+            lowest_free_address(txn.as_pgconn(), site_pool, cutoff).await?,
             Some("203.0.113.17".parse()?)
         );
         create(new_public_ip(vpc_id, "203.0.113.17/32"), txn.as_pgconn()).await?;
         assert_eq!(
-            lowest_free_address(txn.as_pgconn(), site_pool).await?,
+            lowest_free_address(txn.as_pgconn(), site_pool, cutoff).await?,
             Some("203.0.113.18".parse()?)
         );
         create(new_public_ip(vpc_id, "203.0.113.18/32"), txn.as_pgconn()).await?;
-        assert_eq!(lowest_free_address(txn.as_pgconn(), site_pool).await?, None);
+        assert_eq!(
+            lowest_free_address(txn.as_pgconn(), site_pool, cutoff).await?,
+            None
+        );
+        Ok(())
+    }
 
+    #[crate::sqlx_test]
+    async fn the_pool_skips_an_address_on_hold_until_the_hold_ends(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let vpc_id = insert_vpc(&pool, "vpc-a").await;
+        let site_pool: Ipv4Network = "203.0.113.16/30".parse()?;
+        let address: IpNetwork = "203.0.113.17/32".parse()?;
+
+        let mut txn = crate::Transaction::begin(&pool).await?;
+        lock(txn.as_pgconn()).await?;
+        crate::public_address_hold::hold(txn.as_pgconn(), address, vpc_id, None).await?;
+        let released_a_moment_ago = Utc::now() - chrono::Duration::minutes(5);
+        assert_eq!(
+            lowest_free_address(txn.as_pgconn(), site_pool, released_a_moment_ago).await?,
+            Some("203.0.113.18".parse()?)
+        );
+        // No DPU is on the hold, so it ends with the reuse delay.
+        let delay_passed = Utc::now() + chrono::Duration::minutes(5);
+        assert_eq!(
+            lowest_free_address(txn.as_pgconn(), site_pool, delay_passed).await?,
+            Some("203.0.113.17".parse()?)
+        );
+        crate::public_address_hold::remove_ended(txn.as_pgconn(), delay_passed).await?;
+        assert!(
+            !crate::public_address_hold::keeps_from(
+                txn.as_pgconn(),
+                address,
+                insert_vpc(&pool, "vpc-b").await,
+                released_a_moment_ago,
+            )
+            .await?
+        );
         Ok(())
     }
 }

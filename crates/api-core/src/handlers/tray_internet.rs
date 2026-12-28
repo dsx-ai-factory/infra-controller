@@ -24,11 +24,13 @@
 //! with the last. Deleting the instance releases what is left. The network
 //! config handler sends each DPU its links.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use ::rpc::forge as rpc;
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::machine::DpuMachineId;
+use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::vpc::VpcId;
 use db::ObjectColumnFilter;
 use model::instance::config::network::InstanceInterfaceConfig;
@@ -48,6 +50,17 @@ pub(crate) async fn interface_in_vpc<'a>(
     instance: &'a InstanceSnapshot,
     vpc_id: VpcId,
 ) -> Result<Option<&'a InstanceInterfaceConfig>, CarbideError> {
+    interface_in_vpc_with(txn, instance, vpc_id, &mut HashMap::new()).await
+}
+
+/// [`interface_in_vpc`], with `in_vpc` remembering for each segment whether it is in the VPC, so
+/// a render over many instances looks each segment up once.
+async fn interface_in_vpc_with<'a>(
+    txn: &mut PgConnection,
+    instance: &'a InstanceSnapshot,
+    vpc_id: VpcId,
+    in_vpc: &mut HashMap<NetworkSegmentId, bool>,
+) -> Result<Option<&'a InstanceInterfaceConfig>, CarbideError> {
     let mut interfaces: Vec<&InstanceInterfaceConfig> =
         instance.config.network.interfaces.iter().collect();
     // A VF can put the host in a second VPC while its physical interface stays in the first.
@@ -59,10 +72,17 @@ pub(crate) async fn interface_in_vpc<'a>(
         let Some(segment_id) = interface.network_segment_id else {
             continue;
         };
-        if db::vpc::find_by_segment(&mut *txn, segment_id)
-            .await?
-            .is_some_and(|vpc| vpc.id == vpc_id)
-        {
+        let found = match in_vpc.get(&segment_id) {
+            Some(found) => *found,
+            None => {
+                let found = db::vpc::find_by_segment(&mut *txn, segment_id)
+                    .await?
+                    .is_some_and(|vpc| vpc.id == vpc_id);
+                in_vpc.insert(segment_id, found);
+                found
+            }
+        };
+        if found {
             return Ok(Some(interface));
         }
     }
@@ -75,8 +95,9 @@ async fn vpc_ipv4(
     txn: &mut PgConnection,
     instance: &InstanceSnapshot,
     vpc_id: VpcId,
+    in_vpc: &mut HashMap<NetworkSegmentId, bool>,
 ) -> Result<Option<IpAddr>, CarbideError> {
-    Ok(interface_in_vpc(txn, instance, vpc_id)
+    Ok(interface_in_vpc_with(txn, instance, vpc_id, in_vpc)
         .await?
         .and_then(|interface| interface.ip_addrs.values().copied().find(IpAddr::is_ipv4)))
 }
@@ -158,7 +179,8 @@ pub(crate) async fn allocate_link(
 /// Returns the 1:1 translations of the VPC's public IPs, ordered by address:
 /// those that target `instance` when one is given, every one with a target
 /// otherwise. A public IP is left out while its target has no IPv4 address in
-/// the VPC, and so is an IPv6 public IP.
+/// the VPC, and so is an IPv6 public IP, a deleted one and one whose address a
+/// hold still waits on.
 pub(crate) async fn public_ip_mappings(
     txn: &mut PgConnection,
     vpc_id: VpcId,
@@ -177,35 +199,63 @@ pub(crate) async fn public_ip_mappings(
         return Ok(Vec::new());
     }
     let mut public_ips = db::public_ip::find_by_ids(&mut *txn, &ids).await?;
+    // A deleted public IP is rendered nowhere. Without a target or with an IPv6 address there is
+    // nothing to translate.
+    public_ips.retain(|public_ip| {
+        public_ip.deleted.is_none()
+            && public_ip.config.target_instance_id.is_some()
+            && public_ip.config.address.is_ipv4()
+    });
+    // An address taken again stays out until the DPUs that had it from the deleted public IP
+    // dropped it, so two DPUs never translate it at once.
+    let addresses: Vec<_> = public_ips
+        .iter()
+        .map(|public_ip| public_ip.config.address)
+        .collect();
+    let held = db::public_address_hold::held_addresses(&mut *txn, &addresses).await?;
+    public_ips.retain(|public_ip| !held.contains(&public_ip.config.address));
     public_ips.sort_by_key(|public_ip| public_ip.config.address);
-    let mut mappings = Vec::new();
-    for public_ip in public_ips {
-        let Some(target_instance_id) = public_ip.config.target_instance_id else {
-            continue;
-        };
-        if !public_ip.config.address.is_ipv4() {
-            continue;
+
+    // The private side of each translation is the target's IPv4 address in the VPC, looked up
+    // once per target. A GW DPU renders every public IP of the VPC, so their targets are loaded
+    // in one query.
+    let mut in_vpc = HashMap::new();
+    let mut private_addresses: HashMap<InstanceId, Option<IpAddr>> = HashMap::new();
+    match instance {
+        Some(instance) => {
+            let address = vpc_ipv4(&mut *txn, instance, vpc_id, &mut in_vpc).await?;
+            private_addresses.insert(instance.id, address);
         }
-        let fetched;
-        let target = match instance {
-            Some(instance) => instance,
-            None => match db::instance::find_by_id(&mut *txn, target_instance_id).await? {
-                Some(found) => {
-                    fetched = found;
-                    &fetched
-                }
-                None => continue,
-            },
-        };
-        if let Some(private_address) = vpc_ipv4(&mut *txn, target, vpc_id).await? {
-            mappings.push(rpc::PublicIpMapping {
+        None => {
+            let mut target_ids: Vec<InstanceId> = public_ips
+                .iter()
+                .filter_map(|public_ip| public_ip.config.target_instance_id)
+                .collect();
+            target_ids.sort();
+            target_ids.dedup();
+            let targets = db::instance::find(
+                &mut *txn,
+                ObjectColumnFilter::List(db::instance::IdColumn, &target_ids),
+            )
+            .await?;
+            for target in &targets {
+                let address = vpc_ipv4(&mut *txn, target, vpc_id, &mut in_vpc).await?;
+                private_addresses.insert(target.id, address);
+            }
+        }
+    }
+    Ok(public_ips
+        .into_iter()
+        .filter_map(|public_ip| {
+            let target_instance_id = public_ip.config.target_instance_id?;
+            let private_address = private_addresses.get(&target_instance_id).copied()??;
+            Some(rpc::PublicIpMapping {
                 id: Some(public_ip.id),
                 public_address: public_ip.config.address.ip().to_string(),
                 private_address: private_address.to_string(),
-            });
-        }
-    }
-    Ok(mappings)
+            })
+        })
+        .collect())
 }
 
 /// Builds the DPU's internet links, each with the one-to-one translations of

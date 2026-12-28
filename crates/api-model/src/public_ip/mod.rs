@@ -78,10 +78,16 @@ pub struct PublicIp {
     pub id: PublicIpId,
     pub config: PublicIpConfig,
     pub metadata: Metadata,
+    /// What the tenant reads: `deleting` from the delete request on.
     pub status: PublicIpStatus,
-    /// When the controller last moved `status.state`. The object's `version` does not move with
-    /// it.
+    /// The state only the controller writes. It reaches `deleting` on the controller's pass after
+    /// the delete request.
+    pub controller_state: PublicIpState,
+    /// When the controller last moved `controller_state`. The object's `version` does not move
+    /// with it.
     pub state_version: ConfigVersion,
+    /// When the public IP was deleted. The row stays until every DPU that rendered it dropped it.
+    pub deleted: Option<DateTime<Utc>>,
     pub version: ConfigVersion,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -143,12 +149,19 @@ impl<'r> FromRow<'r, PgRow> for PublicIp {
             target_instance_id: row.try_get("target_instance_id")?,
             release_with_instance: row.try_get("release_with_instance")?,
         };
-        let state: PublicIpState = row.try_get("state")?;
+        let controller_state: PublicIpState = row.try_get("state")?;
+        let deleted: Option<DateTime<Utc>> = row.try_get("deleted")?;
+        let state = match deleted {
+            Some(_) => PublicIpState::Deleting,
+            None => controller_state,
+        };
         let outcome: Option<sqlx::types::Json<PersistentStateHandlerOutcome>> =
             row.try_get("controller_state_outcome")?;
         // The controller's last pass says why the public IP waits. Before its first pass only
-        // what the row itself shows is known.
+        // what the row itself shows is known, and a pass from before the delete says nothing
+        // about it.
         let message = match outcome.map(|outcome| outcome.0) {
+            _ if deleted.is_some() && controller_state != PublicIpState::Deleting => String::new(),
             Some(PersistentStateHandlerOutcome::Wait { reason, .. }) => reason,
             Some(PersistentStateHandlerOutcome::Error { err, .. }) => err,
             Some(_) => String::new(),
@@ -171,7 +184,9 @@ impl<'r> FromRow<'r, PgRow> for PublicIp {
                 labels: labels.0,
             },
             status: PublicIpStatus { state, message },
+            controller_state,
             state_version: row.try_get("controller_state_version")?,
+            deleted,
             version: row.try_get("version")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,

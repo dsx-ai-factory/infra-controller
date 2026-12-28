@@ -21,9 +21,13 @@
 //! locks the DPU's row before it reads what goes into the rows, so a change
 //! that commits after the lock is always in a later number.
 
+use std::collections::HashMap;
+
 use carbide_uuid::machine::DpuMachineId;
+use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 
+use crate::db_read::DbReader;
 use crate::{DatabaseError, DatabaseResult};
 
 /// The number and digest Core last sent a DPU.
@@ -78,23 +82,105 @@ pub async fn settle(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
-/// Records that the DPU applied `applied`, if that is the number Core would send it now, and
-/// returns whether it was. A report against an older number describes rows the DPU no longer
-/// gets and is not stored.
+/// Records that the DPU applied `applied`, if that is the number Core would send it now. Returns
+/// `None` when it is not: a report against an older number describes rows the DPU no longer gets
+/// and is not stored. Otherwise returns whether the DPU had not reported `applied` before, which
+/// is the only time something released can be let go. A DPU recorded as fenced that applies the
+/// current number is back, so its fence is cleared.
 pub async fn record_applied(
     txn: &mut PgConnection,
     dpu_machine_id: &DpuMachineId,
     applied: i64,
-) -> DatabaseResult<bool> {
-    let query = "UPDATE dpu_gw_configs
-        SET applied_version = $2, reported_at = now(), updated_at = now()
-        WHERE dpu_machine_id = $1 AND version = $2";
-    sqlx::query(query)
+) -> DatabaseResult<Option<bool>> {
+    let query = "UPDATE dpu_gw_configs config
+        SET applied_version = $2, reported_at = now(), fenced_at = NULL, updated_at = now()
+        FROM (SELECT applied_version FROM dpu_gw_configs
+            WHERE dpu_machine_id = $1 FOR UPDATE) previous
+        WHERE config.dpu_machine_id = $1 AND config.version = $2
+        RETURNING previous.applied_version IS DISTINCT FROM $2";
+    sqlx::query_scalar(query)
         .bind(dpu_machine_id)
         .bind(applied)
+        .fetch_optional(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// Whether Core ever sent the DPU GW rows. A DPU that left the GW DPUs keeps getting a number,
+/// with no rows, so it can report that it dropped what it had.
+pub async fn exists(db: impl DbReader<'_>, dpu_machine_id: &DpuMachineId) -> DatabaseResult<bool> {
+    let query = "SELECT EXISTS (SELECT 1 FROM dpu_gw_configs WHERE dpu_machine_id = $1)";
+    sqlx::query_scalar(query)
+        .bind(dpu_machine_id)
+        .fetch_one(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// Locks the rows of the DPUs a release waits for and returns the number each has now: those of
+/// `dpus` that reported an applied number and are not fenced. A DPU that never reported renders
+/// no GW object and is not waited for. Their digests are cleared, so the next rows each one
+/// fetches carry a later number even when they did not change.
+///
+/// A build locks the same row before it reads what goes into the rows. If a build got there
+/// first, the number returned is the one it settled, which may still carry the released object;
+/// any build after the release goes without it. So a DPU that applied a later number dropped it.
+pub async fn lock_waited(
+    txn: &mut PgConnection,
+    dpus: &[DpuMachineId],
+) -> DatabaseResult<HashMap<DpuMachineId, i64>> {
+    if dpus.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let query = "SELECT dpu_machine_id, version FROM dpu_gw_configs
+        WHERE dpu_machine_id = ANY($1) AND applied_version IS NOT NULL AND fenced_at IS NULL
+        ORDER BY dpu_machine_id FOR UPDATE";
+    let waited: Vec<(DpuMachineId, i64)> = sqlx::query_as(query)
+        .bind(dpus)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if waited.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let locked: Vec<DpuMachineId> = waited.iter().map(|(dpu, _)| *dpu).collect();
+    let query = "UPDATE dpu_gw_configs SET digest = '', updated_at = now()
+        WHERE dpu_machine_id = ANY($1)";
+    sqlx::query(query)
+        .bind(locked)
         .execute(txn)
         .await
-        .map(|result| result.rows_affected() == 1)
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(waited.into_iter().collect())
+}
+
+/// Locks the DPU's row and returns when it last reported an applied number. `None` when Core
+/// never sent it GW rows.
+pub async fn lock_reported_at(
+    txn: &mut PgConnection,
+    dpu_machine_id: &DpuMachineId,
+) -> DatabaseResult<Option<Option<DateTime<Utc>>>> {
+    let query = "SELECT reported_at FROM dpu_gw_configs WHERE dpu_machine_id = $1 FOR UPDATE";
+    sqlx::query_scalar(query)
+        .bind(dpu_machine_id)
+        .fetch_optional(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// Records the DPU as fenced: powered off or cut off from its uplinks. Releases made from now
+/// on do not wait for it.
+pub async fn record_fenced(
+    txn: &mut PgConnection,
+    dpu_machine_id: &DpuMachineId,
+) -> DatabaseResult<()> {
+    let query = "UPDATE dpu_gw_configs SET fenced_at = now(), updated_at = now()
+        WHERE dpu_machine_id = $1";
+    sqlx::query(query)
+        .bind(dpu_machine_id)
+        .execute(txn)
+        .await
+        .map(|_| ())
         .map_err(|error| DatabaseError::query(query, error))
 }
 
@@ -139,8 +225,10 @@ mod tests {
         let mut txn = crate::Transaction::begin(&pool).await?;
         let locked = lock(txn.as_pgconn(), &dpu).await?;
         assert_eq!(settle(txn.as_pgconn(), &dpu, &locked, "a").await?, 2);
-        assert!(!record_applied(txn.as_pgconn(), &dpu, 1).await?);
-        assert!(record_applied(txn.as_pgconn(), &dpu, 2).await?);
+        assert_eq!(record_applied(txn.as_pgconn(), &dpu, 1).await?, None);
+        assert_eq!(record_applied(txn.as_pgconn(), &dpu, 2).await?, Some(true));
+        // The same number again is stored and lets nothing go.
+        assert_eq!(record_applied(txn.as_pgconn(), &dpu, 2).await?, Some(false));
         txn.commit().await?;
 
         let (applied, reported): (Option<i64>, bool) = sqlx::query_as(

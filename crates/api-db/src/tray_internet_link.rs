@@ -139,44 +139,102 @@ pub async fn allocate(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
-/// Frees the instance's links for the VPC once no public IP of the VPC targets
-/// the instance. Call it after deleting a public IP, in the same transaction.
-/// Returns how many links were freed.
+/// Releases the instance's link for the VPC once no public IP of the VPC that is not deleted
+/// targets the instance. Call it after deleting a public IP, in the same transaction. Returns
+/// how many links were released.
 pub async fn release_if_unused(
     txn: &mut PgConnection,
     vpc_id: VpcId,
     instance_id: InstanceId,
-) -> DatabaseResult<u64> {
+) -> DatabaseResult<usize> {
     lock(txn).await?;
 
-    let query = "DELETE FROM tray_internet_links link
-        WHERE link.vpc_id = $1 AND link.instance_id = $2
+    let query = "SELECT link.id, link.dpu_machine_id FROM tray_internet_links link
+        WHERE link.vpc_id = $1 AND link.instance_id = $2 AND link.released_version IS NULL
             AND NOT EXISTS (SELECT 1 FROM public_ips
                 WHERE public_ips.vpc_id = link.vpc_id
-                    AND public_ips.target_instance_id = link.instance_id)";
-    sqlx::query(query)
+                    AND public_ips.target_instance_id = link.instance_id
+                    AND public_ips.deleted IS NULL)";
+    let links = sqlx::query_as(query)
         .bind(vpc_id)
         .bind(instance_id)
-        .execute(txn)
+        .fetch_all(&mut *txn)
         .await
-        .map(|result| result.rows_affected())
-        .map_err(|error| DatabaseError::query(query, error))
+        .map_err(|error| DatabaseError::query(query, error))?;
+    release(txn, links).await
 }
 
-/// Frees every link of the instance. Public IPs that target the instance stay
-/// reserved.
+/// Releases every link of the instance. Public IPs that target the instance stay reserved.
 pub async fn release_for_instance(
     txn: &mut PgConnection,
     instance_id: InstanceId,
-) -> DatabaseResult<u64> {
+) -> DatabaseResult<usize> {
     lock(txn).await?;
 
-    let query = "DELETE FROM tray_internet_links WHERE instance_id = $1";
-    sqlx::query(query)
+    let query = "SELECT id, dpu_machine_id FROM tray_internet_links
+        WHERE instance_id = $1 AND released_version IS NULL";
+    let links = sqlx::query_as(query)
         .bind(instance_id)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    release(txn, links).await
+}
+
+/// Releases `links`. A link whose DPU is waited for (see
+/// [`crate::dpu_gw_config::lock_waited`]) keeps its row, VLAN and /31 with the DPU's current
+/// number until the DPU applied a later one: two links with one /31 would give the leaf two
+/// peers at one address. The others go at once.
+async fn release(txn: &mut PgConnection, links: Vec<(i64, DpuMachineId)>) -> DatabaseResult<usize> {
+    if links.is_empty() {
+        return Ok(0);
+    }
+    let dpus: Vec<DpuMachineId> = links.iter().map(|(_, dpu)| *dpu).collect();
+    let waited = crate::dpu_gw_config::lock_waited(&mut *txn, &dpus).await?;
+    let (mut held, mut held_versions, mut gone) = (Vec::new(), Vec::new(), Vec::new());
+    for (id, dpu) in &links {
+        match waited.get(dpu) {
+            Some(version) => {
+                held.push(*id);
+                held_versions.push(*version);
+            }
+            None => gone.push(*id),
+        }
+    }
+    let query = "UPDATE tray_internet_links link SET released_version = released.version
+        FROM UNNEST($1::bigint[], $2::bigint[]) AS released(id, version)
+        WHERE link.id = released.id";
+    sqlx::query(query)
+        .bind(held)
+        .bind(held_versions)
+        .execute(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    let query = "DELETE FROM tray_internet_links WHERE id = ANY($1)";
+    sqlx::query(query)
+        .bind(gone)
         .execute(txn)
         .await
-        .map(|result| result.rows_affected())
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(links.len())
+}
+
+/// Removes the DPU's released links: those released below `applied`, the GW config version it
+/// just applied, or all of them when it is fenced (`None`).
+pub async fn remove_released(
+    txn: &mut PgConnection,
+    dpu_machine_id: &DpuMachineId,
+    applied: Option<i64>,
+) -> DatabaseResult<()> {
+    let query = "DELETE FROM tray_internet_links
+        WHERE dpu_machine_id = $1 AND released_version IS NOT NULL
+            AND ($2::bigint IS NULL OR released_version < $2)";
+    sqlx::query(query)
+        .bind(dpu_machine_id)
+        .bind(applied)
+        .execute(txn)
+        .await
+        .map(|_| ())
         .map_err(|error| DatabaseError::query(query, error))
 }
 
@@ -403,8 +461,8 @@ mod tests {
 
         // The public IP still targets the instance in the first VPC.
         assert_eq!(release_if_unused(conn, vpc_a, instance).await?, 0);
-        // It goes and the link goes with it. The second VPC's link stays.
-        crate::public_ip::delete(&mut *conn, first).await?;
+        // It is deleted and the link goes with it. The second VPC's link stays.
+        crate::public_ip::mark_deleted(&mut *conn, first).await?;
         assert_eq!(release_if_unused(conn, vpc_a, instance).await?, 1);
         assert_eq!(release_if_unused(conn, vpc_a, instance).await?, 0);
         let left = find_for_dpu(&mut *conn, &dpu_a).await?;

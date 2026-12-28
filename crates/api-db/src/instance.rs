@@ -2469,7 +2469,8 @@ async fn delete_instance_records(
 
     instance_address::delete(&mut *txn, instance_id).await?;
     // Public IPs created to be released with the instance go with it. Others that target it
-    // stay reserved.
+    // stay reserved. The link lock comes before the public IP pool lock, as in a create.
+    crate::tray_internet_link::lock(&mut *txn).await?;
     crate::public_ip::release_for_instance(&mut *txn, instance_id).await?;
     // The links carry this instance's public IPs only, so the DPU must not keep them for the
     // next instance.

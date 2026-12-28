@@ -19,9 +19,9 @@ use carbide_uuid::public_ip::PublicIpId;
 use carbide_uuid::vpc::VpcId;
 use rpc::forge::forge_server::Forge;
 use rpc::forge::{
-    GwSlotConfig as RpcGwSlotConfig, ManagedHostNetworkConfigRequest,
-    ManagedHostNetworkConfigResponse, Metadata, PublicIpCreationRequest, PublicIpDeletionRequest,
-    VpcPrefixConfig, VpcPrefixCreationRequest, VpcVirtualizationType,
+    GwObjectState, GwSlotConfig as RpcGwSlotConfig, ManagedHostNetworkConfigRequest,
+    ManagedHostNetworkConfigResponse, MarkDpuFencedRequest, Metadata, PublicIpCreationRequest,
+    PublicIpDeletionRequest, VpcPrefixConfig, VpcPrefixCreationRequest, VpcVirtualizationType,
 };
 use tonic::{Code, Request};
 
@@ -32,8 +32,8 @@ use crate::test_support::network_segment::{
 };
 use crate::tests::common::api_fixtures::tenant::create_fixture_tenant;
 use crate::tests::common::api_fixtures::{
-    TestEnv, TestEnvOverrides, TestManagedHost, create_managed_host,
-    create_test_env_with_overrides, get_config,
+    GwReport, TestEnv, TestEnvOverrides, TestManagedHost, create_managed_host,
+    create_test_env_with_overrides, get_config, network_configured_with_gw_report,
 };
 use crate::tests::common::rpc_builder::VpcCreationRequest;
 
@@ -442,5 +442,68 @@ async fn site_pools_stay_out_of_every_vpc(
         .expect_err("the prefix covers the public IP pool");
     assert_eq!(error.code(), Code::InvalidArgument, "{error}");
     assert!(error.message().contains("public_ip_pool"), "{error}");
+    Ok(())
+}
+
+/// The GW slots `host`'s DPU holds, released ones included.
+async fn slot_count(env: &TestEnv, host: &TestManagedHost) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM gw_slot_assignments WHERE gw_dpu_machine_id = $1")
+        .bind(host.dpu().id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap()
+}
+
+async fn applied(env: &TestEnv, host: &TestManagedHost) {
+    network_configured_with_gw_report(
+        env,
+        &host.dpu().id,
+        GwReport {
+            state: GwObjectState::Ready,
+            message: String::new(),
+            applied_version: None,
+        },
+    )
+    .await;
+}
+
+/// A GW DPU taken out of the configuration keeps its slots until it applied a config without
+/// them, so the VPC's addresses never move while it may still announce them.
+#[crate::sqlx_test]
+async fn a_gw_dpu_taken_out_of_the_configuration_keeps_its_slots_until_it_dropped_them(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = gw_env(pool).await;
+    let (vpc_1, _) = fnn_vpc(&env, "vpc 1", 0).await;
+    let (a1, a2) = (
+        create_managed_host(&env).await,
+        create_managed_host(&env).await,
+    );
+    let both = with_gw_dpus(
+        &env,
+        vec![gw_dpu(&a1, "a", &[3001]), gw_dpu(&a2, "a", &[3001])],
+    )
+    .await;
+    create_public_ip(&both, vpc_1, None).await?;
+    applied(&both, &a1).await;
+
+    let refused = both
+        .api
+        .mark_dpu_fenced(Request::new(MarkDpuFencedRequest {
+            dpu_machine_id: Some(a1.dpu().id.into()),
+        }))
+        .await
+        .expect_err("a1 is still listed");
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+    assert!(refused.message().contains("listed in gw_dpus"), "{refused}");
+
+    let left = with_gw_dpus(&both, vec![gw_dpu(&a2, "a", &[3001])]).await;
+    apply_site_config(&left.api).await?;
+    assert!(carried(&left, &a1).await.is_empty());
+    assert_eq!(slot_count(&left, &a1).await, 1);
+
+    applied(&left, &a1).await;
+    assert_eq!(slot_count(&left, &a1).await, 0);
+    assert_eq!(carried(&left, &a2).await, vec![(vpc_1.to_string(), 3001)]);
     Ok(())
 }

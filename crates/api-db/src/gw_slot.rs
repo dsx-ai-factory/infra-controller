@@ -157,16 +157,90 @@ pub async fn assign(txn: &mut PgConnection, assignment: &GwSlotAssignment) -> Da
         .map_err(|error| DatabaseError::query(query, error))
 }
 
-/// Frees the VPC's internet slots. Returns how many were freed.
-pub async fn release_internet(txn: &mut PgConnection, vpc_id: VpcId) -> DatabaseResult<u64> {
+/// Releases the VPC's internet slots. Returns how many were released.
+pub async fn release_internet(txn: &mut PgConnection, vpc_id: VpcId) -> DatabaseResult<usize> {
     lock(txn).await?;
-    let query = "DELETE FROM gw_slot_assignments WHERE vpc_id = $1 AND kind = $2";
-    sqlx::query(query)
+    let query = "SELECT id, gw_dpu_machine_id FROM gw_slot_assignments
+        WHERE vpc_id = $1 AND kind = $2 AND released_version IS NULL";
+    let slots = sqlx::query_as(query)
         .bind(vpc_id)
         .bind(GwSlotKind::Internet)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    release(txn, slots).await
+}
+
+/// Releases the slots of GW DPUs that are not in `configured`. Such a DPU gets no GW rows from
+/// now on and keeps its slots until it applied a config without them.
+pub async fn release_unconfigured(
+    txn: &mut PgConnection,
+    configured: &[DpuMachineId],
+) -> DatabaseResult<usize> {
+    lock(txn).await?;
+    let query = "SELECT id, gw_dpu_machine_id FROM gw_slot_assignments
+        WHERE released_version IS NULL AND NOT (gw_dpu_machine_id = ANY($1))";
+    let slots = sqlx::query_as(query)
+        .bind(configured)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    release(txn, slots).await
+}
+
+/// Releases `slots`. A slot whose GW DPU is waited for (see
+/// [`crate::dpu_gw_config::lock_waited`]) stays taken with the DPU's current number until the DPU
+/// applied a later one. The others go at once.
+async fn release(txn: &mut PgConnection, slots: Vec<(i64, DpuMachineId)>) -> DatabaseResult<usize> {
+    if slots.is_empty() {
+        return Ok(0);
+    }
+    let dpus: Vec<DpuMachineId> = slots.iter().map(|(_, dpu)| *dpu).collect();
+    let waited = crate::dpu_gw_config::lock_waited(&mut *txn, &dpus).await?;
+    let (mut held, mut held_versions, mut gone) = (Vec::new(), Vec::new(), Vec::new());
+    for (id, dpu) in &slots {
+        match waited.get(dpu) {
+            Some(version) => {
+                held.push(*id);
+                held_versions.push(*version);
+            }
+            None => gone.push(*id),
+        }
+    }
+    let query = "UPDATE gw_slot_assignments slot SET released_version = released.version
+        FROM UNNEST($1::bigint[], $2::bigint[]) AS released(id, version)
+        WHERE slot.id = released.id";
+    sqlx::query(query)
+        .bind(held)
+        .bind(held_versions)
+        .execute(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    let query = "DELETE FROM gw_slot_assignments WHERE id = ANY($1)";
+    sqlx::query(query)
+        .bind(gone)
         .execute(txn)
         .await
-        .map(|result| result.rows_affected())
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(slots.len())
+}
+
+/// Removes the GW DPU's released slots: those released below `applied`, the GW config version
+/// it just applied, or all of them when it is fenced (`None`).
+pub async fn remove_released(
+    txn: &mut PgConnection,
+    dpu_machine_id: &DpuMachineId,
+    applied: Option<i64>,
+) -> DatabaseResult<()> {
+    let query = "DELETE FROM gw_slot_assignments
+        WHERE gw_dpu_machine_id = $1 AND released_version IS NOT NULL
+            AND ($2::bigint IS NULL OR released_version < $2)";
+    sqlx::query(query)
+        .bind(dpu_machine_id)
+        .bind(applied)
+        .execute(txn)
+        .await
+        .map(|_| ())
         .map_err(|error| DatabaseError::query(query, error))
 }
 

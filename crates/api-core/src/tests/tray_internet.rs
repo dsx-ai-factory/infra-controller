@@ -23,9 +23,10 @@ use rpc::common::{RouteTarget, RouteTargets};
 use rpc::forge::forge_server::Forge;
 use rpc::forge::{
     CreateTenantRequest, GwObjectState, ManagedHostNetworkConfigRequest,
-    ManagedHostNetworkConfigResponse, Metadata, PublicIpCreationRequest, PublicIpDeletionRequest,
-    PublicIpMapping, PublicIpState, PublicIpsByIdsRequest, VpcChangeRoutingProfileRequest,
-    VpcRoutingProfileOverrides, VpcUpdateRequest, VpcVirtualizationType,
+    ManagedHostNetworkConfigResponse, MarkDpuFencedRequest, Metadata, PublicIpCreationRequest,
+    PublicIpDeletionRequest, PublicIpMapping, PublicIpState, PublicIpsByIdsRequest,
+    VpcChangeRoutingProfileRequest, VpcRoutingProfileOverrides, VpcUpdateRequest,
+    VpcVirtualizationType,
 };
 use tonic::{Code, Request};
 
@@ -36,6 +37,7 @@ use crate::tests::common::api_fixtures::tenant::create_fixture_tenant;
 use crate::tests::common::api_fixtures::{
     GwReport, TestEnv, TestEnvOverrides, TestManagedHost, create_managed_host,
     create_test_env_with_overrides, get_config, network_configured_with_gw_report,
+    run_public_ip_controller,
 };
 use crate::tests::common::rpc_builder::VpcCreationRequest;
 
@@ -92,6 +94,25 @@ async fn fnn_segment(env: &TestEnv) -> (VpcId, NetworkSegmentId) {
         .expect("segment must belong to a VPC")
         .id;
     (vpc_id, segment_id)
+}
+
+/// A second FNN VPC with no segment: its segment prefix would overlap the first one's.
+async fn fnn_vpc(env: &TestEnv, name: &str) -> VpcId {
+    env.api
+        .create_vpc(
+            VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID)
+                .network_virtualization_type(VpcVirtualizationType::Fnn as i32)
+                .metadata(Metadata {
+                    name: name.to_string(),
+                    ..Default::default()
+                })
+                .tonic_request(),
+        )
+        .await
+        .expect("VPC create")
+        .into_inner()
+        .id
+        .expect("VPC id")
 }
 
 async fn dpu_config(env: &TestEnv, host: &TestManagedHost) -> ManagedHostNetworkConfigResponse {
@@ -185,26 +206,25 @@ async fn public_ip_status(env: &TestEnv, id: PublicIpId) -> (PublicIpState, Stri
     (status.state(), status.message)
 }
 
-/// Runs two passes: the processor requeues a transition at once, and the pass after it records
-/// why the object is in its new state.
-async fn run_public_ip_controller(env: &TestEnv) {
-    let mut controller = state_controller::controller::StateController::<
-        crate::public_ip_controller::PublicIpLifecycle,
-    >::builder()
-    .database(
-        env.pool.clone(),
-        env.api.work_lock_manager_handle.clone(),
-        &env.api.instrumentation,
-    )
-    .processor_id("public-ip-controller-test".to_string())
-    .services(std::sync::Arc::new(env.pool.clone()))
-    .state_handler(std::sync::Arc::new(
-        crate::public_ip_controller::PublicIpLifecycle::from_config(&env.api.runtime_config),
-    ))
-    .build_for_manual_iterations(tokio_util::sync::CancellationToken::new())
-    .unwrap();
-    controller.run_single_iteration_ext(true).await;
-    controller.run_single_iteration_ext(true).await;
+async fn mark_fenced(env: &TestEnv, host: &TestManagedHost) -> Result<(), tonic::Status> {
+    env.api
+        .mark_dpu_fenced(Request::new(MarkDpuFencedRequest {
+            dpu_machine_id: Some(host.dpu().id.into()),
+        }))
+        .await
+        .map(|_| ())
+}
+
+async fn public_ip_exists(env: &TestEnv, id: PublicIpId) -> bool {
+    !env.api
+        .find_public_ips_by_ids(Request::new(PublicIpsByIdsRequest {
+            public_ip_ids: vec![id],
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .public_ips
+        .is_empty()
 }
 
 fn reports(state: GwObjectState, message: &str) -> GwReport {
@@ -546,7 +566,9 @@ async fn a_vpc_with_a_public_ip_keeps_an_internet_routing_profile(
         "{error}"
     );
 
+    // The VPC keeps the profile while the public IP is deleting.
     delete_public_ip(&env, public_ip).await;
+    run_public_ip_controller(&env).await;
     let changed = env
         .api
         .change_vpc_routing_profile(to_internal())
@@ -593,6 +615,7 @@ async fn a_vpc_with_a_public_ip_cannot_override_its_route_target_imports(
     assert!(error.message().contains("route-target imports"), "{error}");
 
     delete_public_ip(&env, public_ip).await;
+    run_public_ip_controller(&env).await;
     env.api.update_vpc(import_a_route_target()).await?;
     Ok(())
 }
@@ -775,5 +798,266 @@ async fn a_public_ip_pending_too_long_says_so(
         public_ip_status(&env, reserved).await.1,
         "not attached to an instance"
     );
+    Ok(())
+}
+
+/// A deleted public IP reads deleting until its DPU applied a config without it. Its link keeps
+/// the VLAN and /31 until then.
+#[crate::sqlx_test]
+async fn a_deleted_public_ip_waits_for_its_dpu_to_drop_the_address(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = tray_env(pool, "198.51.100.0/29").await;
+    let (vpc_id, segment_id) = fnn_segment(&env).await;
+    let host = create_managed_host(&env).await;
+    let instance = host
+        .instance_builer(&env)
+        .tenant_org(FIXTURE_TENANT_ORG_ID)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let dpu = host.dpu().id;
+    let public_ip = create_public_ip(&env, vpc_id, "203.0.113.18/32", Some(instance.id)).await?;
+    network_configured_with_gw_report(&env, &dpu, reports(GwObjectState::Ready, "")).await;
+    let version = dpu_config(&env, &host).await.gw_config_version;
+
+    delete_public_ip(&env, public_ip).await;
+    assert_eq!(
+        public_ip_state(&env, public_ip).await,
+        PublicIpState::Deleting
+    );
+    // A second delete returns it as it is.
+    delete_public_ip(&env, public_ip).await;
+    run_public_ip_controller(&env).await;
+    assert_eq!(
+        public_ip_status(&env, public_ip).await,
+        (
+            PublicIpState::Deleting,
+            format!("waiting for DPU {dpu} to drop 203.0.113.18")
+        )
+    );
+    let config = dpu_config(&env, &host).await;
+    assert!(config.tray_internet_links.is_empty());
+    assert!(config.gw_config_version > version);
+    assert_eq!(link_count(&env).await, 1, "the released link stays taken");
+
+    network_configured_with_gw_report(&env, &dpu, reports(GwObjectState::Ready, "")).await;
+    run_public_ip_controller(&env).await;
+    assert!(!public_ip_exists(&env, public_ip).await);
+    assert_eq!(link_count(&env).await, 0);
+    Ok(())
+}
+
+/// A DPU that never reported an applied GW config renders no public IP, so a delete does not
+/// wait for it.
+#[crate::sqlx_test]
+async fn a_delete_does_not_wait_for_a_dpu_that_never_reported(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = tray_env(pool, "198.51.100.0/29").await;
+    let (vpc_id, segment_id) = fnn_segment(&env).await;
+    let host = create_managed_host(&env).await;
+    let instance = host
+        .instance_builer(&env)
+        .tenant_org(FIXTURE_TENANT_ORG_ID)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let public_ip = create_public_ip(&env, vpc_id, "203.0.113.18/32", Some(instance.id)).await?;
+    dpu_config(&env, &host).await;
+
+    delete_public_ip(&env, public_ip).await;
+    assert_eq!(link_count(&env).await, 0);
+    run_public_ip_controller(&env).await;
+    assert!(!public_ip_exists(&env, public_ip).await);
+    Ok(())
+}
+
+/// Another VPC cannot take a released address while the DPU may still translate it, nor for
+/// the reuse delay after that.
+#[crate::sqlx_test]
+async fn a_released_address_goes_to_no_other_vpc_until_its_hold_ends(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = tray_env(pool, "198.51.100.0/29").await;
+    let (vpc_id, segment_id) = fnn_segment(&env).await;
+    let other_vpc_id = fnn_vpc(&env, "other vpc").await;
+    let host = create_managed_host(&env).await;
+    let instance = host
+        .instance_builer(&env)
+        .tenant_org(FIXTURE_TENANT_ORG_ID)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let dpu = host.dpu().id;
+    let public_ip = create_public_ip(&env, vpc_id, "203.0.113.18/32", Some(instance.id)).await?;
+    network_configured_with_gw_report(&env, &dpu, reports(GwObjectState::Ready, "")).await;
+    delete_public_ip(&env, public_ip).await;
+
+    let refused = create_public_ip(&env, other_vpc_id, "203.0.113.18/32", None)
+        .await
+        .expect_err("the DPU may still translate the address");
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+    assert!(
+        refused.message().contains(
+            "address 203.0.113.18 was released a short while ago and cannot be taken yet"
+        ),
+        "{refused}"
+    );
+
+    // The DPU dropped it, and the reuse delay still applies.
+    network_configured_with_gw_report(&env, &dpu, reports(GwObjectState::Ready, "")).await;
+    let refused = create_public_ip(&env, other_vpc_id, "203.0.113.18/32", None)
+        .await
+        .expect_err("released less than public_address_reuse_delay ago");
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+
+    sqlx::query("UPDATE public_address_holds SET released_at = now() - interval '10 minutes'")
+        .execute(&env.pool)
+        .await?;
+    create_public_ip(&env, other_vpc_id, "203.0.113.18/32", None).await?;
+    Ok(())
+}
+
+/// The VPC that released an address takes it back at once. The new public IP stays out of the
+/// DPU's config until the DPU dropped the old one, so the two never translate at the same time.
+#[crate::sqlx_test]
+async fn the_vpc_that_released_an_address_takes_it_back_at_once(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = tray_env(pool, "198.51.100.0/29").await;
+    let (vpc_id, segment_id) = fnn_segment(&env).await;
+    let host = create_managed_host(&env).await;
+    let instance = host
+        .instance_builer(&env)
+        .tenant_org(FIXTURE_TENANT_ORG_ID)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let dpu = host.dpu().id;
+    let released = create_public_ip(&env, vpc_id, "203.0.113.18/32", Some(instance.id)).await?;
+    network_configured_with_gw_report(&env, &dpu, reports(GwObjectState::Ready, "")).await;
+    delete_public_ip(&env, released).await;
+
+    let retaken = create_public_ip(&env, vpc_id, "203.0.113.18/32", Some(instance.id)).await?;
+    run_public_ip_controller(&env).await;
+    assert_eq!(
+        public_ip_status(&env, retaken).await,
+        (
+            PublicIpState::Pending,
+            format!("waiting for DPU {dpu} to drop the address")
+        )
+    );
+    let config = dpu_config(&env, &host).await;
+    let [link] = config.tray_internet_links.as_slice() else {
+        panic!("the instance's DPU should have one internet link")
+    };
+    assert!(link.public_ips.is_empty());
+    assert_eq!(
+        link.slot
+            .as_ref()
+            .expect("the link's sub-interface")
+            .vlan_id,
+        2995,
+        "the released link keeps VLAN 2994 until the DPU moved past it"
+    );
+
+    network_configured_with_gw_report(&env, &dpu, reports(GwObjectState::Ready, "")).await;
+    let config = dpu_config(&env, &host).await;
+    assert_eq!(
+        config.tray_internet_links[0]
+            .public_ips
+            .iter()
+            .map(|mapping| mapping.id)
+            .collect::<Vec<_>>(),
+        vec![Some(retaken)]
+    );
+    run_public_ip_controller(&env).await;
+    assert!(!public_ip_exists(&env, released).await);
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn an_instance_delete_deletes_the_public_ips_released_with_it(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = tray_env(pool, "198.51.100.0/29").await;
+    let (vpc_id, segment_id) = fnn_segment(&env).await;
+    let host = create_managed_host(&env).await;
+    let instance = host
+        .instance_builer(&env)
+        .tenant_org(FIXTURE_TENANT_ORG_ID)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let dpu = host.dpu().id;
+    let public_ip = env
+        .api
+        .create_public_ip(Request::new(PublicIpCreationRequest {
+            id: None,
+            vpc_id: Some(vpc_id),
+            address: "203.0.113.18/32".to_string(),
+            target_instance_id: Some(instance.id),
+            release_with_instance: true,
+            metadata: Some(Metadata {
+                name: "released with its instance".to_string(),
+                ..Default::default()
+            }),
+            tenant_organization_id: FIXTURE_TENANT_ORG_ID.to_string(),
+        }))
+        .await?
+        .into_inner()
+        .id
+        .expect("public IP id");
+    network_configured_with_gw_report(&env, &dpu, reports(GwObjectState::Ready, "")).await;
+
+    host.delete_instance(&env, instance.id).await;
+    run_public_ip_controller(&env).await;
+    assert_eq!(
+        public_ip_status(&env, public_ip).await,
+        (
+            PublicIpState::Deleting,
+            format!("waiting for DPU {dpu} to drop 203.0.113.18")
+        )
+    );
+    network_configured_with_gw_report(&env, &dpu, reports(GwObjectState::Ready, "")).await;
+    run_public_ip_controller(&env).await;
+    assert!(!public_ip_exists(&env, public_ip).await);
+    Ok(())
+}
+
+/// A DPU that is powered off never reports again. Once the operator records it fenced, nothing
+/// waits for it.
+#[crate::sqlx_test]
+async fn a_fenced_dpu_is_no_longer_waited_for(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = tray_env(pool, "198.51.100.0/29").await;
+    let (vpc_id, segment_id) = fnn_segment(&env).await;
+    let host = create_managed_host(&env).await;
+    let instance = host
+        .instance_builer(&env)
+        .tenant_org(FIXTURE_TENANT_ORG_ID)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let dpu = host.dpu().id;
+    let public_ip = create_public_ip(&env, vpc_id, "203.0.113.18/32", Some(instance.id)).await?;
+    network_configured_with_gw_report(&env, &dpu, reports(GwObjectState::Ready, "")).await;
+    delete_public_ip(&env, public_ip).await;
+
+    let refused = mark_fenced(&env, &host)
+        .await
+        .expect_err("the DPU reported a moment ago");
+    assert_eq!(refused.code(), Code::FailedPrecondition, "{refused}");
+    assert!(refused.message().contains("reported at"), "{refused}");
+
+    sqlx::query("UPDATE dpu_gw_configs SET reported_at = now() - interval '10 minutes'")
+        .execute(&env.pool)
+        .await?;
+    mark_fenced(&env, &host).await?;
+    run_public_ip_controller(&env).await;
+    assert!(!public_ip_exists(&env, public_ip).await);
+    assert_eq!(link_count(&env).await, 0);
     Ok(())
 }

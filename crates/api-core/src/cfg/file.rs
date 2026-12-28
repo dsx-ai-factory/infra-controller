@@ -399,6 +399,16 @@ pub struct CarbideConfig {
     )]
     pub gw_report_stale_after: std::time::Duration,
 
+    /// How long a released public address stays away from other VPCs, counted from the release.
+    /// It also stays away while a DPU that rendered it has not applied a config without it.
+    /// Default is 5m.
+    #[serde(
+        default = "default_public_address_reuse_delay",
+        deserialize_with = "deserialize_duration",
+        serialize_with = "as_std_duration"
+    )]
+    pub public_address_reuse_delay: std::time::Duration,
+
     /// An ASN allocated for tenants to use
     /// when they peer with the DPU.
     /// If configured, the DPU will expect the host
@@ -3519,6 +3529,10 @@ fn default_gw_max_vpcs_per_dpu() -> u32 {
 
 fn default_gw_report_stale_after() -> std::time::Duration {
     std::time::Duration::from_secs(3 * 60)
+}
+
+fn default_public_address_reuse_delay() -> std::time::Duration {
+    std::time::Duration::from_secs(5 * 60)
 }
 
 /// A sub-interface of a GW DPU uplink that the operator provisions once,

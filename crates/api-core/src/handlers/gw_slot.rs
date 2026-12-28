@@ -270,15 +270,7 @@ pub(crate) async fn release_internet_slots_if_unused(
     vpc_id: VpcId,
 ) -> CarbideResult<()> {
     db::gw_slot::lock(&mut *txn).await?;
-    let public_ips = db::public_ip::find_ids(
-        &mut *txn,
-        model::public_ip::PublicIpSearchFilter {
-            vpc_id: Some(vpc_id),
-            ..Default::default()
-        },
-    )
-    .await?;
-    if public_ips.is_empty() {
+    if !db::public_ip::vpc_has_public_ips(&mut *txn, vpc_id).await? {
         db::gw_slot::release_internet(&mut *txn, vpc_id).await?;
     }
     Ok(())
@@ -376,6 +368,14 @@ pub(crate) async fn apply_site_config(api: &Api) -> CarbideResult<()> {
             )));
         }
     }
+    // A GW DPU taken out of the configuration keeps its slots until it applied a config
+    // without them, so the addresses it announced do not move to another VPC first.
+    let configured = config
+        .gw_dpus
+        .iter()
+        .map(gw_dpu_id)
+        .collect::<CarbideResult<Vec<_>>>()?;
+    db::gw_slot::release_unconfigured(&mut txn, &configured).await?;
     if config.gw_dpus.is_empty() {
         return Ok(txn.commit().await?);
     }
