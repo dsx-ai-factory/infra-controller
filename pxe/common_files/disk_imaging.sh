@@ -39,8 +39,11 @@ serial_port_num=
 log_output=
 forge_test_user=
 forge_test_pass=
+cloud_init_url=
 update_grub_template="yes"
 update_grub_cfg="yes"
+expand_rootfs="yes"
+create_efi_entry="yes"
 
 # Apply common curl options and TLS policy to all downloads.
 function configure_curl_args() {
@@ -321,17 +324,21 @@ function resolve_esp_partition() {
 	# directly via sgdisk rather than relying on blkid's label cache, which
 	# can be stale right after a raw qemu-img write onto a previously-used
 	# (reprovisioned) disk.
-	disk=$1
-	part_num=$(sgdisk -p "$disk" 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="EF00") {print $1; exit}}')
-	if [ -z "$part_num" ]; then
+	# sgdisk -p converts an MBR table in memory and reports type 0xEF as
+	# EF00, so it exits 0 for MBR and blank disks as well as GPT.
+	local disk=$1 table part_num status=0
+	table=$(sgdisk -p "$disk") || status=$?
+	if [[ "$status" != 0 ]]; then
+		echo "Failed to read the partition table on $disk (sgdisk exited $status)" | tee "$log_output" >&2
 		return 1
 	fi
-	is_nvme=$(echo "$disk" | grep nvme)
-	if [ ! -z "$is_nvme" ]; then
-		echo "$disk"p"$part_num"
-	else
-		echo "$disk""$part_num"
+	part_num=$(awk '$1 ~ /^[0-9]+$/ && $6 == "EF00" {print $1}' <<< "$table")
+	[[ -n "$part_num" ]] || return 0
+	if [[ "$part_num" == *$'\n'* ]]; then
+		echo "Multiple EFI system partitions on $disk (${part_num//$'\n'/, }); using partition ${part_num%%$'\n'*}. Set efifs_uuid to select another." | tee "$log_output" >&2
+		part_num=${part_num%%$'\n'*}
 	fi
+	partition_on_disk "$disk" "$part_num"
 }
 
 function device_is_on_disk() {
@@ -477,12 +484,20 @@ function get_root_dev() {
 		echo "rootfs_uuid not specified and rootfs_label not determined" | tee "$log_output"
 		echo "skipping root device changes" | tee "$log_output"
 	fi
+}
+
+# Resolve the ESP even when the guest root cannot be assembled by the imager.
+function get_efi_dev() {
+	efi_dev=
+	if [[ -n "$efifs_uuid" ]]; then
+		efi_dev=$(resolve_device_on_disk UUID "$efifs_uuid" "$image_disk") || return 1
+		return 0
+	fi
 	if [ ! -z "$efi_label" ]; then
 		efi_dev=$(resolve_device_on_disk LABEL "$efi_label" "$image_disk") || efi_dev=
 	fi
-	if [ -z "$efi_dev" ] && [ ! -z "$image_disk" ]; then
-		echo "EFI partition not found by label [$efi_label]; falling back to GPT partition type EF00 (EFI System Partition) on $image_disk" | tee "$log_output"
-		efi_dev=$(resolve_esp_partition "$image_disk")
+	if [[ -z "$efi_dev" ]]; then
+		efi_dev=$(resolve_esp_partition "$image_disk") || return 1
 	fi
 	return 0
 }
@@ -868,13 +883,12 @@ function check_update_grub_menu_mount() {
 	return 0
 }
 
-function unmount_grub_esp() {
+function unmount_esp() {
 	umount "$1" 2>&1 | tee "$log_output"
 	return "${PIPESTATUS[0]}"
 }
 
 function modify_grub_cfg() {
-	local efi_status
 	local grub_cfg_status
 	local update_grub_boot_mounted= boot_umount_status=0 esp_umount_status=0
 	local boot_part= boot_part_source= boot_type= boot_options= guest_fstab=
@@ -929,16 +943,13 @@ function modify_grub_cfg() {
 		fi
 		if [ -z "$grub_cfg" ]; then
 			echo "grub.cfg not found" | tee $log_output
-			unmount_grub_esp "$efi_mountpoint" || esp_umount_status=$?
+			unmount_esp "$efi_mountpoint" || esp_umount_status=$?
 			if mountpoint -q /mnt/boot; then
 				umount /mnt/boot 2>&1 | tee "$log_output"
 				boot_umount_status=${PIPESTATUS[0]}
 			fi
-			if [[ -n "$guest_fstab" ]]; then
-				[[ "$esp_umount_status" -eq 0 ]] || return "$esp_umount_status"
-				return "$boot_umount_status"
-			fi
-			return 0
+			[[ "$esp_umount_status" -eq 0 ]] || return "$esp_umount_status"
+			return "$boot_umount_status"
 		fi
 	fi
 	mount -o bind /dev /mnt/dev
@@ -975,16 +986,7 @@ function modify_grub_cfg() {
 		echo "Cannot run update-grub in the guest" | tee "$log_output" >&2
 		grub_cfg_status=127
 	fi
-	efi_status=0
-	if [[ -n "$grub2" || "$grub_cfg_status" -eq 0 ]]; then
-		create_efi_boot_entry "$efi_mountpoint"
-		efi_status=$?
-		if [ "$efi_status" -eq 0 ]; then
-			set_boot_order
-			efi_status=$?
-		fi
-	fi
-	unmount_grub_esp "$efi_mountpoint" || esp_umount_status=$?
+	unmount_esp "$efi_mountpoint" || esp_umount_status=$?
 	if [ -n "$update_grub_boot_mounted" ]; then
 		chroot /mnt umount /boot || boot_umount_status=$?
 	fi
@@ -997,13 +999,11 @@ function modify_grub_cfg() {
 	if [ "$grub_cfg_status" -ne 0 ]; then
 		return "$grub_cfg_status"
 	fi
-	if [ "$efi_status" -ne 0 ]; then
-		return "$efi_status"
-	fi
-	if [[ -n "$guest_fstab" && "$esp_umount_status" -ne 0 ]]; then
+	if [[ "$esp_umount_status" -ne 0 ]]; then
 		return "$esp_umount_status"
 	fi
-	return "$boot_umount_status"
+	[[ "$boot_umount_status" -eq 0 ]] || return "$boot_umount_status"
+	grub_updated=yes
 }
 
 function get_part_num() {
@@ -1047,19 +1047,49 @@ function efi_entry_label() {
 	printf '%s' "$1" | sed -E 's/^Boot[0-9A-Fa-f]{4}\*?[[:space:]]*//' | cut -d'	' -f1
 }
 
-function create_efi_boot_entry() {
-	local esp=${1:-/mnt/boot/efi}
-	local efi_create_status
-	local efi_list_status
-
+# Register an already-installed loader without mounting the guest root or
+# running guest code. GRUB may separately need a writable ESP for its menu.
+function configure_efi_boot() {
+	local esp status mount_status
 	if ! command -v efibootmgr >/dev/null 2>&1; then
 		echo "efibootmgr not available, skipping EFI boot entry creation" | tee $log_output
 		return 0
 	fi
 	if [ -z "$efi_dev" ]; then
 		echo "EFI device not resolved, skipping EFI boot entry creation" | tee $log_output
-		return 0
+		# GRUB can mount the ESP through the guest's fstab. Keep network
+		# boot first even when we cannot register a new disk entry.
+		[[ "$grub_updated" == yes ]] || return 0
+		set_boot_order
+		return $?
 	fi
+	if [[ $(lsblk -dnro TYPE "$efi_dev") != part ]] || ! device_is_on_disk "$efi_dev" "$image_disk"; then
+		echo "EFI device $efi_dev is not a partition on $image_disk" | tee "$log_output" >&2
+		return 1
+	fi
+
+	esp=$(mktemp -d) || return 1
+	mount -t vfat -o ro,nosuid,nodev,noexec "$efi_dev" "$esp" 2>&1 | tee "$log_output"
+	mount_status=${PIPESTATUS[0]}
+	if [[ "$mount_status" -eq 0 ]]; then
+		create_efi_boot_entry "$esp" && set_boot_order
+		status=$?
+	else
+		status=$mount_status
+		echo "Failed to mount EFI partition $efi_dev" | tee "$log_output" >&2
+	fi
+	# A failed mount can still leave an attachment on the private directory.
+	if [[ "$mount_status" -eq 0 ]] || mountpoint -q -- "$esp"; then
+		unmount_esp "$esp" || return $?
+	fi
+	rmdir "$esp" || return 1
+	return "$status"
+}
+
+function create_efi_boot_entry() {
+	local esp=$1
+	local efi_create_status
+	local efi_list_status
 
 	shim_arch=
 	boot_csv_name=
@@ -1287,9 +1317,8 @@ function set_boot_order() {
 	# thing this function exists to normalize. Where a stale same-labelled
 	# entry happened to sort first, the machine booted it.
 	#
-	# If the identifier is unknown (efibootmgr missing, no shim on the ESP,
-	# creation failed) the OS entry falls through to "rest" and still lands
-	# behind the network entries, which is the safe direction.
+	# If there is no shim or the new Boot#### could not be resolved, keep
+	# existing disk entries in "rest" behind the network entries.
 	network=()
 	target=()
 	rest=()
@@ -1344,9 +1373,6 @@ function mount_efi() {
 		fi
 	fi
 
-	if [ ! -z "$efifs_uuid" ]; then
-		efi_dev=$(resolve_device_on_disk UUID "$efifs_uuid" "$image_disk") || return 1
-	fi
 	if [ ! -z "$efi_dev" ]; then
 		mkdir -p "$efi_mountpoint" || return 1
 		mount "$efi_dev" "$efi_mountpoint" 2>&1 | tee $log_output
@@ -1358,7 +1384,7 @@ function mount_efi() {
 	if [[ "$mount_status" -ne 0 && -n "${guest_fstab:-}" ]] && mountpoint -q -- "$efi_mountpoint"; then
 		current_mount=$(findmnt --kernel --target "$efi_mountpoint" --noheadings --output ID) || return "$mount_status"
 		if [[ "$current_mount" != "$previous_mount" ]]; then
-			unmount_grub_esp "$efi_mountpoint" || return $?
+			unmount_esp "$efi_mountpoint" || return $?
 		fi
 	fi
 	return "$mount_status"
@@ -1551,6 +1577,12 @@ function parse_kernel_cmdline_argument() {
 			;;
 		update_grub_cfg=*)
 			update_grub_cfg=${argument#update_grub_cfg=}
+			;;
+		expand_rootfs=*)
+			expand_rootfs=${argument#expand_rootfs=}
+			;;
+		create_efi_entry=*)
+			create_efi_entry=${argument#create_efi_entry=}
 			;;
 		*)
 			return 1
@@ -1805,15 +1837,28 @@ function main() {
 	# use the disk the tenant specified optionally
 	#  image_disk=/dev/nvme0n1
 	#  image_disk=smallest
+	# expand_rootfs=yes and create_efi_entry=yes are independent of GRUB.
+	# For an image that configures itself, omit the NoCloud and test-user
+	# arguments and set update_grub_template=no update_grub_cfg=no expand_rootfs=no.
+	# Add create_efi_entry=no to leave firmware settings untouched as well.
 	local -a kernel_arguments
-	local argument
+	local argument need_root=no grub_updated=no
 	read -r -a kernel_arguments < /proc/cmdline
 	for argument in "${kernel_arguments[@]}"
 	do
 		parse_kernel_cmdline_argument "$argument" || true
 	done
 	configure_curl_args
-	if [ -z "$rootfs_uuid" ] && [ -z "$rootfs_label" ]; then
+	if [[ "$expand_rootfs" != yes && "$expand_rootfs" != no ]] ||
+	   [[ "$create_efi_entry" != yes && "$create_efi_entry" != no ]]; then
+		echo "expand_rootfs and create_efi_entry must be yes or no" | tee "$log_output" >&2
+		return 1
+	fi
+	if [[ "$update_grub_template" == yes || "$update_grub_cfg" == yes || "$expand_rootfs" == yes ||
+	      -n "$cloud_init_url" || -n "$forge_test_user" ]]; then
+		need_root=yes
+	fi
+	if [[ "$need_root" == yes && -z "$rootfs_uuid" && -z "$rootfs_label" ]]; then
 		rootfs_label="cloudimg-rootfs" #default rootfs name for cloud images
 	fi
 
@@ -1888,16 +1933,30 @@ function main() {
 		echo "Failed to refresh partition table on $image_disk (partprobe exited $status)" | tee "$log_output"
 		return 1
 	fi
-	activate_image_volume_groups 2>&1 | tee "$log_output" >&2
-	if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
-		echo "Failed to activate image storage on $image_disk" | tee "$log_output" >&2
-		return 1
+	if [[ "$need_root" == yes ]]; then
+		activate_image_volume_groups 2>&1 | tee "$log_output" >&2
+		if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
+			echo "Failed to activate image storage on $image_disk" | tee "$log_output" >&2
+			return 1
+		fi
+	else
+		echo "Skipping guest volume activation and root filesystem discovery" | tee "$log_output"
+		if ! udevadm settle; then
+			echo "udevadm settle failed after refreshing $image_disk" | tee "$log_output" >&2
+			return 1
+		fi
 	fi
-	if [ ! -z "$rootfs_uuid" -o ! -z "$rootfs_label" ]; then
-		# find the root partition/volume
+	if [[ "$update_grub_cfg" == yes || "$create_efi_entry" == yes ]]; then
+		get_efi_dev || return 1
+		echo "EFI device [${efi_dev:-not found}]" | tee "$log_output"
+	fi
+	if [[ "$need_root" == yes ]]; then
 		get_root_dev || return 1
 		echo "Root device [$root_dev]" | tee $log_output
-		if [ -b "$root_dev" ]; then
+		if [ ! -b "$root_dev" ]; then
+			echo "Root device $root_dev is not a block device" | tee "$log_output" >&2
+			return 1
+		else
 			mount "$root_dev" /mnt 2>&1 | tee "$log_output"
 			status=${PIPESTATUS[0]}
 			if [[ "$status" -ne 0 ]]; then
@@ -1928,9 +1987,23 @@ function main() {
 				echo "Failed to unmount root filesystem $root_dev from /mnt (umount exited $status)" | tee "$log_output"
 				return 1
 			fi
-			expand_root_fs
+		fi
+		if [[ "$expand_rootfs" == yes ]]; then
+			expand_root_fs || return 1
+			# Expansion can refresh the partition table and trigger udev. The image
+			# is already written, so don't fail on a slow queue: configure_efi_boot
+			# checks the ESP device itself.
+			if [[ "$create_efi_entry" == yes ]]; then
+				if ! udevadm settle; then
+					echo "WARNING: udevadm settle failed after expanding $root_dev, continuing" | tee "$log_output" >&2
+				fi
+			fi
 		fi
 	fi
+	if [[ "$create_efi_entry" == yes ]]; then
+		configure_efi_boot || return 1
+	fi
+	return 0
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
