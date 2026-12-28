@@ -975,6 +975,7 @@ pub fn flavor_bf4_astra(
         enable_delay_host_init,
         true,
         false,
+        None,
     )
 }
 
@@ -1010,6 +1011,7 @@ pub(crate) fn flavor_bf4_astra_with_topology(
     enable_delay_host_init: bool,
     partial_multiplane_enabled: bool,
     enable_pci_switch_emulation: bool,
+    partial_multiplane_plane_ids: Option<&[u8]>,
 ) -> Result<DPUFlavorTemplate, crate::error::DpfError> {
     reject_template_delimiters(extra_bfcfg_parameters)?;
     let flavor_spec = DpuFlavorSpec {
@@ -1020,6 +1022,7 @@ pub(crate) fn flavor_bf4_astra_with_topology(
             registry_mirrors,
             dhcp_acl_interfaces,
             partial_multiplane_enabled,
+            partial_multiplane_plane_ids,
         )?),
         containerd_config: Some(DpuFlavorContainerdConfig {
             registry_endpoint: None,
@@ -1645,6 +1648,7 @@ fn get_bf4_astra_config_files(
     registry_mirrors: &[DpfRegistryMirror],
     dhcp_acl_interfaces: Option<&[DpuServiceInterfaceTemplateDefinition]>,
     partial_multiplane_enabled: bool,
+    partial_multiplane_plane_ids: Option<&[u8]>,
 ) -> Result<Vec<DpuFlavorConfigFiles>, crate::error::DpfError> {
     let mut config_files = vec![
         DpuFlavorConfigFiles {
@@ -1796,7 +1800,9 @@ fn get_bf4_astra_config_files(
             operation: Some(DpuFlavorConfigFilesOperation::Override),
             path: "/usr/local/sbin/initialize-spx-maintenance.sh".to_string(),
             permissions: Some("0755".to_string()),
-            raw: Some(initialize_spx_maintenance_script_raw()),
+            raw: Some(initialize_spx_maintenance_script_raw(
+                partial_multiplane_plane_ids,
+            )),
             r#type: None,
         });
     }
@@ -2154,7 +2160,14 @@ fn ovs_cerebro_script_raw() -> &'static str {
     "#}
 }
 
-fn initialize_spx_maintenance_script_raw() -> String {
+fn initialize_spx_maintenance_script_raw(partial_multiplane_plane_ids: Option<&[u8]>) -> String {
+    let plane_ids = partial_multiplane_plane_ids
+        .unwrap_or(&[0, 1, 2, 3, 4, 5, 6, 7])
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
+
     [
         "{{ if and .dpu_device_underlay_rows (index .dpu_device_underlay_rows 0).cerebro_ifname }}",
         indoc::indoc! {r#"
@@ -2175,7 +2188,7 @@ fn initialize_spx_maintenance_script_raw() -> String {
             # Check every OVS interface exists before applying one atomic transaction.
             args=()
             for rail in 0 1 2 3; do
-              for plane in 0 1 2 3 4 5 6 7; do
+              for plane in @PLANE_IDS_PLACEHOLDER@; do
                 logical="eth_r${rail}_p${plane}"
                 netdev=$(ip -j link show dev "$logical" | jq -er '.[0].ifname')
                 ovs-vsctl --timeout=30 get Interface "$netdev" name >/dev/null
@@ -2191,6 +2204,7 @@ fn initialize_spx_maintenance_script_raw() -> String {
         "{{ end }}\n",
     ]
     .concat()
+    .replace("@PLANE_IDS_PLACEHOLDER@", &plane_ids)
 }
 
 fn ovs_legacy_script_raw() -> &'static str {
@@ -4172,6 +4186,7 @@ done
                         false,
                         true,
                         enabled,
+                        None,
                     )
                     .unwrap();
                     flavor_spec_from_template(&template)
@@ -4785,7 +4800,7 @@ done
                 "bf4-generic",
             ),
             (
-                get_bf4_astra_config_files(&None, &[], None, true).unwrap(),
+                get_bf4_astra_config_files(&None, &[], None, true, None).unwrap(),
                 "bf4-astra",
             ),
         ] {
@@ -5427,6 +5442,7 @@ done
                     false,
                     true,
                     false,
+                    None,
                 )
                 .unwrap();
                 return mirror_paths(flavor_spec_from_template(&template).config_files);
@@ -5621,6 +5637,7 @@ done
                     false,
                     true,
                     false,
+                    None,
                 )
                 .expect("zero-slot Astra template must render");
 
@@ -5681,6 +5698,7 @@ done
                 false,
                 true,
                 false,
+                None,
             )
             .unwrap();
             let mut expected_spec = baseline_spec.clone();
@@ -6004,11 +6022,31 @@ done
     }
 
     #[test]
+    fn spx_maintenance_script_selects_planes() {
+        value_scenarios!(
+            run = |planes: Option<&[u8]>| {
+                initialize_spx_maintenance_script_raw(planes)
+                    .lines()
+                    .find(|line| line.trim_start().starts_with("for plane in "))
+                    .expect("maintenance script must iterate over planes")
+                    .trim()
+                    .to_string()
+            };
+            "omitted IDs initialize all planes" {
+                None => "for plane in 0 1 2 3 4 5 6 7; do".to_string(),
+            }
+            "selected IDs limit initialization" {
+                Some(&[1, 3, 5][..]) => "for plane in 1 3 5; do".to_string(),
+            }
+        );
+    }
+
+    #[test]
     fn bf4_astra_proxy_config_file_count() {
         value_scenarios!(
             run = |(p, enabled)| {
                 let template = flavor_bf4_astra_with_topology(
-                    "astra-ns", &p, &[], 128, None, None, ServiceVpcSlots::default(), &[], true, enabled, false,
+                    "astra-ns", &p, &[], 128, None, None, ServiceVpcSlots::default(), &[], true, enabled, false, None,
                 ).unwrap();
                 let spec = flavor_spec_from_template(&template);
                 assert_eq!(

@@ -792,8 +792,9 @@ async fn create_dpu_flavor_template<R: DpuFlavorTemplateRepository>(
         config.service_vpc_slots,
         &config.extra_bfcfg_parameters,
         config.enable_delay_host_init,
-        !config.partial_multiplane_disabled,
+        config.partial_multiplane_enabled,
         config.enable_pci_switch_emulation,
+        config.partial_multiplane_plane_ids.as_deref(),
     )?;
     let name = template.unique_name(&config.flavor_name)?;
     template.metadata.name = Some(name.clone());
@@ -10266,6 +10267,30 @@ mod tests {
                 .iter()
                 .any(|file| file.path == "/etc/containerd/certs.d/nvcr.io/hosts.toml"),
             "the configured mirror must reach the created flavor"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_dpu_flavor_template_with_selected_maintenance_planes() {
+        let mock = SdkMock::new();
+        let config = InitDpfResourcesConfigBuilder::default()
+            .deployment_scoped_service_interfaces(true)
+            .deployment_type(DpuDeploymentType::Bf4Astra)
+            .partial_multiplane_enabled(true)
+            .partial_multiplane_plane_ids(Some(vec![1, 3, 5]))
+            .build()
+            .expect("selected-plane initialization configuration must be valid");
+        let resolved = resolve_initialization_inventory(&config, None).unwrap();
+        let name = create_dpu_flavor_template(&mock, TEST_NAMESPACE, &config, &resolved)
+            .await
+            .unwrap();
+        let stored = DpuFlavorTemplateRepository::get(&mock, &name, TEST_NAMESPACE)
+            .await
+            .unwrap()
+            .expect("created flavor template must be retrievable");
+        assert!(
+            stored.spec.template.contains("for plane in 1 3 5; do"),
+            "selected plane IDs must reach the persisted flavor template"
         );
     }
 
