@@ -86,8 +86,8 @@ async fn listed_request(
 }
 
 /// The list reports the host request, so every field must match it: first as
-/// queued, then once started and approved. The host has no DPU request, so a
-/// list that read the DPU request would report no start and no approval.
+/// queued, then once started and approved. The host record's DPU request field
+/// stays empty, so a list that read it would report no start and no approval.
 #[crate::sqlx_test]
 async fn list_returns_the_host_request(db_pool: sqlx::PgPool) {
     let env = create_test_env(db_pool).await;
@@ -95,8 +95,10 @@ async fn list_returns_the_host_request(db_pool: sqlx::PgPool) {
     trigger(&env, &host, Mode::Set, UpdateInitiator::AdminCli)
         .await
         .unwrap();
+    // The old list read this field of the host record, the DPU request, which
+    // is always empty on a host.
     assert!(
-        host.dpu()
+        host.host()
             .db_machine(&env.pool)
             .await
             .reprovision_requested
