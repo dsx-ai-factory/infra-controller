@@ -88,6 +88,15 @@ cluster through kind after accounting for its workloads and data.
 
 ## Start
 
+Tilt deploys Keycloak `26.8.3`, which migrates an existing `keycloak` database one way on
+its first start. To keep a database that Keycloak `24.0` used, back it up and record each
+identity provider's domain before you run `tilt up`, as
+[Step 4 of the Kustomize install guide](../../../rest-api/deploy/INSTALLATION.md#step-4--deploy-keycloak)
+describes. Let Tilt deploy Keycloak instead of running `kubectl apply -k` from Step 4,
+since Tilt sets its own database URL. After the rollout, follow Step 4 to restore the
+domains and assign the client scopes in the existing realm. A new database needs none of
+this.
+
 From the repository root, run:
 
 ```bash

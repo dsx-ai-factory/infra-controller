@@ -259,7 +259,6 @@ tracing-log = "0.2.0"
 tracing-subscriber = "0.3"
 tryhard = "0.5.1"
 tss-esapi = "7.5.0"
-typed-builder = "0.24.0"
 uname = "0.1"
 url = "2"
 urlencoding = "2.1"
@@ -270,6 +269,7 @@ version-compare = "0.2.1"
 wait-timeout = "0.2.1"
 walkdir = "2.5.0"
 x509-parser = "0.18.1"
+yasna = "0.6"
 zeroize = { version = "1", features = ["derive"] }
 zip = { version = "9.9.0", default-features = false }
 

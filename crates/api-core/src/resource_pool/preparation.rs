@@ -7,7 +7,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use carbide_resource_pool::provider::ResourcePoolProvider;
-use carbide_resource_pool::value::ResourcePoolEligibility;
 use carbide_resource_pool::{PoolDefinitionSource, registration};
 use carbide_resource_pool_postgres::PostgresProvider;
 use eyre::WrapErr;
@@ -16,12 +15,13 @@ use model::resource_pool::{
 };
 use sqlx::PgPool;
 
-use super::{ResourcePoolMonitor, configured_providers};
+use super::ResourcePoolMonitor;
 use crate::cfg::resource_pool::{ResourcePoolBackendConfig, connect_postgres};
 
 impl ResourcePoolMonitor {
     /// `prepare` selects one client per current or retained provider authority,
-    /// opening PostgreSQL stores before the binding transaction. gRPC stays lazy.
+    /// opening PostgreSQL stores before the binding transaction. This step reuses
+    /// the configured gRPC clients without connecting them.
     /// Current aliases take precedence. Listen-only startup leaves providers
     /// disconnected when none of their pools exist in Core.
     pub(crate) async fn prepare(
@@ -30,8 +30,8 @@ impl ResourcePoolMonitor {
         configured: &HashMap<String, ResourcePoolSelection>,
         source: PoolDefinitionSource,
         bindings: &[ResourcePoolBinding],
+        mut clients: HashMap<String, ResourcePoolProvider>,
     ) -> eyre::Result<Self> {
-        let mut clients = configured_providers(backends)?;
         let mut existing = HashSet::new();
         if matches!(source, PoolDefinitionSource::ListenOnly) {
             for pool in configured
@@ -40,11 +40,7 @@ impl ResourcePoolMonitor {
             {
                 // Only provider declarations need presence checks before selecting
                 // a connection. Integrated inventory is classified in the registry.
-                if db::resource_pool::pool_has_rows(&database, &pool.pool_name).await?
-                    || db::resource_pool::stored_def(&database, &pool.pool_name)
-                        .await?
-                        .is_some()
-                {
+                if super::has_integrated_inventory(&database, &pool.pool_name).await? {
                     existing.insert(pool.pool_name.as_str());
                 }
             }
@@ -156,7 +152,9 @@ impl ResourcePoolMonitor {
                         kind == ResourcePoolBackendKind::Grpc,
                         "resource-pool backend {name:?} differs from its saved backend kind"
                     );
-                    clients[name].clone()
+                    clients.get(name).cloned().ok_or_else(|| {
+                        eyre::eyre!("resource-pool backend {name:?} has no configured gRPC client")
+                    })?
                 }
                 ResourcePoolBackendConfig::Postgres {
                     authority_id: configured_authority,
@@ -199,23 +197,54 @@ impl ResourcePoolMonitor {
             .iter()
             .map(|pool| pool.pool_name.as_str())
             .collect();
+        // A repointed endpoint can advertise a new authority while existing pools
+        // still belong to the original one. Check those bindings before freezing
+        // a new gRPC pool to the authority advertised by the wrong endpoint.
+        if configured.values().any(|selection| {
+            selection.backend_kind == ResourcePoolBackendKind::Grpc
+                && !bound.contains(selection.pool_name.as_str())
+        }) {
+            for binding in bindings
+                .iter()
+                .filter(|binding| binding.backend_kind == ResourcePoolBackendKind::Grpc)
+            {
+                let backend = self
+                    .authority_clients
+                    .get(&binding.authority_id)
+                    .ok_or_else(|| {
+                        eyre::eyre!(
+                            "resource pool {:?} has no prepared provider",
+                            binding.pool_name
+                        )
+                    })?;
+                let context = || {
+                    format!(
+                        "checking saved gRPC pool {:?} (binding {})",
+                        binding.pool_name, binding.binding_id
+                    )
+                };
+                let saved = tokio::time::timeout(
+                    super::DEFINITION_READ_TIMEOUT,
+                    db::resource_pool::registration::latest(&self.database, binding.binding_id),
+                )
+                .await
+                .wrap_err_with(context)?
+                .wrap_err_with(context)?;
+                registration::verify_provider_identity(backend, binding, saved.as_ref())
+                    .await
+                    .wrap_err_with(context)?;
+            }
+        }
         let configured: BTreeMap<_, _> = configured.iter().collect();
         for (name, selection) in configured {
             if !selection.backend_kind.uses_provider() || bound.contains(name.as_str()) {
                 continue;
             }
-            let definition = definitions
-                .get(name)
-                .or_else(|| fabric_definitions.get(name))
-                .ok_or_else(|| eyre::eyre!("resource pool {name:?} has no seed definition"))?;
-            let eligibility = ResourcePoolEligibility::try_from(definition.clone())
-                .wrap_err_with(|| format!("checking resource pool {name:?} seed"))?;
-            if definitions.contains_key(name)
-                && let Some(definition) = fabric_definitions.get(name)
-            {
-                ResourcePoolEligibility::try_from(definition.clone())
-                    .wrap_err_with(|| format!("checking resource pool {name:?} fabric ranges"))?;
-            }
+            let eligibility = super::initial_eligibility(
+                name,
+                definitions.get(name),
+                fabric_definitions.get(name),
+            )?;
             let backend = self
                 .authority_clients
                 .get(&selection.authority_id)

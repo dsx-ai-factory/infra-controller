@@ -96,7 +96,7 @@ pub(super) async fn get_host_machine_id_retry(
             tracing::warn!(error = ?e, "Failed to get host machine ID");
             e
         })?
-        .ok_or(eyre::eyre!("get_host_machine_id() got no value"))
+        .ok_or_else(|| eyre::eyre!("get_host_machine_id() got no value"))
     })
     .retry(retry_policy)
     .await

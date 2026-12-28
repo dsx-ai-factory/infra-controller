@@ -54,6 +54,8 @@ mod level_filter;
 mod machine_bmc_metadata;
 mod machine_boot_interfaces;
 mod machine_metadata;
+#[cfg(target_os = "linux")]
+mod measured_boot;
 mod nvlink_domain_health;
 mod operating_system;
 mod power_options;
@@ -75,4 +77,6 @@ mod storage;
 mod switch_find;
 mod switch_health;
 mod tenant_keyset_find;
+mod tpm_ca;
+mod tpm_common;
 mod vpc_find;

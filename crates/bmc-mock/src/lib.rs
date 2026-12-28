@@ -88,7 +88,6 @@ mod machine_info;
 mod middleware_router;
 mod mock_machine_router;
 mod nvue;
-mod power_state;
 mod rack_info;
 mod redfish;
 mod sse;
@@ -129,7 +128,6 @@ pub use nv_redfish::schema::resource::{PowerState, ResetType as ResourceResetTyp
 pub use nvue::{
     LeakState, NvueState, SystemHealthStatus, UnknownLeakSensor, UnknownUser, nvue_router,
 };
-pub use power_state::validate_power_reset;
 pub use rack_info::RackInfo;
 pub use redfish::event_service::{
     EventServiceConfig, EventServiceError, EventServiceLimits, EventServiceState, EventServiceStats,

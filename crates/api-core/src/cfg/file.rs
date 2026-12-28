@@ -1354,10 +1354,10 @@ pub struct CredentialFileSourceConfig {
 #[serde(rename_all = "snake_case")]
 pub enum BmcBackend {
     /// libredfish clients.
-    #[default]
     Libredfish,
     /// The drivers selected for each BMC by `bmc_driver_rules` and the
     /// compiled rules.
+    #[default]
     Drivers,
 }
 
@@ -1649,6 +1649,10 @@ impl CarbideConfig {
             bmc_factory_reset_on_instance_termination_enabled: self
                 .bmc_factory_reset_on_instance_termination_enabled,
 
+            dpu_nic_firmware_update_versions: self
+                .dpu_config
+                .dpu_nic_firmware_update_versions
+                .clone(),
             dpu_enable_secure_boot: self.dpu_config.dpu_enable_secure_boot,
             restart_ovs_on_use_admin_network_change: self
                 .dpu_config
@@ -2791,16 +2795,12 @@ impl<'de> Deserialize<'de> for ServiceVpcEnabledAddressFamilies {
 
 /// Per-deployment DPF configuration for named entries under `[dpf.deployments]`.
 ///
-/// `flavor_name`, `deployment_name`, and `node_label_key` are required when a
-/// `[dpf.deployments.<name>]` block is written. A written BF3 block must also
-/// set `bfb_url`, while a written BF4 block must set `bluefield_software`.
+/// The Core config loader fills omitted BF3 fields from the BF3 defaults.
+/// BF4 blocks require `flavor_name`, `deployment_name`, `node_label_key`, and
+/// `bluefield_software`.
 /// `services` remains optional. When it is omitted, the deployment inherits
 /// the top-level `[dpf.services]` (see [`DpfConfig::resolved_services_for`]).
 /// Extra services are configured per deployment in `extra_services`.
-///
-/// The `Default` impl (BF3 values) is used when the entire
-/// `[dpf.deployments.bf3]` block is absent, via `#[serde(default)]` on the
-/// `bf3` field of [`DpfDeploymentsConfig`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DpfDeploymentConfig {
@@ -2831,8 +2831,8 @@ pub struct DpfDeploymentConfig {
     /// Address families whose CNI runtime and raw NAD have been installed
     /// and qualified for this deployment. The BF3 declaration also applies to
     /// BF3 GB200. A nonempty declaration requires `dpu_config.service_vpc_slot_count > 0`.
-    /// Registration is enabled globally when any supported deployment enables an
-    /// implemented family (IPv4 only). IPv6 registrations remain deferred.
+    /// Registration of a family (IPv4 or IPv6) is enabled globally when any supported
+    /// deployment enables it. Activation still checks each target DPU's own deployment.
     /// Omission retains this deployment and any derivative in the map with no enabled family.
     #[serde(default)]
     pub service_vpc_enabled_address_families: ServiceVpcEnabledAddressFamilies,
@@ -2960,9 +2960,7 @@ pub struct DpfBlueFieldSoftwareConfig {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DpfDeploymentsConfig {
-    /// BF3 deployment. The default applies only when the complete block is absent.
-    /// A written `[dpf.deployments.bf3]` block must include every required field
-    /// and a site-qualified `bfb_url`.
+    /// BF3 deployment. The Core config loader overlays configured fields on the defaults.
     #[serde(default)]
     pub bf3: DpfDeploymentConfig,
     /// BF4 generic deployment (NICo + BF4 via DPF).
@@ -4756,6 +4754,8 @@ pub struct DpuConfig {
     #[serde(default)]
     pub dpu_models: HashMap<String, Firmware>,
 
+    /// Versions the automatic DPU updater accepts as current. A combined classic
+    /// DPU and host NIC update waits before its first reset if this list is empty.
     #[serde(default)]
     pub dpu_nic_firmware_update_versions: Vec<String>,
 

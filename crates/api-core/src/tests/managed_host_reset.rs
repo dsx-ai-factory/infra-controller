@@ -1219,6 +1219,81 @@ async fn reset_waits_for_bmc_credential_secrets_before_reingestion(pool: sqlx::P
     );
 }
 
+/// Reset releases a combined maintenance slot before the first NIC admission so
+/// re-ingestion can enroll the host under its ordinary firmware policy.
+#[crate::sqlx_test]
+async fn reset_releases_unsubmitted_combined_nic_reservation(pool: sqlx::PgPool) {
+    use model::machine::MachineState;
+    use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
+    use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
+
+    let env = dpf_test_env(pool).await;
+    let host = dpf_ingested_host(&env).await;
+    let id = *host.id;
+    host.mark_machine_for_updates().await;
+
+    // The terminal DPU reboot has cleared its requests. The NIC check still
+    // owns the slot while Discovered waits for Scout, and has never admitted a card.
+    let mut txn = env.db_txn().await;
+    db::machine::update_state(
+        &mut txn,
+        &id,
+        &ManagedHostState::HostInit {
+            machine_state: MachineState::Discovered {
+                skip_reboot_wait: false,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let history = db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+        // A legacy write predates this window and still needs its own recovery evidence.
+        baseline.remember_current([model::test_support::nic_firmware::verified_card(
+            "0011223344556677",
+            "ConnectX-7",
+        )]);
+        baseline.record_cx7_write();
+        let history = baseline.clone();
+        baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
+        baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+            cards: Vec::new(),
+            submitted: Vec::new(),
+        });
+        history
+    })
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
+    env.api
+        .trigger_managed_host_reset(reset_request(id.into(), Mode::Set))
+        .await
+        .unwrap();
+    // A queued Reset can still be withdrawn. Its slot is released when teardown starts.
+    assert!(
+        db::nic_firmware::idle::in_progress(&env.pool)
+            .await
+            .unwrap()
+            .contains(&id)
+    );
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let resetting = host.host().db_machine(&env.pool).await;
+    assert_eq!(
+        resetting.state.value,
+        ManagedHostState::Reset {
+            reset_state: ResetState::DeletingInstance
+        }
+    );
+    assert!(resetting.reset_requested.unwrap().started_at.is_some());
+    assert_eq!(
+        db::nic_firmware::baseline::find(&env.pool, id)
+            .await
+            .unwrap(),
+        Some(history)
+    );
+}
+
 /// A reset accepted after a NIC flash must re-provision the DPU even when
 /// NodeEffect records a service notification and the host still owns its NIC slot.
 #[crate::sqlx_test]

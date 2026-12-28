@@ -7,6 +7,6 @@
 
 repos:
   - repo: https://github.com/NVIDIA/security-workflows
-    rev: c736f0454dc99764a66af6b906adfcdfbf621985  # frozen: v0.4.0
+    rev: ddcc8a3be26106f8cbef3ce01ea03b0bacd6c378  # frozen: v0.7.0
     hooks:
       - id: secret-scan-trufflehog

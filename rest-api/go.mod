@@ -55,7 +55,7 @@ require (
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/viper v1.21.0
 	github.com/spiffe/go-spiffe/v2 v2.8.2
-	github.com/stmcginnis/gofish v0.20.0
+	github.com/stmcginnis/gofish v0.29.0
 	github.com/stretchr/testify v1.12.1
 	github.com/testcontainers/testcontainers-go v0.43.0
 	github.com/uptrace/bun v1.2.11

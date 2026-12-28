@@ -11,6 +11,19 @@ import (
 	"io"
 )
 
+// UnsupportedVersionError identifies persisted data whose format is not supported
+// by this Flow binary. Callers can distinguish it from malformed persisted data.
+type UnsupportedVersionError struct {
+	// Format identifies the independently versioned persistence format.
+	Format string
+	// Version is the format version found in the stored data.
+	Version int
+}
+
+func (e *UnsupportedVersionError) Error() string {
+	return fmt.Sprintf("unsupported %s version %d", e.Format, e.Version)
+}
+
 type versionHeader struct {
 	Version int `json:"version"`
 }

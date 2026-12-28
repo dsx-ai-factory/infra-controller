@@ -562,6 +562,8 @@ const (
 	Forge_UpdateNVLinkLogicalPartition_FullMethodName                       = "/forge.Forge/UpdateNVLinkLogicalPartition"
 	Forge_DeleteNVLinkLogicalPartition_FullMethodName                       = "/forge.Forge/DeleteNVLinkLogicalPartition"
 	Forge_NVLinkLogicalPartitionsForTenant_FullMethodName                   = "/forge.Forge/NVLinkLogicalPartitionsForTenant"
+	Forge_SetNVLinkLogicalPartitionMulticastGroupsLimit_FullMethodName      = "/forge.Forge/SetNVLinkLogicalPartitionMulticastGroupsLimit"
+	Forge_RecreateNVLinkPartition_FullMethodName                            = "/forge.Forge/RecreateNVLinkPartition"
 	Forge_GetMachinePositionInfo_FullMethodName                             = "/forge.Forge/GetMachinePositionInfo"
 	Forge_NmxcBrowse_FullMethodName                                         = "/forge.Forge/NmxcBrowse"
 	Forge_ModifyDPFState_FullMethodName                                     = "/forge.Forge/ModifyDPFState"
@@ -1818,6 +1820,15 @@ type ForgeClient interface {
 	DeleteNVLinkLogicalPartition(ctx context.Context, in *NVLinkLogicalPartitionDeletionRequest, opts ...grpc.CallOption) (*NVLinkLogicalPartitionDeletionResult, error)
 	// Find all Logical partitions under a specified tenant
 	NVLinkLogicalPartitionsForTenant(ctx context.Context, in *TenantSearchQuery, opts ...grpc.CallOption) (*NVLinkLogicalPartitionList, error)
+	// Set or clear a logical partition's multicast groups limit override on one
+	// rack, or for hosts without a rack, one GPU chassis. Admin only. Applies when
+	// each physical partition is next created; running NMX-C partitions keep their
+	// limit, including when hosts from another rack or chassis join them later.
+	SetNVLinkLogicalPartitionMulticastGroupsLimit(ctx context.Context, in *SetNVLinkLogicalPartitionMulticastGroupsLimitRequest, opts ...grpc.CallOption) (*NVLinkLogicalPartition, error)
+	// Delete a physical partition's record so the partition monitor recreates its
+	// NMX-C partition with the logical partition's current settings. Admin only.
+	// NVLink traffic for the partition's GPUs stops until it is recreated.
+	RecreateNVLinkPartition(ctx context.Context, in *RecreateNVLinkPartitionRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Get position related information for machines
 	GetMachinePositionInfo(ctx context.Context, in *MachinePositionQuery, opts ...grpc.CallOption) (*MachinePositionInfoList, error)
 	NmxcBrowse(ctx context.Context, in *NmxcBrowseRequest, opts ...grpc.CallOption) (*NmxcBrowseResponse, error)
@@ -7364,6 +7375,26 @@ func (c *forgeClient) NVLinkLogicalPartitionsForTenant(ctx context.Context, in *
 	return out, nil
 }
 
+func (c *forgeClient) SetNVLinkLogicalPartitionMulticastGroupsLimit(ctx context.Context, in *SetNVLinkLogicalPartitionMulticastGroupsLimitRequest, opts ...grpc.CallOption) (*NVLinkLogicalPartition, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NVLinkLogicalPartition)
+	err := c.cc.Invoke(ctx, Forge_SetNVLinkLogicalPartitionMulticastGroupsLimit_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) RecreateNVLinkPartition(ctx context.Context, in *RecreateNVLinkPartitionRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Forge_RecreateNVLinkPartition_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) GetMachinePositionInfo(ctx context.Context, in *MachinePositionQuery, opts ...grpc.CallOption) (*MachinePositionInfoList, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(MachinePositionInfoList)
@@ -8951,6 +8982,15 @@ type ForgeServer interface {
 	DeleteNVLinkLogicalPartition(context.Context, *NVLinkLogicalPartitionDeletionRequest) (*NVLinkLogicalPartitionDeletionResult, error)
 	// Find all Logical partitions under a specified tenant
 	NVLinkLogicalPartitionsForTenant(context.Context, *TenantSearchQuery) (*NVLinkLogicalPartitionList, error)
+	// Set or clear a logical partition's multicast groups limit override on one
+	// rack, or for hosts without a rack, one GPU chassis. Admin only. Applies when
+	// each physical partition is next created; running NMX-C partitions keep their
+	// limit, including when hosts from another rack or chassis join them later.
+	SetNVLinkLogicalPartitionMulticastGroupsLimit(context.Context, *SetNVLinkLogicalPartitionMulticastGroupsLimitRequest) (*NVLinkLogicalPartition, error)
+	// Delete a physical partition's record so the partition monitor recreates its
+	// NMX-C partition with the logical partition's current settings. Admin only.
+	// NVLink traffic for the partition's GPUs stops until it is recreated.
+	RecreateNVLinkPartition(context.Context, *RecreateNVLinkPartitionRequest) (*emptypb.Empty, error)
 	// Get position related information for machines
 	GetMachinePositionInfo(context.Context, *MachinePositionQuery) (*MachinePositionInfoList, error)
 	NmxcBrowse(context.Context, *NmxcBrowseRequest) (*NmxcBrowseResponse, error)
@@ -10702,6 +10742,12 @@ func (UnimplementedForgeServer) DeleteNVLinkLogicalPartition(context.Context, *N
 }
 func (UnimplementedForgeServer) NVLinkLogicalPartitionsForTenant(context.Context, *TenantSearchQuery) (*NVLinkLogicalPartitionList, error) {
 	return nil, status.Error(codes.Unimplemented, "method NVLinkLogicalPartitionsForTenant not implemented")
+}
+func (UnimplementedForgeServer) SetNVLinkLogicalPartitionMulticastGroupsLimit(context.Context, *SetNVLinkLogicalPartitionMulticastGroupsLimitRequest) (*NVLinkLogicalPartition, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetNVLinkLogicalPartitionMulticastGroupsLimit not implemented")
+}
+func (UnimplementedForgeServer) RecreateNVLinkPartition(context.Context, *RecreateNVLinkPartitionRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method RecreateNVLinkPartition not implemented")
 }
 func (UnimplementedForgeServer) GetMachinePositionInfo(context.Context, *MachinePositionQuery) (*MachinePositionInfoList, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetMachinePositionInfo not implemented")
@@ -20518,6 +20564,42 @@ func _Forge_NVLinkLogicalPartitionsForTenant_Handler(srv interface{}, ctx contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_SetNVLinkLogicalPartitionMulticastGroupsLimit_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetNVLinkLogicalPartitionMulticastGroupsLimitRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).SetNVLinkLogicalPartitionMulticastGroupsLimit(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_SetNVLinkLogicalPartitionMulticastGroupsLimit_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).SetNVLinkLogicalPartitionMulticastGroupsLimit(ctx, req.(*SetNVLinkLogicalPartitionMulticastGroupsLimitRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_RecreateNVLinkPartition_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RecreateNVLinkPartitionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).RecreateNVLinkPartition(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_RecreateNVLinkPartition_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).RecreateNVLinkPartition(ctx, req.(*RecreateNVLinkPartitionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_GetMachinePositionInfo_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(MachinePositionQuery)
 	if err := dec(in); err != nil {
@@ -23338,6 +23420,14 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "NVLinkLogicalPartitionsForTenant",
 			Handler:    _Forge_NVLinkLogicalPartitionsForTenant_Handler,
+		},
+		{
+			MethodName: "SetNVLinkLogicalPartitionMulticastGroupsLimit",
+			Handler:    _Forge_SetNVLinkLogicalPartitionMulticastGroupsLimit_Handler,
+		},
+		{
+			MethodName: "RecreateNVLinkPartition",
+			Handler:    _Forge_RecreateNVLinkPartition_Handler,
 		},
 		{
 			MethodName: "GetMachinePositionInfo",

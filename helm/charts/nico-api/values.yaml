@@ -671,13 +671,18 @@ configFiles:
   casbinPolicy: ""      # If empty, uses the default from files/
 
 ## Site-specific config (nico-api-site-config-files ConfigMap)
-## nicoApiSiteConfig is REQUIRED: nico-api exits at startup if the four
-## resource pool definitions (lo-ip, vlan-id, vni, vpc-vni) are absent.
+## At startup, nico-api checks lo-ip, vlan-id, vni, and vpc-vni.
+## Integrated pools and pools without a saved binding need a free local value.
+## Provider-backed pools need an accepted definition. The provider checks
+## availability when it handles an allocation request.
+## Prefer seeding pools through initial_objects_file. Legacy site [pools] tables
+## remain accepted with deprecation warnings.
+## See docs/configuration/resource-pool-backends.md for file and mount examples.
 ## See PREREQUISITES.md § "Site Configuration" and
 ## helm/examples/nico-api-site-config.toml for a full example.
 siteConfig:
   enabled: true
-  nicoApiSiteConfig: ""  # Must include [pools.lo-ip], [pools.vlan-id], [pools.vni], [pools.vpc-vni]
+  nicoApiSiteConfig: ""  # Site policy, including initial_objects_file when used
   ## Public CA trust bundle used to verify admin client certificates. Use a dedicated
   ## admin-client intermediate whose entire issuance population may cross this trust boundary.
   ## Accepts only bare PEM CERTIFICATE blocks separated by whitespace; strip subject=/issuer=

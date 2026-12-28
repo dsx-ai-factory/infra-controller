@@ -20,6 +20,44 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func TestResolver_ResolveRackID(t *testing.T) {
+	id, otherID := uuid.New(), uuid.New()
+	lookupErr := errors.New("identity query failed")
+	for _, tc := range []struct {
+		name    string
+		ref     identifier.Identifier
+		id      uuid.UUID
+		err     error
+		wantErr error
+	}{
+		{name: "canonical UUID", ref: identifier.Identifier{ID: id}, id: id},
+		{name: "UUID-shaped external ID", ref: identifier.Identifier{ExternalID: id.String()}, id: otherID},
+		{name: "missing Rack", ref: identifier.Identifier{ID: id}, err: status.Error(codes.NotFound, "rack not found"), wantErr: ErrUnresolvable},
+		{name: "identity query failure is retryable", ref: identifier.Identifier{ID: id}, err: lookupErr, wantErr: lookupErr},
+		{name: "missing canonical result", ref: identifier.Identifier{ID: id}, wantErr: ErrUnresolvable},
+		{name: "mismatched canonical result", ref: identifier.Identifier{ID: id}, id: otherID, wantErr: ErrUnresolvable},
+		{name: "missing selector", wantErr: ErrUnresolvable},
+		{name: "both selectors", ref: identifier.Identifier{ID: id, ExternalID: "rack-17"}, wantErr: ErrUnresolvable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inventory := &fakeInventory{rack: &rack.Rack{Info: deviceinfo.DeviceInfo{ID: tc.id}}, err: tc.err}
+			got, err := New(inventory).ResolveRackID(t.Context(), tc.ref)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Equal(t, uuid.Nil, got)
+				if tc.wantErr == lookupErr {
+					require.NotErrorIs(t, err, ErrUnresolvable)
+				}
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.id, got)
+				require.Equal(t, tc.ref, inventory.rackIdentifier)
+			}
+			require.Zero(t, inventory.fullRackReads)
+		})
+	}
+}
+
 func TestComponentByID(t *testing.T) {
 	componentID := uuid.New()
 	rackID := uuid.New()
@@ -398,6 +436,7 @@ func testRack(id uuid.UUID, components ...component.Component) *rack.Rack {
 }
 
 type fakeInventory struct {
+	fullRackReads  int
 	component      *component.Component
 	components     []*component.Component
 	rack           *rack.Rack
@@ -406,6 +445,14 @@ type fakeInventory struct {
 	rackIdentifier identifier.Identifier
 	withComponents bool
 	err            error
+}
+
+func (f *fakeInventory) ResolveRackID(_ context.Context, ref identifier.Identifier) (uuid.UUID, error) {
+	f.rackIdentifier = ref
+	if f.rack == nil {
+		return uuid.Nil, f.err
+	}
+	return f.rack.Info.ID, f.err
 }
 
 func (f *fakeInventory) GetComponentByID(
@@ -429,6 +476,7 @@ func (f *fakeInventory) GetRackByIdentifier(
 	ref identifier.Identifier,
 	withComponents bool,
 ) (*rack.Rack, error) {
+	f.fullRackReads++
 	f.rackIdentifier = ref
 	f.withComponents = withComponents
 	return f.rack, f.err

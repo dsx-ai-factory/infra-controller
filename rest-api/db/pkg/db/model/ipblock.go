@@ -91,6 +91,20 @@ func SitePrefixIPBlockLockID(prefixID uuid.UUID) uint64 {
 	return db.GetAdvisoryLockIDFromString("site-prefix-ip-block:" + prefixID.String())
 }
 
+// VpcPrefixLockID identifies the parent lock shared by VPC Prefix admission and cleanup.
+func (ipb *IPBlock) VpcPrefixLockID() (uint64, error) {
+	if ipb.TenantID == nil {
+		return 0, fmt.Errorf("VPC Prefix parent %s has no tenant", ipb.ID)
+	}
+	if ipb.Managed {
+		return TenantIPBlockLockID(*ipb.TenantID, ipb.ID), nil
+	}
+	if ipb.SitePrefixID == nil {
+		return 0, fmt.Errorf("tenant IP Block %s has no SitePrefix", ipb.ID)
+	}
+	return SitePrefixIPBlockLockID(*ipb.SitePrefixID), nil
+}
+
 // SiteFabricIPBlockLockID returns the advisory lock shared by root IP Block
 // creation and SitePrefix inventory reconciliation for one Site.
 // The key keeps its DatacenterOnly suffix, so an upgrade doesn't change the ID
@@ -478,6 +492,9 @@ func (ipbsd IPBlockSQLDAO) GetOne(ctx context.Context, tx *db.Tx, id uuid.UUID, 
 	filter.IPBlockIDs = []uuid.UUID{id}
 	ipb := &IPBlock{}
 	query := db.GetIDB(tx, ipbsd.dbSession).NewSelect().Model(ipb)
+	if filter.IncludeDeleted {
+		query = query.WhereAllWithDeleted()
+	}
 	query, err := ipbsd.setQueryWithFilter(query, filter, ipblockDAOSpan)
 	if err != nil {
 		return nil, err

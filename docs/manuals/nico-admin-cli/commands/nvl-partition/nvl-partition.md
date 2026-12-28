@@ -28,6 +28,7 @@ Print help
 | Subcommand | Description |
 |---|---|
 | [`show`](./nvl-partition-show.md) | Display NvLink partition information |
+| [`recreate`](./nvl-partition-recreate.md) | Recreate a partition so it gets its logical partition's current multicast groups limit (disruptive) |
 
 ---
 

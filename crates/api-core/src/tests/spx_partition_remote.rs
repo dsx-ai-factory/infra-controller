@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! SPX partition creation and deletion against a remote `dpa-vni` pool,
-//! injected below the production selection gate.
+//! SPX partition creation and deletion against a remote `dpa-vni` pool.
 
 use std::sync::atomic::Ordering;
 

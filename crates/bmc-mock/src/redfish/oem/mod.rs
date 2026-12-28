@@ -78,6 +78,16 @@ impl BmcVendor {
             }
         }
     }
+
+    /// The `@Redfish.Settings` annotation naming the settings object that
+    /// takes writes for `resource`. Clients find the object only through it.
+    pub(crate) fn settings_annotation(&self, resource: &Resource<'_>) -> serde_json::Value {
+        // The server schema generator does not emit payload annotations.
+        serde_json::json!({"@Redfish.Settings": {
+            "@odata.type": "#Settings.v1_3_5.Settings",
+            "SettingsObject": {"@odata.id": self.make_settings_odata_id(resource)},
+        }})
+    }
 }
 
 /// Add the firmware's type discriminator to a generated OEM complex value.

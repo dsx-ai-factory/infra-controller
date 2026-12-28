@@ -17,94 +17,29 @@
 
 //! RSA2048/SHA256 TPM evidence for an isolated test lab.
 //!
-//! The verifier must explicitly trust the lab CA. The caller supplies the EK for
-//! each run, and the simulated TPM generates a fresh AK in memory.
+//! The verifier must explicitly trust the lab CA. Each simulated TPM retains its
+//! endorsement key and generates a fresh AK in memory for each attestation.
 //! Modified to support selectable measurements and AWS-LC cryptographic operations.
 
-mod activation;
+mod boot;
 mod certificates;
-mod wire;
 
-use std::array::TryFromSliceError;
 use std::sync::Arc;
 
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::rsa::{KeyPair, KeySize};
 use aws_lc_rs::signature::{KeyPair as _, RSA_PSS_SHA256};
+pub use boot::BootEvent;
 pub use certificates::{EndorsementKey, LabCa};
 pub use rustls_pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use thiserror::Error;
-pub use wire::{TpmName, TpmsAttest, TpmtSignature};
-use zeroize::Zeroize;
-
-use crate::wire::{
-    BootEvidence, CREDENTIAL_SIZE, Credential, CredentialChallenge, MAX_PCR_COUNT,
-    TPM_RH_ENDORSEMENT,
+use tpm::{
+    CREDENTIAL_SIZE, Credential, CredentialChallenge, MAX_PCR_COUNT, Rsa2048Block,
+    TPM_RH_ENDORSEMENT, ak_public_area, ek_public_area,
 };
+pub use tpm::{Sha256Digest, TpmName, TpmsAttest, TpmtSignature};
 
-/// A raw SHA-256 digest for measured boot.
-///
-/// Any 32-byte sequence is a valid representation. The type keeps digest values
-/// distinct from TPM credentials of the same length.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Sha256Digest([u8; 32]);
-
-impl Sha256Digest {
-    /// All-zero initial value for a policy digest or a simulated PCR.
-    pub const ZERO: Self = Self([0; Self::size()]);
-
-    /// The size of the digest in bytes.
-    pub const fn size() -> usize {
-        size_of::<Self>()
-    }
-}
-
-impl AsRef<[u8]> for Sha256Digest {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl From<Sha256Digest> for Vec<u8> {
-    fn from(digest: Sha256Digest) -> Self {
-        Vec::from(digest.0)
-    }
-}
-
-/// Modulus-width storage for RSA-2048 values and operation buffers.
-#[repr(transparent)]
-#[derive(Zeroize)]
-struct Rsa2048Block([u8; Rsa2048Block::size()]);
-
-impl Rsa2048Block {
-    const BITS: u16 = 2048;
-    const ZERO: Self = Self([0; Self::size()]);
-
-    const fn size() -> usize {
-        Self::BITS as usize / u8::BITS as usize
-    }
-}
-
-impl AsRef<[u8]> for Rsa2048Block {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl AsMut<[u8]> for Rsa2048Block {
-    fn as_mut(&mut self) -> &mut [u8] {
-        &mut self.0
-    }
-}
-
-impl TryFrom<&[u8]> for Rsa2048Block {
-    type Error = TryFromSliceError;
-
-    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        bytes.try_into().map(Self)
-    }
-}
+use crate::boot::BootEvidence;
 
 /// Errors exclude key material, challenges, and credentials from diagnostics.
 #[derive(Debug, Error)]
@@ -121,18 +56,9 @@ pub enum Error {
     /// The configured firmware measurement exceeded its length bound.
     #[error("the boot measurement may contain at most 128 bytes")]
     MeasurementTooLarge,
-    /// The configured number of PCRs is outside the supported range.
-    #[error("TPM PCR count must be between 1 and {max}, got {0}", max = MAX_PCR_COUNT)]
-    InvalidPcrCount(u8),
-    /// The sizes in the incoming credential challenge did not match the RSA2048/SHA256 format.
-    #[error("malformed TPM credential challenge")]
-    ChallengeFormat,
-    /// The incoming credential challenge could not authenticate against this EK and AK.
-    #[error("TPM credential activation failed")]
-    Activation,
-    /// Caller-provided qualifying data exceeded its TPM2B_DATA bound.
-    #[error("the quote qualification may contain at most 64 bytes")]
-    QualificationTooLarge,
+    /// TPM evidence encoding or credential activation failed.
+    #[error(transparent)]
+    Protocol(#[from] tpm::Error),
     /// The logical clock ran out of quote timestamps.
     #[error("TPM quote clock exhausted")]
     ClockExhausted,
@@ -144,9 +70,13 @@ impl From<aws_lc_rs::error::Unspecified> for Error {
     }
 }
 
-/// A simulated TPM for one run with a supplied EK and a fresh AK.
-pub struct Tpm {
-    ek: Arc<EndorsementKey>,
+/// A host's simulated TPM. Its clones share the host's endorsement key.
+#[derive(Clone)]
+pub struct Tpm(Arc<EndorsementKey>);
+
+/// A fresh AK and the boot evidence it can quote for a simulated TPM.
+pub struct AttestationContext {
+    tpm: Tpm,
     ek_public: Vec<u8>,
     ak: KeyPair,
     ak_public: Vec<u8>,
@@ -156,9 +86,9 @@ pub struct Tpm {
     clock: u64,
 }
 
-/// An activated credential bound to this run's AK.
-pub struct ActivatedTpm<'a> {
-    tpm: &'a mut Tpm,
+/// An attestation context with a credential activated for its AK.
+pub struct ActivatedAttestation<'a> {
+    context: &'a mut AttestationContext,
     credential: Credential,
 }
 
@@ -173,27 +103,41 @@ pub struct Quote {
 }
 
 impl Tpm {
-    /// Start a simulated TPM with the endorsement key shared across this host's boots.
+    /// Create a simulated TPM with the supplied endorsement key.
+    pub fn new(ek: EndorsementKey) -> Self {
+        Self(Arc::new(ek))
+    }
+
+    /// Borrow the host's endorsement key and certificate.
+    pub fn endorsement_key(&self) -> &EndorsementKey {
+        &self.0
+    }
+
+    /// Begin attestation with a fresh AK under this TPM's endorsement identity.
     ///
     /// The configured PCR0 firmware measurement accepts up to 128 UTF-8 bytes.
     /// The SHA256 bank has one boot event per register, from PCR0 up to but excluding
     /// `pcr_count`. The count must be between 1 and 32.
-    pub fn new(ek: Arc<EndorsementKey>, measurement: &str, pcr_count: u8) -> Result<Self, Error> {
+    pub fn begin_attestation(
+        &self,
+        measurement: &str,
+        pcr_count: u8,
+    ) -> Result<AttestationContext, Error> {
         if measurement.len() > 128 {
             return Err(Error::MeasurementTooLarge);
         }
         if !(1..=MAX_PCR_COUNT).contains(&pcr_count) {
-            return Err(Error::InvalidPcrCount(pcr_count));
+            return Err(tpm::Error::InvalidPcrCount(usize::from(pcr_count)).into());
         }
-        let ek_public = wire::ek_public_area(&ek.modulus);
+        let ek_public = ek_public_area(&self.endorsement_key().modulus);
         let ak = KeyPair::generate(KeySize::Rsa2048)?;
-        let ak_public = wire::ak_public_area(&rsa_modulus(ak.public_key())?);
+        let ak_public = ak_public_area(&rsa_modulus(ak.public_key())?);
         let ak_name = TpmName::from_public_area(&ak_public);
         let ek_name = TpmName::from_public_area(&ek_public);
         let qualified_ek = ek_name.qualified_by(&TPM_RH_ENDORSEMENT.to_be_bytes());
         let qualified_ak_name = ak_name.qualified_by(qualified_ek.as_ref());
-        Ok(Self {
-            ek,
+        Ok(AttestationContext {
+            tpm: self.clone(),
             ek_public,
             ak,
             ak_public,
@@ -203,7 +147,9 @@ impl Tpm {
             clock: 0,
         })
     }
+}
 
+impl AttestationContext {
     /// Raw TPMT_PUBLIC for the EK.
     pub fn ek_public(&self) -> &[u8] {
         &self.ek_public
@@ -211,7 +157,7 @@ impl Tpm {
 
     /// DER-encoded lab certificate for the EK.
     pub fn ek_certificate_der(&self) -> CertificateDer<'_> {
-        self.ek.certificate_der()
+        self.tpm.endorsement_key().certificate_der()
     }
 
     /// Raw TPMT_PUBLIC for the AK.
@@ -229,31 +175,29 @@ impl Tpm {
         &self.boot.eventlog
     }
 
-    /// Measurements underlying the event log, in PCR order.
-    pub fn measurements(&self) -> impl Iterator<Item = (&str, &Sha256Digest)> {
-        self.boot
-            .events
-            .iter()
-            .map(|e| (e.measurement.as_str(), &e.digest))
+    /// Boot measurements in event log order.
+    pub fn boot_events(&self) -> impl Iterator<Item = &BootEvent> {
+        self.boot.events.iter()
     }
 
     /// Activate a 32-byte credential using the native RPC fields, with their outer
-    /// TPM2B sizes stripped. The result borrows the TPM for quote signing.
+    /// TPM2B sizes stripped. The result borrows this context for quote signing.
     pub fn activate(
         &mut self,
         blob: &[u8],
         encrypted_seed: &[u8],
-    ) -> Result<ActivatedTpm<'_>, Error> {
+    ) -> Result<ActivatedAttestation<'_>, Error> {
         let challenge = CredentialChallenge::parse(blob, encrypted_seed)?;
-        let credential = challenge.activate(&self.ek.decrypting_key, &self.ak_name)?;
-        Ok(ActivatedTpm {
-            tpm: self,
+        let credential =
+            challenge.activate(&self.tpm.endorsement_key().decrypting_key, &self.ak_name)?;
+        Ok(ActivatedAttestation {
+            context: self,
             credential,
         })
     }
 }
 
-impl ActivatedTpm<'_> {
+impl ActivatedAttestation<'_> {
     /// Credential recovered from the challenge for this AK.
     pub fn credential(&self) -> &[u8; CREDENTIAL_SIZE] {
         self.credential.as_bytes()
@@ -263,25 +207,26 @@ impl ActivatedTpm<'_> {
     /// The TPM selection uses a three-byte bitmap for up to 24 PCRs and four bytes
     /// for larger banks.
     pub fn quote(&mut self, qualification: &[u8]) -> Result<Quote, Error> {
-        if qualification.len() > 64 {
-            return Err(Error::QualificationTooLarge);
-        }
-        let tpm = &mut *self.tpm;
-        let next = tpm.clock.checked_add(1).ok_or(Error::ClockExhausted)?;
-        let message =
-            TpmsAttest::quote(&tpm.qualified_ak_name, qualification, next, &tpm.boot.pcrs);
+        let context = &mut *self.context;
+        let next = context.clock.checked_add(1).ok_or(Error::ClockExhausted)?;
+        let message = TpmsAttest::quote(
+            &context.qualified_ak_name,
+            qualification,
+            next,
+            &context.boot.pcrs,
+        )?;
         let mut raw_signature = Rsa2048Block::ZERO;
-        tpm.ak.sign(
+        context.ak.sign(
             &RSA_PSS_SHA256,
             &SystemRandom::new(),
             message.as_ref(),
             raw_signature.as_mut(),
         )?;
-        tpm.clock = next;
+        context.clock = next;
         Ok(Quote {
             message,
             signature: TpmtSignature::rsa_pss_sha256(&raw_signature),
-            pcrs: tpm.boot.pcrs.clone(),
+            pcrs: context.boot.pcrs.clone(),
         })
     }
 }
@@ -299,17 +244,16 @@ fn rsa_modulus(public: &aws_lc_rs::rsa::PublicKey) -> Result<Rsa2048Block, Error
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::{Error, LabCa, Tpm};
 
     #[test]
     fn invalid_pcr_counts_are_rejected() {
-        let ek = Arc::new(LabCa::generate().unwrap().issue_ek("host").unwrap());
+        let tpm = Tpm::new(LabCa::generate().unwrap().issue_ek("host").unwrap());
         for pcr_count in [0, 33] {
             assert!(matches!(
-                Tpm::new(Arc::clone(&ek), "firmware1", pcr_count),
-                Err(Error::InvalidPcrCount(count)) if count == pcr_count
+                tpm.begin_attestation("firmware1", pcr_count),
+                Err(Error::Protocol(tpm::Error::InvalidPcrCount(count)))
+                    if count == usize::from(pcr_count)
             ));
         }
     }

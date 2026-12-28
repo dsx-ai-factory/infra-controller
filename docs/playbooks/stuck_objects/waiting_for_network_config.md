@@ -10,6 +10,8 @@ For a live network update, use it when the host waits in
 
 If instance creation returns HTTP 412 for a `Ready` host whose DPUs have yet to acknowledge the current configuration, refer to [Allocation Requires the Applied Configuration](#allocation-requires-the-applied-configuration).
 
+For Service VPC registration, attachment, Pod networking, or cleanup failures, refer to [Troubleshooting Service VPCs](../service_vpcs.md).
+
 ## Readiness Checks
 
 `WaitingForNetworkConfig` evaluates these conditions before provisioning can

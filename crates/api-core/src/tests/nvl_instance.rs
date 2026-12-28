@@ -55,6 +55,9 @@ use model::switch::{
 use model::test_support::{HardwareInfoTemplate, ManagedHostConfig};
 use rpc::forge::TenantState;
 use rpc::forge::forge_server::Forge;
+use rpc::forge::set_nv_link_logical_partition_multicast_groups_limit_request::Scope::{
+    ChassisSerial as ChassisSerialScope, RackId as RackScope,
+};
 
 use crate::test_support::fixture_config::{FixtureDefault, ManagedHostConfigExt};
 use crate::test_support::mac_address_pool::{
@@ -1173,12 +1176,13 @@ async fn test_nvl_partition_monitor_adds_successful_partitions_when_some_creates
     );
 }
 
-/// A logical partition that scales its multicast groups limit with GPU count gets a
-/// physical partition sized for its assigned GPUs, and is not created at all while the
-/// domain cannot grant that limit. One that does not opt in keeps the flat default and
-/// its fallback to 0. Both rows record the limit the partition was created with.
+/// A logical partition with an admin-set multicast groups limit gets a physical
+/// partition created at that limit, and is not created at all while the domain cannot
+/// grant it. One without a limit keeps the flat default and its fallback to 0. Changing
+/// the limit leaves the running partition alone until it is recreated, and recreating
+/// it gives the new limit. Every row records the limit its partition was created with.
 #[crate::sqlx_test]
-async fn test_partition_monitor_scales_multicast_limit_for_opted_in_logical_partition(
+async fn test_partition_monitor_applies_admin_multicast_limit_on_create_and_recreate(
     pool: sqlx::PgPool,
 ) {
     let mut config = common::api_fixtures::get_config();
@@ -1192,26 +1196,9 @@ async fn test_partition_monitor_scales_multicast_limit_for_opted_in_logical_part
     .await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
 
-    let scaled_id = env
-        .api
-        .create_nv_link_logical_partition(tonic::Request::new(
-            rpc::forge::NvLinkLogicalPartitionCreationRequest {
-                id: None,
-                config: Some(rpc::forge::NvLinkLogicalPartitionConfig {
-                    metadata: Some(rpc::forge::Metadata {
-                        name: "scaled".to_string(),
-                        ..Default::default()
-                    }),
-                    tenant_organization_id: "example".to_string(),
-                    scale_multicast_with_gpu_count: Some(true),
-                }),
-            },
-        ))
+    let overridden_id = create_nvl_logical_partition(&env, "overridden".to_string())
         .await
-        .expect("create scaled logical partition")
-        .into_inner()
-        .id
-        .expect("logical partition id");
+        .id;
     let flat_id = create_nvl_logical_partition(&env, "flat".to_string())
         .await
         .id;
@@ -1233,6 +1220,23 @@ async fn test_partition_monitor_scales_multicast_limit_for_opted_in_logical_part
         .unwrap()
         .gpus
         .to_vec();
+    // The host has no rack, so its limit is set on its GPU chassis.
+    let chassis_serial = gpus
+        .iter()
+        .find_map(|gpu| gpu.platform_info.as_ref())
+        .map(|platform_info| platform_info.chassis_serial.clone())
+        .expect("a GB200 GPU reports its chassis serial");
+    let set_limit = |multicast_groups_limit| {
+        env.api
+            .set_nv_link_logical_partition_multicast_groups_limit(tonic::Request::new(
+                rpc::forge::SetNvLinkLogicalPartitionMulticastGroupsLimitRequest {
+                    id: Some(overridden_id),
+                    multicast_groups_limit: Some(multicast_groups_limit),
+                    scope: Some(ChassisSerialScope(chassis_serial.clone())),
+                },
+            ))
+    };
+    set_limit(512).await.expect("set the admin limit");
     let nvl_config =
         |logical_partition_of: &dyn Fn(u32) -> Option<_>| rpc::forge::InstanceNvLinkConfig {
             gpu_configs: gpus
@@ -1248,8 +1252,8 @@ async fn test_partition_monitor_scales_multicast_limit_for_opted_in_logical_part
     let (_tinstance, instance) =
         create_instance_with_nvlink_config(&env, &mh, nvl_config(&|_| None), segment_id).await;
 
-    // Two GPUs for each logical partition, in a domain that can grant neither the scaled
-    // limit for two GPUs (28) nor the flat default (56).
+    // Two GPUs for each logical partition, in a domain that can grant neither the admin
+    // limit (512) nor the flat default (56).
     env.nmxc_sim_client.set_multicast_groups_budget(Some(20));
     let mut txn = pool.txn_begin().await.unwrap();
     update_instance_nvlink_config(
@@ -1257,7 +1261,7 @@ async fn test_partition_monitor_scales_multicast_limit_for_opted_in_logical_part
         &instance.id(),
         &InstanceNvLinkConfig::try_from(nvl_config(&|device_instance| {
             Some(if device_instance < 2 {
-                scaled_id
+                overridden_id
             } else {
                 flat_id
             })
@@ -1267,6 +1271,16 @@ async fn test_partition_monitor_scales_multicast_limit_for_opted_in_logical_part
     .await;
     txn.commit().await.unwrap();
 
+    let overridden_rows = || {
+        let pool = pool.clone();
+        async move {
+            nvl_physical_partition_rows(&pool)
+                .await
+                .into_iter()
+                .filter(|row| row.logical_partition_id == Some(overridden_id))
+                .collect::<Vec<_>>()
+        }
+    };
     let recorded_limit = |logical_partition_id| {
         let pool = pool.clone();
         async move {
@@ -1283,22 +1297,139 @@ async fn test_partition_monitor_scales_multicast_limit_for_opted_in_logical_part
     assert_eq!(
         recorded_limit(flat_id).await,
         Some(Some(0)),
-        "a flat partition falls back to no multicast groups and records it"
+        "a partition without an admin limit falls back to no multicast groups and records it"
     );
     assert_eq!(
-        recorded_limit(scaled_id).await,
+        recorded_limit(overridden_id).await,
         None,
-        "a scaled partition is not created while its limit cannot be granted"
+        "a partition with an admin limit is not created while the limit cannot be granted"
     );
 
-    // Once the domain has room, the pending create is retried at the scaled limit.
+    // Once the domain has room, the pending create is retried at the admin limit.
     env.nmxc_sim_client.set_multicast_groups_budget(None);
     env.run_nvl_partition_monitor_iteration().await;
     env.run_nvl_partition_monitor_iteration().await;
+    let created = overridden_rows().await;
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].multicast_groups_limit, Some(512));
+
+    // A new limit is stored but leaves the running partition alone.
+    set_limit(1020).await.expect("change the admin limit");
+    env.run_nvl_partition_monitor_iteration().await;
+    let unchanged = overridden_rows().await;
+    assert_eq!(unchanged.len(), 1);
     assert_eq!(
-        recorded_limit(scaled_id).await,
-        Some(Some(28)),
-        "floor(3.55 * 2 GPUs) * 4"
+        (unchanged[0].id, unchanged[0].multicast_groups_limit),
+        (created[0].id, Some(512)),
+        "changing the limit does not touch the running partition"
+    );
+
+    // Recreating it removes the old NMX-C partition and creates one at the new limit.
+    env.api
+        .recreate_nv_link_partition(tonic::Request::new(
+            rpc::forge::RecreateNvLinkPartitionRequest {
+                id: Some(created[0].id),
+            },
+        ))
+        .await
+        .expect("recreate");
+    for _ in 0..3 {
+        env.run_nvl_partition_monitor_iteration().await;
+    }
+    let recreated = overridden_rows().await;
+    assert_eq!(
+        recreated.len(),
+        1,
+        "exactly one partition after the recreate"
+    );
+    assert_ne!(recreated[0].id, created[0].id, "a new partition record");
+    assert_ne!(
+        recreated[0].nmx_c_partition_id, created[0].nmx_c_partition_id,
+        "a new NMX-C partition"
+    );
+    assert_eq!(recreated[0].multicast_groups_limit, Some(1020));
+    assert_eq!(
+        recorded_limit(flat_id).await,
+        Some(Some(0)),
+        "the other logical partition's partition is untouched"
+    );
+}
+
+/// A host in a rack takes its rack's limit: with limits on both its rack and its GPU
+/// chassis, a recreated partition gets the rack's.
+#[crate::sqlx_test]
+async fn test_partition_monitor_applies_rack_multicast_limit_of_the_hosts_rack(pool: sqlx::PgPool) {
+    let env = create_partition_monitor_test_env(pool.clone(), None).await;
+    let mh = create_partitioned_host(&env).await;
+
+    let rack_id: RackId = "rack_1".parse().expect("rack id");
+    let mut txn = pool.txn_begin().await.expect("begin txn");
+    TestRackDbBuilder::new()
+        .with_rack_id(rack_id.clone())
+        .persist(&mut txn)
+        .await
+        .expect("create rack");
+    sqlx::query("UPDATE machines SET rack_id = $1 WHERE id = $2")
+        .bind(rack_id.as_str())
+        .bind(mh.id)
+        .execute(txn.as_mut())
+        .await
+        .expect("set machine rack_id");
+    txn.commit().await.expect("commit rack");
+    create_rack_switch_for_nmxc_simulator(&env, &rack_id).await;
+    env.run_nvl_partition_monitor_iteration().await;
+
+    let rows = nvl_physical_partition_rows(&pool).await;
+    assert_eq!(rows.len(), 1);
+    let partition = &rows[0];
+    let logical_partition_id = partition
+        .logical_partition_id
+        .expect("a tenant partition has a logical partition");
+    let chassis_serial = db::nvlink_nmxc_endpoints::find_all(&pool)
+        .await
+        .expect("find NMX-C endpoints")
+        .into_iter()
+        .map(|endpoint| endpoint.chassis_serial)
+        .next()
+        .expect("the host's chassis has an NMX-C endpoint");
+    for (scope, multicast_groups_limit) in [
+        (ChassisSerialScope(chassis_serial), 1020),
+        (RackScope(rack_id.clone()), 512),
+    ] {
+        env.api
+            .set_nv_link_logical_partition_multicast_groups_limit(tonic::Request::new(
+                rpc::forge::SetNvLinkLogicalPartitionMulticastGroupsLimitRequest {
+                    id: Some(logical_partition_id),
+                    multicast_groups_limit: Some(multicast_groups_limit),
+                    scope: Some(scope),
+                },
+            ))
+            .await
+            .expect("set the admin limit");
+    }
+
+    env.api
+        .recreate_nv_link_partition(tonic::Request::new(
+            rpc::forge::RecreateNvLinkPartitionRequest {
+                id: Some(partition.id),
+            },
+        ))
+        .await
+        .expect("recreate");
+    for _ in 0..3 {
+        env.run_nvl_partition_monitor_iteration().await;
+    }
+    let recreated = nvl_physical_partition_rows(&pool).await;
+    assert_eq!(
+        recreated.len(),
+        1,
+        "exactly one partition after the recreate"
+    );
+    assert_ne!(recreated[0].id, partition.id, "a new partition record");
+    assert_eq!(
+        recreated[0].multicast_groups_limit,
+        Some(512),
+        "the host's rack limit, not its chassis's"
     );
 }
 

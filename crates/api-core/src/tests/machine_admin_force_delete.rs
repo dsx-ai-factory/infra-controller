@@ -42,7 +42,6 @@ use common::api_fixtures::dpu::create_dpu_machine;
 use common::api_fixtures::host::host_discover_dhcp;
 use common::api_fixtures::ib_partition::{DEFAULT_TENANT, create_ib_partition};
 use common::api_fixtures::instance::{create_instance_with_ib_config, seed_service_vpc_endpoint};
-use common::api_fixtures::tpm_attestation::EK_CERT_SERIALIZED;
 use common::api_fixtures::vpc::create_vpc;
 use common::api_fixtures::{
     TestEnv, TestEnvOverrides, create_managed_host, create_managed_host_multi_dpu,
@@ -79,6 +78,7 @@ use tonic::Request;
 
 use crate::api::Api;
 use crate::attestation as attest;
+use crate::test_support::tpm::TEST_TPM;
 use crate::tests::common;
 use crate::tests::common::resource_pool::RemotePoolFixture;
 use crate::tests::dpf::phase_observation;
@@ -494,7 +494,7 @@ async fn test_admin_force_delete_dpu_and_host_by_host_machine_id(pool: sqlx::PgP
     let mut txn = env.pool.txn_begin().await.unwrap();
 
     // create entry in ek_cert_verification_status table
-    let ek_cert = TpmEkCertificate::from(EK_CERT_SERIALIZED.to_vec());
+    let ek_cert = TpmEkCertificate::from(TEST_TPM.ek_cert().to_vec());
 
     attest::match_insert_new_ek_cert_status_against_ca(&mut txn, &ek_cert, &host_machine_id)
         .await

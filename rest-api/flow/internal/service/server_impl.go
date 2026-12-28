@@ -27,6 +27,7 @@ import (
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/converter/protobuf"
 	dbquery "github.com/NVIDIA/infra-controller/rest-api/flow/internal/db/query"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/firmwareauth"
 	inventorymanager "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/manager"
 	inventoryresolver "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/resolver"
@@ -47,6 +48,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/rack"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/metadata"
 	pb "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/proto/v1"
+	flowvalidation "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/validation"
 )
 
 // FlowServerImpl implements the gRPC Flow server interface.
@@ -76,11 +78,12 @@ type FlowServerImpl struct {
 //   - taskManager: The Task manager for orchestrating task lifecycle
 //   - taskStore: The task store for task queries
 //   - operationRunManager: The operation-run manager for planning and persisting operation runs
+//   - eventRuleManager: The event-rule manager, which requires inventoryManager when configured
 //   - core: Shared Core client, or nil when the NICo provider is absent
 //
 // Returns:
 //   - *FlowServerImpl: A new server implementation instance
-//   - error: Always nil in current implementation, reserved for future error handling
+//   - error: An event-rule manager was provided without its inventory dependency
 func newServerImplementation(
 	inventoryManager inventorymanager.Manager,
 	taskManager taskmanager.Manager,
@@ -92,6 +95,10 @@ func newServerImplementation(
 	dataCipher *secret.Cipher,
 	core coreClient,
 ) (*FlowServerImpl, error) {
+	// Event-rule RPCs require inventory to resolve source identities and scopes.
+	if eventRuleManager != nil && inventoryManager == nil {
+		return nil, errors.New("inventory manager is required when event rules are configured")
+	}
 	return &FlowServerImpl{
 		inventoryManager:       inventoryManager,
 		taskManager:            taskManager,
@@ -303,7 +310,6 @@ func (rs *FlowServerImpl) nvLinkDomainsTo(ctx context.Context, domains []*nicoap
 		if withComponents {
 			domainID := domain.ID
 			for _, c := range result.GetComponents() {
-				c.NvlDomainId = nil
 				c.NvlDomainExternalId = &domainID
 			}
 			memberComponents = append(memberComponents, result.GetComponents()...)
@@ -932,119 +938,6 @@ func (rs *FlowServerImpl) GetListOfRacks(
 	}, nil
 }
 
-func (rs *FlowServerImpl) CreateNVLDomain(
-	ctx context.Context,
-	req *pb.CreateNVLDomainRequest,
-) (*pb.CreateNVLDomainResponse, error) {
-	id, err := rs.inventoryManager.CreateNVLDomain(
-		ctx,
-		protobuf.NVLDomainFrom(req.GetNvlDomain()),
-	)
-
-	return &pb.CreateNVLDomainResponse{Id: protobuf.UUIDTo(id)}, err
-}
-
-func (rs *FlowServerImpl) AttachRacksToNVLDomain(
-	ctx context.Context,
-	req *pb.AttachRacksToNVLDomainRequest,
-) (*emptypb.Empty, error) {
-	if req.GetNvlDomainIdentifier() == nil {
-		return &emptypb.Empty{}, errors.New(
-			"nvl domain identifier is required",
-		)
-	}
-
-	if req.GetRackIdentifiers() == nil {
-		// Nothing to do, return as no error.
-		return &emptypb.Empty{}, nil
-	}
-
-	rackIDs := make([]identifier.Identifier, 0, len(req.GetRackIdentifiers()))
-	for _, pbRackID := range req.GetRackIdentifiers() {
-		rackIDs = append(rackIDs, *protobuf.IdentifierFrom(pbRackID))
-	}
-
-	return &emptypb.Empty{}, rs.inventoryManager.AttachRacksToNVLDomain(
-		ctx,
-		*protobuf.IdentifierFrom(req.GetNvlDomainIdentifier()),
-		rackIDs,
-	)
-}
-
-func (rs *FlowServerImpl) DetachRacksFromNVLDomain(
-	ctx context.Context,
-	req *pb.DetachRacksFromNVLDomainRequest,
-) (*emptypb.Empty, error) {
-	if req.GetRackIdentifiers() == nil {
-		// Nothing to do, return as no error.
-		return &emptypb.Empty{}, nil
-	}
-
-	rackIDs := make([]identifier.Identifier, 0, len(req.GetRackIdentifiers()))
-	for _, pbRackID := range req.GetRackIdentifiers() {
-		rackIDs = append(rackIDs, *protobuf.IdentifierFrom(pbRackID))
-	}
-
-	return &emptypb.Empty{}, rs.inventoryManager.DetachRacksFromNVLDomain(
-		ctx,
-		rackIDs,
-	)
-}
-
-func (rs *FlowServerImpl) GetListOfNVLDomains(
-	ctx context.Context,
-	req *pb.GetListOfNVLDomainsRequest,
-) (*pb.GetListOfNVLDomainsResponse, error) {
-	pg := protobuf.PaginationFrom(req.GetPagination())
-	if err := pg.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid pagination information: %w", err)
-	}
-
-	if req.GetInfo() == nil {
-		return nil, errors.New("info is required")
-	}
-
-	nvlDomains, total, err := rs.inventoryManager.GetListOfNVLDomains(
-		ctx,
-		*protobuf.StringQueryInfoFrom(req.GetInfo()),
-		pg,
-	)
-
-	results := make([]*pb.NVLDomain, 0, len(nvlDomains))
-	for _, n := range nvlDomains {
-		results = append(results, protobuf.NVLDomainTo(n))
-	}
-
-	return &pb.GetListOfNVLDomainsResponse{
-		NvlDomains: results,
-		Total:      total,
-	}, err
-}
-
-func (rs *FlowServerImpl) GetRacksForNVLDomain(
-	ctx context.Context,
-	req *pb.GetRacksForNVLDomainRequest,
-) (*pb.GetRacksForNVLDomainResponse, error) {
-	if req.GetNvlDomainIdentifier() == nil {
-		return nil, errors.New(
-			"nvl domain identifier is required",
-		)
-	}
-
-	racks, err := rs.inventoryManager.GetRacksForNVLDomain(
-		ctx,
-		*protobuf.IdentifierFrom(req.GetNvlDomainIdentifier()),
-		true,
-	)
-
-	results := make([]*pb.Rack, 0, len(racks))
-	for _, r := range racks {
-		results = append(results, protobuf.RackTo(r))
-	}
-
-	return &pb.GetRacksForNVLDomainResponse{Racks: results}, err
-}
-
 func powerOnInfo(req *pb.PowerOnRackRequest) *operations.PowerControlTaskInfo {
 	return &operations.PowerControlTaskInfo{
 		Operation:              operations.PowerOperationPowerOn,
@@ -1490,37 +1383,74 @@ func (rs *FlowServerImpl) ListTasks(
 	ctx context.Context,
 	req *pb.ListTasksRequest,
 ) (*pb.ListTasksResponse, error) {
-	var rackID uuid.UUID
-	if rawID := req.GetRackId().GetId(); rawID != "" {
-		resolved, err := rs.inventoryManager.GetRackByIdentifier(ctx, externalRackIdentifier(rawID), false)
-		if err != nil {
-			return nil, err
-		}
-		rackID = resolved.Info.ID
+	// Validate selectors and filters before inventory lookups can mask invalid input.
+	pagination := protobuf.PaginationFrom(req.GetPagination())
+	err := pagination.Validate()
+	if err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid pagination information: %v", err)
 	}
-	var componentID uuid.UUID
-	if rawID := req.GetComponentId().GetId(); rawID != "" {
-		resolved, err := rs.resolveComponentIdentifier(ctx, rawID)
-		if err != nil {
-			return nil, err
-		}
-		componentID = resolved.Info.ID
+	if req.GetRackId() != nil && req.GetRackId().GetId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "rack_id must contain a nonempty ID")
 	}
-	options := &taskcommon.TaskListOptions{
-		TaskType:    taskcommon.TaskTypeUnknown,
-		RackID:      rackID,
-		ComponentID: componentID,
-		ActiveOnly:  req.GetActiveOnly(),
+	if req.GetComponentId() != nil {
+		err = flowvalidation.ValidateExternalID(req.GetComponentId().GetId())
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
 	}
 
-	pagination := protobuf.PaginationFrom(req.GetPagination())
-	if err := pagination.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid pagination information: %w", err)
+	options := &taskcommon.TaskListOptions{
+		TaskType:   taskcommon.TaskTypeUnknown,
+		ActiveOnly: req.GetActiveOnly(),
+	}
+
+	filter := req.GetEventFilter()
+	if filter != nil {
+		options.EventFilter = &taskcommon.EventTaskFilter{}
+		if filter.EventType != nil {
+			manager, err := rs.requireEventRuleManager()
+			if err != nil {
+				return nil, err
+			}
+			err = manager.ValidateEventType(eventrule.Type(filter.GetEventType()))
+			if filter.GetEventType() == "" || err != nil {
+				return nil, status.Error(codes.InvalidArgument, "event_type must be a supported, nonempty event type")
+			}
+			options.EventFilter.EventType = filter.GetEventType()
+		}
+		if filter.PolicyId != nil {
+			id, err := requiredEventRuleUUID(filter.PolicyId, "event_filter.policy_id")
+			if err != nil {
+				return nil, status.Error(codes.InvalidArgument, err.Error())
+			}
+			options.EventFilter.PolicyID = id
+		}
+	}
+
+	if req.GetRackId() != nil {
+		resolved, err := rs.inventoryManager.ResolveRackID(ctx, externalRackIdentifier(req.GetRackId().GetId()))
+		if err != nil {
+			rpcStatus, ok := status.FromError(err)
+			if ok && rpcStatus.Code() != codes.Internal && rpcStatus.Code() != codes.Unknown {
+				return nil, err
+			}
+			log.Error().Err(err).Msg("failed to resolve Task Rack filter")
+			return nil, status.Error(codes.Internal, "Failed to resolve Rack filter")
+		}
+		options.RackID = resolved
+	}
+	if req.GetComponentId() != nil {
+		resolved, err := rs.resolveComponentIdentifier(ctx, req.GetComponentId().GetId())
+		if err != nil {
+			return nil, err
+		}
+		options.ComponentID = resolved.Info.ID
 	}
 
 	tasks, total, err := rs.taskStore.ListTasks(ctx, options, pagination)
 	if err != nil {
-		return nil, err
+		log.Error().Err(err).Msg("failed to list Tasks")
+		return nil, status.Error(codes.Internal, "Failed to list Tasks")
 	}
 
 	results := make([]*pb.Task, 0, len(tasks))
@@ -1531,7 +1461,13 @@ func (rs *FlowServerImpl) ListTasks(
 		stripTaskReports(results)
 	}
 
-	return &pb.ListTasksResponse{Tasks: results, Total: total}, nil
+	return &pb.ListTasksResponse{
+		Tasks: results,
+		Total: total,
+		AppliedFilters: &pb.TaskListAppliedFilters{
+			RackId: req.GetRackId(), ComponentId: req.GetComponentId(), EventFilter: req.GetEventFilter(),
+		},
+	}, nil
 }
 
 // stripTaskReports clears the report field on each task in place. Used by

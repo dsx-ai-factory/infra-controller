@@ -4,11 +4,13 @@
 package dao
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	dbmodel "github.com/NVIDIA/infra-controller/rest-api/flow/internal/db/model"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule/codec"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
@@ -27,11 +29,13 @@ func TestEventRuleRoundTrip(t *testing.T) {
 			{Name: "noop", Spec: &eventrule.Noop{}},
 		}},
 		CreatedAt: now,
-		UpdatedAt: now,
+		UpdatedAt: now.Add(time.Minute),
 	}
 
 	dbRule, err := EventRuleTo(rule)
 	require.NoError(t, err)
+	require.Equal(t, rule.CreatedAt, dbRule.CreatedAt)
+	require.Equal(t, rule.UpdatedAt, dbRule.UpdatedAt)
 	dbRule.CreatedAt = dbRule.CreatedAt.In(local)
 	dbRule.UpdatedAt = dbRule.UpdatedAt.In(local)
 	roundTripped, err := EventRuleFrom(dbRule)
@@ -39,11 +43,13 @@ func TestEventRuleRoundTrip(t *testing.T) {
 	require.Equal(t, rule, roundTripped)
 }
 
-func TestEventRuleFromRejectsInvalidModel(t *testing.T) {
+func TestEventRuleFrom(t *testing.T) {
 	tests := map[string]struct {
 		mutate      func(*dbmodel.EventRule)
 		wantMessage string
+		unsupported bool
 	}{
+		"unsupported action version": {mutate: func(rule *dbmodel.EventRule) { rule.Policy = []byte(`{"version":1,"actions":[{"version":3}]}`) }, wantMessage: "unsupported event action version 3", unsupported: true},
 		"invalid aggregate": {
 			mutate: func(rule *dbmodel.EventRule) {
 				rule.Name = ""
@@ -54,7 +60,7 @@ func TestEventRuleFromRejectsInvalidModel(t *testing.T) {
 			mutate: func(rule *dbmodel.EventRule) {
 				rule.Policy = []byte(`{"version": 999}`)
 			},
-			wantMessage: "decode policy",
+			wantMessage: "decode policy", unsupported: true,
 		},
 	}
 
@@ -75,6 +81,8 @@ func TestEventRuleFromRejectsInvalidModel(t *testing.T) {
 			_, err = EventRuleFrom(dbRule)
 			require.ErrorIs(t, err, eventrule.ErrInvalidPersistedRule)
 			require.ErrorContains(t, err, test.wantMessage)
+			var unsupported *codec.UnsupportedVersionError
+			require.Equal(t, test.unsupported, errors.As(err, &unsupported))
 		})
 	}
 }
@@ -87,14 +95,19 @@ func TestEventRuleBindingRoundTrip(t *testing.T) {
 	for name, scope := range scopes {
 		t.Run(name, func(t *testing.T) {
 			binding := eventrule.Binding{
+				Revision:  17,
 				ID:        uuid.New(),
 				RuleID:    uuid.New(),
 				EventType: "test.event",
 				Scope:     scope,
 			}
 			now := time.Now().UTC()
-			dbBinding, err := EventRuleBindingTo(binding, now, now)
+			updatedAt := now.Add(time.Minute)
+			dbBinding, err := EventRuleBindingTo(binding, now, updatedAt)
 			require.NoError(t, err)
+			require.Equal(t, int64(17), dbBinding.Revision)
+			require.Equal(t, now, dbBinding.CreatedAt)
+			require.Equal(t, updatedAt, dbBinding.UpdatedAt)
 			roundTripped, err := EventRuleBindingFrom(dbBinding)
 			require.NoError(t, err)
 			require.Equal(t, &binding, roundTripped)

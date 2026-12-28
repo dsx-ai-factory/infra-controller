@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCreateHash(t *testing.T) {
@@ -40,6 +41,34 @@ func TestEncryptAndDecryptData(t *testing.T) {
 	// Verify that decrypted data matches the original data
 	if !bytes.Equal(decryptedData, data) {
 		t.Errorf("Expected decrypted data to be %s but got %s", data, decryptedData)
+	}
+}
+
+func TestTryDecryptData(t *testing.T) {
+	const passphrase = "testpassphrase"
+	data := []byte("this is some data to encrypt")
+	encrypted := EncryptData(data, passphrase)
+
+	cases := []struct {
+		name       string
+		data       []byte
+		passphrase string
+		want       []byte
+	}{
+		{name: "matching passphrase returns the plaintext", data: encrypted, passphrase: passphrase, want: data},
+		{name: "wrong passphrase is an error", data: encrypted, passphrase: "wrongpassphrase"},
+		{name: "data shorter than the nonce is an error", data: encrypted[:4], passphrase: passphrase},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := TryDecryptData(tc.data, tc.passphrase)
+			if tc.want == nil {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
 	}
 }
 

@@ -163,3 +163,44 @@ func TestRedactSecretsMergeSecretsRoundTrip(t *testing.T) {
 	require.NoError(t, json.Unmarshal(orig, &want))
 	assert.Equal(t, want, got)
 }
+
+func TestDetachEncryptedSecrets(t *testing.T) {
+	cases := []struct {
+		name           string
+		payload        string
+		wantRedacted   string
+		wantCiphertext []byte
+		wantErr        bool
+	}{
+		{
+			name:           "attached ciphertext is removed from the payload",
+			payload:        `{"vendor":"Nvidia","components":"[REDACTED]","@encryptedSecrets":"AQI="}`,
+			wantRedacted:   `{"vendor":"Nvidia","components":"[REDACTED]"}`,
+			wantCiphertext: []byte{0x01, 0x02},
+		},
+		{
+			name:         "payload from a site agent that attaches nothing is unchanged",
+			payload:      `{"vendor":"Nvidia","components":[]}`,
+			wantRedacted: `{"vendor":"Nvidia","components":[]}`,
+		},
+		{
+			name:    "ciphertext that is not base64",
+			payload: `{"` + EncryptedSecretsKey + `":"not base64!"}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			redacted, ciphertext, err := DetachEncryptedSecrets([]byte(tc.payload))
+
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.wantRedacted, string(redacted))
+			assert.Equal(t, tc.wantCiphertext, ciphertext)
+		})
+	}
+}

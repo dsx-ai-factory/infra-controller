@@ -18,9 +18,10 @@
 # preflight.sh — pre-flight checks for setup.sh
 #
 # Run standalone before setup.sh to catch configuration issues early:
-#   source ./preflight.sh
+#   bash ./preflight.sh
 #
-# Also sourced automatically at the start of every setup.sh run.
+# Use the same DPF flags or environment as for setup.sh. When setup.sh
+# sources preflight, it supplies the settings it has already resolved.
 # -y accepts routine prompts. To bypass ordinary preflight errors explicitly,
 # run bash ./preflight.sh --ignore-preflight-errors. Database safety errors
 # always stop preflight.
@@ -866,6 +867,64 @@ _yaml_toplevel_value() {
 _keycloak_ns() {
     local _ns="${KEYCLOAK_NS:-$(_yaml_toplevel_value "${_SITE_VALUES_CFG}" keycloak namespace)}"
     printf '%s\n' "${_ns:-nico-rest}"
+}
+
+# Sets the realm and the client that keycloak/setup.sh assigns client scopes in, from the
+# nico-rest-api values file $1.
+#
+# keycloak/setup.sh works in the Keycloak it deploys. When keycloak.baseURL names that
+# Keycloak's Service, the realm and the client are the ones nico-rest-api is configured
+# with, which are not necessarily the names realm-configmap.yaml ships. The values file
+# decides, not a KEYCLOAK_REALM left in the environment for get-token.sh, so that the
+# installer and nico-rest-api agree. keycloak/setup.sh falls back to its defaults for a
+# field the file leaves out. A file without baseURL is treated the same way.
+#
+# When keycloak.baseURL names another Keycloak, the realm in the values file is in that
+# one, which this installer does not manage. keycloak/setup.sh then keeps its defaults,
+# the realm realm-configmap.yaml imports.
+#
+# Renders $1 through helm + jq rather than _yaml_toplevel_value so YAML quotes decode the
+# same way phase 7g's helm install decodes them, while invalid YAML fails before
+# keycloak/setup.sh migrates the database.
+_set_keycloak_scope_target() {
+    local _values="$1" _chart _rendered _lines _url _realm _client _host _ns
+    _chart="$(mktemp -d)"
+    mkdir -p "${_chart}/templates"
+    printf 'apiVersion: v2\nname: keycloak-values\nversion: 0.1.0\n' > "${_chart}/Chart.yaml"
+    printf '{{ toJson .Values }}\n' > "${_chart}/templates/values.txt"
+    _rendered="$(helm template keycloak-values "${_chart}" -f "${_values}")" || {
+        rm -rf "${_chart}"
+        return 1
+    }
+    rm -rf "${_chart}"
+    _lines="$(jq -r '
+        .["nico-rest-api"].config.keycloak
+        | [(.baseURL // ""), (.realm // ""), (.clientID // "")]
+        | if all(type == "string" and (contains("\n") | not)) then .[]
+          else error("nico-rest-api.config.keycloak baseURL, realm and clientID must be strings") end
+    ' <<< "${_rendered#*$'\n'# Source: *$'\n'}")" || return 1
+    {
+        IFS= read -r _url || true
+        IFS= read -r _realm || true
+        IFS= read -r _client || true
+    } <<< "${_lines}"
+    _host="${_url#*://}"
+    _host="${_host%%/*}"
+    _host="${_host%%:*}"
+    _ns="$(_keycloak_ns)"
+    case "${_host}" in
+        ""|keycloak|"keycloak.${_ns}"|"keycloak.${_ns}.svc"|"keycloak.${_ns}.svc.cluster.local")
+            KEYCLOAK_REALM="${_realm}"
+            KEYCLOAK_REST_CLIENT_ID="${_client}"
+            export KEYCLOAK_REALM KEYCLOAK_REST_CLIENT_ID
+            ;;
+        *)
+            unset KEYCLOAK_REALM KEYCLOAK_REST_CLIENT_ID
+            echo "  nico-rest-api is configured with the Keycloak at ${_url}, which this"
+            echo "  installer does not deploy. Client scopes are assigned in the bundled realm"
+            echo "  only. Assign the ones rest-api/auth/README.md lists in that Keycloak."
+            ;;
+    esac
 }
 
 # Prints the PostgreSQL host the deployed Temporal or Keycloak connects to, or

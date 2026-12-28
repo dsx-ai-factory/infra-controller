@@ -662,7 +662,8 @@ pub struct HostPrimaryInterfaceSelection {
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum PreingestionState {
     Initial,
-    /// Check firmware prerequisites after switch password and TLS setup.
+    /// Check firmware prerequisites after switch password and TLS setup. A
+    /// switch whose rack profile has a firmware object starts its updates here.
     CheckFirmware,
     RecheckVersions,
     ScriptRunning,
@@ -755,6 +756,11 @@ pub enum PreingestionState {
     /// Replace switch TLS certificates after NVOS password rotation and before firmware work.
     SwitchCertificateRotation {
         rotation_state: SwitchCertificateRotationState,
+    },
+    /// Update switch firmware and NVOS after `CheckFirmware` submits the
+    /// firmware object, in the order switch reprovisioning applies them.
+    SwitchFirmwareUpdate {
+        update_state: SwitchFirmwareUpdateState,
     },
     UpgradeFirmwareWait {
         task_id: String,
@@ -869,6 +875,38 @@ pub enum SwitchCertificateRotationState {
     /// Install new certificates after mTLS removal completes.
     /// `None` submits the operation; `Some` polls the saved job.
     ConfigureCertificate { job_id: Option<String> },
+}
+
+/// Durable progress of switch firmware and NVOS updates before ingestion.
+///
+/// Each state polls its saved RMS job when `job_id` is `Some`. The firmware
+/// object and NVOS image are saved as submitted before dispatch, so finding
+/// one submitted without a job ID means RMS may have accepted a job that was
+/// never saved; preingestion fails rather than risk a duplicate update.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SwitchFirmwareUpdateState {
+    /// Apply the rack profile's firmware object (BMC, CPLD and BIOS).
+    /// `CheckFirmware` saves this state with `job_id: None` just before it
+    /// submits.
+    FirmwareObject { job_id: Option<String> },
+    /// Install the NVOS system image selected from the same firmware object.
+    /// `backend_job_submitted` is saved just before submission; without it,
+    /// `job_id: None` means the image has not been submitted.
+    Nvos {
+        job_id: Option<String>,
+        backend_job_submitted: bool,
+    },
+    /// Verify, or restore, the rotated NVOS password once the NVOS image job
+    /// ends. An install can reset the password even when RMS reports the job
+    /// as failed, including a job RMS lost, so recovery runs either way.
+    /// `nvos_failure` holds the image job's failure, which fails preingestion
+    /// once recovery finishes. `job_id: None` submits; resubmitting the same
+    /// password is safe.
+    PasswordRecovery {
+        job_id: Option<String>,
+        nvos_failure: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

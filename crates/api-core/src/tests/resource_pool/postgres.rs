@@ -33,7 +33,7 @@ use super::{pool_database_snapshot, pool_startup_config, start_and_stop_runtime}
 use crate::cfg::file::CarbideConfig;
 use crate::cfg::resource_pool::{ResourcePoolBackendConfig, initialize_postgres};
 use crate::cfg::{postgres_connect_options, postgres_url_option_supported};
-use crate::resource_pool::ResourcePoolMonitor;
+use crate::resource_pool::{ResourcePoolMonitor, configured_providers};
 use crate::test_support::builder::TestApiBuilder;
 use crate::tests::common::api_fixtures::{TestEnv, create_test_env};
 
@@ -707,6 +707,7 @@ async fn retained_registry(
         &configured,
         PoolDefinitionSource::ListenOnly,
         &bindings,
+        configured_providers(&config.resource_pool_backends)?,
     )
     .await?;
     let mut txn = env.pool.txn_begin().await?;

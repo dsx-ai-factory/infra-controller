@@ -69,13 +69,11 @@ impl PowerShelfLiveState {
 
 #[derive(Debug, Clone)]
 struct PowerShelfCallbacks {
-    state: Arc<RwLock<PowerShelfLiveState>>,
     mailbox: ActorMailbox<PowerShelfMessage>,
 }
 
 impl PowerShelfCallbacks {
     fn set_power_state(&self, reset_type: ResourceResetType) -> Result<(), ActionError> {
-        bmc_mock::validate_power_reset(self.state.read().unwrap().power_state, reset_type)?;
         self.mailbox
             .send(PowerShelfMessage::Bmc(BmcCommand::SetSystemPower {
                 request: reset_type,
@@ -416,7 +414,6 @@ impl PowerShelfActor {
             &machine_info,
             self.app_context.clone(),
             Arc::new(PowerShelfCallbacks {
-                state: self.live_state.clone(),
                 mailbox: mailbox.clone(),
             }),
             Arc::new(PowerShelfHostname),
@@ -606,11 +603,9 @@ impl PowerShelfHandle {
         self.0.mat_id
     }
 
-    /// Drive power through the guard the BMC mock uses, so an RMS power
-    /// request obeys the same rules as a Redfish one.
+    /// Drive an RMS power request through the same backend as a Redfish request.
     pub(crate) fn set_system_power(&self, request: ResourceResetType) -> Result<(), ActionError> {
         PowerShelfCallbacks {
-            state: self.0.live_state.clone(),
             mailbox: self.0.mailbox.clone(),
         }
         .set_power_state(request)

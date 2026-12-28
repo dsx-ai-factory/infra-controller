@@ -842,7 +842,7 @@ tilt:
               host: nico-pg-cluster-rw.nico-system.svc.cluster.local
 
   keycloak:
-    image: quay.io/keycloak/keycloak:24.0
+    image: quay.io/keycloak/keycloak:26.8.3
     databaseUrl: jdbc:postgresql://nico-pg-cluster-rw.nico-system.svc.cluster.local:5432/keycloak
 
   rest:

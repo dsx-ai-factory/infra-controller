@@ -186,7 +186,7 @@ fn make_rustls_server_config() -> eyre::Result<ServerConfig> {
         })
         .map(|data| PrivateKeyDer::try_from(data).map_err(|s| eyre::eyre!("{s}")))
         .next()
-        .ok_or(eyre::eyre!("no keys in key file"))??;
+        .ok_or_else(|| eyre::eyre!("no keys in key file"))??;
 
     let mut server_config = ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),

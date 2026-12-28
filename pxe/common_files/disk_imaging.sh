@@ -1380,8 +1380,10 @@ function add_testing_user() {
 }
 
 function modify_grub_template() {
-	local cmdline_suffix_pattern='^([[:space:]]+#.*)?[[:space:]]*$'
+	local cmdline_suffix_pattern='([[:space:]]+#.*)?[[:space:]]*$'
+	local single_quoted_cmdline_pattern="^'([^']*)'$cmdline_suffix_pattern"
 	local quoted_cmdline cmdline_end cmdline_suffix
+	local -a kernel_args
 
 	if [ ! -f "/mnt/etc/default/grub" ]; then
 		return 0
@@ -1406,11 +1408,14 @@ function modify_grub_template() {
 					quoted_cmdline=$cmdline_args
 					cmdline_args=${cmdline_args#\"}
 					cmdline_args=${cmdline_args%\"}
-					if [[ "$quoted_cmdline" == \"* ]]; then
+					if [[ "$quoted_cmdline" =~ $single_quoted_cmdline_pattern ]]; then
+						# Keep single-quoted text literal inside the generated double quotes.
+						cmdline_args=$(sed 's/[\\"$`]/\\&/g' <<< "${BASH_REMATCH[1]}")
+					elif [[ "$quoted_cmdline" == \"* ]]; then
 						for ((cmdline_end=1; cmdline_end<${#quoted_cmdline}; cmdline_end++)); do
 							[[ "${quoted_cmdline:cmdline_end:1}" == '"' ]] || continue
 							cmdline_suffix=${quoted_cmdline:cmdline_end+1}
-							[[ "$cmdline_suffix" =~ $cmdline_suffix_pattern ]] || continue
+							[[ "$cmdline_suffix" =~ ^$cmdline_suffix_pattern ]] || continue
 							# Parse without executing: inner quotes in substitutions do not
 							# complete the assignment, even when followed by a hash.
 							if bash -n <<< "GRUB_CMDLINE_LINUX=${quoted_cmdline:0:cmdline_end+1}" 2>/dev/null; then
@@ -1419,8 +1424,9 @@ function modify_grub_template() {
 							fi
 						done
 					fi
-					for i in $(echo $cmdline_args); do
-						kernel_arg=$(echo $i|grep console)
+					read -r -a kernel_args <<< "$cmdline_args"
+					for i in "${kernel_args[@]}"; do
+						kernel_arg=$(grep console <<< "$i")
 						if [ ! -z "$kernel_arg" ]; then
 							if [ -z "$first_console_set" ]; then
 								echo -n "console=tty0 " >> $new_grub_template
@@ -1916,7 +1922,12 @@ function main() {
 				fi
 			fi
 			add_testing_user
-			umount /mnt 2>&1 | tee $log_output
+			umount /mnt 2>&1 | tee "$log_output"
+			status=${PIPESTATUS[0]}
+			if [[ "$status" -ne 0 ]]; then
+				echo "Failed to unmount root filesystem $root_dev from /mnt (umount exited $status)" | tee "$log_output"
+				return 1
+			fi
 			expand_root_fs
 		fi
 	fi

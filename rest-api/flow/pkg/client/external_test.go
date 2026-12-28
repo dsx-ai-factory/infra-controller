@@ -114,8 +114,6 @@ func TestTypesInteroperability(t *testing.T) {
 	var _ *types.Task
 	var _ *types.Pagination
 	var _ *types.StringQueryInfo
-	var _ *types.Identifier
-	var _ *types.NVLDomain
 
 	// Verify all component types are accessible
 	componentTypes := []types.ComponentType{

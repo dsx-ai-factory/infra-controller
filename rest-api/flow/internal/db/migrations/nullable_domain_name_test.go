@@ -10,10 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
-	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/db/model"
-	dbquery "github.com/NVIDIA/infra-controller/rest-api/flow/internal/db/query"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule/store/storetest"
-	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/inventoryobjects/nvldomain"
 )
 
 //go:embed 20260930235900_nullable_domain_name.up.sql
@@ -32,39 +29,21 @@ func TestNullableDomainNameMigration(t *testing.T) {
 	require.NoError(t, err)
 	_, err = session.DB.ExecContext(ctx, nullableDomainNameUp)
 	require.NoError(t, err)
-	legacy, err := (&model.NVLDomain{ID: legacyID}).Get(ctx, session.DB)
-	require.NoError(t, err)
-	require.Equal(t, "legacy-name", legacy.Name)
+	var legacyName string
+	require.NoError(t, session.DB.NewRaw("SELECT name FROM nvldomain WHERE id = ?", legacyID).Scan(ctx, &legacyName))
+	require.Equal(t, "legacy-name", legacyName)
 	_, err = session.DB.ExecContext(ctx, "INSERT INTO nvldomain (name) VALUES ('old-writer')")
 	require.NoError(t, err, "predecessor writers can still insert named domains")
 	_, err = session.DB.ExecContext(ctx, "INSERT INTO nvldomain (name) VALUES ('legacy-name')")
 	require.Error(t, err, "nonempty domain names remain unique")
 
-	ids := []uuid.UUID{
-		uuid.MustParse("10000000-0000-0000-0000-000000000001"),
-		uuid.MustParse("10000000-0000-0000-0000-000000000002"),
-	}
-	for i, group := range []string{"group-a", "group-b"} {
-		domain := model.NVLDomain{ID: ids[i], ExternalID: &group}
-		require.NoError(t, domain.Create(ctx, session.DB))
-		stored, err := (&model.NVLDomain{ExternalID: &group}).Get(ctx, session.DB)
-		require.NoError(t, err)
-		require.Empty(t, stored.Name)
+	for _, group := range []string{"group-a", "group-b"} {
+		_, err = session.DB.ExecContext(ctx, "INSERT INTO nvldomain (external_id) VALUES (?)", group)
+		require.NoError(t, err, "a domain needs no name")
 	}
 	var unnamed int
 	require.NoError(t, session.DB.NewRaw("SELECT count(*) FROM nvldomain WHERE name IS NULL").Scan(ctx, &unnamed))
 	require.Equal(t, 2, unnamed)
-	for offset := range 3 {
-		rows, total, err := model.GetListOfNVLDomains(ctx, session.DB, dbquery.StringQueryInfo{}, &dbquery.Pagination{Offset: offset, Limit: 1}, nvldomain.ListOptions{ExternalOnly: true})
-		require.NoError(t, err)
-		require.EqualValues(t, 2, total)
-		if offset == len(ids) {
-			require.Empty(t, rows)
-			continue
-		}
-		require.Len(t, rows, 1)
-		require.Equal(t, ids[offset], rows[0].ID, "unnamed domains retain deterministic pagination")
-	}
 	_, err = session.DB.ExecContext(ctx, nullableDomainNameDown)
 	require.Error(t, err, "rollback must refuse unnamed domains without rewriting their names")
 	require.NoError(t, session.DB.NewRaw("SELECT count(*) FROM nvldomain WHERE name IS NULL").Scan(ctx, &unnamed))

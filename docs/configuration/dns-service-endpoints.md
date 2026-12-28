@@ -96,8 +96,13 @@ lookup.
 > **Warning:** `carbide-pxe.forge` is hardcoded in the stock `nico-agent`
 > binary. That exact DNS record must resolve correctly on the OOB network;
 > publishing only `nico-pxe.nico` is not enough. If the lookup fails, the
-> agent stops at startup. Changing the hostname requires rebuilding the DPU
-> agent.
+> agent still starts. When configuring DHCPv4 for a host with an IPv4 primary
+> loopback, the agent needs an IPv4 PXE address even if every interface has a
+> boot URL override. For a host with an IPv6 primary loopback, DHCP needs an
+> IPv6 PXE address (an AAAA record) when it generates a boot URL. An interface
+> with tenant DHCP options skips URL generation. The agent retries missing
+> PXE addresses during network reconciliation.
+> Changing the hostname requires rebuilding the DPU agent.
 
 ---
 

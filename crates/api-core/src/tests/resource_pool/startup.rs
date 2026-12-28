@@ -34,12 +34,160 @@ use tonic::{Code, Request};
 use uuid::Uuid;
 
 use crate::cfg::resource_pool::ResourcePoolBackendConfig;
-use crate::resource_pool::{ResourcePoolMonitor, ib_fabric_pool_definitions};
+use crate::resource_pool::{ResourcePoolMonitor, configured_providers, ib_fabric_pool_definitions};
 use crate::test_support::builder::TestApiBuilder;
 use crate::tests::common::resource_pool::{
     REMOTE_POOL, RemotePool, RemotePoolFixture, SECOND_REMOTE_POOL,
 };
-use crate::tests::resource_pool::pool_database_snapshot;
+use crate::tests::resource_pool::{
+    pool_database_snapshot, pool_startup_config, start_and_stop_runtime,
+};
+
+/// A repointed alias cannot acknowledge a pending Define or bind another pool.
+/// Restoring the provider replays the saved request and registers the new pool.
+#[crate::sqlx_test]
+async fn pending_registration_checks_its_provider_before_replay_or_binding(
+    database: PgPool,
+) -> eyre::Result<()> {
+    let fixture = RemotePoolFixture::start(database.clone()).await?;
+    let mut config = pool_startup_config(&fixture.env);
+    config.listen_only = false;
+    config.resource_pool_backends = fixture.env.config.resource_pool_backends.clone();
+    let seed = |name: &str| model::resource_pool::ResourcePoolConfig {
+        definition: fixture.definitions[name].clone(),
+        backend: Some("fabric".into()),
+        remote_pool: Some(REMOTE_POOL.into()),
+    };
+    config.pools = Some(HashMap::from([(REMOTE_POOL.into(), seed(REMOTE_POOL))]));
+
+    // Core saves the request and loses its reply after the provider accepts it.
+    fixture
+        .provider
+        .lose_define_reply
+        .store(true, Ordering::SeqCst);
+    let error = start_and_stop_runtime(&fixture.env, config.clone())
+        .await
+        .expect_err("first Define reply is lost");
+    assert!(
+        matches!(
+            error.downcast_ref::<registration::RegistrationError>(),
+            Some(registration::RegistrationError::Provider(GrpcResourcePoolError::Rpc(status)))
+                if status.code() == Code::Unavailable
+        ),
+        "{error:#}"
+    );
+    assert!(format!("{error:#}").contains(REMOTE_POOL), "{error:#}");
+    let binding = binding::load(&database, REMOTE_POOL)
+        .await?
+        .expect("saved binding");
+    let pending = stored_registration::latest(&database, binding.binding_id)
+        .await?
+        .expect("saved Define");
+    assert!(!pending.accepted);
+    let request = v1::DefineRequest::decode(pending.request.as_slice())?;
+    let stats = fixture
+        .provider
+        .local
+        .stats(Request::new(v1::StatsRequest {
+            pool: request.pool.clone(),
+            eligibility_revision: request.eligibility_revision.clone(),
+        }))
+        .await?
+        .into_inner()
+        .stats
+        .expect("provider accepted the saved definition");
+    assert_eq!((stats.used, stats.free), (0, 2));
+    let before = pool_database_snapshot(&database).await?;
+    fixture
+        .provider
+        .lose_define_reply
+        .store(false, Ordering::SeqCst);
+
+    for (scenario, seeds, authority, pool_id, expected_error) in [
+        (
+            "retained pool alone",
+            HashMap::new(),
+            binding.authority_id.as_str(),
+            "replacement-pool",
+            "resolved provider pool differs from the saved definition",
+        ),
+        (
+            "new pool on the same backend",
+            HashMap::from([(SECOND_REMOTE_POOL.into(), seed(SECOND_REMOTE_POOL))]),
+            "replacement-authority",
+            request.pool.as_ref().expect("saved pool").pool_id.as_str(),
+            "provider identity or value domain differs from the binding",
+        ),
+    ] {
+        config.pools = Some(seeds);
+        *fixture
+            .provider
+            .describe_response
+            .lock()
+            .expect("Describe response") = Some(v1::DescribeResponse {
+            authority_id: authority.into(),
+            pool_id: pool_id.into(),
+            value_domain: v1::ValueDomain::Integer as i32,
+            ..Default::default()
+        });
+        let error = start_and_stop_runtime(&fixture.env, config.clone())
+            .await
+            .expect_err("the saved alias must still identify the issuing pool");
+        assert!(
+            matches!(
+                error.downcast_ref::<registration::RegistrationError>(),
+                Some(registration::RegistrationError::Invalid(message)) if *message == expected_error
+            ),
+            "{scenario}: {error:#}"
+        );
+        assert_eq!(
+            fixture.provider.defines.load(Ordering::SeqCst),
+            1,
+            "{scenario}"
+        );
+        assert_eq!(
+            pool_database_snapshot(&database).await?,
+            before,
+            "{scenario}"
+        );
+        let after = stored_registration::latest(&database, binding.binding_id).await?;
+        assert_eq!(after.as_ref(), Some(&pending), "{scenario}");
+    }
+    // With the issuing provider available, the same mixed configuration can start.
+    *fixture
+        .provider
+        .describe_response
+        .lock()
+        .expect("Describe response") = None;
+    start_and_stop_runtime(&fixture.env, config).await?;
+    assert_eq!(
+        stored_registration::latest(&database, binding.binding_id).await?,
+        Some(ResourcePoolRegistration {
+            accepted: true,
+            ..pending
+        })
+    );
+    assert_eq!(
+        fixture
+            .provider
+            .define_requests
+            .lock()
+            .expect("Define requests")
+            .iter()
+            .filter(|sent| **sent == request)
+            .count(),
+        2
+    );
+    let new_binding = binding::load(&database, SECOND_REMOTE_POOL)
+        .await?
+        .expect("new pool binding");
+    assert!(
+        stored_registration::latest_accepted(&database, new_binding.binding_id)
+            .await?
+            .is_some()
+    );
+    fixture.stop().await
+}
 
 /// Startup retries the saved definition after losing its acknowledgement. Edited
 /// seed declarations still report drift, and unavailable Stats cannot prevent it.
@@ -239,7 +387,13 @@ async fn registration_restart_keeps_seed_and_pending_request(database: PgPool) -
             .await
             .expect_err("Describe identifies a different pool");
         assert!(
-            format!("{error:#}").contains("provider differs from its accepted definition"),
+            matches!(
+                error.downcast_ref::<registration::RegistrationError>(),
+                Some(registration::RegistrationError::Invalid(
+                    "provider identity or value domain differs from the binding"
+                        | "resolved provider pool differs from the saved definition"
+                ))
+            ),
             "{changed}: {error:#}"
         );
         assert_eq!(
@@ -332,6 +486,7 @@ async fn registration_restart_keeps_seed_and_pending_request(database: PgPool) -
         &alias_selections,
         PoolDefinitionSource::SeedConfiguration,
         &bindings,
+        configured_providers(&fixture.env.config.resource_pool_backends)?,
     )
     .await?;
     let mut conflicting_backends = fixture.env.config.resource_pool_backends.clone();
@@ -348,6 +503,7 @@ async fn registration_restart_keeps_seed_and_pending_request(database: PgPool) -
         &alias_selections,
         PoolDefinitionSource::SeedConfiguration,
         &bindings,
+        configured_providers(&conflicting_backends)?,
     )
     .await
     .err()
@@ -433,6 +589,7 @@ async fn registration_rejects_missing_or_empty_saved_seed(database: PgPool) -> e
         &fixture.selections,
         PoolDefinitionSource::SeedConfiguration,
         &bindings,
+        configured_providers(&fixture.env.config.resource_pool_backends)?,
     )
     .await?;
     // Save only the binding, as a partially restored database could contain.
@@ -701,15 +858,17 @@ async fn preparation_skips_incompatible_retained_postgres_aliases(
         authority_id: AUTHORITY.into(),
         database_url_file: credentials.path().join("other-url"),
     };
+    let backends = HashMap::from([
+        ("old".into(), conflicting),
+        ("keep".into(), compatible.clone()),
+    ]);
     let error = ResourcePoolMonitor::prepare(
         database.clone(),
-        &HashMap::from([
-            ("old".into(), conflicting),
-            ("keep".into(), compatible.clone()),
-        ]),
+        &backends,
         &HashMap::new(),
         PoolDefinitionSource::ListenOnly,
         &binding::all(&database).await?,
+        configured_providers(&backends)?,
     )
     .await
     .err()
@@ -744,6 +903,7 @@ async fn preparation_skips_incompatible_retained_postgres_aliases(
             &HashMap::new(),
             PoolDefinitionSource::ListenOnly,
             &bindings,
+            configured_providers(&backends)?,
         )
         .await
         .err()
@@ -905,6 +1065,7 @@ async fn registration_cancellation_preserves_provider_acceptance(
         &fixture.selections,
         PoolDefinitionSource::SeedConfiguration,
         &bindings,
+        configured_providers(&fixture.env.config.resource_pool_backends)?,
     )
     .await?;
     let mut txn = fixture.env.pool.txn_begin().await?;
@@ -1009,8 +1170,9 @@ async fn registration_cancellation_preserves_provider_acceptance(
     fixture.stop().await
 }
 
-/// Fabric-only ranges register without an ordinary seed snapshot or drift
-/// warnings. Cancelling an additive Define leaves that request for restart.
+/// Startup validates PKey ranges before provider discovery, even with an ordinary
+/// seed. Fabric-only ranges register without a seed snapshot, and restart
+/// recovers a cancelled growth request without reporting fabric edits as drift.
 #[crate::sqlx_test]
 async fn fabric_pkey_registration_and_cancelled_growth_survive_restart(
     database: PgPool,
@@ -1027,39 +1189,51 @@ async fn fabric_pkey_registration_and_cancelled_growth_survive_restart(
         None,
     )
     .await?;
-    let ordinary_definition = fixture
-        .definitions
-        .remove(PKEY_POOL)
-        .expect("ordinary pool definition");
+    let mut config = pool_startup_config(&fixture.env);
+    config.listen_only = false;
+    config.resource_pool_backends = fixture.env.config.resource_pool_backends.clone();
+    config.pools = Some(HashMap::new());
+    config.ib_config = Some(carbide_ib_fabric::config::IBFabricConfig {
+        enabled: true,
+        ..Default::default()
+    });
     let mut fabrics = fixture.env.config.ib_fabrics.clone();
     let fabric = fabrics
         .get_mut(DEFAULT_IB_FABRIC_NAME)
         .expect("default fabric");
+    fabric.backend = Some("fabric".into());
     fabric.pkeys = vec![Range {
         start: "2000".into(),
         end: "2002".into(),
         auto_assign: true,
     }];
+    config.ib_fabrics = fabrics.clone();
     let initial_definitions = ib_fabric_pool_definitions(&fabrics);
     let before = pool_database_snapshot(&fixture.env.pool).await?;
-    let mut invalid = initial_definitions.clone();
+    let mut invalid = config.clone();
     invalid
-        .get_mut(PKEY_POOL)
-        .expect("fabric definition")
-        .ranges[0]
+        .ib_fabrics
+        .get_mut(DEFAULT_IB_FABRIC_NAME)
+        .expect("default fabric")
+        .pkeys[0]
         .end = "invalid".into();
-    for (scenario, ordinary) in [
-        ("fabric-only", None),
-        ("ordinary and fabric", Some(ordinary_definition)),
+    let ordinary = model::resource_pool::ResourcePoolConfig {
+        definition: fixture
+            .definitions
+            .remove(PKEY_POOL)
+            .expect("ordinary pool"),
+        backend: Some("fabric".into()),
+        remote_pool: None,
+    };
+    for (scenario, pools) in [
+        ("fabric-only", HashMap::new()),
+        (
+            "ordinary and fabric",
+            HashMap::from([(PKEY_POOL.into(), ordinary)]),
+        ),
     ] {
-        if let Some(definition) = ordinary {
-            fixture.definitions.insert(PKEY_POOL.into(), definition);
-        }
-        let error = fixture
-            .initialize_with_registration_definitions(
-                PoolDefinitionSource::SeedConfiguration,
-                &invalid,
-            )
+        invalid.pools = Some(pools);
+        let error = start_and_stop_runtime(&fixture.env, invalid.clone())
             .await
             .expect_err("invalid fabric ranges must not freeze their binding");
         assert!(
@@ -1075,16 +1249,8 @@ async fn fabric_pkey_registration_and_cancelled_growth_survive_restart(
         assert_eq!(fixture.provider.describes.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.provider.defines.load(Ordering::SeqCst), 0);
     }
-    fixture.definitions.remove(PKEY_POOL);
-    let logs = fixture
-        .initialize_with_registration_definitions(
-            PoolDefinitionSource::SeedConfiguration,
-            &initial_definitions,
-        )
-        .await?;
-    assert!(!logs.iter().any(|log| {
-        log.metadata_name == "config_definition_drifted" && log.field("name") == Some(PKEY_POOL)
-    }));
+    // Fabric selection alone supplies both the gRPC binding and its first Define.
+    start_and_stop_runtime(&fixture.env, config).await?;
     assert_eq!(
         db::resource_pool::stored_def(&fixture.env.pool, PKEY_POOL).await?,
         None
@@ -1092,6 +1258,7 @@ async fn fabric_pkey_registration_and_cancelled_growth_survive_restart(
     let binding = binding::load(&fixture.env.pool, PKEY_POOL)
         .await?
         .expect("fabric binding");
+    assert_eq!(binding.backend_kind, ResourcePoolBackendKind::Grpc);
     let initial = registration::latest_accepted(&fixture.env.pool, &binding)
         .await?
         .expect("fabric registration");
@@ -1329,6 +1496,7 @@ async fn startup_joins_shared_recovery_and_cleanup_sampler(database: PgPool) -> 
     fixture.env.test_meter = TestMeter::default();
     let cancel = CancellationToken::new();
     let mut tasks = JoinSet::new();
+    let restart_started = tokio::time::Instant::now();
     fixture.env.api.resource_pool_monitor.start_recovery(
         &fixture.env.api.resource_pool_registry,
         fixture.env.test_meter.meter(),
@@ -1358,13 +1526,30 @@ async fn startup_joins_shared_recovery_and_cleanup_sampler(database: PgPool) -> 
             .local
             .is_provisioned(&assignment.allocation_id)
     );
-    // The sampler must report the completed database state on its own cadence.
+    let cleanup_metric = "carbide_resource_pool_cleanup_pending";
+    // Before `start_cleanup_metrics`' five-second interval, a published count
+    // proves its initial query finished and no periodic query has started.
+    // Late runs keep running time so we cannot expire an in-flight query.
+    if fixture
+        .env
+        .test_meter
+        .formatted_metric(cleanup_metric)
+        .as_deref()
+        == Some("{fresh=\"true\"} 1")
+        && restart_started.elapsed() < Duration::from_secs(5)
+    {
+        tokio::time::pause();
+        // Resume immediately after crossing the timer boundary.
+        tokio::time::advance(Duration::from_secs(5) + Duration::from_millis(1)).await;
+        tokio::time::resume();
+    }
+    // The spawned sampler must publish the completed database state itself.
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if fixture
                 .env
                 .test_meter
-                .formatted_metric("carbide_resource_pool_cleanup_pending")
+                .formatted_metric(cleanup_metric)
                 .as_deref()
                 == Some("{fresh=\"true\"} 0")
             {

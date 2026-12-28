@@ -94,6 +94,8 @@ rms-observability = { path = "../rms-observability" }
 spancounter = { path = "../spancounter" }
 state-controller = { path = "../state-controller" }
 sqlx-query-tracing = { path = "../sqlx-query-tracing" }
+tpm = { path = "../tpm", optional = true }
+tpm-mock = { path = "../tpm-mock", optional = true }
 trace-propagation = { path = "../trace-propagation" }
 
 # External dependencies. PLEASE KEEP ALPHABETIZED ORDER.
@@ -213,6 +215,8 @@ test-support = [
   "carbide-site-explorer/test-support",
   "carbide-utils/test-support",
   "state-controller/test-support",
+  "dep:tpm",
+  "dep:tpm-mock",
 ]
 
 [build-dependencies]
@@ -254,6 +258,8 @@ carbide-test-support = { path = "../test-support" }
 carbide-utils = { path = "../utils", features = ["test-support"] }
 prometheus-text-parser = { path = "../prometheus-text-parser" }
 state-controller = { path = "../state-controller", features = ["test-support"] }
+tpm = { path = "../tpm" }
+tpm-mock = { path = "../tpm-mock" }
 
 # External dependencies. PLEASE KEEP ALPHABETIZED ORDER.
 ctor = { workspace = true }

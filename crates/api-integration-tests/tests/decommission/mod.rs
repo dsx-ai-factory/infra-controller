@@ -1233,6 +1233,20 @@ async fn ready_force_delete_rebuild(
     Ok(rebuilt)
 }
 
+/// The Redfish task id in a persisted decommission `task_id`: either the bare
+/// id, or an encoded operation reference naming the task by its URI.
+fn redfish_task_id(task_id: &str) -> eyre::Result<String> {
+    if !task_id.starts_with('{') {
+        return Ok(task_id.to_owned());
+    }
+    let reference: Value = serde_json::from_str(task_id)?;
+    reference["uri"]
+        .as_str()
+        .and_then(|uri| uri.rsplit('/').next())
+        .map(ToOwned::to_owned)
+        .with_context(|| format!("operation reference names no task: {task_id}"))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cycles(
     env: &IntegrationTestEnvironment,
@@ -1693,8 +1707,9 @@ async fn cycles(
                 .to_string();
             let mut current_tasks: BTreeSet<String> = task_states
                 .iter()
-                .filter_map(|states| states[&id]["task_id"].as_str().map(ToOwned::to_owned))
-                .collect();
+                .filter_map(|states| states[&id]["task_id"].as_str())
+                .map(redfish_task_id)
+                .collect::<eyre::Result<_>>()?;
             assert_eq!(current_tasks.len(), 1, "expected one BFB task for DPU {id}");
             let task_id = current_tasks
                 .pop_first()

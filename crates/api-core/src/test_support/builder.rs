@@ -313,8 +313,6 @@ impl TestApiBuilder {
         let real_endpoint_explorer = carbide_site_explorer::new_bmc_explorer(
             real_bmc_client.clone(),
             &runtime_config.site_explorer,
-            self.db_pool.clone(),
-            self.instrumentation.clone(),
         );
         // A mock supplies both narrow interfaces so tests asserting on BMC calls
         // still see them; production-like tests use the independently constructed
@@ -331,7 +329,7 @@ impl TestApiBuilder {
         };
         let endpoint_exploration_service = Arc::new(EndpointExplorationService::new(
             self.db_pool.clone(),
-            endpoint_explorer.clone(),
+            endpoint_explorer,
             Arc::new(runtime_config.get_firmware_config()),
         ));
         let metric_emitter = self.metric_emitter.unwrap_or_else(|| {
@@ -375,7 +373,6 @@ impl TestApiBuilder {
             resource_pool_monitor,
             ib_fabric_manager,
             dynamic_settings,
-            endpoint_explorer,
             bmc_client,
             endpoint_exploration_service,
             dpu_health_log_limiter,

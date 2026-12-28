@@ -67,14 +67,14 @@ compatibility parsing does not restore their former behavior.
 | `listen_mode` | `ListenMode` | `Tls` | `server` | Transport mode: `plaintext_http1`, `plaintext_http2`, or `tls`. |
 | `auth` | `Option<AuthConfig>` | — | `server` | Authentication/authorization settings (see [AuthConfig](#authconfig)). |
 | `pools` | `Option<HashMap<String, ResourcePoolConfig>>` | — | `networking` | Resource pools that allocate IPs, VNIs, etc. Legacy seed source; prefer `pools` in `initial_objects_file`. Each pool accepts optional `backend` and `remote_pool` selectors (see [ResourcePoolConfig](#resourcepoolconfig)). |
-| `resource_pool_backends` | `HashMap<String, ResourcePoolBackendConfig>` | `{}` | `networking` | Named allocator definitions (see [ResourcePoolBackendConfig](#resourcepoolbackendconfig)). Defining a backend selects no pool. Omission and an empty map both leave pools on Integrated allocation unless a pool explicitly selects a name; unknown names and, in v2.4, selected gRPC backends fail startup. |
+| `resource_pool_backends` | `HashMap<String, ResourcePoolBackendConfig>` | `{}` | `networking` | Named allocator definitions (see [ResourcePoolBackendConfig](#resourcepoolbackendconfig)). New pools default to Integrated. A pool selects a named allocator through its `backend` field. |
 | `networks` | `Option<HashMap<String, NetworkDefinition>>` | — | `networking` | Networks to create at startup. Alternative: `CreateNetworkSegment` gRPC. `NetworkDefinition` supports IPv4-only, IPv6-only, and dual-stack segments with optional `prefix_v6` and `dhcpv6_link_address`. NICo saves the complete initial definition when it creates a segment. Later configuration edits do not update the existing segment or its saved definition. Refer to [Initial Network Configuration](../../../../docs/provisioning/ip-and-network-configuration.md#initial-network-configuration) for all prefix combinations, gateway requirements, examples, and compatibility. |
 | `dpu_ipmi_tool_impl` | `Option<String>` | — | `machines` | IPMI tool implementation for DPU power control (`"prod"` or `"fake"`). |
 | `dpu_ipmi_reboot_attempts` | `Option<u32>` | omitted (`3` attempts) | `machines` | IPMI subprocess attempts per command for legacy DPU and host resets and BMC cold resets. A chassis-reset fallback has its own attempt budget. `0` makes no attempt and returns an error. Queued ordinary instance reboots use one attempt independently of this setting. |
 | `bmc_session_lockout_threshold` | `u32` | `3` | `security` | Consecutive BMC HTTP 401/403 responses before session-token login attempts stop for that BMC. |
 | `bmc_max_sessions_per_caller` | `usize` | `4` | `security` | Cap on outstanding Redfish sessions per calling service identity per BMC; a `GetBmcCredentials` mint past the cap revokes that caller's oldest sessions. Values below 1 are treated as 1. |
 | `bmc_proxy` | `Option<BmcProxyConfig>` | — | `security` | Routes this instance's ordinary BMC Redfish traffic — including established-endpoint credentialed exploration — through nico-bmc-proxy. Credential setup and rotation, session minting, exploration's anonymous vendor probes, and component-manager compute-tray power control (explicit per-endpoint credentials) always stay direct. |
-| `ib_fabrics` | `HashMap<String, IbFabricDefinition>` | `{}` | `hardware` | InfiniBand fabrics managed by the site. When `ib_config.enabled = true`, v2.4 accepts at most one fabric, named `default`. Each fabric accepts optional `backend` and `remote_pool` selectors with the [ResourcePoolConfig](#resourcepoolconfig) rules, using `ib_fabrics.<fabric>.pkey` as its logical pool name. The optional `auth` setting selects `"client_certificate"` or `"token"`; omission preserves credential-based selection. An `auth` change needs a Core restart. When InfiniBand management is disabled, selectors are still validated, but fabric configuration alone creates no PKey binding; existing pool inventory can still receive a missing binding. |
+| `ib_fabrics` | `HashMap<String, IbFabricDefinition>` | `{}` | `hardware` | InfiniBand fabrics managed by the site. When `ib_config.enabled = true`, v2.4 accepts at most one fabric, named `default`. Each fabric accepts optional `backend` and `remote_pool` selectors with the [ResourcePoolConfig](#resourcepoolconfig) rules, using `ib_fabrics.<fabric>.pkey` as its logical pool name. The optional `auth` setting selects `"client_certificate"` or `"token"`; omission preserves credential-based selection. An `auth` change needs a Core restart. The optional `request_timeout` limits how long the connection to the fabric's UFM may stay silent, from 1 to 60 seconds with a 10-second default; a change needs a Core restart. See [IbFabricDefinition](#ibfabricdefinition). When InfiniBand management is disabled, selectors are still validated, but fabric configuration alone creates no PKey binding; existing pool inventory can still receive a missing binding. |
 | `initial_domain_name` | `Option<String>` | — | `machines` | Domain to create if none exist. Most sites use a single domain. Also the default NMX-C TLS authority; see [NvLinkConfig](#nvlinkconfig). |
 | `initial_dpu_agent_upgrade_policy` | `Option<AgentUpgradePolicyChoice>` | — | `machines` | Policy for nico-dpu-agent upgrades. Also settable via `nico-admin-cli`. |
 | `max_concurrent_machine_updates` | `Option<i32>` | — | `machines` | **Deprecated.** Use `machine_updater` instead. |
@@ -82,7 +82,7 @@ compatibility parsing does not restore their former behavior.
 | `retained_boot_interface_window` | `Option<Duration>` | — | `machines` | How long a retained boot interface pair (`retained_boot_interfaces` table) stays applicable after its `machine_interfaces` row was deleted. Unset retains forever; set a window (e.g. `30d`) so a MAC reappearing on different hardware doesn't inherit an obsolete Redfish interface id. |
 | `site_explorer` | `SiteExplorerConfig` | *(see below)* | `hardware` | SiteExplorer hardware discovery settings (see [SiteExplorerConfig](#siteexplorerconfig)). |
 | `bmc_driver_rules` | `Vec<BmcDriverRule>` | `[]` | `hardware` | Site rules that pick BMC drivers for hardware the compiled rules get wrong. Each rule has an `id`, `matchers` on the BMC's identity (all must match, none matches every BMC), and `selections` mapping capabilities such as `power` or `boot_order` to `unsupported`, `standard`, or a compiled driver id. A configured rule outranks every compiled rule for the capabilities it sets, and capabilities it leaves out keep their compiled choice. `nico-admin-cli site-explorer drivers <BMC_IP>` shows the identity to match on and which rule chose each driver. Startup fails on an invalid rule, such as an unknown driver id. Read at startup. A change needs a restart. Full format in [BmcDriverRule](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#bmcdriverrule--bmc_driver_rules). |
-| `bmc_backend` | `BmcBackend` | `libredfish` | `hardware` | Client for BMC operations that have moved to the driver system: `libredfish` or `drivers`. Operations that have not moved use libredfish under either value. With `drivers`, a moved operation selects its drivers from the BMC's explored endpoint using `bmc_driver_rules` over the compiled rules, so it fails for a BMC without an explored endpoint or whose exploration has not recorded its service root. Its Redfish requests authenticate with the BMC's stored root credentials and go through nico-bmc-proxy when `bmc_proxy` is enabled, which cannot reach a BMC on a Redfish port other than 443. Component-manager compute-tray operations instead authenticate with each tray's own credentials and never go through nico-bmc-proxy. IPMI fallbacks dial the BMC without nico-bmc-proxy under either value. Read at startup. A change needs a restart. |
+| `bmc_backend` | `BmcBackend` | `drivers` | `hardware` | Client for BMC operations that have moved to the driver system: `drivers` or the deprecated `libredfish`. Operations that have not moved use libredfish under either value. With `drivers`, a moved operation selects its drivers from the BMC's explored endpoint using `bmc_driver_rules` over the compiled rules, so it fails for a BMC without an explored endpoint or whose exploration has not recorded its service root. Its Redfish requests authenticate with the BMC's stored root credentials and go through nico-bmc-proxy when `bmc_proxy` is enabled, which cannot reach a BMC on a Redfish port other than 443. Component-manager compute-tray operations instead authenticate with each tray's own credentials and never go through nico-bmc-proxy. IPMI fallbacks dial the BMC without nico-bmc-proxy under either value. Read at startup. A change needs a restart. |
 | `vpc_peering_policy` | `Option<VpcPeeringPolicy>` | — | `networking` | VPC peering creation policy. `exclusive` admits capability-compatible pairs, while `none` or omission disables creation. The deprecated `mixed` value logs a startup warning and behaves as `exclusive`. ETV/FNN requests always return `InvalidArgument`. |
 | `vpc_peering_policy_on_existing` | `Option<VpcPeeringPolicy>` | — | `networking` | Activation policy for stored VPC peerings. Omission falls back to `vpc_peering_policy`. `exclusive` enables the virtualization-specific mechanism only for compatible pairs: ETV emits peer-prefix ACL permits, while FNN imports peer-VNI route targets. `none` disables both mechanisms. The deprecated `mixed` value logs a startup warning and behaves as `exclusive`. |
 | `attestation_enabled` | `bool` | `false` | `security` | Enables TPM-based machine attestation (adds `Measuring` state before `Ready`). |
@@ -545,12 +545,12 @@ shipped configuration selects a plaintext mode.
 Each `[pools.<name>]` table accepts the allocator selectors below alongside its
 pool definition. See [IP resource pools](../../../../docs/manuals/networking/ip_resource_pools.md)
 and [VNI resource pools](../../../../docs/manuals/vpc/vni_resource_pools.md) for
-the definition fields. The logical pool name must contain a non-whitespace
-character. These settings are read at startup.
+the definition fields. A logical pool name must contain a non-whitespace
+character and cannot contain NUL. These settings are read at startup.
 
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
-| `backend` | `Option<String>` | Integrated | Exact name of a `resource_pool_backends` entry. Omission selects the local Integrated allocator without requiring a named entry. Unknown names fail startup. Named Integrated aliases use the same local database. gRPC selections fail before provider I/O or pool writes pending [deployment qualification](https://github.com/dsx-ai-factory/infra-controller/issues/8566). |
+| `backend` | `Option<String>` | Integrated | Exact name of a `resource_pool_backends` entry. Omission selects the local Integrated allocator without requiring a named entry. Unknown names fail startup. Named Integrated aliases use the same local database. |
 | `remote_pool` | `Option<String>` | Logical pool name | Provider lookup name. Integrated requires an explicitly supplied value to equal the logical pool name exactly; a different value is rejected at startup. Named Integrated backends are allowed. |
 
 The same pool schema is accepted in `initial_objects_file`. Unless
@@ -560,33 +560,47 @@ their pool definitions and effective backend connection settings must match.
 Both sources' selectors are validated before
 merging; different Integrated backend names do not make matching definitions
 conflict. For matching definitions, the backend selection from
-`initial_objects_file` is used. When InfiniBand is enabled, an ordinary integer
-pool named `ib_fabrics.<id>.pkey` supplies that fabric's selection. An explicit
-fabric `backend` or `remote_pool` must agree with the ordinary pool's backend
-kind, authority, provider pool, and backend connection settings. Both selections
-are validated even when InfiniBand is disabled. Existing legacy `pkey` inventory
+`initial_objects_file` is used. An enabled [InfiniBand fabric](#ibfabricdefinition)
+can inherit its selectors from an ordinary integer pool named `ib_fabrics.<id>.pkey`.
+Existing legacy `pkey` inventory
 is retained with an Integrated backend; new declarations use
 `ib_fabrics.default.pkeys`, with `backend` and optional `remote_pool` selecting
-a provider.
+a provider. If the fabric is the only source of a provider-backed PKey pool,
+keep it enabled with its original ranges until Core saves the first registration
+request. If startup stops before then, restore that configuration and restart.
+On an authoritative restart, Core replays any pending registration or growth
+request from the database. Listen-only startup uses the last accepted revision
+and fails if none exists.
 Entries in the legacy Core `pools` table produce deprecation warnings.
 
 NICo saves each pool's accepted backend selection as a binding in the database.
-On upgrade, existing pools receive Integrated bindings automatically. Later
-starts verify those bindings; removing a pool from configuration or freeing all
-its allocations does not remove its binding. Switching between Integrated aliases
+Local inventory or a seed definition that predates bindings receives an Integrated
+binding. Later starts verify each binding. Removing a pool from configuration or
+freeing all its allocations preserves its binding. Switching between Integrated aliases
 is allowed, but changing the allocator or remote pool name is rejected. The
 original binding ID and alias remain recorded. After removing all configured
 selectors for an authority, retain at least one compatible backend alias named
 by its saved bindings. Retained aliases for that authority must use identical
-connection settings. Editing a seed definition still
+connection settings. Use a fresh gRPC backend name for a different provider.
+Editing a seed definition still
 leaves an existing pool's values unchanged. Administrative growth must keep the
 pool's stored value family; a pool with only a binding also rejects changes to
 that family.
 
-Startup also rejects saved gRPC bindings before registry construction or pool
-writes, even when their pools no longer appear in configuration. The same
-[deployment qualification boundary](https://github.com/dsx-ai-factory/infra-controller/issues/8566)
-applies to these bindings.
+Before first startup, select Integrated for any pool that supplies a fixed DPU
+loopback in an ExpectedMachine declaration (`lo-ip` for IPv4, `lo-ip-v6` for
+IPv6). Core saves the binding before importing ExpectedMachines, so a failed
+fixed-loopback import leaves the selected provider binding in place.
+
+Before binding a new gRPC pool, Core calls `Describe` with its `remote_pool`
+name to learn the issuing authority and provider pool ID. Startup fails if
+the provider is unreachable or reports a different value domain. For a built-in
+pool, use the type its consumer requires. For example, `vpc-vni` uses
+`integer`. On restart, the provider must match the saved identity. With
+`listen_only = true`, Core skips pools that exist only in configuration without
+contacting their provider. Once a gRPC binding is saved, Core versions predating
+[gRPC configuration support](https://github.com/dsx-ai-factory/infra-controller/issues/8566)
+refuse to start, even if the pool declaration is removed.
 
 Administrative growth accepts a bare map of pool names to `ResourcePoolDef`
 tables, without the `pools` wrapper or the `backend` and `remote_pool` selectors.
@@ -633,8 +647,7 @@ need no configuration changes. `remote_pool` is also optional and defaults to
 TOML section: `[resource_pool_backends.<name>]`. Names must be nonempty and are
 matched exactly. Unused definitions are allowed and validated at startup;
 defining a backend does not contact it or read certificate or credential files.
-New pools can select Integrated or PostgreSQL backends. Selecting a gRPC backend
-fails startup pending [deployment qualification](https://github.com/dsx-ai-factory/infra-controller/issues/8566).
+New pools can select Integrated, gRPC, or PostgreSQL backends.
 
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
@@ -698,17 +711,17 @@ Missing or unreadable registration or client state reports `Unavailable`.
 
 TOML section: `[resource_pool_backends.<name>.tls]`. All paths are optional;
 omission and an empty table both configure no certificate files. Any configured
-certificate or key requires an HTTPS endpoint. Startup in v2.4 validates these
-field combinations without opening files or checking their contents.
+certificate or key requires an HTTPS endpoint. Configuration validation checks
+these field combinations without opening the files.
 
-The gRPC client library reads these files on each call. Each source must resolve
-to a regular file containing 1 byte to 256 KiB of PEM data; symlinked files are
-supported. Changed bytes cause a new connection, including when the timestamp is
-unchanged. Calls already in progress can finish on their existing connection.
+The gRPC client reads these files on every call, including `Describe` at startup.
+Each source must resolve to a regular file containing 1 byte to 256 KiB of PEM
+data. Symlinked files are supported. Changed bytes cause a new connection,
+including when the timestamp is unchanged. Calls already in progress can finish
+on their existing connection.
 Invalid replacements fail the new call without falling back to old credentials.
 If a rotation happens between reading the certificate and key, that call can
-fail; the next call reads both files again. Production remote selection remains
-disabled in v2.4.
+fail. The next call reads both files again.
 
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
@@ -718,13 +731,25 @@ disabled in v2.4.
 
 ### `IbFabricDefinition`
 
+When InfiniBand is enabled, omitting both selectors inherits the backend and
+lookup name of the ordinary `ib_fabrics.<id>.pkey` pool, if declared. When
+both declarations exist and either fabric selector is explicit, the effective
+backend settings and lookup names must match. With InfiniBand disabled, Core
+validates the fabric selectors but skips the comparison and the fabric pool setup.
+
+To remove the ordinary declaration while keeping a provider-backed fabric
+enabled, copy its `backend` and any nondefault `remote_pool` to the fabric
+before or in the same edit. Leaving both fabric selectors unset would select
+Integrated and conflict with the saved provider binding.
+
 | Field | Type | Default | Description |
 | ------- | ------ | --------- | ------------- |
 | `endpoints` | `Vec<String>` | **required** | UFM endpoint URLs. |
 | `auth` | `Option<UfmAuthMode>` | — | UFM authentication mode. `"client_certificate"` uses the default SPIFFE client certificate files and reads no UFM credential. `"token"` requires a stored, nonblank UFM token. When omitted, an empty or whitespace-only password selects the client certificate, any other password is a token, and a missing credential is an error. |
 | `pkeys` | `Vec<Range>` | **required** | P_Key ranges available to the fabric. |
-| `backend` | `Option<String>` | — | Named resource-pool backend for this fabric's P_Keys. |
-| `remote_pool` | `Option<String>` | — | Provider lookup name for this fabric's P_Key pool. |
+| `backend` | `Option<String>` | Integrated unless inherited | Name of a `resource_pool_backends` entry for this fabric's P_Keys. |
+| `remote_pool` | `Option<String>` | `ib_fabrics.<id>.pkey` unless inherited | Provider lookup name. Integrated requires the logical pool name. |
+| `request_timeout` | `Duration` | `10s` | How long the connection to this fabric's UFM may stay silent, for example `request_timeout = "45s"`. The limit applies separately to the connect (TCP and TLS), each read, and each write; it is not a deadline for the whole request. Accepted values are 1 to 60 seconds, inclusive; a value outside that range fails at startup. Raise it for a UFM that answers slowly, for example during its periodic fabric analysis. Each monitor pass makes several sequential UFM requests per fabric plus one per partition, and a slow pass delays the next one. A change needs a Core restart. |
 
 ### `IBFabricConfig`
 

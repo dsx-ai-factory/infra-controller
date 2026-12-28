@@ -97,6 +97,7 @@ async fn create_test_env_with_overrides(pool: PgPool, overrides: TestEnvOverride
         .with_vnis(10_001, 10_005)
         .build();
     let harness = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
         .with_resource_pools(resource_pools)
         .with_api_builder_fn(move |builder| builder.with_runtime_config(runtime_config))
         .build()

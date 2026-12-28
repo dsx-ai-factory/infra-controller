@@ -7,13 +7,14 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/stmcginnis/gofish/common"
-	"github.com/stmcginnis/gofish/redfish"
+	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
+
+	redfish "github.com/stmcginnis/gofish/schemas"
 )
 
 // PowerSupply is a snapshot of a Power Supply Unit.
 type PowerSupply struct {
-	common.Entity
+	redfish.Entity
 	CapacityWatts string
 	// FirmwareVersion shall contain the firmware version as
 	// defined by the manufacturer for the associated power supply.
@@ -44,7 +45,7 @@ type PowerSupply struct {
 	Sensors      []*redfish.Sensor
 	// Status shall contain any status or health properties
 	// of the resource.
-	Status common.Status
+	Status redfish.Status
 }
 
 // Summary returns a summary of the PowerSupply as a string.
@@ -66,7 +67,7 @@ func (psu *PowerSupply) Summary() string {
 	fmt.Fprintf(&sb, "  Status: %s\n", psu.Status.State)
 	fmt.Fprintf(&sb, "  Health: %s\n", psu.Status.Health)
 	sb.WriteString("  Location:\n")
-	fmt.Fprintf(&sb, "    LocationOrdinalValue: %d\n", psu.Location.LocationOrdinalValue)
+	fmt.Fprintf(&sb, "    LocationOrdinalValue: %d\n", util.GetValueOrZero(psu.Location.LocationOrdinalValue))
 	fmt.Fprintf(&sb, "    LocationType: %s\n", psu.Location.LocationType)
 	fmt.Fprintf(&sb, "    ServiceLabel: %s\n", psu.Location.ServiceLabel)
 	sb.WriteString("  Sensors:\n")
@@ -74,16 +75,16 @@ func (psu *PowerSupply) Summary() string {
 		fmt.Fprintf(&sb, "    @odataid: %s\n", sensor.ODataID)
 		fmt.Fprintf(&sb, "    Id: %s\n", sensor.ID)
 		fmt.Fprintf(&sb, "    Name: %s\n", sensor.Name)
-		fmt.Fprintf(&sb, "    Reading: %f\n", sensor.Reading)
-		fmt.Fprintf(&sb, "    ReadingRangeMax: %f\n", sensor.ReadingRangeMax)
-		fmt.Fprintf(&sb, "    ReadingRangeMin: %f\n", sensor.ReadingRangeMin)
+		fmt.Fprintf(&sb, "    Reading: %f\n", util.GetValueOrZero(sensor.Reading))
+		fmt.Fprintf(&sb, "    ReadingRangeMax: %f\n", util.GetValueOrZero(sensor.ReadingRangeMax))
+		fmt.Fprintf(&sb, "    ReadingRangeMin: %f\n", util.GetValueOrZero(sensor.ReadingRangeMin))
 		fmt.Fprintf(&sb, "    ReadingType: %s\n", sensor.ReadingType)
 		fmt.Fprintf(&sb, "    ReadingUnits: %s\n", sensor.ReadingUnits)
 		sb.WriteString("    Thresholds:\n")
-		fmt.Fprintf(&sb, "        LowerCaution: %f\n", sensor.Thresholds.LowerCaution.Reading)
-		fmt.Fprintf(&sb, "        LowerCritical: %f\n", sensor.Thresholds.LowerCritical.Reading)
-		fmt.Fprintf(&sb, "        UpperCaution: %f\n", sensor.Thresholds.UpperCaution.Reading)
-		fmt.Fprintf(&sb, "        UpperCritical: %f\n", sensor.Thresholds.UpperCritical.Reading)
+		fmt.Fprintf(&sb, "        LowerCaution: %f\n", util.GetValueOrZero(sensor.Thresholds.LowerCaution.Reading))
+		fmt.Fprintf(&sb, "        LowerCritical: %f\n", util.GetValueOrZero(sensor.Thresholds.LowerCritical.Reading))
+		fmt.Fprintf(&sb, "        UpperCaution: %f\n", util.GetValueOrZero(sensor.Thresholds.UpperCaution.Reading))
+		fmt.Fprintf(&sb, "        UpperCritical: %f\n", util.GetValueOrZero(sensor.Thresholds.UpperCritical.Reading))
 	}
 
 	return sb.String()
