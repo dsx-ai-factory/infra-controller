@@ -42,18 +42,18 @@ import (
 // attestationFixture is a Provider Admin with a Registered Site and a
 // Temporal client whose proxied Core reply each case configures.
 type attestationFixture struct {
-	org          string
-	siteID       string
-	foreignSite  string
-	user         *cdbm.User
-	provider     *cdbm.InfrastructureProvider
-	site         *cdbm.Site
-	dbSession    *cdb.Session
-	scp          *sc.ClientPool
-	proxied      []grpcproxy.Request
-	replyJSON    []byte
-	replyErr     error
-	foreignMachs []string
+	org              string
+	siteID           string
+	foreignSite      string
+	user             *cdbm.User
+	provider         *cdbm.InfrastructureProvider
+	site             *cdbm.Site
+	dbSession        *cdb.Session
+	scp              *sc.ClientPool
+	proxied          []grpcproxy.Request
+	replyJSON        []byte
+	replyErr         error
+	foreignMachineID string
 }
 
 func newAttestationFixture(t *testing.T) *attestationFixture {
@@ -76,7 +76,7 @@ func newAttestationFixture(t *testing.T) *attestationFixture {
 	otherProvider := common.TestBuildInfrastructureProvider(t, dbSession, "Other Provider", "other-org", otherUser)
 	otherSite := common.TestBuildSite(t, dbSession, otherProvider, "Other Site", otherUser)
 	f.foreignSite = otherSite.ID.String()
-	f.foreignMachs = []string{common.TestBuildMachine(t, dbSession, otherProvider, otherSite, nil, nil, cdbm.MachineStatusReady).ID}
+	f.foreignMachineID = common.TestBuildMachine(t, dbSession, otherProvider, otherSite, nil, nil, cdbm.MachineStatusReady).ID
 
 	wrun := &tmocks.WorkflowRun{}
 	wrun.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
@@ -165,11 +165,9 @@ func testProfileProto(class, version string) *corev1.AttestationProfile {
 	}
 }
 
-// attestationErrorBody is the public shape of an error response.
+// attestationErrorBody is the message decoded from an error response.
 type attestationErrorBody struct {
-	Message   string          `json:"message"`
-	Data      json.RawMessage `json:"data"`
-	Retryable *bool           `json:"retryable"`
+	Message string `json:"message"`
 }
 
 func captureAttestationLog(t *testing.T) *bytes.Buffer {
@@ -427,7 +425,6 @@ func TestDeleteAttestationProfileHandler_Handle(t *testing.T) {
 		name       string
 		class      string
 		query      string
-		body       string
 		replyErr   error
 		wantStatus int
 		wantStarts int
@@ -448,7 +445,7 @@ func TestDeleteAttestationProfileHandler_Handle(t *testing.T) {
 			if tc.name == "deletes" {
 				logs = captureAttestationLog(t)
 			}
-			rec := f.serve(t, handler.Handle, attestationRequest{method: http.MethodDelete, target: "/?" + tc.query, body: tc.body, params: map[string]string{"hardwareClass": tc.class}})
+			rec := f.serve(t, handler.Handle, attestationRequest{method: http.MethodDelete, target: "/?" + tc.query, body: "", params: map[string]string{"hardwareClass": tc.class}})
 			assert.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
 			assertAttestationAttemptLog(t, logs, "deleting attestation profile", `"siteID":"`+f.siteID+`"`, `"hardwareClass":"nvidia_gb200"`)
 			if logs != nil {
@@ -562,7 +559,7 @@ func TestCreateMachineAttestationJobHandler_Handle(t *testing.T) {
 		{name: "assigned machine", target: "/machine/" + assigned + "/attestation/job", body: body, wantStatus: http.StatusBadRequest, wantMessage: "assigned"},
 		{name: "missing on site", target: "/machine/" + missing + "/attestation/job", body: body, wantStatus: http.StatusBadRequest},
 		{name: "unknown machine", target: "/machine/no-such-machine/attestation/job", body: body, wantStatus: http.StatusNotFound},
-		{name: "foreign machine is not disclosed", target: "/machine/" + f.foreignMachs[0] + "/attestation/job", body: body, wantStatus: http.StatusNotFound},
+		{name: "foreign machine is not disclosed", target: "/machine/" + f.foreignMachineID + "/attestation/job", body: body, wantStatus: http.StatusNotFound},
 		{name: "control character in path", target: "/machine/a%09b/attestation/job", body: body, wantStatus: http.StatusBadRequest, wantMessage: "Error validating"},
 		{name: "non-ASCII in path", target: "/machine/%C3%A9/attestation/job", body: body, wantStatus: http.StatusBadRequest},
 		{name: "timeout above cap", target: "/machine/" + ready + "/attestation/job", body: `{"redfishTimeoutSecs":11}`, wantStatus: http.StatusBadRequest},
