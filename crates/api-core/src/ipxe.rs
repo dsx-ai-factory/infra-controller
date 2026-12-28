@@ -229,10 +229,12 @@ impl PxeInstructions {
 
         // Older PXE services substitute `[pxe_url]` but their wrappers leave
         // `nico-service-url` unset.
+        // Free retained iPXE images before Scout registers its embedded initrd.
         format!(
             r#"
 set nico-service-url [pxe_url]
 isset ${{nico-discovered-pxe-url}} && set nico-service-url ${{nico-discovered-pxe-url}} ||
+imgfree ||
 clear scout-rootfs-argument ||
 isset ${{nico-discovered-pxe-url}} && set scout-rootfs-argument newrootfs=${{base-url}}internal/{artifact_arch}/scout.squashfs ||{instructions}"#
         )
@@ -742,6 +744,43 @@ mod tests {
             );
             assert_eq!(script.matches("newrootfs=").count(), 1, "{script}");
         }
+    }
+
+    #[test]
+    fn scout_uki_clears_previously_loaded_ipxe_images() {
+        let id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+            .parse::<MachineInterfaceId>()
+            .unwrap();
+        let mac: MacAddress = "aa:bb:cc:dd:ee:ff".parse().unwrap();
+        for arch in [rpc::MachineArchitecture::X86, rpc::MachineArchitecture::Arm] {
+            let script = PxeInstructions::get_pxe_instruction_for_arch(
+                arch,
+                id,
+                mac,
+                "ttyS0",
+                MachineType::Host,
+            );
+            let (before_kernel, after_kernel) = script.split_once("kernel ").unwrap();
+            assert_eq!(
+                before_kernel
+                    .lines()
+                    .filter(|line| *line == "imgfree ||")
+                    .count(),
+                1
+            );
+            assert!(after_kernel.lines().next().unwrap().contains("scout.efi"));
+            assert!(!after_kernel.contains("imgfetch"));
+        }
+
+        let dpu = PxeInstructions::get_pxe_instruction_for_arch(
+            rpc::MachineArchitecture::Arm,
+            id,
+            mac,
+            "ttyS0",
+            MachineType::Dpu,
+        );
+        assert!(!dpu.contains("imgfree"));
+        assert!(dpu.contains("imgfetch --name initrd.img"));
     }
 
     #[test]
