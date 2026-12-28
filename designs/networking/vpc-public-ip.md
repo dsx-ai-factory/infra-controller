@@ -564,7 +564,7 @@ While the hold lasts:
 
 A released internet link is held the same way. Its VLAN and /31 go to no other link until the DPU reports a version above the one at the release. Two links with one /31 would give the leaf's internet VRF two peers at one address.
 
-A DPU that never reports again stays on its holds until the operator records it fenced with `nico-admin-cli dpu fenced`, once it is powered off or its uplinks are shut (section 3.7 of [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). Removing its machine from the site does not take it off a hold, because it may still announce the address.
+A DPU that never reports again stays on its holds until the operator records it fenced with `nico-admin-cli dpu fenced`, once it is powered off or its uplinks are shut (section 3.7 of [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). Removing its machine from the site does not take it off a hold, because it may still announce the address. A fenced DPU can come back with the last configuration it applied, so it is reprovisioned before it returns, or kept off its uplinks until it has reported a config from Core.
 
 On instance delete, Core releases the instance's links and deletes the public IPs created with `release_with_instance`. A host on the admin network renders no internet link, so the next tenant of the host starts without the previous tenant's links, rules and announcements.
 
@@ -576,6 +576,7 @@ On instance delete, Core releases the instance's links and deletes the public IP
 | HBN refuses a rule set | The agent stops rendering the NAT rules on that DPU. Every public IP and NAT gateway on the DPU goes to `error` with HBN's message. Other hosts are unaffected. |
 | Host or DPU powered off, or the agent stops | Reports stop. After `gw_report_stale_after` the DPU's public IPs keep their state and read "not confirmed since" with the time of the last report. |
 | A DPU is removed from the site | Deleted objects, address holds and link holds keep waiting for it until it reports or the operator records it fenced. |
+| A fenced DPU is powered on again | It can announce what it last applied until its agent applies a config from Core. It returns after reprovisioning, or with its uplinks shut until it has reported. |
 | Public pool empty | Creating a public IP without an address is refused with `RESOURCE_EXHAUSTED`. |
 | No free VLAN on the DPU, or `link_pool` empty | Creating a public IP with that target is refused with `FAILED_PRECONDITION`. |
 | No egress address or link left for a DPU | The VPC's NAT gateway reads `error` and names the DPU. Core tries again with the DPU's next config request. |
