@@ -30,6 +30,7 @@ async fn concurrent_claims_recheck_persisted_endpoint_state(
             max_concurrent_bfb_copies: 1,
             autoupdate: false,
             no_reset_retries: false,
+            max_firmware_upgrade_retries: 5,
             firmware_download_cache_directory: Default::default(),
             firmware: Default::default(),
         },

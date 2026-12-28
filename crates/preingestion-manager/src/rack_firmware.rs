@@ -94,7 +94,7 @@ impl PreingestionManagerStatic {
                 && matches!(
                     &alias.preingestion_state,
                     PreingestionState::InitialReset { .. }
-                        | PreingestionState::UpgradeFirmwareWait { .. }
+                        | PreingestionState::UpgradeFirmwareWait(_)
                         | PreingestionState::ResetForNewFirmware { .. }
                         | PreingestionState::NewFirmwareReportedWait { .. }
                         | PreingestionState::ScriptRunning
