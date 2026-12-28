@@ -385,7 +385,7 @@ pub(crate) const CHECKS: &[Check] = &[
     },
     Check {
         id: "stage.dhcp.relay-path",
-        expected: "a DHCP request that reaches the gateway of a managed-host segment as a routed packet is forwarded to the NICo DHCP server",
+        expected: "each managed-host segment's relay acts on a routed DHCP request addressed to its gateway and forwards it to the NICo DHCP server with the segment's gateway as the relay address",
         detail: "Reads: each `network.segments.managedHostBmc` gateway; `serviceVips.dhcp`. From \
                  this host, with `python3` (standard library only; it uses source port 68 when it \
                  may and any port when not), one client-style DHCPDISCOVER goes to each gateway on \
@@ -400,16 +400,22 @@ pub(crate) const CHECKS: &[Check] = &[
                  the pods, counted before each packet and after it, both from one instant: a \
                  minute before the first read, by the controller's clock) shows that this packet \
                  arrived.\n\
-                 Pass: every gateway's packet left its line; observed `2 gateways forwarded a \
+                 Requires: each relay acts on a routed request addressed to its gateway and keeps \
+                 the segment's gateway as the relay address. A relay that acts only on requests \
+                 arriving on its VLAN interface cannot pass, whatever the state of the path.\n\
+                 Pass: a positive validation that every gateway forwarded the request and the \
+                 forward path to a NICo DHCP pod works; every packet left its line; observed `2 gateways forwarded a \
                  routed DHCP request to a NICo DHCP pod (managedHostBmc[dc1-m01-ipmitor-01] \
                  10.10.250.1, managedHostBmc[dc1-m02-ipmitor-01] 10.10.250.129); the address a \
                  gateway relays to is not seen, the configured one is 10.10.126.194; logs read \
                  from sc1`. The line shows that a `nico-dhcp` pod received the packet, not which \
                  address the gateway sent it to: a gateway still relaying to an old address that \
-                 reaches the same pods passes.\n\
+                 reaches the same pods passes. A pass does not validate the return path or show \
+                 which address the relay forwarded the request to.\n\
                  Warn: a gateway's packet left no line; observed names the gateways and says \
-                 the path is not validated, since a gateway that does not forward routed \
-                 requests and a broken path from it to the DHCP server look the same here; fix: \
+                 the path is not validated. This may be a false negative, not a site failure: the \
+                 gateway may not act on routed requests, or its path to the DHCP server is broken; \
+                 the check cannot tell which; fix: \
                  make the gateway of each managed-host segment forward a DHCP request that \
                  arrives as a routed packet to the DHCP server, with its own address as the relay \
                  address, or check the path from a host in the segment.\n\

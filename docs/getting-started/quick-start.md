@@ -281,6 +281,8 @@ nico-rest-api:
       clientID: "nico-api"
 ```
 
+`setup.sh` still deploys the bundled Keycloak with this option, because `keycloak.enabled` is `true`. It assigns client scopes in the bundled `nico` realm only. Your own Keycloak needs the client scopes that [Client Scopes in an Existing Realm](../manuals/upgrade.md#client-scopes-in-an-existing-realm) lists.
+
 **Option 2: Disable Keycloak and use a generic OIDC issuer**
 
 ```yaml
@@ -293,7 +295,7 @@ nico-rest-api:
         audience: "nico-api"
 ```
 
-When `keycloak.enabled: false`, the Keycloak deployment is still created by `setup.sh`, but `nico-rest-api` will not use it for token validation.
+When `keycloak.enabled: false`, `setup.sh` skips the Keycloak phase, so it deploys no Keycloak.
 
 #### Optional: Expose NICo REST over TLS with Ingress
 
@@ -560,7 +562,7 @@ You can combine common options as needed:
 | `--site-overlay <dir>` | Apply a site kustomize overlay after Phase 6. |
 | `--skip-core` | Skip the Phase 6 NICo Core Helm release. |
 | `--skip-rest` | Skip all Phase 7 NICo REST phases. |
-| `--skip-rms` | Skip Phase 5c Rack Management Service (installs by default; `NICO_RMS_IMAGE_TAG` required otherwise). |
+| `--skip-rms` | Skip Phase 5c Rack Management Service (installs by default and requires `NICO_RMS_IMAGE_TAG`). Core keeps its configured RMS endpoint, which can point to an existing deployment. For bring-up without that service, refer to [NVSwitch and NVLink Requirements](../architecture/backends/rms.md#nvswitch-and-nvlink-requirements). |
 | `--skip-vault` | Install without HashiCorp Vault (installs by default). Skips the Phase 3 Vault install and the Phase 4 unseal, renders no Vault resources in Phase 5 (on an existing Vault site, after nothing references Vault any more), and deploys Core, RMS, Flow, and the site-agent with certificates from the `site-issuer` ClusterIssuer and the Core Vault settings disabled. Requires the Core values contract in [helm-prereqs → Installing without Vault](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#installing-without-vault). Same as `NICO_SKIP_VAULT=true`; pass it on every run of such a site, because the choice is not stored. |
 | `--with-observability` | Install the optional local metrics, logs, and traces stack before Phase 7. This also runs with `--skip-rest`; see [`helm-prereqs/observability/README.md`](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/observability/README.md) for standalone installation. |
 | `-y` | Accept routine setup prompts and preflight warnings automatically. Preflight errors still stop setup. |

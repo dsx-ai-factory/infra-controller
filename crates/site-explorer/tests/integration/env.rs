@@ -48,7 +48,10 @@ pub(super) struct Env {
 
 impl Env {
     pub(super) async fn new(pool: PgPool) -> Self {
-        let test_harness = TestHarness::builder(pool.clone()).build().await;
+        let test_harness = TestHarness::builder(pool.clone())
+            .with_sitewide_bmc_credentials()
+            .build()
+            .await;
         let domain = test_harness.test_domain().await;
         let nc = test_harness.network_controller();
         let underlay_segment = nc.create_underlay_segment(&domain).await;
@@ -229,6 +232,7 @@ fn site_explorer_parts(
         explorer_config,
         test_harness.test_meter.meter(),
         endpoint_exploration_service,
+        api.test_bmc_credential_reconciler(),
         endpoint_explorer.clone(),
         Default::default(),
         api.common_pools().clone(),

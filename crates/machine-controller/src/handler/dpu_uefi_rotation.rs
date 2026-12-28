@@ -258,7 +258,7 @@ pub(crate) async fn handle_rotating_dpu_uefi(
         // The DPU stages the change through Bios/Settings and schedules no job;
         // the restart below commits it.
         Ok(_outcome) => {
-            handler_restart_dpu(dpu, ctx, dpf_used_for_ingestion).await?;
+            handler_restart_dpu(dpu, ctx, dpf_used_for_ingestion, None).await?;
 
             let mut txn = db_pool
                 .txn_begin()

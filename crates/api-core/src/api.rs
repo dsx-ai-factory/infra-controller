@@ -44,7 +44,7 @@ use carbide_secrets::certificates::CertificateProvider;
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialManager, CredentialType, Credentials,
 };
-use carbide_site_explorer::{AuthenticatedBmc, EndpointExplorationService, EndpointExplorer};
+use carbide_site_explorer::{AuthenticatedBmc, EndpointExplorationService};
 use carbide_utils::redfish::{BmcAccessInfo, parse_uri_host_ip};
 use carbide_uuid::machine::{
     AsMachineId, DpuMachineId, MachineId, MachineInterfaceId, StableHostMachineId,
@@ -125,7 +125,6 @@ pub struct Api {
     pub runtime_config: Arc<CarbideConfig>,
     pub(crate) dpu_health_log_limiter: LogLimiter<DpuMachineId>,
     pub dynamic_settings: DynamicSettings,
-    pub(crate) endpoint_explorer: Arc<dyn EndpointExplorer>,
     /// Authenticated BMC client for admin operations, supplied independently of
     /// endpoint exploration.
     pub(crate) bmc_client: Arc<dyn AuthenticatedBmc>,
@@ -177,7 +176,6 @@ fn _validate_api_auto_traits(api: &Api) {
         runtime_config,
         dpu_health_log_limiter,
         dynamic_settings,
-        endpoint_explorer,
         bmc_client,
         endpoint_exploration_service,
         scout_stream_registry,
@@ -212,7 +210,6 @@ fn _validate_api_auto_traits(api: &Api) {
     assert_send_sync(runtime_config);
     assert_send_sync(dpu_health_log_limiter);
     assert_send_sync(dynamic_settings);
-    assert_send_sync(endpoint_explorer);
     assert_send_sync(bmc_client);
     assert_send_sync(endpoint_exploration_service);
     assert_send_sync(scout_stream_registry);

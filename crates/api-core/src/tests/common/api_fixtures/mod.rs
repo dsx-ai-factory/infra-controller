@@ -2000,6 +2000,7 @@ async fn create_test_env_with_overrides_inner(
     // on its own. TestEnv's site_explorer is a separate instance talking to the same database that
     // *is* enabled, so it gets a different config. The purpose is so that tests can manually run
     // site explorer iterations to seed data/etc.
+    api.seed_sitewide_bmc_credentials().await;
     let site_explorer = SiteExplorer::new(
         db_pool.clone(),
         SiteExplorerConfig {
@@ -2043,6 +2044,7 @@ async fn create_test_env_with_overrides_inner(
         },
         test_meter.meter(),
         api.endpoint_exploration_service.clone(),
+        api.test_bmc_credential_reconciler(),
         api.bmc_client.clone(),
         api.resource_pool_registry.clone(),
         common_pools.clone(),

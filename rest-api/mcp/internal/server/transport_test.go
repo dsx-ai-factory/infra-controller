@@ -40,7 +40,8 @@ paths:
   /v2/org/{org}/nico/foo/{fooId}:
     parameters:
       - {name: org, in: path, required: true, schema: {type: string}}
-      - {name: fooId, in: path, required: true, schema: {type: string}}
+      # Registration validates defaults. This one cannot fill a required path segment.
+      - {name: fooId, in: path, required: true, schema: {type: string, default: ""}}
     get:
       operationId: get-foo
       summary: Retrieve a foo
@@ -83,7 +84,13 @@ func TestHandler_ToolsListAndJSONResponse(t *testing.T) {
 		{
 			name: "synthetic spec",
 			spec: []byte(synthSpec),
-			check: func(t *testing.T, names []string, _ []rpcTool) {
+			check: func(t *testing.T, names []string, tools []rpcTool) {
+				for _, tool := range tools {
+					if tool.Name == "nico_get_foo" {
+						require.NotNil(t, tool.InputSchema.Properties["fooId"])
+						require.Equal(t, new(1), tool.InputSchema.Properties["fooId"].MinLength)
+					}
+				}
 				require.ElementsMatch(t, []string{"nico_get_all_foo", "nico_get_foo", "nico_get_foo_status_history"}, names)
 			},
 		},
@@ -168,26 +175,37 @@ func TestHandler_ToolsCall_RejectsOutOfRangeParam(t *testing.T) {
 	require.Contains(t, env.Error.Message, "pageSize")
 }
 
-// TestBuildServer checks the published rack selector through MCP validation so
-// empty IDs are rejected and accepted IDs reach the intended REST path.
+// TestBuildServer exercises path arguments through an MCP tool call so an empty
+// ID cannot reach REST and reserved characters stay in one path segment.
 func TestBuildServer(t *testing.T) {
+	const siteID = "550e8400-e29b-41d4-a716-446655440000"
 	for _, tc := range []struct {
-		name     string
-		id       string
-		wantPath string
+		name      string
+		tool      string
+		arguments map[string]any
+		wantURI   string
 	}{
-		// Required means the key is present; the schema must also reject an empty value.
-		{name: "rack firmware rejects an empty ID", id: ""},
-		// A valid call proves that the real tool resolves the selector rather than
-		// rejecting every request or leaving the literal `{id}` placeholder behind.
-		{name: "rack firmware preserves its selector", id: "Rack/A%2F+", wantPath: "/v2/org/test-org/nico/rack/Rack%2FA%252F+/firmware"},
+		{
+			// Rack tasks declares no minimum for id, so MCP supplies the one-character minimum.
+			name: "empty rack ID", tool: "nico_get_rack_tasks",
+			arguments: map[string]any{"id": "", "siteId": siteID},
+		},
+		{
+			// The published rack GET declares its ID on the operation and requires a site.
+			name: "rack ID with reserved characters", tool: "nico_get_rack_firmware_state",
+			arguments: map[string]any{"org": "", "id": "Rack/A%2F+", "siteId": siteID},
+			wantURI:   "/v2/org/test-org/nico/rack/Rack%2FA%252F+/firmware?siteId=" + siteID,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var upstreamRequests atomic.Int64
-			var upstreamPath atomic.Value
+			var upstreamURI atomic.Value
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				upstreamRequests.Add(1)
-				upstreamPath.Store(r.URL.EscapedPath())
+				upstreamURI.Store(r.RequestURI)
+				if r.Method != http.MethodGet {
+					t.Errorf("expected GET, received %s", r.Method)
+				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(w, `{}`)
 			}))
@@ -198,8 +216,8 @@ func TestBuildServer(t *testing.T) {
 			t.Cleanup(ts.Close)
 
 			resp := mcpPost(t, ts.URL, "", jsonrpcRequest(1, "tools/call", map[string]any{
-				"name":      "nico_get_rack_firmware_state",
-				"arguments": map[string]any{"id": tc.id, "siteId": "550e8400-e29b-41d4-a716-446655440000"},
+				"name":      tc.tool,
+				"arguments": tc.arguments,
 			}))
 			defer resp.Body.Close()
 
@@ -214,12 +232,12 @@ func TestBuildServer(t *testing.T) {
 				} `json:"error"`
 			}
 			require.NoError(t, json.NewDecoder(resp.Body).Decode(&envelope))
-			if tc.wantPath != "" {
+			if tc.wantURI != "" {
 				require.Nil(t, envelope.Error)
 				require.NotNil(t, envelope.Result)
 				require.False(t, envelope.Result.IsError)
 				require.Equal(t, int64(1), upstreamRequests.Load())
-				require.Equal(t, tc.wantPath, upstreamPath.Load())
+				require.Equal(t, tc.wantURI, upstreamURI.Load())
 				return
 			}
 
@@ -228,7 +246,7 @@ func TestBuildServer(t *testing.T) {
 			// Match the field and constraint, not the word "invalid" in any parameter error.
 			require.Contains(t, envelope.Error.Message, "properties/id")
 			require.Contains(t, envelope.Error.Message, "minLength")
-			require.Zero(t, upstreamRequests.Load(), "invalid selectors must not reach NICo REST")
+			require.Zero(t, upstreamRequests.Load(), "an empty path argument must not reach NICo REST")
 		})
 	}
 }

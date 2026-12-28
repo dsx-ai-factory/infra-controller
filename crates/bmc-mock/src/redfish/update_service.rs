@@ -239,7 +239,12 @@ async fn get_update_service<C: Callbacks>(State(state): State<BmcState<C>>) -> R
     if resources.advertise_legacy_http_push_uri {
         b = b.http_push_uri(resource().odata_id.as_ref());
     }
-    b.into_json().into_ok_response()
+    // Bound actions are not emitted by the server schema generator yet.
+    b.into_json()
+        .patch(json!({"Actions": {"#UpdateService.SimpleUpdate": {
+            "target": simple_update_target(),
+        }}}))
+        .into_ok_response()
 }
 
 /// Redfish SimpleUpdate (Dell iDRAC, BFB/DPU path).

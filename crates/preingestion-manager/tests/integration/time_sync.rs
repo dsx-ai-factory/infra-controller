@@ -913,7 +913,10 @@ async fn test_preingestion_time_sync_reset_rejects_paused_power_state_for_non_dp
 async fn test_time_sync_reset_skipped_for_ingested_host(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = TestHarness::builder(pool.clone()).build().await;
+    let env = TestHarness::builder(pool.clone())
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = env.test_domain().await;
     let nc = env.network_controller();
     let underlay_segment = nc.create_underlay_segment(&domain).await;

@@ -15,48 +15,90 @@
  * limitations under the License.
  */
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialManager, CredentialType, Credentials,
 };
-use futures_util::future::BoxFuture;
+use itertools::Itertools;
 use mac_address::MacAddress;
 use model::site_explorer::EndpointExplorationError;
+
+use super::Endpoint;
 
 pub(super) const BMC_AUTH_RETRY_DURATION: Duration = Duration::from_secs(3);
 
 /// A site-wide BMC root password and the rotation version it belongs to.
 /// Load once per exploration pass and reuse both values through ingestion and fallback.
 #[derive(Clone)]
-pub struct SiteWideBmcPassword {
+pub(super) struct SiteWideBmcPassword {
     /// Version selected from the site's BMC credential rotation target.
-    pub version: u32,
+    pub(super) version: u32,
     /// Password stored for that version.
-    pub password: String,
+    pub(super) password: String,
 }
 
-/// Creates a password-loading future only when exploration needs the site-wide credential.
-/// The loaded snapshot is reused for password rotation and fallback authentication.
-pub type SiteWideBmcPasswordLoader<'a> = Box<
-    dyn FnOnce() -> BoxFuture<'a, Result<SiteWideBmcPassword, EndpointExplorationError>>
-        + Send
-        + 'a,
->;
+pub(super) enum CredentialOperation {
+    Setup,
+    DpfRecovery,
+}
 
-/// One periodic plan's root credential lookup for a BMC MAC. A successful
-/// Vault write replaces the value so later probes of its aliases can reuse it.
-/// Reading or replacing the value does not serialize probes.
-pub type PlannedBmcRootCredentials = ArcSwap<Result<Credentials, EndpointExplorationError>>;
+/// One selected address per BMC for credential setup or DPF recovery.
+pub(super) struct CredentialTarget<'a> {
+    pub(super) endpoint: Endpoint<'a>,
+    pub(super) blocked: Option<EndpointExplorationError>,
+}
 
-/// Credential inputs for one endpoint probe.
-pub struct EndpointCredentials<'a> {
-    /// Periodic probes reuse the plan's lookup. Ad-hoc probes load on demand.
-    pub planned_root: Option<&'a PlannedBmcRootCredentials>,
-    /// Called only if initialization needs the site-wide password.
-    pub load_sitewide: SiteWideBmcPasswordLoader<'a>,
+impl<'a> CredentialTarget<'a> {
+    /// Rotate addresses within each MAC without bypassing a selected alias's auth latch.
+    pub(super) fn select(
+        candidates: impl Iterator<Item = Endpoint<'a>>,
+        iteration: usize,
+        operation: CredentialOperation,
+    ) -> HashMap<MacAddress, Self> {
+        let groups = candidates.into_group_map_by(|endpoint| endpoint.iface.mac_address);
+        let mut targets = HashMap::with_capacity(groups.len());
+        for (mac, mut addresses) in groups {
+            addresses.sort_unstable_by_key(|endpoint| endpoint.target);
+            let endpoint = addresses[iteration % addresses.len()];
+            let locked_out = |endpoint: &Endpoint<'_>| {
+                endpoint
+                    .last_explored
+                    .and_then(|e| e.report.last_exploration_error.as_ref())
+                    .is_some_and(EndpointExplorationError::is_unauthorized)
+            };
+            // Never bypass an authentication latch through a different selected alias.
+            let blocked = if locked_out(&endpoint) {
+                Some(EndpointExplorationError::AvoidLockout)
+            } else if let Some(alias) = addresses.iter().find(|e| locked_out(e)) {
+                let operation = match operation {
+                    CredentialOperation::Setup => {
+                        if !endpoint
+                            .last_explored
+                            .is_some_and(|e| e.exploration_requested)
+                        {
+                            continue;
+                        }
+                        "BMC credential initialization"
+                    }
+                    // Recovery can still finish cleanup without authenticating.
+                    CredentialOperation::DpfRecovery => "DPF BMC credential recovery",
+                };
+                Some(EndpointExplorationError::Other {
+                    details: format!(
+                        "{operation} for {mac} at {} is blocked by the authentication failure at selected alias {}; resolve that failure before retrying",
+                        endpoint.target, alias.target,
+                    ),
+                })
+            } else {
+                None
+            };
+            targets.insert(mac, Self { endpoint, blocked });
+        }
+        targets
+    }
 }
 
 pub(super) fn get_bmc_root_credential_key(bmc_mac_address: MacAddress) -> CredentialKey {
@@ -141,7 +183,7 @@ impl CredentialClient {
 
     /// Read the site-wide BMC root credential at `version`. The caller resolves
     /// the current version from `sitewide_credential_rotation.target_version`
-    /// (see [`super::bmc_endpoint_explorer::BmcEndpointExplorer`]); version 0 is
+    /// (see [`super::bmc_credential_reconciler::BmcCredentialReconciler`]); version 0 is
     /// the legacy unversioned path. There is no unversioned "current" alias --
     /// the rotation table is the single source of truth for which version is
     /// live.
@@ -158,7 +200,7 @@ impl CredentialClient {
     /// Read the site-wide DPU BMC `service` password at `version`. The caller
     /// resolves the current version from
     /// `sitewide_credential_rotation.target_version` for the `dpu_bmc_service`
-    /// family (see [`super::bmc_endpoint_explorer::BmcEndpointExplorer`]); version
+    /// family (see [`super::bmc_credential_reconciler::BmcCredentialReconciler`]); version
     /// 0 is the legacy unversioned path.
     ///
     /// Only version 0 is lazily generated on first ingestion (`create_if_missing`).

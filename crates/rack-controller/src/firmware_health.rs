@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::net::IpAddr;
 
-use db::db_read::PgPoolReader;
 use health_report::{HealthAlertClassification, HealthProbeAlert, HealthProbeId, HealthReport};
 use model::rack::Rack;
 use model::site_explorer::EndpointExplorationReport;
@@ -46,11 +45,10 @@ pub(super) async fn load_report(
     pool: &sqlx::PgPool,
     rack: &Rack,
 ) -> Result<Option<HealthReport>, StateHandlerError> {
-    let machines =
-        crate::get_machines_from_rack(rack, &mut PgPoolReader::from(pool.clone())).await?;
-    let compute = machines
-        .iter()
-        .map(|machine| (machine.id.to_string(), machine.status.bmc_info.ip))
+    let compute = db::machine::find_host_bmc_ips_by_rack(pool, &rack.id)
+        .await?
+        .into_iter()
+        .map(|(id, address)| (id.to_string(), address))
         .collect::<Vec<_>>();
     let switch_ids = db::switch::find_ids(
         pool,

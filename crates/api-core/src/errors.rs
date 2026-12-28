@@ -543,15 +543,17 @@ impl From<EndpointExplorationServiceError> for CarbideError {
                     "endpoint exploration already in progress for {bmc_ip}"
                 ))
             }
-            suppressed_error @ (EndpointExplorationServiceError::Suppressed { .. }
-            | EndpointExplorationServiceError::DpfProvisioning { .. }) => {
-                CarbideError::FailedPrecondition(suppressed_error.to_string())
+            precondition @ (EndpointExplorationServiceError::Suppressed { .. }
+            | EndpointExplorationServiceError::DpfProvisioning { .. }
+            | EndpointExplorationServiceError::CredentialsNotInitialized(_)) => {
+                CarbideError::FailedPrecondition(precondition.to_string())
             }
             EndpointExplorationServiceError::ConcurrentModification { kind, version } => {
                 CarbideError::ConcurrentModificationError(kind, version)
             }
-            background_error @ EndpointExplorationServiceError::BackgroundTaskFailed { .. } => {
-                CarbideError::internal(background_error.to_string())
+            internal_error @ (EndpointExplorationServiceError::BackgroundTaskFailed { .. }
+            | EndpointExplorationServiceError::Probe(_)) => {
+                CarbideError::internal(internal_error.to_string())
             }
         }
     }

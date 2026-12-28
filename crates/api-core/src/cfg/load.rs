@@ -1236,10 +1236,11 @@ name = { exact = "Tray FRU" }
         })
     }
 
-    /// Existing configurations keep libredfish, and only the two clients parse.
+    /// Configurations without the key use drivers, a site can still opt back
+    /// into libredfish, and only the two clients parse.
     #[test]
     #[allow(clippy::result_large_err)]
-    fn bmc_backend_defaults_to_libredfish() {
+    fn bmc_backend_defaults_to_drivers() {
         figment::Jail::expect_with(|jail| {
             scenarios!(
                 run = |settings| {
@@ -1252,7 +1253,8 @@ name = { exact = "Tray FRU" }
                         .map_err(|error| format!("{error:#}"))
                 };
                 "BMC backend" {
-                    "" => Yields(BmcBackend::Libredfish),
+                    "" => Yields(BmcBackend::Drivers),
+                    "bmc_backend = \"libredfish\"" => Yields(BmcBackend::Libredfish),
                     "bmc_backend = \"drivers\"" => Yields(BmcBackend::Drivers),
                     "bmc_backend = \"redfish\"" => FailsWith(
                         "failed to load configuration files: unknown variant: found `redfish`, expected ``libredfish` or `drivers`` for key \"default.bmc_backend\" in config.toml TOML file".to_string(),

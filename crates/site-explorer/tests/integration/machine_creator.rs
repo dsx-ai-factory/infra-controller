@@ -189,7 +189,10 @@ async fn test_zero_dpu_rediscovery_after_stable_registration(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let _admission_test_guard = ADMIN_LOCK_ADMISSION_TEST_SERIAL.lock().await;
-    let test_harness = TestHarness::builder(pool.clone()).build().await;
+    let test_harness = TestHarness::builder(pool.clone())
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = test_harness.test_domain().await;
     let network_controller = test_harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;

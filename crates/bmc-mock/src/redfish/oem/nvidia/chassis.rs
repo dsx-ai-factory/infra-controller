@@ -24,7 +24,6 @@ use axum::routing::post;
 use serde_json::json;
 
 use crate::bmc_state::BmcState;
-use crate::json::JsonExt;
 use crate::{ActionError, Callbacks, DeviceEffect, http};
 
 /// The only `ResetType` the AC power cycle action accepts.
@@ -72,7 +71,7 @@ async fn post_aux_power_reset<C: Callbacks>(
         return http::bad_request("AuxPowerReset requires a `ResetType` of `AuxPowerCycle`");
     }
     match callbacks.device_effect(DeviceEffect::AuxPowerCycle).await {
-        Ok(()) => json!({}).into_ok_response(),
+        Ok(()) => http::ok_success(),
         Err(ActionError::BadRequest(error)) => http::bad_request(&error.to_string()),
         Err(ActionError::Internal(error)) => {
             tracing::error!(%error, chassis_id, "AuxPowerReset failed");

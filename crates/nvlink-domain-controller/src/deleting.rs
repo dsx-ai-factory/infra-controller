@@ -9,7 +9,8 @@ use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
 
-use crate::NvLinkDomainStateHandlerContext;
+use crate::firmware::generic;
+use crate::{NvLinkDomainStateHandlerContext, firmware_consistency};
 
 /// Removes the Domain once any maintenance it ran has been withdrawn.
 pub(crate) async fn handle_deleting(
@@ -17,6 +18,10 @@ pub(crate) async fn handle_deleting(
     state: &mut NvLinkDomainSnapshot,
     _ctx: &mut StateHandlerContext<'_, NvLinkDomainStateHandlerContext>,
 ) -> Result<StateHandlerOutcome<NvLinkDomainState>, StateHandlerError> {
+    // Its firmware alert would otherwise stay on the member racks for good.
+    firmware_consistency::clear(txn, &state.domain.id)
+        .await
+        .map_err(generic)?;
     db::nvlink_domain::lifecycle::delete_marked(txn, &state.domain.id).await?;
     Ok(StateHandlerOutcome::deleted())
 }

@@ -6,9 +6,9 @@ For the overall NICo architecture and component responsibilities, refer to [Over
 
 <Warning title="libredfish deprecation">
 
-NICo v2.5 deprecates the `libredfish` backend. It remains the supported default during the migration to the BMC Driver Platform. Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
+NICo v2.5 deprecates the `libredfish` backend. Starting with NICo v2.6, `bmc_backend` defaults to `"drivers"`. NICo v2.5 defaults to `"libredfish"`. A site can set `bmc_backend = "libredfish"` to keep the deprecated backend during the migration to the BMC Driver Platform. Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
 
-Preview driver selection, then verify BMC connectivity with `bmc_backend = "drivers"` in a test deployment before rolling it out to production. For hardware qualification, refer to [Adding Support for New Hardware](../development/new_hardware_support.md).
+An upgrade to NICo v2.6 switches a site to `"drivers"` only when no configuration layer sets `bmc_backend`. Preview driver selection before you switch to `"drivers"`. Before upgrading production, verify BMC connectivity and exercise affected operations, such as reading the host power state, in a test deployment with `bmc_backend = "drivers"`. For hardware qualification, refer to [Adding Support for New Hardware](../development/new_hardware_support.md).
 
 </Warning>
 
@@ -333,7 +333,7 @@ Sensor measurements are exported as Prometheus metrics on `/telemetry` on port 9
 
 NICo uses the [BMC Driver Platform](redfish/bmc_driver_platform.md) for all new hardware support. Its drivers use [nv-redfish](https://github.com/dsx-ai-factory/nv-redfish) for Redfish access. Site Explorer and hardware health collectors also use `nv-redfish` for inventory.
 
-The deprecated [libredfish](https://github.com/dsx-ai-factory/libredfish) backend remains the supported default for backward compatibility during migration. Some calls still use `libredfish` even when `bmc_backend = "drivers"`. For rollout instructions, refer to [Configuring BMC Drivers](../configuration/bmc-drivers.md).
+Starting with NICo v2.6, `bmc_backend` defaults to `"drivers"`. Sites can set `bmc_backend = "libredfish"` to keep the deprecated [libredfish](https://github.com/dsx-ai-factory/libredfish) backend during migration. Some calls still use `libredfish` even when `bmc_backend = "drivers"`. For rollout instructions, refer to [Configuring BMC Drivers](../configuration/bmc-drivers.md).
 
 If a firmware update changes the Redfish behavior a deployment needs, check the dependencies in the deployed NICo tag. Refer to [Getting Redfish Library Fixes into NICo](../development/new_hardware_support.md#getting-redfish-library-fixes-into-nico) for version checks, backports, and site-owned builds.
 

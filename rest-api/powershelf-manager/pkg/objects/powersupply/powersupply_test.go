@@ -6,31 +6,30 @@ package powersupply
 import (
 	"testing"
 
-	rfcommon "github.com/stmcginnis/gofish/common"
-	redfish "github.com/stmcginnis/gofish/redfish"
+	redfish "github.com/stmcginnis/gofish/schemas"
 	"github.com/stretchr/testify/assert"
 )
 
-func TestPowerSupplySummary(t *testing.T) {
+func TestPowerSupply_Summary(t *testing.T) {
 	// Helper: build a sensor
-	makeSensor := func(odataID, id, name string, reading float32, rmax float64, rmin float32, rtype, runits string,
-		lc, lcr, uc, ucr float32) *redfish.Sensor {
+	makeSensor := func(odataID, id, name string, reading, rmax, rmin float64, rtype, runits string,
+		lc, lcr, uc, ucr float64) *redfish.Sensor {
 		return &redfish.Sensor{
-			Entity: rfcommon.Entity{
+			Entity: redfish.Entity{
 				ODataID: odataID,
 				ID:      id,
 				Name:    name,
 			},
-			Reading:         reading,
-			ReadingRangeMax: rmax,
-			ReadingRangeMin: rmin,
+			Reading:         &reading,
+			ReadingRangeMax: &rmax,
+			ReadingRangeMin: &rmin,
 			ReadingType:     redfish.ReadingType(rtype),
 			ReadingUnits:    runits,
 			Thresholds: redfish.Thresholds{
-				LowerCaution:  redfish.Threshold{Reading: lc},
-				LowerCritical: redfish.Threshold{Reading: lcr},
-				UpperCaution:  redfish.Threshold{Reading: uc},
-				UpperCritical: redfish.Threshold{Reading: ucr},
+				LowerCaution:  redfish.Threshold{Reading: &lc},
+				LowerCritical: redfish.Threshold{Reading: &lcr},
+				UpperCaution:  redfish.Threshold{Reading: &uc},
+				UpperCritical: redfish.Threshold{Reading: &ucr},
 			},
 		}
 	}
@@ -41,7 +40,7 @@ func TestPowerSupplySummary(t *testing.T) {
 	}{
 		"basic with one sensor": {
 			in: &PowerSupply{
-				Entity: rfcommon.Entity{
+				Entity: redfish.Entity{
 					ID:   "psu-1",
 					Name: "PSU Name",
 				},
@@ -49,7 +48,7 @@ func TestPowerSupplySummary(t *testing.T) {
 				FirmwareVersion: "FW1.2.3",
 				HardwareVersion: "HWX",
 				Location: redfish.PartLocation{
-					LocationOrdinalValue: 3,
+					LocationOrdinalValue: new(3),
 					LocationType:         "Rack",
 					ServiceLabel:         "U42",
 				},
@@ -72,7 +71,7 @@ func TestPowerSupplySummary(t *testing.T) {
 						5.0, 2.0, 80.0, 90.0,
 					),
 				},
-				Status: rfcommon.Status{
+				Status: redfish.Status{
 					State:  "Enabled",
 					Health: "OK",
 				},
@@ -113,7 +112,7 @@ func TestPowerSupplySummary(t *testing.T) {
 		},
 		"no sensors still prints section header": {
 			in: &PowerSupply{
-				Entity: rfcommon.Entity{
+				Entity: redfish.Entity{
 					ID:   "psu-2",
 					Name: "Empty Sensors PSU",
 				},
@@ -121,9 +120,8 @@ func TestPowerSupplySummary(t *testing.T) {
 				FirmwareVersion: "",
 				HardwareVersion: "",
 				Location: redfish.PartLocation{
-					LocationOrdinalValue: 0,
-					LocationType:         "",
-					ServiceLabel:         "",
+					LocationType: "",
+					ServiceLabel: "",
 				},
 				HotPluggable:   false,
 				InputSourceNum: 0,
@@ -132,7 +130,7 @@ func TestPowerSupplySummary(t *testing.T) {
 				PowerState:     false,
 				SerialNumber:   "",
 				Sensors:        nil,
-				Status: rfcommon.Status{
+				Status: redfish.Status{
 					State:  "",
 					Health: "",
 				},
@@ -160,7 +158,7 @@ func TestPowerSupplySummary(t *testing.T) {
 		},
 		"multiple sensors": {
 			in: &PowerSupply{
-				Entity: rfcommon.Entity{
+				Entity: redfish.Entity{
 					ID:   "psu-3",
 					Name: "Multi Sensors PSU",
 				},
@@ -168,7 +166,7 @@ func TestPowerSupplySummary(t *testing.T) {
 				FirmwareVersion: "FW9.9.9",
 				HardwareVersion: "HWZ",
 				Location: redfish.PartLocation{
-					LocationOrdinalValue: 1,
+					LocationOrdinalValue: new(1),
 					LocationType:         "Bay",
 					ServiceLabel:         "U1",
 				},
@@ -182,7 +180,7 @@ func TestPowerSupplySummary(t *testing.T) {
 					makeSensor("/redfish/.../Temp1", "t1", "Temp1", 50.0, 120.0, 0.0, "Temperature", "C", 10.0, 5.0, 90.0, 95.0),
 					makeSensor("/redfish/.../Volt1", "v1", "Volt1", 12.0, 15.0, 10.0, "Voltage", "V", 11.0, 10.5, 14.0, 14.5),
 				},
-				Status: rfcommon.Status{
+				Status: redfish.Status{
 					State:  "Enabled",
 					Health: "OK",
 				},

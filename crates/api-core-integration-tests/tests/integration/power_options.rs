@@ -34,6 +34,7 @@ async fn init(pool: PgPool) -> TestContext {
     runtime_config.power_manager_options.enabled = true;
     let runtime_config = Arc::new(runtime_config);
     let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
         .with_api_builder_fn(move |builder| builder.with_runtime_config(runtime_config))
         .build()
         .await;

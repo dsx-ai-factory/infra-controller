@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 
 use carbide_uuid::machine::{DpuMachineId, HostMachineId};
+use itertools::Itertools;
 use sqlx::FromRow;
 
 use crate::errors::ModelError;
@@ -129,22 +130,17 @@ impl DpuMachineUpdate {
                 let outdated_dpus: Result<Vec<Option<DpuMachineUpdate>>, ModelError> = managed_host
                     .dpu_snapshots
                     .iter()
+                    // The host snapshot includes one DPU row per attached data link.
+                    .unique_by(|dpu| dpu.id)
                     .map(|dpu| {
-                        // TODO: implement the logic to find the outdated DPUs which are ingested
-                        // using DPF.
+                        // The DPF updater selects its own outdated DPUs.
                         if managed_host.host_snapshot.config.dpf.used_for_ingestion {
                             return Ok(None);
                         }
-                        let firmware_version = dpu
-                            .status
-                            .hardware_info
-                            .as_ref()
-                            .and_then(|info| info.dpu_info.as_ref())
-                            .map(|dpu_info| dpu_info.firmware_version.trim().to_owned());
-                        let Some(firmware_version) = firmware_version else {
+                        let Some(firmware_version) = dpu.reported_nic_firmware_version() else {
                             return Ok(None);
                         };
-
+                        let firmware_version = firmware_version.trim().to_owned();
                         if dpu_nic_firmware_update_versions.contains(&firmware_version) {
                             return Ok(None);
                         }
