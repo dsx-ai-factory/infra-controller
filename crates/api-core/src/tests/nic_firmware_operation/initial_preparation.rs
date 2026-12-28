@@ -1395,7 +1395,7 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
     let mut dpf = MockDpfOperations::new();
     let attempts = calls.clone();
     dpf.expect_force_delete_host()
-        .times(10)
+        .times(14)
         .returning(move |_, _| {
             // Each host commits retirement before external cleanup fails once.
             if attempts.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
@@ -1407,7 +1407,7 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             }
         });
     dpf.expect_delete_host_bmc_credential_secrets()
-        .times(5)
+        .times(7)
         .returning(|_, _| Ok(true));
     let mut config = get_config();
     config.ewethers_config = None;
@@ -1434,7 +1434,11 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
         cards: vec![card.selector.clone()],
         submitted: vec![card.selector.clone()],
     };
-    for (scenario, state, stage) in [
+    let unsubmitted = Some(InitialNicFirmwareStage::Requalifying {
+        cards: Vec::new(),
+        submitted: Vec::new(),
+    });
+    for (scenario, state, stage, legacy_dpf) in [
         // A terminal NIC failure must explain retained writes; once reconciled,
         // it can be retired without waiting for the failed operation to retry.
         (
@@ -1443,6 +1447,7 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
                 operation: failed.clone(),
             }),
             Some(requalifying),
+            false,
         ),
         // Operator maintenance must not strand otherwise completed NIC checks.
         (
@@ -1454,6 +1459,7 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             Some(InitialNicFirmwareStage::Checked {
                 cards: vec![card.selector.clone()],
             }),
+            false,
         ),
         // A later boot failure must still preserve an unresolved write. Its Failed
         // state is constructed below because it contains the newly created host ID.
@@ -1463,22 +1469,40 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             Some(InitialNicFirmwareStage::Checked {
                 cards: vec![card.selector.clone()],
             }),
+            false,
         ),
         // Unreserved Ready work has no initial stage to trigger retirement.
         (
             "pending idle preparation",
             Some(ManagedHostState::Ready),
             None,
+            false,
         ),
-        // The DPU claim can commit before the Ready handler advances. The empty
-        // NIC stage must not make a write from before the claim block retirement.
+        // An older DPF reservation can predate the first-write marker.
         (
-            "combined claim before NIC admission",
+            "legacy DPF claim before NIC admission",
             Some(ManagedHostState::Ready),
-            Some(InitialNicFirmwareStage::Requalifying {
-                cards: Vec::new(),
-                submitted: Vec::new(),
+            unsubmitted.clone(),
+            true,
+        ),
+        // A classic claim needs its own marker to retire despite an earlier write.
+        (
+            "classic claim before NIC admission",
+            Some(ManagedHostState::Ready),
+            unsubmitted,
+            false,
+        ),
+        // A read-only check can find no host NICs and return from boot configuration
+        // with an empty Checked stage while a prior operation's write remains.
+        (
+            "classic claim after an empty boot check",
+            Some(ManagedHostState::HostInit {
+                machine_state: MachineState::Discovered {
+                    skip_reboot_wait: true,
+                },
             }),
+            Some(InitialNicFirmwareStage::Checked { cards: Vec::new() }),
+            false,
         ),
     ] {
         let host = create_managed_host(&env).await;
@@ -1498,7 +1522,10 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             state,
             ManagedHostState::Failed { .. } | ManagedHostState::NicFirmwareUpdating { .. }
         );
-        let combined_claim = matches!(state, ManagedHostState::Ready) && stage.is_some();
+        let combined_claim = matches!(
+            state,
+            ManagedHostState::Ready | ManagedHostState::HostInit { .. }
+        ) && stage.is_some();
         // Keep the maintenance case initial-only: retirement must not require
         // an idle reservation to clear an already-completed NIC check.
         let idle_update = match state {
@@ -1524,7 +1551,7 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             Utc::now(),
         );
         let mut txn = env.db_txn().await;
-        if combined_claim {
+        if legacy_dpf {
             db::machine::mark_machine_ingestion_done_with_dpf(txn.as_mut(), &id.into())
                 .await
                 .unwrap();
@@ -1541,7 +1568,7 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
                     &[],
                 );
             }
-            baseline.initial_preparation = stage;
+            baseline.initial_preparation = stage.clone();
             baseline.idle_update = idle_update;
             baseline.cards.push(approved.clone());
             if unresolved {
@@ -1562,6 +1589,31 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
                 ..Default::default()
             })
         };
+        if combined_claim && !legacy_dpf {
+            // On a classic host an empty stage alone cannot retire an older write.
+            // Only the matching first-write marker makes this an unsubmitted DPU claim.
+            assert!(!machine(&env, id).await.config.dpf.used_for_ingestion);
+            let error = env
+                .api
+                .admin_force_delete_machine(request())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), Code::FailedPrecondition);
+            assert!(error.message().contains("unresolved firmware writes: 1"));
+            let mut txn = env.db_txn().await;
+            db::nic_firmware::initial::reserve_after_dpu(&mut txn, id)
+                .await
+                .unwrap();
+            if matches!(stage, Some(InitialNicFirmwareStage::Checked { .. })) {
+                // Boot configuration saved its read-only result while retaining this reservation.
+                db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+                    baseline.initial_preparation = stage;
+                })
+                .await
+                .unwrap();
+            }
+            txn.commit().await.unwrap();
+        }
         if unresolved {
             let before = saved_baseline(&env, id).await;
             assert_eq!(before.writes.len(), 1, "{scenario}");
@@ -1716,7 +1768,7 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             "{scenario}"
         );
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 10);
+    assert_eq!(calls.load(Ordering::SeqCst), 14);
 }
 
 /// Finish the initial check before these tests install a NIC policy. The
@@ -1746,7 +1798,7 @@ pub(super) async fn create_ready_host_with_initial_nic_checks(env: &TestEnv) -> 
 
 /// The fixture has a managed DPU. Include its real attachment MAC on another
 /// PCI slot so the selected NIC's reset scope can be checked independently.
-async fn inventory_with_attached_dpu(
+pub(super) async fn inventory_with_attached_dpu(
     env: &TestEnv,
     id: HostMachineId,
     card: pb::MlxDeviceInfo,
@@ -2003,7 +2055,7 @@ async fn initial_preparation_rechecks_inventory_after_existing_reboot_retry(pool
             assert_eq!(preparation.retry_inventory_after, Some(requested_at));
             assert_eq!(
                 preparation.diagnostic.as_deref(),
-                Some("waiting for restart verification before releasing DPF maintenance")
+                Some("waiting for restart verification before releasing DPU maintenance")
             );
             assert!(saved_baseline(&env, id).await.is_unsubmitted_idle_check());
             // The verifier now sees the DPU and can issue its pending retry.
@@ -2108,7 +2160,7 @@ async fn initial_preparation_rechecks_inventory_after_existing_reboot_retry(pool
         if id == reserved_id {
             assert_eq!(
                 preparation.diagnostic.as_deref(),
-                Some("waiting for restart verification before releasing DPF maintenance")
+                Some("waiting for restart verification before releasing DPU maintenance")
             );
             // An enabled controller sees the settled DPU before Scout replaces the stale report.
             let mut config = (*env.config).clone();
@@ -3499,11 +3551,13 @@ async fn combined_nic_admission_requires_current_site_cache_support(pool: sqlx::
     let in_flight = lockdown_action(&direct, downgraded).await;
     let mut txn = direct.db_txn().await;
     for id in [capable, downgraded, unsubmitted, standalone] {
-        // All hosts use DPF. Only the final host has already enrolled a NIC
-        // through standalone maintenance before this SiteCache admission.
-        db::machine::mark_machine_ingestion_done_with_dpf(txn.as_mut(), &id.into())
-            .await
-            .unwrap();
+        // Both positive and withdrawn capability samples exercise classic
+        // reservations. The zero-timeout DPF and standalone controls stay separate.
+        if id == unsubmitted || id == standalone {
+            db::machine::mark_machine_ingestion_done_with_dpf(txn.as_mut(), &id.into())
+                .await
+                .unwrap();
+        }
         if id == standalone {
             db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
                 baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
@@ -3534,6 +3588,7 @@ async fn combined_nic_admission_requires_current_site_cache_support(pool: sqlx::
     let mut config = (*direct.config).clone();
     config.firmware_global.nic_firmware_delivery_mode = FirmwareDeliveryMode::SiteCache;
     let cache = direct.restart_with_config(config).await;
+    assert!(!machine(&cache, capable).await.config.dpf.used_for_ingestion);
     let manager = super::idle_preparation::manager(&cache);
     cache
         .run_machine_state_controller_iteration_without_requeue()
@@ -3627,6 +3682,17 @@ async fn combined_nic_admission_requires_current_site_cache_support(pool: sqlx::
     assert_eq!(
         operation(&cache, capable).await.delivery_mode,
         FirmwareDeliveryMode::SiteCache
+    );
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT nic_firmware_first_write_window IS NULL AND nic_firmware_scout IS NULL
+             FROM machines WHERE id=$1",
+        )
+        .bind(capable)
+        .fetch_one(&cache.pool)
+        .await
+        .unwrap(),
+        "the admitted classic operation consumes its reservation marker and Scout sample"
     );
     assert_eq!(
         saved_baseline(&cache, downgraded).await.idle_update,

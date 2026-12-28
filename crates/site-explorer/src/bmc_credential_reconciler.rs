@@ -15,9 +15,11 @@
  * limitations under the License.
  */
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use bmc_explorer::Product;
 use carbide_secrets::credentials::Credentials;
@@ -27,10 +29,13 @@ use mac_address::MacAddress;
 use model::expected_entity::{BmcCredentialsData, ExpectedEntity};
 use model::site_explorer::EndpointExplorationError;
 use sqlx::PgPool;
+use tokio::sync::Semaphore;
 
 use super::bmc_endpoint_explorer::AuthenticatedBmcClient;
-use super::credentials::BMC_AUTH_RETRY_DURATION;
-use super::{PeriodicEndpointCredentials, PlannedBmcRootCredentials, SiteWideBmcPassword};
+use super::credentials::{BMC_AUTH_RETRY_DURATION, CredentialOperation, CredentialTarget};
+use super::{
+    Endpoint, EndpointExplorationService, EndpointExplorationTaskResult, SiteWideBmcPassword,
+};
 
 /// The site explorer moved a device's BMC root password onto the site-wide
 /// credential during ingestion (or failed to). Rotations are infrequent and
@@ -62,7 +67,7 @@ struct BmcPasswordRotationFinished {
     error: String,
 }
 
-/// Initializes per-device credentials for BMCs without a stored root credential.
+/// Coordinates periodic BMC credential initialization.
 pub struct BmcCredentialReconciler {
     bmc_client: Arc<AuthenticatedBmcClient>,
     /// Used to record per-device BMC rotation convergence at the moment the
@@ -71,28 +76,27 @@ pub struct BmcCredentialReconciler {
     /// is skipped.
     database_connection: Option<PgPool>,
     instrumentation: carbide_instrument::Instrumentation,
-    dpf_per_dpu_bmc_credentials: AtomicBool,
+    iteration: AtomicUsize,
+    dpf_per_dpu_bmc_credentials: bool,
 }
 
 impl BmcCredentialReconciler {
-    /// Builds credential setup with optional database-backed rotation tracking.
-    /// Retain the instrumentation provider while the reconciler runs.
+    /// Compose credential reconciliation with the shared BMC client.
+    /// The startup-cached DPF capability determines whether DPF owns BF4 service-account
+    /// passwords.
     pub fn new(
         bmc_client: Arc<AuthenticatedBmcClient>,
         database_connection: Option<PgPool>,
         instrumentation: carbide_instrument::Instrumentation,
+        dpf_per_dpu_bmc_credentials: bool,
     ) -> Self {
         Self {
             bmc_client,
             database_connection,
             instrumentation,
-            dpf_per_dpu_bmc_credentials: AtomicBool::new(false),
+            iteration: AtomicUsize::new(0),
+            dpf_per_dpu_bmc_credentials,
         }
-    }
-
-    pub(super) fn set_dpf_per_dpu_bmc_credentials(&self, enabled: bool) {
-        self.dpf_per_dpu_bmc_credentials
-            .store(enabled, Ordering::Relaxed);
     }
 
     async fn get_sitewide_dpu_bmc_service_password(
@@ -205,15 +209,11 @@ impl BmcCredentialReconciler {
         bmc_mac_address: MacAddress,
         credentials: &Credentials,
         applied_version: Option<u32>,
-        planned_root: Option<&PlannedBmcRootCredentials>,
     ) -> Result<(), EndpointExplorationError> {
         self.bmc_client
             .credential_client
             .set_bmc_root_credentials(bmc_mac_address, credentials)
             .await?;
-        if let Some(planned_root) = planned_root {
-            planned_root.store(Arc::new(Ok(credentials.clone())));
-        }
 
         // Retained passwords have no proven site version, but still need an
         // enrollment row so rotation can use their stored per-device password.
@@ -286,7 +286,7 @@ impl BmcCredentialReconciler {
     }
 
     /// Moves a BMC with no per-BMC vault entry onto the site-wide root
-    /// password and returns the credentials to explore it with.
+    /// password and saves the per-device credential.
     pub(super) async fn ingest_bmc_credentials(
         &self,
         bmc_ip_address: SocketAddr,
@@ -294,12 +294,8 @@ impl BmcCredentialReconciler {
         vendor: RedfishVendor,
         product: Option<&str>,
         expected: Option<&ExpectedEntity>,
-        credentials: PeriodicEndpointCredentials<'_>,
+        sitewide_bmc_password: &SiteWideBmcPassword,
     ) -> Result<Credentials, EndpointExplorationError> {
-        let PeriodicEndpointCredentials {
-            planned_root,
-            load_sitewide,
-        } = credentials;
         tracing::info!(
             %bmc_ip_address,
             %bmc_mac_address,
@@ -363,19 +359,17 @@ impl BmcCredentialReconciler {
                 "bmc_retain_credentials is set; skipping BMC password rotation + storing existing credentials"
             );
             let credentials = Credentials::new(bmc_cred_data.username, bmc_cred_data.password);
-            self.set_bmc_root_credentials(bmc_mac_address, &credentials, None, planned_root)
+            self.set_bmc_root_credentials(bmc_mac_address, &credentials, None)
                 .await?;
             credentials
         } else {
-            let sitewide_bmc_password = load_sitewide().await?;
             match self
                 .set_sitewide_bmc_root_password(
                     bmc_ip_address,
                     bmc_mac_address,
                     vendor,
                     bmc_cred_data,
-                    &sitewide_bmc_password,
-                    planned_root,
+                    sitewide_bmc_password,
                 )
                 .await
             {
@@ -388,8 +382,7 @@ impl BmcCredentialReconciler {
                         bmc_ip_address,
                         bmc_mac_address,
                         bmc_cred_data.username,
-                        &sitewide_bmc_password,
-                        planned_root,
+                        sitewide_bmc_password,
                     )
                     .await?
                 }
@@ -397,7 +390,7 @@ impl BmcCredentialReconciler {
             }
         };
 
-        if is_bf4_dpu && !self.dpf_per_dpu_bmc_credentials.load(Ordering::Relaxed) {
+        if is_bf4_dpu && !self.dpf_per_dpu_bmc_credentials {
             self.rotate_dpu_service_password_from_factory_defaults(
                 bmc_ip_address,
                 bmc_mac_address,
@@ -418,7 +411,6 @@ impl BmcCredentialReconciler {
         vendor: RedfishVendor,
         cred_data: BmcCredentialsData<'_>,
         sitewide_bmc_password: &SiteWideBmcPassword,
-        planned_root: Option<&PlannedBmcRootCredentials>,
     ) -> Result<Credentials, EndpointExplorationError> {
         if cred_data.password.is_empty() {
             return Err(EndpointExplorationError::MissingCredentials {
@@ -460,7 +452,6 @@ impl BmcCredentialReconciler {
             bmc_mac_address,
             &bmc_credentials,
             Some(sitewide_bmc_password.version),
-            planned_root,
         )
         .await?;
 
@@ -476,7 +467,6 @@ impl BmcCredentialReconciler {
         bmc_mac_address: MacAddress,
         username: &str,
         sitewide_bmc_password: &SiteWideBmcPassword,
-        planned_root: Option<&PlannedBmcRootCredentials>,
     ) -> Result<Credentials, EndpointExplorationError> {
         tracing::info!(
             %bmc_ip_address, %bmc_mac_address,
@@ -505,7 +495,6 @@ impl BmcCredentialReconciler {
             bmc_mac_address,
             &credentials,
             Some(sitewide_bmc_password.version),
-            planned_root,
         )
         .await?;
 
@@ -517,6 +506,47 @@ impl BmcCredentialReconciler {
         Ok(credentials)
     }
 
+    #[tracing::instrument(skip_all, fields(object_id = %address, bmc_mac = %mac))]
+    pub(super) async fn reconcile_bmc(
+        &self,
+        address: SocketAddr,
+        mac: MacAddress,
+        expected: Option<&ExpectedEntity>,
+        last_error: Option<&EndpointExplorationError>,
+        sitewide_bmc_password: &SiteWideBmcPassword,
+    ) -> Result<(), EndpointExplorationError> {
+        if last_error.is_some_and(EndpointExplorationError::is_unauthorized) {
+            return Err(EndpointExplorationError::AvoidLockout);
+        }
+        // Rotation may have taken ownership after this BMC was selected for setup.
+        if let Some(pool) = &self.database_connection {
+            super::dpf_bmc_credential_recovery::check_exploration_allowed(pool, mac).await?;
+        }
+
+        let shelf_credentials = match expected {
+            Some(ExpectedEntity::PowerShelf(shelf)) => Some(Credentials::new(
+                shelf.bmc_username.as_str(),
+                shelf.bmc_password.as_str(),
+            )),
+            _ => None,
+        };
+        let (vendor, product) = self
+            .bmc_client
+            .resolve_redfish_vendor(address, shelf_credentials)
+            .await?;
+        self.ingest_bmc_credentials(
+            address,
+            mac,
+            vendor,
+            product.as_deref(),
+            expected,
+            sitewide_bmc_password,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Load one password and rotation version for the entire iteration.
     pub(super) async fn load_sitewide_bmc_password(
         &self,
     ) -> Result<SiteWideBmcPassword, EndpointExplorationError> {
@@ -527,6 +557,57 @@ impl BmcCredentialReconciler {
             .get_sitewide_bmc_root_credentials(version)
             .await?;
         Ok(SiteWideBmcPassword { version, password })
+    }
+
+    /// Prepare one setup target per MAC for this non-empty batch. Site Explorer
+    /// admits each target at the MAC's first position in the exploration plan.
+    pub(super) fn reconcile<'a>(
+        &self,
+        candidates: Vec<Endpoint<'a>>,
+    ) -> HashMap<MacAddress, CredentialTarget<'a>> {
+        CredentialTarget::select(
+            candidates.into_iter(),
+            self.iteration.fetch_add(1, Ordering::Relaxed),
+            CredentialOperation::Setup,
+        )
+    }
+
+    pub(super) async fn reconcile_endpoint<'a>(
+        &self,
+        target: CredentialTarget<'a>,
+        sitewide_bmc_password: &SiteWideBmcPassword,
+        service: &EndpointExplorationService,
+        concurrency_limiter: &Semaphore,
+    ) -> Option<EndpointExplorationTaskResult<'a>> {
+        let start = Instant::now();
+        let _permit = concurrency_limiter
+            .acquire()
+            .await
+            .expect("Semaphore can't be closed");
+        let endpoint = target.endpoint;
+        let _guard = service.try_claim_planned_endpoint(endpoint)?;
+        let reconcile_start = Instant::now();
+        let error = match target.blocked {
+            Some(error) => error,
+            // Successful setup leaves inventory probing to the next iteration.
+            None => self
+                .reconcile_bmc(
+                    endpoint.target,
+                    endpoint.iface.mac_address,
+                    endpoint.expected,
+                    endpoint
+                        .last_explored
+                        .and_then(|e| e.report.last_exploration_error.as_ref()),
+                    sitewide_bmc_password,
+                )
+                .await
+                .err()?,
+        };
+        Some(
+            service
+                .finish_periodic_attempt(endpoint, Err(error), start, reconcile_start.elapsed())
+                .await,
+        )
     }
 }
 

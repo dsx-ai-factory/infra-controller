@@ -243,7 +243,7 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
         let host_machine = HostMachine::try_from(machine.clone())
             .map_err(|error| CarbideError::internal(format!("invalid host machine: {error}")))?;
         let state = host_machine.current_state();
-        let (revision, awaiting_first_dpf_nic_write) = match state {
+        let (revision, awaiting_first_post_dpu_write) = match state {
             // Firmware delivery takes the history lock before recording contact.
             ManagedHostState::HostReprovision {
                 reprovision_state: HostReprovisionState::WaitingForScoutUpgrade { result: None, .. },
@@ -258,15 +258,13 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
             } => (host_machine.current_version(), false),
             ManagedHostState::HostInit {
                 machine_state: MachineState::CheckingNicFirmware { .. },
-            } if host_machine.config.dpf.used_for_ingestion => {
-                db::nic_firmware::initial::record_checking_scout_contact(
-                    &mut txn,
-                    host_machine.id,
-                    request.get_ref().nic_firmware_site_cache_supported,
-                )
-                .await
-                .map_err(CarbideError::from)?
-            }
+            } => db::nic_firmware::initial::record_checking_scout_contact(
+                &mut txn,
+                host_machine.id,
+                request.get_ref().nic_firmware_site_cache_supported,
+            )
+            .await
+            .map_err(CarbideError::from)?,
             _ => (
                 db::machine::update_scout_contact_time(&machine_id, &mut txn)
                     .await
@@ -358,7 +356,7 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
                         )
                     })?;
                 let action = super::nic_firmware_operation::initial::action(&host, preparation);
-                let action = if awaiting_first_dpf_nic_write {
+                let action = if awaiting_first_post_dpu_write {
                     idle_preparation_action(api, action)
                 } else {
                     action
@@ -1043,7 +1041,7 @@ pub(crate) async fn reboot_completed(
     crate::api::log_machine_snapshot(&machine);
 
     // Core timestamps receipt. Firmware activation and the first NIC check after
-    // a DPF terminal reboot both require the affected host to supply that report.
+    // DPU reprovisioning both require the affected host to supply that report.
     let identity_error = match (machine.current_state(), machine_id.host_or_dpu_id()) {
         (ManagedHostState::NicFirmwareUpdating { .. }, _) => {
             Some("NIC firmware activation reports require the authenticated host identity")
@@ -1056,13 +1054,15 @@ pub(crate) async fn reboot_completed(
                     },
             },
             HostOrDpuId::Host(host),
-        ) if machine.config.dpf.used_for_ingestion
-            && db::nic_firmware::baseline::find(&mut txn, host)
-                .await?
-                .is_some_and(|baseline| baseline.is_unsubmitted_idle_check()) =>
+        ) if db::nic_firmware::initial::is_unsubmitted_combined_check(
+            &mut txn,
+            host,
+            machine.config.dpf.used_for_ingestion,
+        )
+        .await? =>
         {
             Some(
-                "DPF reboot reports for NIC firmware preparation require the authenticated host identity",
+                "post-DPU reboot reports for NIC firmware preparation require the authenticated host identity",
             )
         }
         _ => None,

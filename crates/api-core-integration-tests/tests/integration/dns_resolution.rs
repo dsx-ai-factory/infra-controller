@@ -41,6 +41,7 @@ async fn init(pool: PgPool) -> DnsTestEnv {
         .with_vnis(10_001, 10_005)
         .build();
     let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
         .with_resource_pools(resource_pools)
         .build()
         .await;

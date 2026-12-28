@@ -18,13 +18,8 @@
 //! State Controller implementation for Racks.
 
 use carbide_uuid::rack::{RackId, RackProfileId};
-use db::db_read::AsDbReader;
-use db::machine;
-use model::machine::StableHostMachine;
-use model::machine::machine_search_config::MachineSearchConfig;
-use model::rack::Rack;
 use model::rack_type::{RackCapabilitiesSet, RackProfile};
-use state_controller::state_handler::{StateHandlerContext, StateHandlerError};
+use state_controller::state_handler::StateHandlerContext;
 
 use crate::context::RackStateHandlerContextObjects;
 
@@ -42,27 +37,6 @@ pub mod io;
 pub mod metrics;
 pub mod ready;
 pub mod write_ops;
-
-/// Loads stable hosts whose `machines.rack_id` matches the rack.
-pub(crate) async fn get_machines_from_rack(
-    rack: &Rack,
-    db: &mut impl AsDbReader,
-) -> Result<Vec<StableHostMachine>, StateHandlerError> {
-    let search_cfg = MachineSearchConfig {
-        rack_id: Some(rack.id.clone()),
-        ..Default::default()
-    };
-
-    let machine_ids = machine::find_machine_ids(db.as_db_reader(), search_cfg).await?;
-    let machines = machine::find(
-        db.as_db_reader(),
-        db::ObjectFilter::List(&machine_ids),
-        MachineSearchConfig::default(),
-    )
-    .await?;
-
-    Ok(machines)
-}
 
 /// Resolves the `RackProfile` for a rack by looking up its `rack_profile_id`
 /// from the runtime config. Returns `None` with a log message if the rack has
@@ -109,61 +83,4 @@ pub(crate) fn resolve_capabilities<'a>(
     ctx: &'a StateHandlerContext<'_, RackStateHandlerContextObjects>,
 ) -> Option<&'a RackCapabilitiesSet> {
     resolve_profile(id, rack_profile_id, ctx).map(|p| &p.rack_capabilities)
-}
-
-#[cfg(test)]
-mod tests {
-    use carbide_test_harness::prelude::{sqlx_test, sqlx_testing};
-    use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
-    use db::db_read::PgPoolReader;
-    use model::expected_machine::ExpectedMachineData;
-    use model::machine::{CURRENT_STATE_MODEL_VERSION, ManagedHostState};
-    use model::rack::RackConfig;
-
-    use super::*;
-
-    #[sqlx_test]
-    async fn rack_lookup_returns_only_its_stable_hosts(pool: sqlx::PgPool) -> eyre::Result<()> {
-        // Hide the concrete pool type so this call also checks the reader bound.
-        fn reader(pool: sqlx::PgPool) -> impl AsDbReader {
-            PgPoolReader::from(pool)
-        }
-
-        let mut conn = pool.acquire().await?;
-        let rack_id = RackId::new("rack-a".to_string());
-        let rack =
-            db::rack::create(&mut conn, &rack_id, None, &RackConfig::default(), None).await?;
-        let machine_id =
-            |seed, ty| MachineId::new(MachineIdSource::ProductBoardChassisSerial, [seed; 32], ty);
-        let member = machine_id(1, MachineType::Host);
-        for (id, rack_id) in [
-            (member, Some(&rack.id)),
-            (machine_id(2, MachineType::Host), None),
-            (machine_id(3, MachineType::PredictedHost), Some(&rack.id)),
-        ] {
-            machine::create(
-                &mut conn,
-                None,
-                &id,
-                ManagedHostState::Created,
-                Some(&ExpectedMachineData {
-                    rack_id: rack_id.cloned(),
-                    ..Default::default()
-                }),
-                CURRENT_STATE_MODEL_VERSION,
-            )
-            .await?;
-        }
-        drop(conn);
-
-        let hosts = get_machines_from_rack(&rack, &mut reader(pool)).await?;
-        assert_eq!(
-            hosts
-                .iter()
-                .map(|host| *host.id.as_machine_id())
-                .collect::<Vec<_>>(),
-            [member]
-        );
-        Ok(())
-    }
 }

@@ -25,13 +25,14 @@ use carbide_secrets::credentials::{BmcCredentialType, CredentialKey, DpfBmcRotat
 use db::TransactionVending as _;
 use db::work_lock_manager::WorkLockManagerHandle;
 use futures_util::future::BoxFuture;
-use itertools::Itertools;
 use mac_address::MacAddress;
 use model::site_explorer::EndpointExplorationError;
 use sqlx::PgPool;
 use tokio::sync::Semaphore;
 
-use super::credentials::{BMC_AUTH_RETRY_DURATION, get_bmc_root_credential_key};
+use super::credentials::{
+    BMC_AUTH_RETRY_DURATION, CredentialOperation, CredentialTarget, get_bmc_root_credential_key,
+};
 use super::{
     AuthenticatedBmcClient, Endpoint, EndpointExplorationService, EndpointExplorationTaskResult,
 };
@@ -79,11 +80,6 @@ pub(super) struct DpfBmcCredentialRecovery {
     iteration: AtomicUsize,
 }
 
-pub(super) struct RecoveryTarget<'a> {
-    endpoint: Endpoint<'a>,
-    blocked: Option<EndpointExplorationError>,
-}
-
 impl DpfBmcCredentialRecovery {
     pub(super) fn new(
         bmc_client: Arc<AuthenticatedBmcClient>,
@@ -101,45 +97,24 @@ impl DpfBmcCredentialRecovery {
         &self,
         endpoints: &[Endpoint<'a>],
         pending: &HashSet<MacAddress>,
-    ) -> HashMap<MacAddress, RecoveryTarget<'a>> {
+    ) -> HashMap<MacAddress, CredentialTarget<'a>> {
         if pending.is_empty() {
             return HashMap::new();
         }
         let iteration = self.iteration.fetch_add(1, Ordering::Relaxed);
-        let groups = endpoints
-            .iter()
-            .copied()
-            .filter(|endpoint| pending.contains(&endpoint.iface.mac_address))
-            .into_group_map_by(|endpoint| endpoint.iface.mac_address);
-        let mut targets = HashMap::with_capacity(groups.len());
-        for (mac, mut addresses) in groups {
-            addresses.sort_unstable_by_key(|endpoint| endpoint.target);
-            let endpoint = addresses[iteration % addresses.len()];
-            let locked_out = |endpoint: &Endpoint<'_>| {
-                endpoint
-                    .last_explored
-                    .and_then(|e| e.report.last_exploration_error.as_ref())
-                    .is_some_and(EndpointExplorationError::is_unauthorized)
-            };
-            // Never bypass an authentication latch through a different selected alias.
-            let blocked = if locked_out(&endpoint) {
-                Some(EndpointExplorationError::AvoidLockout)
-            } else {
-                addresses.iter().find(|e| locked_out(e)).map(|alias| EndpointExplorationError::Other {
-                    details: format!(
-                        "DPF BMC credential recovery for {mac} at {} is blocked by the authentication failure at selected alias {}; resolve that failure before retrying",
-                        endpoint.target, alias.target,
-                    ),
-                })
-            };
-            targets.insert(mac, RecoveryTarget { endpoint, blocked });
-        }
-        targets
+        CredentialTarget::select(
+            endpoints
+                .iter()
+                .copied()
+                .filter(|endpoint| pending.contains(&endpoint.iface.mac_address)),
+            iteration,
+            CredentialOperation::DpfRecovery,
+        )
     }
 
     pub(super) async fn recover_endpoint<'a>(
         &self,
-        target: RecoveryTarget<'a>,
+        target: CredentialTarget<'a>,
         pool: &PgPool,
         manager: &WorkLockManagerHandle,
         service: &EndpointExplorationService,

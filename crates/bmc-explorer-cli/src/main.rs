@@ -104,7 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         credential_provider.clone(),
     ));
     let explorer =
-        BmcEndpointExplorer::new(bmc_client, None).with_drive_firmware(args.explore_drive_firmware);
+        BmcEndpointExplorer::new(bmc_client).with_drive_firmware(args.explore_drive_firmware);
 
     let ip = args.bmc_ip.parse()?;
     let port = args.bmc_port;

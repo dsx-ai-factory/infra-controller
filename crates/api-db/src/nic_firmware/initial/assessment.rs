@@ -56,7 +56,7 @@ pub enum Check {
 /// write. It returns common execution options for those writes, or `None` when
 /// no write is needed. Missing platform identity waits for discovery. A policy
 /// rejection saves its diagnostic and returns [`Check::PolicyBlocked`].
-/// The first SiteCache write in a DPF maintenance window needs a physical
+/// The first SiteCache write in a combined DPU maintenance window needs a physical
 /// Scout that advertised support after the last reboot and within `scout_timeout`.
 pub async fn assess<DB: AsDbReader>(
     db: &mut DB,
@@ -105,7 +105,8 @@ pub async fn assess<DB: AsDbReader>(
             return Ok(wait(pending, reason, report.map(|r| r.observed_at)));
         }
     };
-    let (baseline, first_dpf_write) = super::checking_baseline(db.as_db_reader(), host.id).await?;
+    let (baseline, first_write_pending) =
+        super::checking_baseline(db.as_db_reader(), host.id).await?;
     // Only the cards promised by this initial lifecycle remain due after a
     // policy edit. Other historical write markers belong to their own lifecycle.
     let committed = match &baseline.initial_preparation {
@@ -212,10 +213,7 @@ pub async fn assess<DB: AsDbReader>(
     if changes.is_empty() {
         return Ok(Check::Current(current));
     }
-    if delivery == FirmwareDeliveryMode::SiteCache
-        && host.config.dpf.used_for_ingestion
-        && first_dpf_write
-    {
+    if delivery == FirmwareDeliveryMode::SiteCache && first_write_pending {
         if scout_timeout <= chrono::TimeDelta::zero() {
             // No poll can meet this cutoff. The unsubmitted window may yield.
             pending.targets.clear();

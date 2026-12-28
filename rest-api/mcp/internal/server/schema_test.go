@@ -27,7 +27,23 @@ func paramRef(name, in string, required bool, sch *openapi3.Schema) *openapi3.Pa
 	return &openapi3.ParameterRef{Value: param(name, in, required, sch)}
 }
 
-func TestBuildInput_OnlyConfigFields(t *testing.T) {
+// TestNicoOpenApiHandler_BuildInput checks which arguments an MCP caller must
+// supply and which validation rules it can discover from the tool schema.
+func TestNicoOpenApiHandler_BuildInput(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "optional config arguments", run: testBuildInputOnlyConfigFields},
+		{name: "path and query parameters", run: testBuildInputPathAndQuery},
+		{name: "operation overrides a path item parameter", run: testBuildInputOperationOverridesPathItemParam},
+		{name: "OpenAPI parameter takes precedence over config", run: testBuildInputConfigArgDoesNotOverrideOpenAPIParam},
+	} {
+		t.Run(tc.name, tc.run)
+	}
+}
+
+func testBuildInputOnlyConfigFields(t *testing.T) {
 	schema := (&NicoOpenApiHandler{}).buildInput(&openapi3.PathItem{}, &openapi3.Operation{OperationID: "get-metadata"})
 	require.Equal(t, "object", schema.Type)
 	for _, c := range commonConfigDescriptions {
@@ -37,11 +53,14 @@ func TestBuildInput_OnlyConfigFields(t *testing.T) {
 	require.Empty(t, schema.Required, "common config fields should never be required")
 }
 
-func TestBuildInput_PathAndQuery(t *testing.T) {
+func testBuildInputPathAndQuery(t *testing.T) {
+	// An endpoint can require more than one character in a path segment.
+	siteIDSchema := schemaOf("string")
+	siteIDSchema.MinLength = 3
 	item := &openapi3.PathItem{
 		Parameters: openapi3.Parameters{
 			paramRef("org", "path", true, schemaOf("string")),
-			paramRef("siteId", "path", true, schemaOf("string")),
+			paramRef("siteId", "path", true, siteIDSchema),
 		},
 	}
 	op := &openapi3.Operation{
@@ -66,12 +85,14 @@ func TestBuildInput_PathAndQuery(t *testing.T) {
 	require.Equal(t, commonConfigDescriptions[0].Desc, schema.Properties["org"].Description)
 	require.Contains(t, schema.Properties, "siteId")
 	require.Equal(t, "string", schema.Properties["siteId"].Type)
+	require.Equal(t, new(3), schema.Properties["siteId"].MinLength)
 	require.Contains(t, schema.Properties, "pageNumber")
 	require.Equal(t, "integer", schema.Properties["pageNumber"].Type)
 	require.Contains(t, schema.Properties, "pageSize")
 	require.Equal(t, "integer", schema.Properties["pageSize"].Type)
 	require.Contains(t, schema.Properties, "status")
 	require.Equal(t, []any{"ACTIVE", "INACTIVE"}, schema.Properties["status"].Enum)
+	require.Nil(t, schema.Properties["status"].MinLength, "a required query does not get the path minimum")
 	require.NotNil(t, schema.AdditionalProperties)
 	require.NotNil(t, schema.AdditionalProperties.Not)
 
@@ -85,7 +106,7 @@ func TestBuildInput_PathAndQuery(t *testing.T) {
 	}
 }
 
-func TestBuildInput_OperationOverridesPathItemParam(t *testing.T) {
+func testBuildInputOperationOverridesPathItemParam(t *testing.T) {
 	item := &openapi3.PathItem{
 		Parameters: openapi3.Parameters{
 			paramRef("filter", "query", true, schemaOf("string")),
@@ -100,9 +121,11 @@ func TestBuildInput_OperationOverridesPathItemParam(t *testing.T) {
 
 	schema := (&NicoOpenApiHandler{}).buildInput(item, op)
 	require.NotContains(t, schema.Required, "filter")
+	require.NotNil(t, schema.Properties["filter"])
+	require.Nil(t, schema.Properties["filter"].MinLength)
 }
 
-func TestBuildInput_ConfigArgDoesNotOverrideOpenAPIParam(t *testing.T) {
+func testBuildInputConfigArgDoesNotOverrideOpenAPIParam(t *testing.T) {
 	// If an OpenAPI spec accidentally declares a query param named
 	// "token", the OpenAPI definition wins -- we never overwrite a
 	// real parameter with the common-config placeholder.

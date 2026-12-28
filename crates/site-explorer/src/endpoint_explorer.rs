@@ -27,17 +27,10 @@ use model::site_explorer::{
     BlueFieldOperatingMode, EndpointExplorationError, EndpointExplorationReport, LockdownStatus,
 };
 
-use super::{EndpointCredentials, SiteWideBmcPassword};
-
-/// This trait defines how the `SiteExplorer` will query information about endpoints
+/// Read-only endpoint inventory probes and their per-BMC credential lookup.
 #[async_trait::async_trait]
 pub trait EndpointExplorer: Send + Sync + 'static {
-    /// Loads the site's current BMC root password and its rotation version once per pass.
-    async fn load_sitewide_bmc_password(
-        &self,
-    ) -> Result<SiteWideBmcPassword, EndpointExplorationError>;
-
-    /// Loads a BMC's existing per-device root credential.
+    /// Loads a BMC's existing per-device root credential for inventory exploration.
     async fn load_bmc_root_credentials(
         &self,
         mac_address: MacAddress,
@@ -52,11 +45,10 @@ pub trait EndpointExplorer: Send + Sync + 'static {
     /// reads succeed, unsupported IPv6 verification returns inventory with a
     /// not-ready setup status.
     ///
-    /// Periodic setup can use the site-wide password.
-    /// Manual probes require an existing per-BMC credential.
+    /// Inventory probes use a pre-resolved per-device credential.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the endpoint and credential loader are separate probe inputs; the boot family applies even without a NIC"
+        reason = "the endpoint and credential are separate probe inputs; the boot family applies even without a NIC"
     )]
     async fn explore_endpoint(
         &self,
@@ -66,7 +58,7 @@ pub trait EndpointExplorer: Send + Sync + 'static {
         last_exploration_error: Option<&EndpointExplorationError>,
         boot_interface: Option<&BootInterfaceTarget>,
         boot_address_family: IpAddressFamily,
-        credentials: EndpointCredentials<'_>,
+        credentials: Result<&Credentials, EndpointExplorationError>,
     ) -> Result<EndpointExplorationReport, EndpointExplorationError>;
 
     /// Forgets what is cached about the BMC at `address`, which may have

@@ -8,7 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,15 +18,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestQuoteCommandArgumentRoundTripsEscapedCharacters(t *testing.T) {
+// TestQuoteCommandArgument checks that the TUI can parse every value it inserts.
+func TestQuoteCommandArgument(t *testing.T) {
 	for _, value := range []string{
+		"", // Quoted empty flag values still occupy an argument slot.
 		"two words",
 		"tab\tseparated",
 		"line\nseparated",
 		"control\x01byte",
 		`quote"and\backslash`,
+		"râck-北",
+		"$rack;*",
 	} {
-		t.Run(strings.ReplaceAll(value, "\n", `\n`), func(t *testing.T) {
+		t.Run(strconv.Quote(value), func(t *testing.T) {
 			args, err := splitCommandArguments(quoteCommandArgument(value))
 			require.NoError(t, err)
 			assert.Equal(t, []string{value}, args)
@@ -34,7 +38,17 @@ func TestQuoteCommandArgumentRoundTripsEscapedCharacters(t *testing.T) {
 	}
 }
 
-func TestGeneratedResourceSuggestionsBoundFetcherContext(t *testing.T) {
+// suggestionLines returns the text an operator sees for each choice.
+func suggestionLines(suggestions []commandSuggestion) []string {
+	var lines []string
+	for _, suggestion := range suggestions {
+		lines = append(lines, suggestion.line)
+	}
+	return lines
+}
+
+// TestLineCompletion_GetGeneratedResourceSuggestions checks that a cold lookup returns control to the editor.
+func TestLineCompletion_GetGeneratedResourceSuggestions(t *testing.T) {
 	resolver := NewResolver(NewCache())
 	var remaining time.Duration
 	resolver.RegisterFetcher("machine", func(ctx context.Context) ([]NamedItem, error) {
@@ -45,7 +59,7 @@ func TestGeneratedResourceSuggestionsBoundFetcherContext(t *testing.T) {
 	})
 	session := &Session{Resolver: resolver}
 
-	got := getGeneratedResourceSuggestions(
+	got := new(lineCompletion).getGeneratedResourceSuggestions(
 		session,
 		appcli.GeneratedCommandInfo{
 			Name:           "machine inspect",
@@ -59,7 +73,8 @@ func TestGeneratedResourceSuggestionsBoundFetcherContext(t *testing.T) {
 	assert.LessOrEqual(t, remaining, 2*time.Second)
 }
 
-func TestMatchGeneratedAutocompleteItemRejectsAmbiguousNames(t *testing.T) {
+// TestMatchGeneratedAutocompleteItem prevents ambiguous names from selecting the wrong parent resource.
+func TestMatchGeneratedAutocompleteItem(t *testing.T) {
 	items := []NamedItem{
 		{Name: "duplicate", ID: "machine-1"},
 		{Name: "duplicate", ID: "machine-2"},
@@ -73,9 +88,9 @@ func TestMatchGeneratedAutocompleteItemRejectsAmbiguousNames(t *testing.T) {
 	assert.Equal(t, "machine-2", item.ID)
 }
 
-// TestGetAllSuggestions keeps command routing, resource names and option parsing
+// TestLineCompletion_GetAllSuggestions keeps command routing, resource names and option parsing
 // together so generated completion changes preserve manual and sibling commands.
-func TestGetAllSuggestions(t *testing.T) {
+func TestLineCompletion_GetAllSuggestions(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		run  func(*testing.T)
@@ -85,6 +100,7 @@ func TestGetAllSuggestions(t *testing.T) {
 		{name: "parent-scoped association", run: testGetAllSuggestions_GeneratedAssociationUsesParentScopedMachineNames},
 		{name: "manual alias", run: testGetAllSuggestions_PreservesManualAliasCompletion},
 		{name: "value flags", run: testGetAllSuggestions_GeneratedResourceAfterValueFlag},
+		{name: "rack selectors", run: testGetAllSuggestions_RackSelectors},
 	} {
 		t.Run(test.name, test.run)
 	}
@@ -125,7 +141,14 @@ func testGetAllSuggestions_GeneratedResourcesUseCanonicalFetchers(t *testing.T) 
 			item:         NamedItem{Name: "boot-template", ID: "ipxe-1"},
 		},
 		{
-			// The firmware selector policy must not change sibling rack completion.
+			// The handwritten command accepts the rack name directly, even when
+			// its first character is a dash.
+			name: "manual rack firmware command", command: "rack firmware",
+			input: "rack firmware --fri", resourceType: "rack",
+			item: NamedItem{Name: "--friendly", ID: "rack-a"},
+		},
+		{
+			// The generated rack commands complete ordinary display names.
 			name:         "rack power keeps display names",
 			command:      "rack power-state get",
 			input:        "rack power-state get friendly",
@@ -140,19 +163,27 @@ func testGetAllSuggestions_GeneratedResourcesUseCanonicalFetchers(t *testing.T) 
 			resolver := NewResolver(cache)
 			resolver.RegisterFetcher(
 				test.resourceType,
-				func(context.Context) ([]NamedItem, error) {
+				func(ctx context.Context) ([]NamedItem, error) {
+					// Handwritten and generated rack suggestions both bound a cold inventory fetch.
+					if test.resourceType == "rack" {
+						deadline, ok := ctx.Deadline()
+						require.True(t, ok)
+						remaining := time.Until(deadline)
+						assert.Positive(t, remaining)
+						assert.LessOrEqual(t, remaining, 2*time.Second)
+					}
 					return []NamedItem{test.item}, nil
 				},
 			)
-			session := &Session{Cache: cache, Resolver: resolver}
+			session := &Session{Cache: cache, Resolver: resolver, Scope: Scope{SiteID: "site-1"}}
 
-			suggestions := getAllSuggestions(
+			suggestions := new(lineCompletion).getAllSuggestions(
 				session,
 				test.input,
 				[]string{test.command},
 			)
 
-			assert.Equal(t, []string{test.command + " " + test.item.Name}, suggestions)
+			assert.Equal(t, []string{test.command + " " + test.item.Name}, suggestionLines(suggestions))
 		})
 	}
 }
@@ -187,7 +218,7 @@ func testGetAllSuggestions_GeneratedDependentSecondPathUsesResolvedParent(t *tes
 		},
 	)
 
-	suggestions := getAllSuggestions(
+	suggestions := new(lineCompletion).getAllSuggestions(
 		session,
 		"allocation constraint update workload-a gpu",
 		[]string{"allocation constraint update"},
@@ -197,13 +228,19 @@ func testGetAllSuggestions_GeneratedDependentSecondPathUsesResolvedParent(t *tes
 	require.Equal(
 		t,
 		[]string{`allocation constraint update workload-a "InstanceType / gpu.large"`},
-		suggestions,
+		suggestionLines(suggestions),
 	)
 	args, err := splitCommandArguments(
-		suggestions[0][len("allocation constraint update "):],
+		suggestions[0].line[len("allocation constraint update "):],
 	)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"workload-a", "InstanceType / gpu.large"}, args)
+
+	// After the parent operand, the delimiter is another positional value;
+	// completion must not move it ahead of the child.
+	choices := new(lineCompletion).getAllSuggestions(session, "allocation constraint update workload-a -- gpu", []string{"allocation constraint update"})
+	assert.Empty(t, choices)
+	assert.Equal(t, int32(1), requestCount.Load())
 }
 
 // testGetAllSuggestions_GeneratedAssociationUsesParentScopedMachineNames keeps
@@ -236,7 +273,7 @@ func testGetAllSuggestions_GeneratedAssociationUsesParentScopedMachineNames(t *t
 		},
 	)
 
-	suggestions := getAllSuggestions(
+	suggestions := new(lineCompletion).getAllSuggestions(
 		session,
 		"instance-type machine-association delete gpu.large host",
 		[]string{"instance-type machine-association delete"},
@@ -246,7 +283,7 @@ func testGetAllSuggestions_GeneratedAssociationUsesParentScopedMachineNames(t *t
 	assert.Equal(
 		t,
 		[]string{"instance-type machine-association delete gpu.large host-one"},
-		suggestions,
+		suggestionLines(suggestions),
 	)
 }
 
@@ -260,13 +297,13 @@ func testGetAllSuggestions_PreservesManualAliasCompletion(t *testing.T) {
 	})
 	session := &Session{Cache: cache, Resolver: resolver}
 
-	suggestions := getAllSuggestions(
+	suggestions := new(lineCompletion).getAllSuggestions(
 		session,
 		"machine dpu get host",
 		[]string{"machine dpu get"},
 	)
 
-	assert.Equal(t, []string{"machine dpu get host-one"}, suggestions)
+	assert.Equal(t, []string{"machine dpu get host-one"}, suggestionLines(suggestions))
 }
 
 // testGetAllSuggestions_GeneratedResourceAfterValueFlag retains complete options
@@ -304,6 +341,20 @@ func testGetAllSuggestions_GeneratedResourceAfterValueFlag(t *testing.T) {
 			input: "machine status-history --page-size ",
 		},
 		{
+			// A delimiter or another known flag cannot provide the missing page size.
+			name: "delimiter in value position", input: "machine status-history --page-size -- host",
+		},
+		{
+			name: "another flag in value position", input: "machine status-history --page-size --page-number=2 host",
+		},
+		{
+			// Help is provided by the CLI itself, outside the generated flag metadata.
+			name: "built-in help in value position", input: "machine status-history --page-size --help host",
+		},
+		{
+			name: "short help prints usage without choosing a machine", input: "machine status-history -h host",
+		},
+		{
 			name:  "unknown flag suppresses resource completion",
 			input: "machine status-history --unknown value host",
 		},
@@ -316,12 +367,47 @@ func testGetAllSuggestions_GeneratedResourceAfterValueFlag(t *testing.T) {
 			assert.Equal(
 				t,
 				test.want,
-				getAllSuggestions(
+				suggestionLines(new(lineCompletion).getAllSuggestions(
 					session,
 					test.input,
 					[]string{"machine status-history"},
-				),
+				)),
 			)
+		})
+	}
+}
+
+// testGetAllSuggestions_RackSelectors checks which inputs can list inventory.
+// Suppressed choices must also avoid contacting a site the command cannot use.
+func testGetAllSuggestions_RackSelectors(t *testing.T) {
+	for _, test := range []struct {
+		name, command, args, activeSite string
+		want                            []string
+	}{
+		{name: "missing site", command: "rack firmware-state get"},
+		{name: "blank explicit site overrides active site", command: "rack firmware-state get", args: "--site-id=\"\" ", activeSite: "site-a"},
+		{name: "site can come from the request body", command: "rack firmware-update firmware-update-rack", args: "--data '{}' ", activeSite: "site-a"},
+		{name: "handwritten task takes a task ID", command: "rack task get", args: "rack", activeSite: "site-a"},
+		{
+			// The existing positional delimiter must survive in the completed command.
+			name: "dash-prefixed rack after delimiter", command: "rack firmware-state get",
+			args: "-- --ra", activeSite: "site-a", want: []string{"rack firmware-state get -- --rack"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := &Session{Scope: Scope{SiteID: test.activeSite}, Resolver: NewResolver(NewCache())}
+			calls := 0
+			session.Resolver.RegisterFetcher("rack", func(context.Context) ([]NamedItem, error) {
+				calls++
+				return []NamedItem{{Name: "--rack", ID: "rack-id"}}, nil
+			})
+			choices := new(lineCompletion).getAllSuggestions(session, test.command+" "+test.args, []string{test.command})
+			assert.Equal(t, test.want, suggestionLines(choices))
+			if test.want == nil {
+				assert.Zero(t, calls)
+			} else {
+				assert.Equal(t, 1, calls)
+			}
 		})
 	}
 }
