@@ -355,7 +355,7 @@ A DPU whose last report is older than `gw_report_stale_after` (default 3 minutes
 
 Delete marks the object and takes it off the DPUs. It reads `deleting` with a message such as "waiting for DPU fm100ds... to drop 203.0.113.40" until every DPU dropped it. Then the row is removed. A DPU that left the site is still waited for, until it reports or the operator records it fenced with `dpu fenced` (section 3.7 of [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). Deleting an object twice changes nothing.
 
-A released VIP or gateway address is held from other VPCs until every DPU dropped it and `public_address_reuse_delay` (default 5 minutes) has passed since the release. A create in another VPC during the hold is refused with "address 203.0.113.40 was released a short while ago and cannot be taken yet". The same VPC can take the address again at once.
+A released VIP or gateway address is held from other VPCs until every DPU dropped it and `public_address_reuse_delay` (default 5 minutes) has passed since the release. A create in another VPC during the hold is refused with "address 203.0.113.40 was released a short while ago and cannot be taken yet". The same VPC can take the address again at once by naming it. The new object stays off the DPUs until every DPU dropped the old one, as section 3.10 of [#10321](https://github.com/dsx-ai-factory/infra-controller/pull/10321) describes for public IPs.
 
 A VPC cannot be deleted while a load balancer or NAT gateway of it exists or is still being removed from its DPUs.
 
