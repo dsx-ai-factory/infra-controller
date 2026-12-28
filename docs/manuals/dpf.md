@@ -1728,6 +1728,19 @@ reingestion or reprovisioning.
 Sites that require the previous default maintenance initialization must explicitly
 set `partial-multiplane = "enabled"` before upgrading.
 
+#### Optional plane IDs
+
+To specify plane IDs, include a comma-separated list inside the quoted value:
+
+```toml
+[ewethers_config]
+partial-multiplane = "enabled [plane-ids 1, 3, 5]"
+```
+
+The list must contain at least one plane ID, each from `0` through `7`.
+With `partial-multiplane = "enabled"` and no `plane-ids` list, all planes are
+initialized in maintenance mode.
+
 ## 4. Start carbide-api to create the DPF initialization objects
 
 Once everything in sections 1–3 is in place, deploy Core with
