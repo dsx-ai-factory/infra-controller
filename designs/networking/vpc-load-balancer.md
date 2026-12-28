@@ -158,6 +158,7 @@ The running example, as a `LoadBalancerCreationRequest` (ids shown as plain stri
 
 ```json
 {
+  "tenant_organization_id": "acme",
   "vpc_id": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10",
   "address": "203.0.113.40/32",
   "listeners": [
@@ -178,15 +179,17 @@ The running example, as a `LoadBalancerCreationRequest` (ids shown as plain stri
 }
 ```
 
+`tenant_organization_id` names the caller's organization. Core refuses the create with `INVALID_ARGUMENT` unless that organization owns the VPC, the same check instance and network security group creates make.
+
 The caller supplies the VIP in `address`. It is a single IPv4 host address (/32) and must differ from every public IP, every NAT gateway address and every other load balancer's VIP, and lie outside `egress_pool` and `link_pool`. An address that another VPC released a short while ago is refused until its hold ends (section 3.6).
 
 A load balancer takes 1 to 8 listeners. Each has a protocol, TCP or UDP, a `port` from 1 to 65535, and a `target_port`. A `target_port` of 0 on create means the same as `port`, and it is always set on read. Within one load balancer a protocol and port appears once, and a protocol and target port appears once.
 
-`backend_instance_ids` holds at most 64 instances, none twice. Each must exist, belong to the VPC's tenant and have an interface in the VPC. The backend's address is the instance's IPv4 address in the VPC, so the object carries no private address. A load balancer may be created with no backends and filled later.
+`backend_instance_ids` holds at most 64 instances, none twice. Each must exist, belong to the caller's organization and have an interface in the VPC. The backend's address is the instance's IPv4 address in the VPC, so the object carries no private address. A load balancer may be created with no backends and filled later.
 
 The health check is one per load balancer and every backend's DPU runs it. Zero values on create take the defaults: type TCP, `port` from the first TCP listener's `target_port`, a 5 second interval, a 5 second timeout, healthy after 3 passes in a row, unhealthy after 2 failures in a row. The check is a TCP connect or an HTTP request, so a load balancer with only UDP listeners must name the TCP port its backends answer on. The interval is 1 to 300 seconds, the timeout is 1 second up to the interval, and each threshold is 1 to 10. An HTTP check needs an `http_path` that starts with `/`. A TCP check takes no path.
 
-`UpdateLoadBalancer` replaces the listeners, the backends and the health check in one call. The VIP and the VPC never change. `if_version_match` refuses the update if the load balancer changed since that version was read. Deleting an instance removes it from the backends of every load balancer that has it.
+`UpdateLoadBalancer` replaces the listeners, the backends and the health check in one call. The VIP and the VPC never change. The update names the caller's organization too, and Core refuses it unless that organization owns the load balancer's VPC, then checks the new backends as on create. `if_version_match` refuses the update if the load balancer changed since that version was read. Deleting an instance removes it from the backends of every load balancer that has it.
 
 ### 3.2 Translation on Each Backend's DPU
 
@@ -360,7 +363,7 @@ A VPC cannot be deleted while a load balancer or NAT gateway of it exists or is 
 
 - **No public IP on a backend.** HBN gives every one-to-one translation the same priority, so a public IP's translation would take the load balancer's replies. Core refuses a backend that is the target of a public IP in the same VPC, and refuses a public IP whose target is a backend of a load balancer in that VPC.
 - **A backend port answers for one listener.** Two listeners of one load balancer cannot share a protocol and `target_port`. A listener whose protocol and `target_port` another load balancer already sends to on one of the same backends is refused with "give the listener another target port". The reply rule matches on the backend's port alone (section 3.2).
-- **One VPC.** Every backend has an interface in the load balancer's VPC and belongs to the VPC's tenant.
+- **One VPC.** Every backend has an interface in the load balancer's VPC and belongs to the organization that owns the VPC.
 - **Internet links.** Each backend needs an internet link for the VPC, which takes one VLAN from `[tray_internet] vlans` on its DPU and one /31 from `link_pool`. A create or update that finds neither free is refused.
 - **Tray placement.** Without `public_ip_placement = "tray"` and a `[tray_internet]` section, create and update are refused.
 - **Routing profile.** A load balancer or NAT gateway in a VPC whose routing profile is not in `internet_routing_profiles`, or that overrides its route-target imports, is refused. Section 3.5 of the public IP design gives the reason.
@@ -389,11 +392,14 @@ With an `address`, the VPC leaves with one stable address, for example because a
 
 ```json
 {
+  "tenant_organization_id": "acme",
   "vpc_id": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10",
   "address": "203.0.113.50/32",
   "metadata": { "name": "acme-egress" }
 }
 ```
+
+Like a load balancer create, the request is refused unless the organization in `tenant_organization_id` owns the VPC.
 
 The address is a single IPv4 host address and must differ from every public IP, every other gateway address and every load balancer VIP, and lie outside `egress_pool` and `link_pool`. The site needs at least one GW DPU. The gateway address reaches the border over the slot's BGP session. Create assigns the VPC an internet slot on every GW DPU of its group. A VPC that holds no GW slot yet is placed on a group first, and the create is refused with `RESOURCE_EXHAUSTED` when every group is at `gw_max_vpcs_per_dpu` (section 3.10).
 
@@ -671,6 +677,7 @@ A failover does not change a gateway's state. A GW DPU that stops reporting is s
 - `LoadBalancer`: `CreateLoadBalancer`, `UpdateLoadBalancer`, `FindLoadBalancerIds`, `FindLoadBalancersByIds`, `DeleteLoadBalancer`.
 - `NatGateway`: `CreateNatGateway`, `FindNatGatewayIds`, `FindNatGatewaysByIds`, `DeleteNatGateway`.
 - All nine have RBAC entries for `ForgeAdminCLI` and `SiteAgent`, and the admin CLI has commands for both objects.
+- `LoadBalancerCreationRequest`, `LoadBalancerUpdateRequest` and `NatGatewayCreationRequest` carry `string tenant_organization_id`, the caller's organization. Find and delete take ids only, like the VPC's own RPCs.
 
 ```protobuf
 message LoadBalancerListener {
@@ -757,7 +764,7 @@ Each step is one or more pull requests. Each pull request touches at most two of
 
 ### 4.1 Security
 
-- **Backends of another tenant.** Core checks on every create and update that each backend belongs to the VPC's tenant and has an interface in the VPC.
+- **Objects of another tenant.** Every create and every load balancer update names the caller's organization. Core refuses it unless that organization owns the VPC, and checks that each backend belongs to that organization and has an interface in the VPC.
 - **Who announces the VIP.** The backend's DPU announces it, on the internet link only, and never into EVPN. The prefix list on the link permits only that DPU's own public addresses and VIPs.
 - **The health check as a probe.** It targets only the backend's own address in the VPC and the configured port, from the instance's gateway address.
 - **Overlapping VPCs.** Port translation for two VPCs with overlapping address space is never placed on one DPU, and the refusal never names the other VPC, which may belong to another tenant.
@@ -801,9 +808,10 @@ Per load balancer: the state, the message, and per backend the health and the DP
 19. When the preferred GW DPU returns, tray DPUs and border move back to it, and new connections go through it.
 20. A link loss on the preferred GW DPU moves traffic without waiting for a timer. A neighbor that stops answering with its link up moves it when the BGP hold time ends, or when BFD reports the neighbor down.
 21. At a site with GW DPUs, a VPC prefix, a tenant site prefix or a public address that covers `192.0.0.8` is refused, Core refuses to start with an `internet_routes` entry, a slot address or a `site_fabric_prefixes` entry that covers it, and a NAT gateway with an address in a VPC that is not FNN is refused.
+22. In a VPC peered with a VPC that has a NAT gateway, a ping from an instance to `192.0.0.8` is dropped on the instance's own tray DPU and does not appear on any other DPU.
 23. A gateway lists the GW DPUs that announce its address. With every border session of the group down it stays `ready` with an empty list, and the list fills again as the sessions return.
 24. A gateway with an address whose source prefixes hold a load balancer backend is refused, and so is a backend inside such a gateway's prefixes. Gateways of both kinds on separate prefixes of one VPC both work: an instance under the one without an address leaves through its link, and an instance under the other through the GW DPUs.
-22. In a VPC peered with a VPC that has a NAT gateway, a ping from an instance to `192.0.0.8` is dropped on the instance's own tray DPU and does not appear on any other DPU.
+25. A load balancer or NAT gateway create, or a load balancer update, that names an organization other than the VPC's owner is refused, and so is a backend of another organization.
 
 ## 5. Alternatives Considered
 
