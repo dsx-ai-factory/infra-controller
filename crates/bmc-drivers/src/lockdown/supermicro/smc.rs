@@ -22,7 +22,9 @@ use crate::lockdown::support::{reported, signal, state_from_signals, status};
 /// Host lockdown disables the host interfaces and then drops KCS to callback
 /// privilege, and unlocking reverses that order; BMC lockdown is the OEM
 /// `SysLockdown` switch, which must be cleared before any other write and set
-/// after them, so a lock clears a switch that is already on. With
+/// after them, so a lock clears a switch that is already on. An unlock leaves
+/// a switch that is already off alone, since a BMC without the license for
+/// that write refuses it. With
 /// [`Quirk::SupermicroHostInterfaceRequired`] the host interfaces stay up
 /// while locked and are only re-enabled on unlock. Every control a change
 /// writes is found before the first write, so a BMC missing one is left as
@@ -64,12 +66,18 @@ impl<B: Bmc> Lockdown<B> for SmcLockdown {
     ) -> Result<DriverOutcome, PlatformError> {
         let sys_lockdown = sys_lockdown_scope(scope)?;
         let enabled = desired == LockdownDesiredState::Enabled;
-        let switch_on = find_controls(cx, scope, enabled).await?;
+        let switch = find_controls(cx, scope, enabled).await?;
+        let switch_on = switch == Some(true);
         let host = matches!(scope, LockdownScope::Host | LockdownScope::All);
         let mut outcome = DriverOutcome::complete();
         // The switch blocks the host writes, so a lock clears it first only
-        // when host writes follow.
-        if sys_lockdown && (!enabled || (host && switch_on)) {
+        // when host writes follow. An unlock clears it unless it reads off.
+        let clear_switch = if enabled {
+            host && switch_on
+        } else {
+            switch != Some(false)
+        };
+        if sys_lockdown && clear_switch {
             outcome = outcome.merge(set_sys_lockdown(cx, false).await?);
         }
         if host {
@@ -224,6 +232,115 @@ mod tests {
                     assert!(writes.is_empty(), "{scenario}: {writes:?}");
                 }
             }
+        }
+    }
+
+    /// An unlock writes the switch only when it is on or unreported, so a BMC
+    /// that refuses the write can still be unlocked once the switch is off.
+    #[tokio::test]
+    async fn unlock_skips_a_switch_that_is_already_off() {
+        let kcs = (KCS, json!({"Privilege": "Administrator"}));
+        let interface = (HOST_INTERFACE, json!({"InterfaceEnabled": true}));
+        let clear = (SYS_LOCKDOWN, json!({"SysLockdownEnabled": false}));
+        for (scenario, scope, switch, expected) in [
+            (
+                "full unlock, switch off",
+                LockdownScope::All,
+                Some(false),
+                vec![kcs.clone(), interface.clone()],
+            ),
+            (
+                "full unlock, switch on",
+                LockdownScope::All,
+                Some(true),
+                vec![clear.clone(), kcs.clone(), interface.clone()],
+            ),
+            (
+                "full unlock, switch unreported",
+                LockdownScope::All,
+                None,
+                vec![clear.clone(), kcs, interface],
+            ),
+            (
+                "BMC unlock, switch off",
+                LockdownScope::Bmc,
+                Some(false),
+                vec![],
+            ),
+            (
+                "BMC unlock, switch on",
+                LockdownScope::Bmc,
+                Some(true),
+                vec![clear.clone()],
+            ),
+            (
+                "BMC unlock, switch unreported",
+                LockdownScope::Bmc,
+                None,
+                vec![clear],
+            ),
+        ] {
+            let mut sys_lockdown = json!({
+                "@odata.id": SYS_LOCKDOWN,
+                "Id": "SysLockdown",
+                "Name": "System Lockdown",
+            });
+            if let Some(enabled) = switch {
+                sys_lockdown["SysLockdownEnabled"] = json!(enabled);
+            }
+            let bmc = Fixture::new("Supermicro", "", "1", "1")
+                .document(
+                    MANAGER,
+                    json!({
+                        "@odata.id": MANAGER,
+                        "Id": "1",
+                        "Name": "Manager",
+                        "HostInterfaces": {"@odata.id": HOST_INTERFACES},
+                        "Oem": {"Supermicro": {
+                            "KCSInterface": {"@odata.id": KCS},
+                            "SysLockdown": {"@odata.id": SYS_LOCKDOWN},
+                        }},
+                    }),
+                )
+                .document(
+                    HOST_INTERFACES,
+                    json!({
+                        "@odata.id": HOST_INTERFACES,
+                        "@odata.type": "#HostInterfaceCollection.HostInterfaceCollection",
+                        "Name": "Host Interface Collection",
+                        "Members": [{"@odata.id": HOST_INTERFACE}],
+                    }),
+                )
+                .document(
+                    HOST_INTERFACE,
+                    json!({
+                        "@odata.id": HOST_INTERFACE,
+                        "Id": "1",
+                        "Name": "Host Interface",
+                        "InterfaceEnabled": false,
+                    }),
+                )
+                .document(
+                    KCS,
+                    json!({"@odata.id": KCS, "Id": "KCSInterface", "Name": "KCS Interface",
+                           "Privilege": "Callback"}),
+                )
+                .document(SYS_LOCKDOWN, sys_lockdown)
+                .build()
+                .await;
+            let cx = bmc.cx().await;
+
+            SmcLockdown
+                .set(&cx, scope, LockdownDesiredState::Disabled)
+                .await
+                .unwrap_or_else(|error| panic!("{scenario}: {error}"));
+
+            let recorded = bmc.writes();
+            let writes: Vec<(&str, serde_json::Value)> = recorded
+                .iter()
+                .map(|write| (path(write), body(write)))
+                .collect();
+            assert_eq!(writes, expected, "{scenario}");
         }
     }
 
