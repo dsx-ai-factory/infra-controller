@@ -103,6 +103,31 @@ fn passed(
         })
 }
 
+/// Record Weave attachment convergence status without changing other service probes.
+/// Called only when attachment configuration is present. A failure prevents new
+/// allocations while allowing host state changes needed for service recovery.
+pub(super) fn record_astra_update(
+    report: &mut health_report::HealthReport,
+    astra_update: Option<&eyre::Result<()>>,
+) {
+    let message = match astra_update {
+        Some(Ok(())) => {
+            passed(report, probe_ids::AstraWeaveConvergence.clone(), None);
+            return;
+        }
+        Some(Err(error)) => {
+            format!("Astra/Weave attachment reconciliation failed: {error:#}")
+        }
+        None => "Astra/Weave attachment reconciliation has not been attempted".to_string(),
+    };
+    report.alerts.push(make_classified_alert(
+        probe_ids::AstraWeaveConvergence.clone(),
+        None,
+        message,
+        vec![health_report::HealthAlertClassification::prevent_allocations()],
+    ));
+}
+
 /// Makes the controller wait for one more health sample after a network update.
 ///
 /// The config version and health report are published together. This critical
@@ -772,6 +797,64 @@ mod tests {
     use carbide_test_support::{Check, check_values, scenarios, value_scenarios};
 
     use super::*;
+
+    #[test]
+    fn astra_health_preserves_other_probes_and_hbn_availability() {
+        value_scenarios!(run = |update: Option<eyre::Result<()>>| {
+            let mut report = health_report::HealthReport::empty("forge-dpu-agent".into());
+            passed(&mut report, probe_ids::NvueApiRunning.clone(), None);
+            passed(&mut report, probe_ids::DhcpServer.clone(), None);
+            failed(&mut report, probe_ids::Fmds.clone(), None, "existing FMDS error".into());
+            let successes = report.successes.clone();
+            let alerts = report.alerts.clone();
+
+            record_astra_update(&mut report, update.as_ref());
+
+            assert!(report.successes.starts_with(&successes));
+            assert!(report.alerts.starts_with(&alerts));
+            assert!(is_up(&report), "Astra must not disable HBN reconciliation");
+            (
+                report.successes[successes.len()..].to_vec(),
+                report.alerts[alerts.len()..].to_vec(),
+            )
+        };
+            "required reconciliation was not attempted" {
+                None => (
+                    vec![],
+                    vec![health_report::HealthProbeAlert {
+                        id: probe_ids::AstraWeaveConvergence.clone(),
+                        target: None,
+                        in_alert_since: None,
+                        message: "Astra/Weave attachment reconciliation has not been attempted".into(),
+                        tenant_message: None,
+                        classifications: vec![health_report::HealthAlertClassification::prevent_allocations()],
+                    }],
+                ),
+            }
+            "verified convergence reports success" {
+                Some(Ok(())) => (
+                    vec![health_report::HealthProbeSuccess {
+                        id: probe_ids::AstraWeaveConvergence.clone(),
+                        target: None,
+                    }],
+                    vec![],
+                ),
+            }
+            "failure retains its error chain without preventing host state changes" {
+                Some(Err(eyre::eyre!("injected failure").wrap_err("observation failed"))) => (
+                    vec![],
+                    vec![health_report::HealthProbeAlert {
+                        id: probe_ids::AstraWeaveConvergence.clone(),
+                        target: None,
+                        in_alert_since: None,
+                        message: "Astra/Weave attachment reconciliation failed: observation failed: injected failure".into(),
+                        tenant_message: None,
+                        classifications: vec![health_report::HealthAlertClassification::prevent_allocations()],
+                    }],
+                ),
+            }
+        );
+    }
 
     // Should these gaps be tabs? Yes. Are they tabs? No. `supervisorctl` outputs spaces.
     const SUPERVISORCTL_STATUS_OUT: &str = r#"

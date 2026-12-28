@@ -49,6 +49,7 @@ pub mod dpu;
 mod acl_rules;
 pub mod agent_platform;
 mod astra_weave;
+pub use astra_weave::AstraReconcileError;
 mod astra_xplane;
 mod command_line;
 pub mod containerd;
