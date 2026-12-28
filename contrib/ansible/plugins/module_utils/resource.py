@@ -154,6 +154,11 @@ class CrudResource(object):
         self.update_method = config.get('update_method', 'PATCH')
         self.required_create_fields = config.get('required_create_fields', [])
         self.oneof_alternatives = config.get('oneof_alternatives', [])
+        # Item GET query parameters (attestation profile requires siteId).
+        self.item_query_fields = config.get('item_query_fields', [])
+        # Required fields and optional write controls accompany a real PATCH.
+        self.required_patch_fields = config.get('required_patch_fields', [])
+        self.patch_control_fields = config.get('patch_control_fields', [])
 
     def _resolve_collection_path(self):
         """Resolve all path parameters in the collection path."""
@@ -161,12 +166,39 @@ class CrudResource(object):
         _assert_path_resolved(self.module, path)
         return path
 
+    def _resource_key(self):
+        """ID for the item path. `id` wins; otherwise the path key itself.
+
+        Attestation profiles are keyed by hardwareClass. A task that sets
+        hardware_class and omits id still addresses that profile.
+        """
+        params = self.module.params
+        resource_id = params.get('id')
+        if resource_id:
+            return resource_id
+        alt = camel_to_snake(self.id_param or 'id')
+        if alt != 'id':
+            return params.get(alt)
+        return None
+
     def _resolve_item_path(self, resource_id):
         """Resolve all path parameters in the item path, including the resource id."""
         params = dict(self.module.params)
         params[camel_to_snake(self.id_param)] = resource_id
         path = _resolve_path(self.resource_item_path, params, self.client.org)
         _assert_path_resolved(self.module, path)
+        return path
+
+    def _append_item_query(self, path):
+        """Append query parameters the item GET declares."""
+        query = {}
+        for field in self.item_query_fields:
+            val = self.module.params.get(field)
+            if val is not None:
+                query[_to_api_key(self.field_map, field)] = val
+        if query:
+            from urllib.parse import urlencode
+            path = '%s?%s' % (path, urlencode(query, doseq=True))
         return path
 
     def _validate_delete_fields(self):
@@ -232,9 +264,9 @@ class CrudResource(object):
         # Direct lookup by id — only when the item path supports GET.
         # Some resources (e.g. allocation_constraint) have no GET on the item
         # path; fall through to list+filter for those.
-        resource_id = params.get('id')
+        resource_id = self._resource_key()
         if resource_id and self.has_get_by_id:
-            path = self._resolve_item_path(resource_id)
+            path = self._append_item_query(self._resolve_item_path(resource_id))
             return self.client.get(path)
 
         # Singleton sub-resource: no id, no name, update-only (no_create=True),
@@ -314,6 +346,12 @@ class CrudResource(object):
             changes = {}
             for key, value in update_data.items():
                 existing_value = existing_snake.get(key)
+                if key in self.patch_control_fields:
+                    continue
+                # siteId selects the Site and is absent from the profile.
+                # Its absence is not a write-only change.
+                if key in self.item_query_fields and existing_value is None:
+                    continue
                 if value is not None and existing_value is None:
                     # Field provided by user but absent from the response — this
                     # is a write-only field (e.g. site_ids vs site_associations).
@@ -351,6 +389,17 @@ class CrudResource(object):
                 )
                 return
 
+            # A real change still has to send the required fields and any
+            # supplied write controls.
+            # selection may already be in the diff; siteId is not, because
+            # it was excluded above.
+            for field in self.required_patch_fields + self.patch_control_fields:
+                if field in changes or field == version_field:
+                    continue
+                val = update_data.get(field)
+                if val is not None:
+                    changes[field] = val
+
             # Inject the version from the existing resource if the API requires
             # it for optimistic concurrency control.
             if version_field:
@@ -379,7 +428,7 @@ class CrudResource(object):
             # Prefer the user-supplied id: resources keyed by a non-ID item
             # placeholder (machine_health_report is keyed by {source}) have no
             # id field in their response.
-            resource_id = self.module.params.get('id') or existing.get('id')
+            resource_id = self._resource_key() or existing.get('id')
             path = self._resolve_item_path(resource_id) if self.resource_item_path else self._resolve_collection_path()
             _assert_path_resolved(self.module, path)
             if self.update_method == 'PUT':
@@ -519,7 +568,7 @@ class CrudResource(object):
             # only id (and no GET-by-id) looked up nothing, so skipping the
             # delete here would report success while the resource exists.
             can_probe = (
-                (self.has_get_by_id and self.module.params.get('id'))
+                (self.has_get_by_id and self._resource_key())
                 or (self.name_field and self.module.params.get(self.name_field))
                 # A no_create singleton is probed by GETting the collection
                 # path in _find_existing; a 404 there means already absent.
@@ -535,7 +584,7 @@ class CrudResource(object):
                 return
             # Prefer the item endpoint keyed by the user-supplied id; only
             # fall back to the collection path when no item path exists.
-            resource_id = self.module.params.get('id')
+            resource_id = self._resource_key()
             if resource_id and self.resource_item_path:
                 path = self._resolve_item_path(resource_id)
             else:
@@ -566,7 +615,7 @@ class CrudResource(object):
             if wait_timeout is None:
                 wait_timeout = 600
             if wait:
-                resource_id = self.module.params.get('id') or existing.get('id')
+                resource_id = self._resource_key() or existing.get('id')
                 # Polling GETs the item path; skip it when the item path has
                 # no GET to poll.
                 if self.has_get_by_id:
@@ -585,7 +634,7 @@ class CrudResource(object):
         # Prefer the user-supplied id: resources keyed by a non-ID item
         # placeholder (machine_health_report is keyed by {source}) have no id
         # field in their response.
-        resource_id = self.module.params.get('id') or existing.get('id')
+        resource_id = self._resource_key() or existing.get('id')
         # Fall back to the collection path when no item path exists (a
         # singleton found through the collection GET, or a collection-only
         # resource found by name) — resolving an empty item path would send
@@ -643,8 +692,8 @@ class CrudResource(object):
         # Prefer the response's id; resources keyed by a non-ID item
         # placeholder (machine_health_report is keyed by {source}) may not
         # return one, so fall back to the user-supplied id.
-        resource_id = resource.get('id') or self.module.params.get('id')
-        path = self._resolve_item_path(resource_id)
+        resource_id = resource.get('id') or self._resource_key()
+        path = self._append_item_query(self._resolve_item_path(resource_id))
         deadline = time.time() + timeout
         poll_interval = 5
 
@@ -678,7 +727,7 @@ class CrudResource(object):
         if not self.has_get_by_id or not self.resource_item_path:
             # Nothing to poll: the item path has no GET (or does not exist).
             return
-        path = self._resolve_item_path(resource_id)
+        path = self._append_item_query(self._resolve_item_path(resource_id))
         deadline = time.time() + timeout
         poll_interval = 5
 

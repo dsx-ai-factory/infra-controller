@@ -997,10 +997,20 @@ def generate_crud_module(resource_info, spec, overrides, version_added=None):
     )
 
     version_field = None
+    required_patch_fields = []
     if resource_info.get('update_schema'):
         update_required = resource_info['update_schema'].get('required', [])
+        required_patch_fields = [camel_to_snake(name) for name in update_required]
         if 'version' in update_required:
             version_field = 'version'
+
+    # Query parameters the item GET declares. A profile read requires
+    # siteId even though the profile body does not contain it.
+    item_query_fields = []
+    for param in resource_info.get('item_query_params', []):
+        snake_name = camel_to_snake(param.get('name', ''))
+        if snake_name and snake_name not in item_query_fields:
+            item_query_fields.append(snake_name)
 
     resource_config = {
         'resource_path': resource_info['collection_path'] or '',
@@ -1025,8 +1035,12 @@ def generate_crud_module(resource_info, spec, overrides, version_added=None):
         'version_field': version_field,
         'field_map': field_map,
         'required_create_fields': required_create_fields,
+        'required_patch_fields': required_patch_fields,
+        'item_query_fields': item_query_fields,
         'opaque_fields': sorted(opaque_fields),
     }
+    if overrides.get('patch_control_fields'):
+        resource_config['patch_control_fields'] = overrides['patch_control_fields']
     if oneof_alternatives:
         resource_config['oneof_alternatives'] = oneof_alternatives
 

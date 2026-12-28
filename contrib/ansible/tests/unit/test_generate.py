@@ -626,6 +626,14 @@ class TestSpecContractConformance:
                 )
                 assert 'wait' not in (module['arg_spec'] or {}), module_name
 
+    def test_attestation_profile_crud_contract(self, generated_modules):
+        config = generated_modules['attestation_profile']['config']
+        assert config['id_param'] == 'hardwareClass'
+        assert config['name_field'] is None
+        assert config['item_query_fields'] == ['site_id']
+        assert config['required_patch_fields'] == ['site_id', 'selection', 'version']
+        assert 'site_id' in config['delete_query_fields']
+
     def test_object_list_requests_keep_cursor_query(self, generated_modules):
         """Object collection GETs are one request, with their own query.
 
@@ -712,6 +720,14 @@ class TestSpecContractConformance:
         contract = generated_modules['credential_rotation_info']
         assert not contract['config'].get('list_is_object', False)
         assert contract['return_doc']['resources']['type'] == 'list'
+
+    def test_attestation_profile_wires_lookup_and_patch_fields(self, generated_modules):
+        config = generated_modules['attestation_profile']['config']
+        assert config['id_param'] == 'hardwareClass'
+        assert config['item_query_fields'] == ['site_id']
+        assert set(config['required_patch_fields']) == {'site_id', 'selection', 'version'}
+        assert config['version_field'] == 'version'
+        assert config['patch_control_fields'] == ['acknowledge_fallback_impact']
 
     def test_info_id_lookup_only_with_item_get(self, generated_modules, resource_infos):
         """An info module's id lookup requires a GET on the item path.
