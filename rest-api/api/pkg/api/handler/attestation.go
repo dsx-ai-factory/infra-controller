@@ -124,16 +124,16 @@ func (gaaph GetAllAttestationProfileHandler) Handle(c echo.Context) error {
 		defer handlerSpan.End()
 	}
 
-	var apiReq model.APIAttestationProfileListRequest
-	err := common.ValidateKnownQueryParams(c.QueryParams(), apiReq, pagination.PageRequest{})
+	var siteQuery model.APIAttestationSiteQuery
+	err := common.ValidateKnownQueryParams(c.QueryParams(), siteQuery, pagination.PageRequest{})
 	if err != nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
 	}
-	err = c.Bind(&apiReq)
+	err = c.Bind(&siteQuery)
 	if err != nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data, potentially invalid structure", nil)
 	}
-	err = apiReq.Validate()
+	err = siteQuery.Validate()
 	if err != nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Attestation Profile list request data", err)
 	}
@@ -152,7 +152,7 @@ func (gaaph GetAllAttestationProfileHandler) Handle(c echo.Context) error {
 	}
 
 	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
-		Ctx: ctx, Logger: logger, DBSession: gaaph.dbSession, SCP: gaaph.scp, Org: org, User: dbUser, SiteID: apiReq.SiteID,
+		Ctx: ctx, Logger: logger, DBSession: gaaph.dbSession, SCP: gaaph.scp, Org: org, User: dbUser, SiteID: siteQuery.SiteID,
 	})
 	if apiErr != nil {
 		return apiErr.Send(c)

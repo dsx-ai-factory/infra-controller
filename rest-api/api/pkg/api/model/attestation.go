@@ -388,21 +388,6 @@ func (r *APIAttestationProfileDeleteRequest) ToProto() *corev1.DeleteAttestation
 	return &corev1.DeleteAttestationProfileRequest{HardwareClass: r.HardwareClass}
 }
 
-// APIAttestationProfileListRequest selects the Site whose profiles to list.
-// Paging stays on pagination.PageRequest, the same way other list handlers
-// bind it.
-type APIAttestationProfileListRequest struct {
-	// SiteID is the Site to read from
-	SiteID string `query:"siteId"`
-}
-
-// Validate checks the Site selection.
-func (r *APIAttestationProfileListRequest) Validate() error {
-	return validation.Errors{
-		"siteId": validation.Validate(r.SiteID, requiredUUIDRules...),
-	}.Filter()
-}
-
 // APIAttestationProfileGetRequest reads one profile.
 type APIAttestationProfileGetRequest struct {
 	// SiteID is the Site to read from
