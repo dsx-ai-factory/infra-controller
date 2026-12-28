@@ -455,6 +455,8 @@ The slots stay taken until then. A slot handed out earlier would let another att
 
 **Fencing.** A DPU that will never report again, because it failed or was taken out of the site, is released by the operator with `nico-admin-cli dpu fenced <dpu machine id>`. The command records that the DPU is powered off or its uplinks are shut. Core then stops waiting for that DPU everywhere it waits for one, including the address holds of the public IP design. Core refuses the command for a DPU in `[[gw_dpus]]` and for one that reported within `gw_report_stale_after`. NICo programs no switch, so the fence rests on the operator's statement.
 
+A fence lasts until the DPU reports an applied GW config again. A fenced DPU that is powered on can bring back the configuration its agent last applied, and with it slots, VNIs and addresses that Core has given to other VPCs since. So a fenced DPU is reprovisioned before it returns, or its uplinks stay shut until it has reported a config from Core.
+
 A VPC cannot be deleted while it has an attachment, including one that is still `deleting`. Deleting the VPC frees its VNI, and the VNI must not go to another VPC while a GW DPU still renders this one.
 
 ### 3.8 Redundancy and Failure
@@ -552,7 +554,7 @@ Each step is one or more pull requests. Each pull request touches at most two of
 - **A peer announces addresses it was not vetted for, or addresses inside the site.** Core refuses remote prefixes that are public, that overlap any VPC, segment or site prefix, or that another VPC's attachment already holds. The GW DPU filters to exactly the accepted list and drops a default route and the VPC's own space.
 - **A peer learns more than the VPC.** The outbound route map permits only the VPC's prefixes.
 - **A VPC imports another VPC's GW route target.** No routing profile, site import or VPC override can name a target under the GW `asn`.
-- **A slot is reused too early.** A deleted attachment keeps its slots until every GW DPU that held one applied a config without it. Versions never repeat, so a late report of an older config releases nothing, and a GW DPU that left is waited for until it reports or is fenced.
+- **A slot is reused too early.** A deleted attachment keeps its slots until every GW DPU that held one applied a config without it. Versions never repeat, so a late report of an older config releases nothing, and a GW DPU that left is waited for until it reports or is fenced. A fenced DPU returns only after reprovisioning or with its uplinks shut until it has reported (section 3.7).
 - **An error reveals another tenant's address space.** An overlap error names the conflicting space only when it belongs to the attachment's own VPC.
 
 ### 4.2 Observability
