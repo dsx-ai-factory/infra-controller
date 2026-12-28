@@ -157,6 +157,19 @@ impl AgentNetworkPlan<'_> {
     }
 }
 
+/// The platform's HBN did not answer while the network was being prepared: HBN is
+/// restarting, so the service skips the network for this iteration instead of stopping.
+#[derive(Debug)]
+pub(super) struct HbnUnreachable;
+
+impl std::fmt::Display for HbnUnreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HBN did not answer")
+    }
+}
+
+impl std::error::Error for HbnUnreachable {}
+
 #[derive(Default)]
 pub(super) struct NetworkUpdate {
     pub(super) has_changed_configs: bool,
@@ -321,6 +334,12 @@ pub(super) trait AgentServicePlatform: Send {
         true
     }
 
+    /// Whether the HBN config the platform applied may have been lost since the last call, so
+    /// the next update must push it again even if Core's versions did not change.
+    fn take_applied_config_lost(&mut self) -> bool {
+        false
+    }
+
     async fn observe(
         &mut self,
         config: &Arc<ManagedHostNetworkConfigResponse>,
@@ -385,8 +404,11 @@ impl AgentService<'_> {
                 let status = &mut observation.status;
                 platform.prepare_network_status(&conf, status).await?;
                 let instance = self.config_reader.meta_data_conf_reader();
+                if platform.take_applied_config_lost() {
+                    version = CurrentNetworkVersion::default();
+                }
                 let update = if platform.network_ready() {
-                    reconcile_network(
+                    match reconcile_network(
                         platform.network(),
                         &mut version,
                         &conf,
@@ -395,7 +417,12 @@ impl AgentService<'_> {
                         status,
                         self.config_reader,
                     )
-                    .await?
+                    .await
+                    {
+                        Ok(update) => update,
+                        Err(err) if err.is::<HbnUnreachable>() => NetworkUpdate::default(),
+                        Err(err) => return Err(err),
+                    }
                 } else {
                     NetworkUpdate::default()
                 };
@@ -636,9 +663,159 @@ impl<P: AgentPlatform> AgentRuntime<P> {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::periodic_config_fetcher::ConfigSource;
+
+    /// Core keeps answering with the same network config, so nothing on Core's side asks for a
+    /// push.
+    struct UnchangedConfig(ManagedHostNetworkConfigResponse);
+
+    #[async_trait]
+    impl ConfigSource for UnchangedConfig {
+        async fn fetch_sitename(&self) -> eyre::Result<Option<String>> {
+            Ok(None)
+        }
+
+        async fn fetch_network_config(
+            &self,
+            _machine_id: DpuMachineId,
+        ) -> eyre::Result<ManagedHostNetworkConfigResponse> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// HBN whose NVUE stops answering on the second pass, as it does while its pod is replaced.
+    #[derive(Default)]
+    struct RestartingHbn {
+        pass: usize,
+        nvue_pushes: usize,
+        applied_config_lost: bool,
+    }
+
+    #[async_trait]
+    impl AgentPlatform for RestartingHbn {
+        async fn prepare_network(&mut self) -> eyre::Result<Option<VpcVirtualizationType>> {
+            if self.pass == 2 {
+                // The Linux platform forgets what it applied once NVUE stops answering.
+                self.applied_config_lost = true;
+                return Err(HbnUnreachable.into());
+            }
+            Ok(None)
+        }
+
+        async fn apply_dhcp(&mut self, _plan: &AgentNetworkPlan<'_>) -> eyre::Result<bool> {
+            Ok(false)
+        }
+
+        async fn apply_nvue(&mut self, _plan: &AgentNetworkPlan<'_>) -> eyre::Result<bool> {
+            self.nvue_pushes += 1;
+            Ok(true)
+        }
+
+        async fn interfaces(
+            &mut self,
+            _plan: &AgentNetworkPlan<'_>,
+        ) -> eyre::Result<Vec<forge::InstanceInterfaceStatusObservation>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[async_trait]
+    impl AgentServicePlatform for RestartingHbn {
+        type Network = Self;
+
+        fn network(&mut self) -> &mut Self {
+            self
+        }
+
+        async fn begin_status(&mut self, _status: &mut DpuNetworkStatus) {
+            self.pass += 1;
+        }
+
+        fn take_applied_config_lost(&mut self) -> bool {
+            std::mem::take(&mut self.applied_config_lost)
+        }
+
+        async fn observe(
+            &mut self,
+            _config: &Arc<ManagedHostNetworkConfigResponse>,
+            _instance: Option<Arc<InstanceMetadata>>,
+            _update: &NetworkUpdate,
+            _status: &mut DpuNetworkStatus,
+        ) -> bool {
+            true
+        }
+
+        async fn report_status(&mut self, _status: DpuNetworkStatus) -> eyre::Result<bool> {
+            Ok(true)
+        }
+
+        async fn maintain(&mut self, _iteration: &IterationObservation) -> bool {
+            self.pass == 3
+        }
+    }
+
+    /// The agent must outlive an HBN restart and push the same config to the new HBN, although
+    /// Core's versions never change.
+    #[tokio::test]
+    async fn config_is_pushed_again_after_hbn_restarts() {
+        let control = RunControl::default();
+        let machine_id =
+            DpuMachineId::from_str("fm100ds7f2c7e5i3nlho0cfq4ke3ma8chtpn49qm6j12rv63l6fa527j8c0")
+                .unwrap();
+        let config = ManagedHostNetworkConfigResponse {
+            managed_host_config_version: "V1-T1".to_string(),
+            network_virtualization_type: Some(forge::VpcVirtualizationType::Fnn.into()),
+            ..Default::default()
+        };
+        let mut fetch_tasks = JoinSet::new();
+        let fetcher = PeriodicConfigFetcher::new(
+            PeriodicConfigFetcherConfig {
+                network_config: Arc::default(),
+                // The initial fetch is the only one this test needs.
+                config_fetch_interval: Duration::from_secs(3600),
+                machine_id,
+                source: Arc::new(UnchangedConfig(config)),
+            },
+            Instrumentation::noop(),
+            &control,
+            &mut fetch_tasks,
+        )
+        .await;
+        let reader = fetcher.reader();
+        let service = AgentService {
+            config_reader: &reader,
+            identity: Registration {
+                machine_id,
+                factory_mac_address: MacAddress::new([0x02, 0, 0, 0, 0, 0x01]),
+            },
+            build_version: "test",
+            timings: AgentTimings {
+                config_fetch_interval: Duration::from_secs(3600),
+                active_interval: Duration::from_millis(1),
+                idle_interval: Duration::from_millis(1),
+                startup_retry_interval: None,
+            },
+            exit_when_removed: false,
+        };
+        let mut hbn = RestartingHbn::default();
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            service.run(&mut hbn, &control, None),
+        )
+        .await
+        .expect("three passes should finish")
+        .expect("an unreachable HBN should not stop the agent");
+
+        assert_eq!(hbn.pass, 3);
+        // First pass pushes, the second finds NVUE gone, the third pushes to the new HBN.
+        assert_eq!(hbn.nvue_pushes, 2);
+    }
 
     #[tokio::test]
     async fn cancellation_stops_registration_during_backoff() {

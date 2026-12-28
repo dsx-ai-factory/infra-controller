@@ -41,6 +41,7 @@ use carbide_uuid::machine::DpuMachineId;
 use eyre::WrapErr;
 use ipnetwork::{IpNetwork, Ipv6Network};
 use mac_address::MacAddress;
+use nvue_client::client::NvueClientError;
 use prost::Message as _;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -70,7 +71,7 @@ use crate::network_monitor::{self, NetworkPingerType};
 use crate::periodic_config_fetcher::InstanceMetadata;
 use crate::runtime::{
     AgentNetworkPlan, AgentPlatform, AgentService, AgentServicePlatform, AgentTimings,
-    IterationObservation, NetworkUpdate,
+    HbnUnreachable, IterationObservation, NetworkUpdate,
 };
 use crate::util::get_host_boot_timestamp;
 use crate::{
@@ -510,6 +511,7 @@ pub(super) async fn setup_and_run(
         client_cert_renewer,
         hbn_device_names,
         is_hbn_up: false,
+        applied_config_lost: false,
         hbn_file_configs: hbn::HBNContainerFileConfigs::default(),
         has_logged_stable: false,
         version_check_time: std::time::Instant::now(),
@@ -592,6 +594,9 @@ struct LinuxAgentPlatform<'a> {
     client_cert_renewer: ClientCertRenewer,
     hbn_device_names: HBNDeviceNames,
     is_hbn_up: bool,
+    /// Set when NVUE stopped answering, so the service forgets the network version it
+    /// last applied (`take_applied_config_lost`).
+    applied_config_lost: bool,
     hbn_file_configs: hbn::HBNContainerFileConfigs,
     has_logged_stable: bool,
     started_at: std::time::Instant,
@@ -1188,6 +1193,10 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
         self.is_hbn_up
     }
 
+    fn take_applied_config_lost(&mut self) -> bool {
+        std::mem::take(&mut self.applied_config_lost)
+    }
+
     async fn observe(
         &mut self,
         conf: &Arc<ManagedHostNetworkConfigResponse>,
@@ -1281,6 +1290,9 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
         };
         let is_healthy = !health_report.successes.is_empty() && health_report.alerts.is_empty();
         self.is_hbn_up = health::is_up(&health_report);
+        if !self.is_hbn_up {
+            self.hbn_went_down();
+        }
         // subset of is_healthy
         tracing::trace!(%self.machine_id, ?health_report, "HBN health");
         status_out.dpu_health = Some(health_report.into());
@@ -1487,6 +1499,43 @@ impl LinuxAgentPlatform<'_> {
 
         false
     }
+
+    /// Reads the running HBN version. When NVUE does not answer, HBN is restarting, which is
+    /// no reason to stop the agent: the error is `HbnUnreachable`, and the service skips the
+    /// network for this iteration.
+    async fn read_hbn_version(&mut self) -> eyre::Result<String> {
+        let Some(nvue_context) = self.nvue_context.as_ref() else {
+            return hbn::read_version().await;
+        };
+        let nvue_system_build = match nvue_context.nvue_client.system_build_info().await {
+            Ok(build) => build,
+            Err(error @ (NvueClientError::ReqwestError(_) | NvueClientError::RequestFailed(_))) => {
+                tracing::warn!(error = %error, "NVUE did not answer, skipping HBN updates");
+                self.hbn_went_down();
+                return Err(HbnUnreachable.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match nvue_system_build.strip_prefix("HBN ") {
+            Some(hbn_version) => Ok(hbn_version.into()),
+            None => Err(eyre::format_err!(
+                "couldn't parse HBN version from NVUE system build (\"{nvue_system_build}\")"
+            )),
+        }
+    }
+
+    /// NVUE keeps what the agent applied only as long as HBN's container lives, and a new one
+    /// answers with just its startup config. Once NVUE stops answering, forget what was
+    /// applied, so that the first update after it is back pushes the whole config again. In
+    /// container-exec mode HBN reads the agent's startup file when it starts, so nothing is
+    /// forgotten there.
+    fn hbn_went_down(&mut self) {
+        self.is_hbn_up = false;
+        if let Some(nvue_context) = self.nvue_context.as_mut() {
+            nvue_context.forget_applied_config();
+            self.applied_config_lost = true;
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -1563,18 +1612,7 @@ impl AgentPlatform for LinuxAgentPlatform<'_> {
     async fn prepare_network(&mut self) -> eyre::Result<Option<VpcVirtualizationType>> {
         // First thing is to read the existing HBN version and properly set the hbn device names
         // associated with that version.
-        let hbn_version = match self.nvue_context.as_mut() {
-            None => hbn::read_version().await?,
-            Some(nvue_context) => {
-                let nvue_system_build = nvue_context.nvue_client.system_build_info().await?;
-                match nvue_system_build.strip_prefix("HBN ") {
-                    Some(hbn_version) => Ok(hbn_version.into()),
-                    None => Err(eyre::format_err!(
-                        "couldn't parse HBN version from NVUE system build (\"{nvue_system_build}\")"
-                    )),
-                }?
-            }
-        };
+        let hbn_version = self.read_hbn_version().await?;
 
         let hbn_version = Version::from(hbn_version.as_str())
             .ok_or_else(|| eyre::eyre!("unable to convert string to version"))?;

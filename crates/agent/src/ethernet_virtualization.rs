@@ -272,6 +272,12 @@ impl NvueClientContext {
         }
     }
 
+    /// Makes the next update push its config even when it is the one last applied, for when
+    /// NVUE may have lost it.
+    pub(super) fn forget_applied_config(&mut self) {
+        self.last_applied_hash = None;
+    }
+
     /// Records a confirmed NVUE result or discards the retained hash because a failed push cannot
     /// prove which configuration remains applied.
     fn record_update_result(
@@ -2963,6 +2969,128 @@ mod tests {
         drop(context);
         shutdown.send(()).expect("NVUE server should be running");
         server.await.expect("NVUE server task should finish");
+    }
+
+    /// A replaced HBN answers with only its startup config. The retained hash skips the same
+    /// config, so once the agent forgets what it applied, the config must go out again.
+    #[tokio::test]
+    async fn forgotten_nvue_config_is_pushed_again() {
+        use axum::Json;
+        use axum::body::to_bytes;
+        use axum::extract::{Request, State};
+        use axum::http::{Method, StatusCode};
+        use nvue_client::client::NvueServerAddress;
+        use serde_json::{Value, json};
+        use tokio::net::UnixListener;
+        use tokio::sync::Mutex;
+
+        struct NvueState {
+            revision_count: u32,
+            pending_config: Value,
+            applied_config: Value,
+        }
+
+        let directory = tempfile::tempdir().expect("NVUE socket directory should be created");
+        let socket_path = directory.path().join("nvue.sock");
+        let listener = UnixListener::bind(&socket_path).expect("NVUE socket should bind");
+        let state = Arc::new(Mutex::new(NvueState {
+            revision_count: 0,
+            pending_config: json!({}),
+            applied_config: json!({}),
+        }));
+        let app = Router::new()
+            .fallback(
+                |State(state): State<Arc<Mutex<NvueState>>>, request: Request| async move {
+                    let (parts, body) = request.into_parts();
+                    let body = to_bytes(body, 1024 * 1024)
+                        .await
+                        .expect("NVUE request body should be readable");
+                    let mut state = state.lock().await;
+                    let response = match (parts.method, parts.uri.path()) {
+                        (Method::POST, "/nvue_v1/revision") => {
+                            state.revision_count += 1;
+                            json!({ (state.revision_count.to_string()): {} })
+                        }
+                        (Method::DELETE, "/nvue_v1/") => {
+                            state.pending_config = json!({});
+                            json!({})
+                        }
+                        (Method::PATCH, "/nvue_v1/") => {
+                            state.pending_config = serde_json::from_slice(&body)
+                                .expect("staged NVUE configuration should be JSON");
+                            json!({})
+                        }
+                        (Method::GET, "/nvue_v1/")
+                            if state.pending_config == state.applied_config =>
+                        {
+                            json!({})
+                        }
+                        (Method::GET, "/nvue_v1/") => json!({"changed": true}),
+                        (Method::PATCH, path) if path.starts_with("/nvue_v1/revision/") => {
+                            state.applied_config = state.pending_config.clone();
+                            json!({"state": "applied"})
+                        }
+                        (Method::GET, path) if path.starts_with("/nvue_v1/revision/") => {
+                            json!({"state": "applied"})
+                        }
+                        _ => return StatusCode::NOT_FOUND.into_response(),
+                    };
+                    Json(response).into_response()
+                },
+            )
+            .with_state(Arc::clone(&state));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("NVUE test server should run");
+        });
+        let client = NvueClient::new(
+            NvueServerAddress::UnixSocket { socket_path },
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("NVUE client should be constructed");
+        let mut context = NvueClientContext::new(client);
+        let config = NvueConfig {
+            system: Some(json!({"hostname": "dpu"})),
+            bridge: None,
+            evpn: None,
+            interface: None,
+            nve: None,
+            router: None,
+            vrf: None,
+            acl: None,
+        };
+        let expected = serde_json::to_value(&config).expect("config should serialize");
+
+        assert_eq!(
+            context
+                .update_config(&config)
+                .await
+                .expect("config should apply"),
+            Some("1".to_string())
+        );
+
+        // HBN restarts: NVUE is back with its startup config, and the hash still skips the push.
+        state.lock().await.applied_config = json!({});
+        assert_eq!(
+            context
+                .update_config(&config)
+                .await
+                .expect("unchanged config should be skipped"),
+            None
+        );
+        assert_eq!(state.lock().await.applied_config, json!({}));
+
+        context.forget_applied_config();
+        assert_eq!(
+            context
+                .update_config(&config)
+                .await
+                .expect("config should apply again"),
+            Some("2".to_string())
+        );
+        assert_eq!(state.lock().await.applied_config, expected);
+        server.abort();
     }
 
     /// Verifies unknown conditional match enums fail at the RPC conversion before GE can be assumed.
