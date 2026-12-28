@@ -433,7 +433,6 @@ pub struct SiteExplorer {
     database_connection: PgPool,
     config: SiteExplorerConfig,
     metric_holder: Arc<metrics::MetricHolder>,
-    endpoint_explorer: Arc<dyn EndpointExplorer>,
     dpf_recovery: DpfBmcCredentialRecovery,
     bmc_credential_reconciler: Arc<BmcCredentialReconciler>,
     /// Authenticated BMC client for remediation (reset, power, NIC mode, etc.),
@@ -493,7 +492,6 @@ impl SiteExplorer {
     ) -> Self {
         let metric_holder = Arc::new(metrics::MetricHolder::new(meter, &explorer_config));
         let rack_profiles = Arc::new(rack_profiles);
-        let endpoint_explorer = endpoint_exploration_service.endpoint_explorer();
 
         SiteExplorer {
             instrumentation: instrumentation.clone(),
@@ -530,7 +528,6 @@ impl SiteExplorer {
             database_connection,
             config: explorer_config,
             metric_holder,
-            endpoint_explorer,
             dpf_recovery: DpfBmcCredentialRecovery::default(),
             bmc_credential_reconciler,
             bmc_client,
@@ -1962,7 +1959,10 @@ impl SiteExplorer {
         };
         let root_credentials = futures_util::stream::iter(preload_macs.iter().copied())
             .map(|mac| async move {
-                let credentials = self.endpoint_explorer.load_bmc_root_credentials(mac).await;
+                let credentials = self
+                    .endpoint_exploration_service
+                    .load_bmc_root_credentials(mac)
+                    .await;
                 (mac, credentials)
             })
             .buffer_unordered(concurrency)

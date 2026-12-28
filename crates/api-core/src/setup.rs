@@ -753,6 +753,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     let endpoint_exploration_service = Arc::new(EndpointExplorationService::new(
         db_pool.clone(),
         bmc_explorer,
+        credential_manager.clone(),
         Arc::new(carbide_config.get_firmware_config()),
     ));
 

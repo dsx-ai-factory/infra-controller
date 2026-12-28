@@ -19,11 +19,11 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 pub use carbide_api_core::cfg::file::CarbideConfig;
+use carbide_api_core::test_support::builder::TestSiteExplorerBuilder;
 use carbide_api_core::test_support::rpc::forge::forge_server::Forge;
 pub use carbide_api_core::test_support::{self, Api, rpc};
 use carbide_site_explorer::config::SiteExplorerConfig;
 pub use carbide_site_explorer::test_support::{MockEndpointExplorer, TestSiteExplorer};
-use carbide_site_explorer::{EndpointExplorationService, SiteExplorer};
 use carbide_utils::test_support::test_meter::TestMeter;
 use carbide_uuid::machine::MachineId;
 use sqlx::PgPool;
@@ -129,33 +129,14 @@ impl TestHarness {
         TestManagedHostBuilder::new(self, site_explorer, segment)
     }
 
+    pub fn site_explorer_builder(&self, config: SiteExplorerConfig) -> TestSiteExplorerBuilder<'_> {
+        TestSiteExplorerBuilder::new(self.api(), self.test_meter.meter(), config)
+    }
+
     /// Create an explorer with the supplied configuration.
     /// Use [`TestHarnessBuilder::with_sitewide_bmc_credentials`] for periodic exploration.
     pub fn test_site_explorer(&self, config: SiteExplorerConfig) -> TestSiteExplorer {
-        let endpoint_explorer = Arc::new(MockEndpointExplorer::default());
-        let api = self.api();
-        let endpoint_exploration_service = Arc::new(EndpointExplorationService::new(
-            api.database_connection.clone(),
-            endpoint_explorer.clone(),
-            Arc::new(api.runtime_config.get_firmware_config()),
-        ));
-        let site_explorer = SiteExplorer::new(
-            api.database_connection.clone(),
-            config,
-            self.test_meter.meter(),
-            endpoint_exploration_service,
-            api.test_bmc_credential_reconciler(),
-            endpoint_explorer.clone(),
-            Default::default(),
-            api.common_pools().clone(),
-            api.work_lock_manager_handle(),
-            api.runtime_config.rack_profiles.clone(),
-            None,
-            api.credential_manager().clone(),
-            false,
-            api.instrumentation().clone(),
-        );
-        TestSiteExplorer::new(site_explorer, endpoint_explorer)
+        self.site_explorer_builder(config).build()
     }
 
     /// Create an explorer with default configuration.

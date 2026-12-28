@@ -211,6 +211,7 @@ async fn create_test_env_inner(pool: PgPool, overrides: TestEnvOverrides) -> Tes
     let exploration_service = Arc::new(carbide_site_explorer::EndpointExplorationService::new(
         pool.clone(),
         endpoint_explorer.clone(),
+        carbide_site_explorer::test_support::MockBmcRootReader::initialized(),
         Arc::new(config.get_firmware_config()),
     ));
     let mut profiles = model::test_support::rms_rack_profiles();

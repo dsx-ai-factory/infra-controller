@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use carbide_firmware::{FirmwareConfig, FirmwareConfigSnapshot};
 use carbide_network::ip::IpAddressFamily;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
-use carbide_secrets::credentials::Credentials;
+use carbide_secrets::credentials::{CredentialReader, Credentials};
 use db::explored_endpoints::EndpointReportNotCurrent;
 use db::{ConditionalWrite, TransactionVending as _};
 use mac_address::MacAddress;
@@ -34,6 +34,7 @@ use model::site_explorer::{
 };
 use sqlx::PgPool;
 
+use crate::credentials::read_bmc_root_credentials;
 use crate::dpf_bmc_credential_recovery::check_exploration_allowed;
 use crate::endpoint_lock::{EndpointExplorationGuard, EndpointExplorationLocks};
 use crate::{
@@ -134,26 +135,33 @@ pub(super) struct EndpointExplorationTaskResult<'a> {
 pub struct EndpointExplorationService {
     database_connection: PgPool,
     endpoint_explorer: Arc<dyn EndpointExplorer>,
+    credential_reader: Arc<dyn CredentialReader>,
     firmware_config: Arc<FirmwareConfig>,
     locks: EndpointExplorationLocks,
 }
 
 impl EndpointExplorationService {
+    /// Use the same credential reader for periodic planning and manual probes.
     pub fn new(
         database_connection: PgPool,
         endpoint_explorer: Arc<dyn EndpointExplorer>,
+        credential_reader: Arc<dyn CredentialReader>,
         firmware_config: Arc<FirmwareConfig>,
     ) -> Self {
         Self {
             database_connection,
             endpoint_explorer,
+            credential_reader,
             firmware_config,
             locks: EndpointExplorationLocks::default(),
         }
     }
 
-    pub(crate) fn endpoint_explorer(&self) -> Arc<dyn EndpointExplorer> {
-        self.endpoint_explorer.clone()
+    pub(super) async fn load_bmc_root_credentials(
+        &self,
+        mac: MacAddress,
+    ) -> Result<Credentials, EndpointExplorationError> {
+        read_bmc_root_credentials(self.credential_reader.as_ref(), mac).await
     }
 
     pub(crate) async fn firmware_config_snapshot(
@@ -320,7 +328,7 @@ impl EndpointExplorationService {
         boot_interface: Option<&BootInterfaceTarget>,
     ) -> Result<EndpointExplorationReport, EndpointExplorationServiceError> {
         let mac = interface.mac_address;
-        let lookup = self.endpoint_explorer.load_bmc_root_credentials(mac).await;
+        let lookup = self.load_bmc_root_credentials(mac).await;
         if matches!(
             lookup,
             Err(EndpointExplorationError::MissingCredentials { .. })

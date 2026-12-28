@@ -27,6 +27,7 @@ use bmc_mock::HardwareType;
 use bmc_platform::{PowerState as BmcPowerState, ResetType};
 use carbide_instrument::testing::capture_logs_on_current_thread;
 use carbide_redfish::libredfish::test_support::RedfishSim;
+use carbide_secrets::SecretsError;
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialManager, CredentialReader, CredentialWriter,
     Credentials, DpfBmcRotationCandidate,
@@ -34,6 +35,7 @@ use carbide_secrets::credentials::{
 use carbide_secrets::test_support::credentials::TestCredentialManager;
 use carbide_site_explorer::EndpointExplorationServiceError;
 use carbide_site_explorer::config::SiteExplorerConfig;
+use carbide_site_explorer::test_support::MockBmcRootReader;
 use carbide_test_harness::network::segment::TestNetworkSegment;
 use carbide_test_harness::prelude::*;
 use carbide_test_harness::test_support::SitewideRootReader;
@@ -72,7 +74,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tonic::Request;
 
-use crate::env::{self, Env};
+use crate::env::Env;
 
 fn bmc_root_key(mac: MacAddress) -> CredentialKey {
     CredentialKey::BmcCredentials {
@@ -80,20 +82,6 @@ fn bmc_root_key(mac: MacAddress) -> CredentialKey {
             bmc_mac_address: mac,
         },
     }
-}
-
-async fn stored_bmc_credentials(
-    store: Arc<TestCredentialManager>,
-    mac: MacAddress,
-) -> Result<Credentials, EndpointExplorationError> {
-    store
-        .get_credentials(&bmc_root_key(mac))
-        .await
-        .unwrap()
-        .ok_or_else(|| EndpointExplorationError::MissingCredentials {
-            key: bmc_root_key(mac).to_key_str().to_string(),
-            cause: "not initialized".to_string(),
-        })
 }
 
 async fn credential_test_env(
@@ -157,12 +145,12 @@ async fn reconciliation_shares_one_sitewide_root_snapshot_per_iteration(
     let reader = Arc::new(SitewideRootReader::default());
     let store = reader.store.clone();
     let (env, _) = credential_env_with_manager(pool, reader.manager()).await;
-    let explorer = env.test_site_explorer(SiteExplorerConfig::default());
+    let explorer = env
+        .test_harness
+        .site_explorer_builder(SiteExplorerConfig::default())
+        .with_credential_reader(env.api().credential_manager().clone())
+        .build();
     let mock = explorer.endpoint_explorer();
-    mock.set_bmc_root_credential_loader({
-        let store = store.clone();
-        move |mac| Box::pin(stored_bmc_credentials(store.clone(), mac))
-    });
 
     let mut first = vec![
         env.new_machine("02:00:00:00:15:01", "Vendor"),
@@ -209,8 +197,8 @@ async fn reconciliation_shares_one_sitewide_root_snapshot_per_iteration(
         (next.mac, 1, "rotated-sitewide-password"),
     ] {
         assert_eq!(
-            stored_bmc_credentials(store.clone(), mac).await?,
-            Credentials::new("root", password),
+            store.get_credentials(&bmc_root_key(mac)).await.unwrap(),
+            Some(Credentials::new("root", password)),
         );
         let enrolled = device_rotation_status(&env.pool, CredentialRotationType::Bmc, mac)
             .await?
@@ -270,40 +258,29 @@ async fn periodic_plan_loads_selected_bmc_credentials_once_with_bounded_concurre
         )
         .await
         .expect("test credential store operation");
-    let explorer = env.test_site_explorer(SiteExplorerConfig {
-        explorations_per_run: 0,
-        concurrent_explorations: 2,
-        ..Default::default()
-    });
-    let mock = explorer.endpoint_explorer();
-    mock.insert_endpoints(selected.map(|address| (address, report.clone())).to_vec());
-    let vault_failure = EndpointExplorationError::SecretsEngineError {
-        cause: "injected Vault failure".to_string(),
-    };
+    let vault_failure = || SecretsError::GenericError(eyre::eyre!("injected vault failure"));
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Semaphore::new(0));
     let (started, mut loads) = mpsc::unbounded_channel();
-    mock.set_bmc_root_credential_loader({
+    let reader = MockBmcRootReader::new({
         let (active, peak, release, credentials) = (
             active.clone(),
             peak.clone(),
             release.clone(),
             credentials.clone(),
         );
-        let vault_failure = vault_failure.clone();
         move |mac| {
             assert!(
                 [stored_mac, missing_mac, failing_mac].contains(&mac),
                 "loaded an endpoint outside the selected plan"
             );
-            let (active, peak, release, credentials, started, vault_failure) = (
+            let (active, peak, release, credentials, started) = (
                 active.clone(),
                 peak.clone(),
                 release.clone(),
                 credentials.clone(),
                 started.clone(),
-                vault_failure.clone(),
             );
             Box::pin(async move {
                 peak.fetch_max(
@@ -313,15 +290,26 @@ async fn periodic_plan_loads_selected_bmc_credentials_once_with_bounded_concurre
                 started.send(mac).unwrap();
                 release.acquire().await.unwrap().forget();
                 let result = if mac == failing_mac {
-                    Err(vault_failure)
+                    Err(vault_failure())
                 } else {
-                    stored_bmc_credentials(credentials, mac).await
+                    credentials.get_credentials(&bmc_root_key(mac)).await
                 };
                 active.fetch_sub(1, Ordering::Relaxed);
                 result
             })
         }
     });
+    let explorer = env
+        .test_harness
+        .site_explorer_builder(SiteExplorerConfig {
+            explorations_per_run: 0,
+            concurrent_explorations: 2,
+            ..Default::default()
+        })
+        .with_credential_reader(reader)
+        .build();
+    let mock = explorer.endpoint_explorer();
+    mock.insert_endpoints(selected.map(|address| (address, report.clone())).to_vec());
     let release_loads = async {
         let first = loads.recv().await.unwrap();
         let second = loads.recv().await.unwrap();
@@ -391,7 +379,9 @@ async fn periodic_plan_loads_selected_bmc_credentials_once_with_bounded_concurre
         .unwrap();
     assert_eq!(
         failed.report.last_exploration_error.as_ref(),
-        Some(&vault_failure)
+        Some(&EndpointExplorationError::SecretsEngineError {
+            cause: vault_failure().to_string(),
+        })
     );
     assert!(!failed.exploration_requested);
 
@@ -467,16 +457,16 @@ async fn credential_reconciliation_batches_rotate_aliases_and_share_probe_concur
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (env, credentials, sim) = credential_test_env(pool).await?;
-    let explorer = env.test_site_explorer(SiteExplorerConfig {
-        explorations_per_run: 0,
-        concurrent_explorations: 2,
-        ..Default::default()
-    });
+    let explorer = env
+        .test_harness
+        .site_explorer_builder(SiteExplorerConfig {
+            explorations_per_run: 0,
+            concurrent_explorations: 2,
+            ..Default::default()
+        })
+        .with_credential_reader(credentials.clone())
+        .build();
     let mock = explorer.endpoint_explorer();
-    mock.set_bmc_root_credential_loader({
-        let credentials = credentials.clone();
-        move |mac| Box::pin(stored_bmc_credentials(credentials.clone(), mac))
-    });
     // Empty iterations must not contact a BMC or advance round-robin selection.
     explorer.run_single_iteration().await?;
     assert!(sim.create_client_calls().is_empty());
@@ -675,17 +665,17 @@ async fn credential_reconciliation_and_inventory_follow_plan_order(
         .expect("test credential store operation");
     credentials.set_set_credentials_failure(true);
     for priority_reconciliation in [false, true] {
-        let explorer = env.test_site_explorer(SiteExplorerConfig {
-            explorations_per_run: 3,
-            concurrent_explorations: 1,
-            ..Default::default()
-        });
+        let explorer = env
+            .test_harness
+            .site_explorer_builder(SiteExplorerConfig {
+                explorations_per_run: 3,
+                concurrent_explorations: 1,
+                ..Default::default()
+            })
+            .with_credential_reader(credentials.clone())
+            .build();
         let mock = explorer.endpoint_explorer();
         mock.insert_endpoints(vec![(ready, initial.clone())]);
-        mock.set_bmc_root_credential_loader({
-            let credentials = credentials.clone();
-            move |mac| Box::pin(stored_bmc_credentials(credentials.clone(), mac))
-        });
         let mut txn = env.pool.txn_begin().await?;
         for endpoint in db::explored_endpoints::find_all(txn.as_mut()).await? {
             assert_eq!(
@@ -825,21 +815,22 @@ async fn periodic_dpf_recovery_defers_inventory_for_both_aliases_until_after_cle
     let (mac, address, alias) = pending_dpf_bmc(&env, None).await?;
     sim.set_enforce_auth(true);
     sim.seed_user("root", DPF_TARGET_PASSWORD);
-    let explorer = env::test_site_explorer_with_dpf(
-        &env.test_harness,
-        SiteExplorerConfig::default(),
-        sim.clone(),
-        Box::new(|_, _| Box::pin(async { Ok(true) })),
-    );
-    let mock = explorer.endpoint_explorer();
-    let root = bmc_root_key(mac);
-    mock.set_bmc_root_credential_loader({
+    let reader = MockBmcRootReader::new({
         let store = store.clone();
         move |selected| {
             assert_eq!(selected, mac);
-            Box::pin(stored_bmc_credentials(store.clone(), selected))
+            let store = store.clone();
+            Box::pin(async move { store.get_credentials(&bmc_root_key(selected)).await })
         }
     });
+    let explorer = env
+        .test_harness
+        .site_explorer_builder(SiteExplorerConfig::default())
+        .with_credential_reader(reader)
+        .with_dpf_recovery(sim.clone(), Box::new(|_, _| Box::pin(async { Ok(true) })))
+        .build();
+    let mock = explorer.endpoint_explorer();
+    let root = bmc_root_key(mac);
     let reports = async || {
         let mut endpoints = db::explored_endpoints::find_all(&env.pool).await.unwrap();
         endpoints.sort_unstable_by_key(|endpoint| endpoint.address);
@@ -935,25 +926,27 @@ async fn periodic_dpf_recovery_shares_plan_order_and_permits_with_inventory(
         let before = db::explored_endpoints::find_all_by_ip(address, &env.pool).await?;
         let (started, mut draining) = mpsc::unbounded_channel();
         let release = Arc::new(Semaphore::new(0));
-        let explorer = env::test_site_explorer_with_dpf(
-            &env.test_harness,
-            SiteExplorerConfig {
+        let explorer = env
+            .test_harness
+            .site_explorer_builder(SiteExplorerConfig {
                 concurrent_explorations: limit,
                 ..Default::default()
-            },
-            sim.clone(),
-            Box::new({
-                let release = release.clone();
-                move |_, _| {
-                    started.send(()).unwrap();
+            })
+            .with_dpf_recovery(
+                sim.clone(),
+                Box::new({
                     let release = release.clone();
-                    Box::pin(async move {
-                        release.acquire().await.unwrap().forget();
-                        Ok(false)
-                    })
-                }
-            }),
-        );
+                    move |_, _| {
+                        started.send(()).unwrap();
+                        let release = release.clone();
+                        Box::pin(async move {
+                            release.acquire().await.unwrap().forget();
+                            Ok(false)
+                        })
+                    }
+                }),
+            )
+            .build();
         let mock = explorer.endpoint_explorer();
         mock.insert_endpoints(vec![(inventory, Default::default())]);
         let probe = mock.block_next_exploration();
@@ -1018,17 +1011,13 @@ async fn periodic_dpf_recovery_and_setup_report_a_blocked_request_without_latchi
         }),
     )
     .await?;
-    let explorer = env::test_site_explorer_with_dpf(
-        &env.test_harness,
-        SiteExplorerConfig::default(),
-        sim.clone(),
-        Box::new(|_, _| Box::pin(async { Ok(true) })),
-    );
+    let explorer = env
+        .test_harness
+        .site_explorer_builder(SiteExplorerConfig::default())
+        .with_credential_reader(store.clone())
+        .with_dpf_recovery(sim.clone(), Box::new(|_, _| Box::pin(async { Ok(true) })))
+        .build();
     let mock = explorer.endpoint_explorer();
-    mock.set_bmc_root_credential_loader({
-        let store = store.clone();
-        move |mac| Box::pin(stored_bmc_credentials(store.clone(), mac))
-    });
     for (pending, version) in [(true, 2), (false, 3)] {
         if !pending {
             // Repeat the same request through credential setup after DPF releases the MAC.
@@ -1098,15 +1087,18 @@ async fn periodic_dpf_cleanup_preserves_a_latched_alias_without_authenticating(
 
     sim.set_enforce_auth(true);
     let checks = AtomicUsize::new(0);
-    let explorer = env::test_site_explorer_with_dpf(
-        &env.test_harness,
-        SiteExplorerConfig::default(),
-        sim.clone(),
-        Box::new(move |_, _| {
-            let drained = checks.fetch_add(1, Ordering::Relaxed) >= 2;
-            Box::pin(async move { Ok(drained) })
-        }),
-    );
+    let explorer = env
+        .test_harness
+        .site_explorer_builder(SiteExplorerConfig::default())
+        .with_credential_reader(env.api().credential_manager().clone())
+        .with_dpf_recovery(
+            sim.clone(),
+            Box::new(move |_, _| {
+                let drained = checks.fetch_add(1, Ordering::Relaxed) >= 2;
+                Box::pin(async move { Ok(drained) })
+            }),
+        )
+        .build();
     let before = reader.read_count();
     // Waiting for drain on the original address must not clear its auth latch.
     explorer.run_single_iteration().await?;
@@ -1163,12 +1155,12 @@ async fn periodic_dpf_recovery_finishes_when_the_sitewide_password_is_missing(
     other.discover_dhcp(env.api()).await?;
     sim.set_enforce_auth(true);
     sim.seed_user("root", DPF_TARGET_PASSWORD);
-    let explorer = env::test_site_explorer_with_dpf(
-        &env.test_harness,
-        SiteExplorerConfig::default(),
-        sim.clone(),
-        Box::new(|_, _| Box::pin(async { Ok(true) })),
-    );
+    let explorer = env
+        .test_harness
+        .site_explorer_builder(SiteExplorerConfig::default())
+        .with_credential_reader(store.clone())
+        .with_dpf_recovery(sim.clone(), Box::new(|_, _| Box::pin(async { Ok(true) })))
+        .build();
     let mock = explorer.endpoint_explorer();
     let sitewide = CredentialKey::BmcCredentials {
         credential_type: BmcCredentialType::SiteWideRoot,
@@ -1224,7 +1216,11 @@ async fn periodic_dpf_lookup_failure_is_reported_per_endpoint_and_retried(
         env.new_machine("02:00:00:00:15:02", "Vendor"),
     ];
     bmcs.discover_dhcp(env.api()).await?;
-    let explorer = env.test_site_explorer(SiteExplorerConfig::default());
+    let explorer = env
+        .test_harness
+        .site_explorer_builder(SiteExplorerConfig::default())
+        .with_credential_reader(env.api().credential_manager().clone())
+        .build();
     for bmc in &bmcs {
         store
             .set_credentials(
@@ -1236,9 +1232,6 @@ async fn periodic_dpf_lookup_failure_is_reported_per_endpoint_and_retried(
         explorer.insert_endpoint_result(bmc.ip.parse()?, Ok(Default::default()));
     }
     let mock = explorer.endpoint_explorer();
-    mock.set_bmc_root_credential_loader(move |mac| {
-        Box::pin(stored_bmc_credentials(store.clone(), mac))
-    });
 
     // Break both the batch read and individual lookups in this test database.
     sqlx::query("ALTER TABLE dpf_bmc_rotation_recovery RENAME TO unavailable_recovery")
@@ -4463,7 +4456,7 @@ async fn test_site_explorer_main(pool: PgPool) -> Result<(), Box<dyn std::error:
         switches_created_per_run: 1,
         ..Default::default()
     };
-    let explorer = env::test_site_explorer(&test_harness, explorer_config);
+    let explorer = test_harness.test_site_explorer(explorer_config);
     explorer.insert_endpoint_results(vec![
         (machines[0].ip.parse().unwrap(), Ok(mock_dpu.clone().into())),
         (
@@ -5505,7 +5498,7 @@ async fn test_fallback_dpu_serial(pool: PgPool) -> Result<(), Box<dyn std::error
         switches_created_per_run: 1,
         ..Default::default()
     };
-    let explorer = env::test_site_explorer(&test_harness, explorer_config);
+    let explorer = test_harness.test_site_explorer(explorer_config);
     explorer.insert_endpoint_results(vec![
         (
             host1_dpu_bmc.ip.parse().unwrap(),
@@ -7349,7 +7342,7 @@ async fn test_site_explorer_backfills_boot_interface_id_onto_machine_interface(
         create_machines: Arc::new(true.into()),
         ..Default::default()
     };
-    let explorer = env::test_site_explorer(&test_harness, explorer_config);
+    let explorer = test_harness.test_site_explorer(explorer_config);
 
     let dpu = DpuConfig::default();
     let host_pf_mac = dpu.host_mac_address;

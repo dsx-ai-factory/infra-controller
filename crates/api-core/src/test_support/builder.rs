@@ -25,12 +25,16 @@ use carbide_rack_controller::firmware_object::FirmwareObjectFetcher;
 use carbide_redfish::libredfish::DirectRedfishPool;
 use carbide_redfish::libredfish::test_support::RedfishSim;
 use carbide_resource_pool::ResourcePoolRegistry;
-use carbide_secrets::credentials::CredentialManager;
+use carbide_secrets::credentials::{CredentialManager, CredentialReader};
 use carbide_secrets::test_support::certificates::TestCertificateProvider;
 use carbide_secrets::test_support::credentials::TestCredentialManager;
-use carbide_site_explorer::test_support::MockEndpointExplorer;
+use carbide_site_explorer::config::SiteExplorerConfig;
+use carbide_site_explorer::test_support::{
+    MockBmcRootReader, MockEndpointExplorer, TestSiteExplorer,
+};
 use carbide_site_explorer::{
-    AuthenticatedBmc, AuthenticatedBmcClient, EndpointExplorationService, EndpointExplorer,
+    AuthenticatedBmc, AuthenticatedBmcClient, DpfBmcRecoveryDrainCheck, EndpointExplorationService,
+    EndpointExplorer, SiteExplorer,
 };
 use carbide_utils::test_support::test_meter::TestMeter;
 use db::work_lock_manager::WorkLockManagerHandle;
@@ -38,6 +42,7 @@ use ipnetwork::IpNetwork;
 use libnmxc::NmxcPool;
 use librms::RmsApi;
 use model::resource_pool::common::CommonPools;
+use opentelemetry::metrics::Meter;
 use sqlx::PgPool;
 use state_controller::controller::Enqueuer;
 use tokio_util::sync::CancellationToken;
@@ -74,6 +79,7 @@ pub struct TestApiBuilder {
     component_manager: Option<Arc<component_manager::component_manager::ComponentManager>>,
     secrets_context: Option<crate::secrets::SecretsContext>,
     endpoint_explorer: Option<MockEndpointExplorer>,
+    credential_reader: Option<Arc<dyn CredentialReader>>,
     console_log_source: Option<Arc<dyn crate::console_logs::ConsoleLogSource>>,
     firmware_object_fetcher: Option<Arc<dyn FirmwareObjectFetcher>>,
 }
@@ -102,6 +108,7 @@ impl TestApiBuilder {
             component_manager: None,
             secrets_context: None,
             endpoint_explorer: None,
+            credential_reader: None,
             console_log_source: None,
             firmware_object_fetcher: None,
         }
@@ -232,6 +239,14 @@ impl TestApiBuilder {
         }
     }
 
+    /// Override per-BMC root reads for exploration. By default they use the API's credential manager.
+    pub fn with_credential_reader(self, credential_reader: Arc<dyn CredentialReader>) -> Self {
+        Self {
+            credential_reader: Some(credential_reader),
+            ..self
+        }
+    }
+
     pub fn with_console_log_source(
         self,
         console_log_source: Arc<dyn crate::console_logs::ConsoleLogSource>,
@@ -327,9 +342,13 @@ impl TestApiBuilder {
             }
             None => (real_endpoint_explorer, real_bmc_client),
         };
+        let credential_reader = self
+            .credential_reader
+            .unwrap_or_else(|| credential_manager.clone());
         let endpoint_exploration_service = Arc::new(EndpointExplorationService::new(
             self.db_pool.clone(),
             endpoint_explorer,
+            credential_reader,
             Arc::new(runtime_config.get_firmware_config()),
         ));
         let metric_emitter = self.metric_emitter.unwrap_or_else(|| {
@@ -395,5 +414,72 @@ impl TestApiBuilder {
                 .unwrap_or_else(|| Arc::new(crate::console_logs::UnavailableSource)),
             cancel_token: CancellationToken::new(),
         }
+    }
+}
+
+/// Builds a periodic Site Explorer with mock inventory and real credential reconciliation.
+pub struct TestSiteExplorerBuilder<'a> {
+    api: &'a Api,
+    meter: Meter,
+    config: SiteExplorerConfig,
+    credential_reader: Arc<dyn CredentialReader>,
+    dpf_recovery: Option<(Arc<RedfishSim>, Box<DpfBmcRecoveryDrainCheck>)>,
+}
+
+impl<'a> TestSiteExplorerBuilder<'a> {
+    pub fn new(api: &'a Api, meter: Meter, config: SiteExplorerConfig) -> Self {
+        Self {
+            api,
+            meter,
+            config,
+            credential_reader: MockBmcRootReader::initialized(),
+            dpf_recovery: None,
+        }
+    }
+
+    /// Inventory tests assume initialized BMCs. Use the API's store to observe credential writes.
+    pub fn with_credential_reader(mut self, reader: Arc<dyn CredentialReader>) -> Self {
+        self.credential_reader = reader;
+        self
+    }
+
+    pub fn with_dpf_recovery(
+        mut self,
+        sim: Arc<RedfishSim>,
+        check: Box<DpfBmcRecoveryDrainCheck>,
+    ) -> Self {
+        self.dpf_recovery = Some((sim, check));
+        self
+    }
+
+    pub fn build(self) -> TestSiteExplorer {
+        let api = self.api;
+        let endpoint_explorer = Arc::new(MockEndpointExplorer::default());
+        let service = Arc::new(EndpointExplorationService::new(
+            api.database_connection.clone(),
+            endpoint_explorer.clone(),
+            self.credential_reader,
+            Arc::new(api.runtime_config.get_firmware_config()),
+        ));
+        let mut explorer = SiteExplorer::new(
+            api.database_connection.clone(),
+            self.config,
+            self.meter,
+            service,
+            api.test_bmc_credential_reconciler(),
+            endpoint_explorer.clone(),
+            Default::default(),
+            api.common_pools().clone(),
+            api.work_lock_manager_handle(),
+            api.runtime_config.rack_profiles.clone(),
+            None,
+            api.credential_manager().clone(),
+            false,
+            api.instrumentation().clone(),
+        );
+        if let Some((sim, check)) = self.dpf_recovery {
+            explorer = explorer.with_dpf_recovery(api.test_bmc_client(sim.into()), check);
+        }
+        TestSiteExplorer::new(explorer, endpoint_explorer)
     }
 }

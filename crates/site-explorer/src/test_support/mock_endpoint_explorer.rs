@@ -23,8 +23,6 @@ use std::time::Duration;
 use bmc_platform::{IpAddressFamily, LockdownDesiredState, PowerState, ResetType};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_secrets::credentials::Credentials;
-use futures_util::future::BoxFuture;
-use mac_address::MacAddress;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
 use model::site_explorer::{
@@ -34,10 +32,6 @@ use model::site_explorer::{
 use tokio::sync::Notify;
 
 use crate::{AuthenticatedBmc, EndpointExplorer};
-
-type BmcRootCredentialLoader = dyn Fn(MacAddress) -> BoxFuture<'static, Result<Credentials, EndpointExplorationError>>
-    + Send
-    + Sync;
 
 /// One recorded endpoint exploration and its boot-interface target.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,7 +74,6 @@ impl MockEndpointExplorationBlocker {
 pub struct MockEndpointExplorer {
     pub reports:
         Arc<Mutex<HashMap<IpAddr, Result<EndpointExplorationReport, EndpointExplorationError>>>>,
-    bmc_root_credential_loader: Arc<Mutex<Option<Arc<BmcRootCredentialLoader>>>>,
     pub power_states: Arc<Mutex<HashMap<IpAddr, PowerState>>>,
     /// Addresses whose power state was read live, in call order.
     pub redfish_get_power_state_calls: Arc<Mutex<Vec<SocketAddr>>>,
@@ -107,16 +100,6 @@ pub struct MockEndpointExplorer {
 }
 
 impl MockEndpointExplorer {
-    pub fn set_bmc_root_credential_loader(
-        &self,
-        loader: impl Fn(MacAddress) -> BoxFuture<'static, Result<Credentials, EndpointExplorationError>>
-        + Send
-        + Sync
-        + 'static,
-    ) {
-        *self.bmc_root_credential_loader.lock().unwrap() = Some(Arc::new(loader));
-    }
-
     /// Reject the next mode-setting request with the supplied transient error.
     pub fn fail_next_set_nic_mode(&self, error: EndpointExplorationError) {
         *self.next_set_nic_mode_error.lock().unwrap() = Some(error);
@@ -182,17 +165,6 @@ impl MockEndpointExplorer {
 
 #[async_trait::async_trait]
 impl EndpointExplorer for MockEndpointExplorer {
-    async fn load_bmc_root_credentials(
-        &self,
-        mac: MacAddress,
-    ) -> Result<Credentials, EndpointExplorationError> {
-        let loader = self.bmc_root_credential_loader.lock().unwrap().clone();
-        match loader {
-            Some(loader) => loader(mac).await,
-            None => Ok(Credentials::new("root", "test-bmc-root-password")),
-        }
-    }
-
     async fn explore_endpoint(
         &self,
         bmc_ip_address: SocketAddr,

@@ -21,8 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use carbide_site_explorer::config::SiteExplorerConfig;
-use carbide_site_explorer::test_support::{MockEndpointExplorer, TestSiteExplorer};
-use carbide_site_explorer::{EndpointExplorationService, SiteExplorer};
+use carbide_site_explorer::test_support::TestSiteExplorer;
 use carbide_test_harness::network::segment::TestNetworkSegment;
 use carbide_test_harness::prelude::*;
 use carbide_test_harness::test_support::fixture_config::FixtureDefault as _;
@@ -60,41 +59,16 @@ async fn init(pool: PgPool) -> ZeroDpuEnv {
     let network_controller = test_harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
     let host_inband_segment = network_controller.create_host_inband_segment(&domain).await;
-    let endpoint_explorer = Arc::new(MockEndpointExplorer::default());
-    let api = test_harness.api();
-    let endpoint_exploration_service = Arc::new(EndpointExplorationService::new(
-        api.database_connection.clone(),
-        endpoint_explorer.clone(),
-        Arc::new(api.runtime_config.get_firmware_config()),
-    ));
     let create_machines = Arc::new(AtomicBool::new(true));
-    let site_explorer = TestSiteExplorer::new(
-        SiteExplorer::new(
-            api.database_connection.clone(),
-            SiteExplorerConfig {
-                enabled: Arc::new(true.into()),
-                retained_boot_interface_window: None,
-                explorations_per_run: 1,
-                concurrent_explorations: 1,
-                run_interval: Duration::from_secs(1),
-                create_machines: create_machines.clone(),
-                ..Default::default()
-            },
-            test_harness.test_meter.meter(),
-            endpoint_exploration_service,
-            api.test_bmc_credential_reconciler(),
-            endpoint_explorer.clone(),
-            Default::default(),
-            api.common_pools().clone(),
-            api.work_lock_manager_handle(),
-            api.runtime_config.rack_profiles.clone(),
-            None,
-            api.credential_manager().clone(),
-            false,
-            api.instrumentation().clone(),
-        ),
-        endpoint_explorer,
-    );
+    let site_explorer = test_harness.test_site_explorer(SiteExplorerConfig {
+        enabled: Arc::new(true.into()),
+        retained_boot_interface_window: None,
+        explorations_per_run: 1,
+        concurrent_explorations: 1,
+        run_interval: Duration::from_secs(1),
+        create_machines: create_machines.clone(),
+        ..Default::default()
+    });
 
     ZeroDpuEnv {
         pool,
@@ -756,14 +730,11 @@ async fn test_exploration_refreshes_pending_predicted_boot_interface_id(
         .bind(predicted.machine_id)
         .execute(&env.pool)
         .await?;
-    let explorer = super::env::test_site_explorer(
-        &env.test_harness,
-        SiteExplorerConfig {
-            explorations_per_run: 0,
-            create_machines: Arc::new(false.into()),
-            ..Default::default()
-        },
-    );
+    let explorer = env.test_harness.test_site_explorer(SiteExplorerConfig {
+        explorations_per_run: 0,
+        create_machines: Arc::new(false.into()),
+        ..Default::default()
+    });
     explorer.run_single_iteration().await?;
     assert!(
         explorer
@@ -843,15 +814,12 @@ async fn test_zero_dpu_interface_refresh_is_independent_of_creation_policy(
                 mac_address: Some(mac_address),
                 ..Default::default()
             });
-        let explorer = super::env::test_site_explorer(
-            &env.test_harness,
-            SiteExplorerConfig {
-                explorations_per_run: 1,
-                create_machines: Arc::new(creation_enabled.into()),
-                machines_created_per_run: 0,
-                ..Default::default()
-            },
-        );
+        let explorer = env.test_harness.test_site_explorer(SiteExplorerConfig {
+            explorations_per_run: 1,
+            create_machines: Arc::new(creation_enabled.into()),
+            machines_created_per_run: 0,
+            ..Default::default()
+        });
         explorer.insert_endpoint_result(bmc_ip, Ok(report));
         explorer.run_single_iteration().await?;
 
