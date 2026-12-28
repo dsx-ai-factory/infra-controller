@@ -623,8 +623,11 @@ type APIAttestationListPage struct {
 // Validate checks the cursor page. order is the only accepted orderBy value.
 func (p *APIAttestationListPage) Validate(order string) error {
 	return validation.Errors{
-		"pageSize": validation.Validate(p.PageSize, validation.By(util.Uint32PtrRange(1, pagination.MaxPageSize))),
-		"orderBy":  validation.Validate(p.OrderBy, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), validation.In(order).Error(fmt.Sprintf("must be %s", order))),
+		"pageSize": validation.Validate(p.PageSize,
+			validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty),
+			validation.Max(uint32(pagination.MaxPageSize)),
+		),
+		"orderBy": validation.Validate(p.OrderBy, validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty), validation.In(order).Error(fmt.Sprintf("must be %s", order))),
 	}.Filter()
 }
 
@@ -1013,7 +1016,8 @@ func (r *APIMachineAttestationTriggerRequest) Validate() error {
 		"machineId": validation.Validate(r.MachineID, validation.Required, validationis.PrintableASCII),
 		"redfishTimeoutSecs": validation.Validate(r.RedfishTimeoutSecs,
 			validation.NotNil.Error(validationErrorValueRequired),
-			validation.By(util.Uint32PtrRange(1, MachineAttestationTriggerMaxRedfishTimeoutSecs)),
+			validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty),
+			validation.Max(uint32(MachineAttestationTriggerMaxRedfishTimeoutSecs)),
 		),
 	}.Filter()
 }
@@ -1182,7 +1186,8 @@ func (r *APIMachineAttestationStatusRequest) Validate() error {
 	return validation.Errors{
 		"machineId": validation.Validate(r.MachineID, validation.Required, validationis.PrintableASCII),
 		"redfishTimeoutSecs": validation.Validate(r.RedfishTimeoutSecs,
-			validation.By(util.Uint32PtrRange(1, MachineAttestationStatusMaxRedfishTimeoutSecs)),
+			validation.NilOrNotEmpty.Error(util.ValidationErrorNotEmpty),
+			validation.Max(uint32(MachineAttestationStatusMaxRedfishTimeoutSecs)),
 		),
 	}.Filter()
 }

@@ -303,19 +303,6 @@ func ValidateNoNUL(value interface{}) error {
 	return nil
 }
 
-// Uint32PtrRange bounds a present value inclusively. ozzo's Min skips zero as
-// empty, so an explicit zero needs this rule to be rejected.
-func Uint32PtrRange(lo, hi uint32) validation.RuleFunc {
-	return func(value interface{}) error {
-		v, _ := validation.Indirect(value)
-		n, ok := v.(uint32)
-		if ok && (n < lo || n > hi) {
-			return fmt.Errorf("must be between %d and %d", lo, hi)
-		}
-		return nil
-	}
-}
-
 // ValidateStrTime is a utility function to validate a string as a time.Time
 func ValidateStrPtrTime(value interface{}) error {
 	s, ok := value.(*string)
