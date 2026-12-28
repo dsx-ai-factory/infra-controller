@@ -778,6 +778,20 @@ def _expected_surface_names(spec):
 
 
 class TestFullSpecCoverage:
+    def test_attestation_job_list_reads_cursor_page(self, tmp_path):
+        generate(load_spec(_spec_path()), str(tmp_path))
+        code = (tmp_path / 'data_source_attestation_job.go').read_text()
+        item_read, list_read = code.split('func (d *AttestationJobDataSource) Read(')[1].split('} else if true {')
+        assert 'd.client.ResolvePath("/v2/org/{org}/nico/attestation/job/{jobId}"' in item_read
+        assert 'd.client.ResolvePath("/v2/org/{org}/nico/attestation/job"' in list_read
+        assert 'd.client.Get(ctx, apiPath, queryParams)' in list_read
+        assert 'd.client.List(' not in list_read
+        assert 'queryParams.Set("pageToken", data.PageToken.ValueString())' in list_read
+        assert 'queryParams.Set("pageToken"' not in item_read
+        assert 'result["jobs"]' in list_read
+        assert 'StringFromAPI(m_items["attestationStatus"])' in list_read
+        assert 'data.NextPageToken = StringFromAPI(result["nextPageToken"])' in list_read
+
     def test_generated_files_cover_the_spec(self, tmp_path):
         """Every spec entry the policy admits must yield a provider file.
 

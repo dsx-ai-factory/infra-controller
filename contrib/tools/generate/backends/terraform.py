@@ -1972,6 +1972,14 @@ def generate_datasource_file(resource_info, spec, overrides):
     item_path = resource_info.get('item_path') or ''
     has_list = resource_info.get('has_list', False)
     has_get = resource_info.get('has_get', False)
+    cursor_list_items = overrides.get('cursor_list_items')
+    cursor_fields = []
+    if cursor_list_items:
+        page_props = resource_info['list_response_schema']['properties']
+        items = analyze_field(cursor_list_items, page_props[cursor_list_items], spec, resource_pascal + 'DsPage', [])
+        items.update(snake_name='items', pascal_name='Items')
+        token = analyze_field('nextPageToken', page_props['nextPageToken'], spec, resource_pascal + 'DsPage', [])
+        cursor_fields = [items, token]
     # A collection GET that returns a single object (e.g. /tenant/current)
     # is read with Get, not the paginated List.
     list_response_is_object = resource_info.get('list_response_is_object', False)
@@ -2095,7 +2103,7 @@ def generate_datasource_file(resource_info, spec, overrides):
     # previous code fetched the items and discarded them). Object-shaped
     # collection GETs are single reads, not lists, and get no items.
     items_field = None
-    if has_list and not list_response_is_object and response_schema and response_schema.get('properties'):
+    if has_list and not cursor_fields and not list_response_is_object and response_schema.get('properties'):
         items_field = {
             'snake_name': 'items', 'pascal_name': 'Items', 'json_name': 'items',
             'go_type': 'types.List', 'tf_attr_type': 'list_nested',
@@ -2146,6 +2154,8 @@ def generate_datasource_file(resource_info, spec, overrides):
             schema_attrs_lines.extend(go_schema_attribute(f, required=False, optional=False, computed=True))
     if items_field is not None:
         schema_attrs_lines.extend(go_schema_attribute(items_field, required=False, optional=False, computed=True))
+    for f in cursor_fields:
+        schema_attrs_lines.extend(go_schema_attribute(f, required=False, optional=False, computed=True))
 
     seen_fields = set()
     struct_fields_lines = []
@@ -2167,6 +2177,7 @@ def generate_datasource_file(resource_info, spec, overrides):
             struct_fields_lines.append(go_struct_field(f))
     if items_field is not None:
         struct_fields_lines.append(go_struct_field(items_field))
+    struct_fields_lines.extend(go_struct_field(f) for f in cursor_fields)
 
     # When `items` is present its sub-field tree is the full ds_fields set
     # (a superset of the deduped fields), so emitting from items_field alone
@@ -2174,7 +2185,7 @@ def generate_datasource_file(resource_info, spec, overrides):
     if items_field is not None:
         nested_struct_lines = go_nested_structs([items_field])
     else:
-        nested_struct_lines = go_nested_structs(ds_fields_deduped)
+        nested_struct_lines = go_nested_structs(ds_fields_deduped + cursor_fields)
     # Populate every response field, including ones whose name collides
     # with a list filter (vpc-prefix `status`): the by-ID read must fill
     # the attribute from the item response, while list reads keep the
@@ -2307,6 +2318,40 @@ def generate_datasource_file(resource_info, spec, overrides):
         struct_fields = '\n'.join(struct_fields_lines)
         nested_structs = ''
     elif has_get and item_path:
+        if cursor_fields:
+            # Use the collection's page schema, with its own summary rows
+            # and continuation token, independently of the by-ID response.
+            list_read = safe_format('''\
+\t\tresult, err := d.client.Get(ctx, apiPath, queryParams)
+\t\tif err != nil {{
+\t\t\tresp.Diagnostics.AddError("Error listing {tag}", err.Error())
+\t\t\treturn
+\t\t}}
+\t\tdiags := &resp.Diagnostics
+\t\t{page_populate}
+\t\tif data.Items.IsNull() || data.NextPageToken.IsNull() {{
+\t\t\tdiags.AddError("Invalid {tag} page", "Expected {cursor_list_items} and nextPageToken in the response.")
+\t\t\treturn
+\t\t}}''',
+                tag=tag, cursor_list_items=cursor_list_items,
+                page_populate='\n\t\t'.join(
+                    line for field in cursor_fields for line in go_populate_model_field(field)),
+            )
+        else:
+            list_read = safe_format('''\
+\t\titems, err := d.client.List(ctx, apiPath, queryParams)
+\t\tif err != nil {{
+\t\t\tresp.Diagnostics.AddError("Error listing {tag}", err.Error())
+\t\t\treturn
+\t\t}}
+\t\t{items_assign}
+\t\tif len(items) > 0 {{
+\t\t\tresult := items[0]
+\t\t\tdata.Id = StringFromAPI(result["id"])
+\t\t\tdiags := &resp.Diagnostics
+\t\t\t{populate}
+\t\t}}''', tag=tag, items_assign=items_assign,
+                populate='\n\t\t'.join(populate_lines + ['_ = diags']) if populate_lines else '_ = diags')
         read_body = safe_format('''\
 \tif !data.Id.IsNull() && !data.Id.IsUnknown() && data.Id.ValueString() != "" {{
 \t\tapiPath := d.client.ResolvePath("{ipath}", {ipparams})
@@ -2326,23 +2371,12 @@ def generate_datasource_file(resource_info, spec, overrides):
 \t}} else if {has_list} {{
 \t\tapiPath := d.client.ResolvePath("{cpath}", {cpparams})
 \t\tqueryParams := url.Values{{}}{filter_params}
-\t\titems, err := d.client.List(ctx, apiPath, queryParams)
-\t\tif err != nil {{
-\t\t\tresp.Diagnostics.AddError("Error listing {tag}", err.Error())
-\t\t\treturn
-\t\t}}
-\t\t{items_assign}
-\t\tif len(items) > 0 {{
-\t\t\tresult := items[0]
-\t\t\tdata.Id = StringFromAPI(result["id"])
-\t\t\tdiags := &resp.Diagnostics
-\t\t\t{populate}
-\t\t}}
+{list_read}
 \t}}''',
             ipath=item_path, ipparams=item_path_params, id_filters=_filter_params_code('\n\t\t', route='from_item'),
             cpath=collection_path, cpparams=collection_path_params,
             tag=tag, has_list=str(has_list).lower(),
-            items_assign=items_assign,
+            list_read=list_read,
             filter_params=_filter_params_code('\n\t\t', route='from_list'),
             populate='\n\t\t'.join(populate_lines + ['_ = diags']) if populate_lines else '_ = diags',
         )

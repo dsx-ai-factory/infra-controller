@@ -113,6 +113,9 @@ RESOURCE_OVERRIDES = {
     'attestation_profile': {
         'replace_fields': ['site_id'],
     },
+    'attestation_job': {
+        'cursor_list_items': 'jobs',
+    },
 
     # Allocation constraint: nested under allocation
     'allocation_constraint': {
