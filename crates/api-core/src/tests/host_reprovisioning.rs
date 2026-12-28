@@ -70,6 +70,24 @@ fn assert_refused(result: Result<(), tonic::Status>, case: &str) {
     );
 }
 
+async fn listed_request(
+    env: &TestEnv,
+    host: &TestManagedHost,
+) -> rpc::forge::host_reprovisioning_list_response::HostReprovisioningListItem {
+    env.api
+        .list_hosts_waiting_for_reprovisioning(Request::new(HostReprovisioningListRequest {}))
+        .await
+        .unwrap()
+        .into_inner()
+        .hosts
+        .into_iter()
+        .find(|item| item.id.map(|id| id.to_string()) == Some(host.id.to_string()))
+        .expect("the host is listed")
+}
+
+/// The list reports the host request, so every field must match it: first as
+/// queued, then once started and approved. The host has no DPU request, so a
+/// list that read the DPU request would report no start and no approval.
 #[crate::sqlx_test]
 async fn list_returns_the_host_request(db_pool: sqlx::PgPool) {
     let env = create_test_env(db_pool).await;
@@ -77,29 +95,47 @@ async fn list_returns_the_host_request(db_pool: sqlx::PgPool) {
     trigger(&env, &host, Mode::Set, UpdateInitiator::AdminCli)
         .await
         .unwrap();
+    assert!(
+        host.dpu()
+            .db_machine(&env.pool)
+            .await
+            .reprovision_requested
+            .is_none()
+    );
 
-    let hosts = env
-        .api
-        .list_hosts_waiting_for_reprovisioning(Request::new(HostReprovisioningListRequest {}))
-        .await
-        .unwrap()
-        .into_inner()
-        .hosts;
-    let item = hosts
-        .iter()
-        .find(|item| item.id.map(|id| id.to_string()) == Some(host.id.to_string()))
-        .expect("the host is listed");
+    let item = listed_request(&env, &host).await;
     let stored = host
         .host()
         .db_machine(&env.pool)
         .await
         .host_reprovision_requested
         .unwrap();
-
     assert_eq!(item.initiator, "AdminCli");
     assert_eq!(item.requested_at, Some(stored.requested_at.into()));
     assert_eq!(item.initiated_at, None);
     assert!(!item.user_approval_received);
+
+    let mut txn = env.db_txn().await;
+    db::machine::update_host_reprovision_start_time(host.id.as_host_machine_id(), &mut txn)
+        .await
+        .unwrap();
+    db::machine::approve_host_reprovision_request(host.id.as_host_machine_id(), &mut txn)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    let item = listed_request(&env, &host).await;
+    let stored = host
+        .host()
+        .db_machine(&env.pool)
+        .await
+        .host_reprovision_requested
+        .unwrap();
+    let started_at = stored.started_at.expect("the start is recorded");
+    assert_eq!(item.initiator, "AdminCli");
+    assert_eq!(item.requested_at, Some(stored.requested_at.into()));
+    assert_eq!(item.initiated_at, Some(started_at.into()));
+    assert!(item.user_approval_received);
 }
 
 #[crate::sqlx_test]
