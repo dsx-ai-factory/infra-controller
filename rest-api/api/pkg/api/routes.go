@@ -1394,6 +1394,61 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Method:  http.MethodDelete,
 			Handler: apiHandler.NewDeleteTaskRuleHandler(dbSession, tc, scp, cfg),
 		},
+		{
+			Path:    apiPathPrefix + "/task/automation/rule",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAllAutomationRuleHandler(dbSession, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/task/automation/rule",
+			Method:  http.MethodPost,
+			Handler: apiHandler.NewCreateAutomationRuleHandler(dbSession, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/task/automation/rule/binding",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAllAutomationRuleBindingHandler(dbSession, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/task/automation/rule/binding",
+			Method:  http.MethodPost,
+			Handler: apiHandler.NewCreateAutomationRuleBindingHandler(dbSession, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/task/automation/rule/binding",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateAutomationRuleBindingHandler(dbSession, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/task/automation/rule/binding",
+			Method:  http.MethodDelete,
+			Handler: apiHandler.NewDeleteAutomationRuleBindingHandler(dbSession, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/task/automation/rule/rack/:rackId",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetRackAutomationRuleHandler(dbSession, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/task/automation/rule/:ruleId",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAutomationRuleHandler(dbSession, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/task/automation/rule/:ruleId",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateAutomationRuleHandler(dbSession, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/task/automation/rule/:ruleId",
+			Method:  http.MethodDelete,
+			Handler: apiHandler.NewDeleteAutomationRuleHandler(dbSession, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/task/automation/execution",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAllAutomationExecutionHandler(dbSession, scp, cfg),
+		},
 		// Run endpoints (Flow). A run is a phased, policy-gated execution of
 		// one operation across many racks; Flow calls it an operation run.
 		{

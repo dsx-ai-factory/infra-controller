@@ -57,6 +57,8 @@ type APIClient struct {
 
 	AuditAPI *AuditAPIService
 
+	AutomationAPI *AutomationAPIService
+
 	BMCCredentialAPI *BMCCredentialAPIService
 
 	CredentialRotationAPI *CredentialRotationAPIService
@@ -173,6 +175,7 @@ func NewAPIClient(cfg *Configuration) *APIClient {
 	c.AllocationAPI = (*AllocationAPIService)(&c.common)
 	c.AttestationAPI = (*AttestationAPIService)(&c.common)
 	c.AuditAPI = (*AuditAPIService)(&c.common)
+	c.AutomationAPI = (*AutomationAPIService)(&c.common)
 	c.BMCCredentialAPI = (*BMCCredentialAPIService)(&c.common)
 	c.CredentialRotationAPI = (*CredentialRotationAPIService)(&c.common)
 	c.DHCPOptionSetAPI = (*DHCPOptionSetAPIService)(&c.common)

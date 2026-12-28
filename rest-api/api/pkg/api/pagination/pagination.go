@@ -28,6 +28,9 @@ const (
 
 	// ResponseHeaderName describes the header name for the pagination response
 	ResponseHeaderName = "X-Pagination"
+
+	// SkippedCountResponseHeaderName reports records omitted from the current page during response conversion.
+	SkippedCountResponseHeaderName = "X-Skipped-Count"
 )
 
 var (

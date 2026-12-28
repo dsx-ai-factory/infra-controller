@@ -39,6 +39,7 @@ var generatedBodySessionResourceTypes = map[string]struct{}{
 	"health-report-source":          {},
 	"instance-type-machine":         {},
 	"rule":                          {},
+	"automation-rule":               {},
 }
 
 func (terminalGeneratedBodyFormPrompter) Text(label string, required bool) (string, error) {
@@ -488,6 +489,8 @@ func generatedBodyFieldResourceDescriptor(
 	}
 	descriptor := GeneratedPathResourceDescriptor(info.Name, jsonName)
 	descriptor.RegisteredSiteOnly = descriptor.ResourceType == "site" && generatedCommandRequiresRegisteredSite(info)
+	descriptor.BindableRulesOnly = lower == "ruleid" &&
+		(info.Name == "task automation rule binding create" || info.Name == "task automation rule binding update")
 	switch lower {
 	case "ipv4blockid", "ipv6blockid":
 		descriptor.ResourceType = "ip-block"

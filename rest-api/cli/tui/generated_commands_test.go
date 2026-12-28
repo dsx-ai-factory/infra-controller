@@ -808,6 +808,12 @@ func TestCanonicalGeneratedResourceType_NormalizesSelectorKeys(t *testing.T) {
 		"audit entry": {
 			command: "audit get", parameter: "auditEntryId", want: "audit",
 		},
+		"task automation rule": {
+			command: "task automation rule get", parameter: "ruleId", want: "automation-rule",
+		},
+		"other policy family": {
+			command: "other policy get", parameter: "policyId", want: "policy",
+		},
 		"tray component": {
 			command:   "tray firmware-update-trays firmware-update-trays",
 			parameter: "componentIds",
@@ -1391,6 +1397,7 @@ func TestRunGeneratedTUICommand(t *testing.T) {
 		{name: "unpaginated list", run: testGeneratedCommand_UnpaginatedListDoesNotFetchAll},
 		{name: "resource names and API errors", run: testGeneratedCommand_ResolvesNamesAndReturnsAPIErrors},
 		{name: "rule Site selection", run: testGeneratedRuleGet_ResolvesSiteBeforeRule},
+		{name: "task automation rule selectors", run: testRunGeneratedTUICommand_AutomationRules},
 		{name: "rule JSON input", run: testGeneratedRuleCreate_OpaqueJSONPreservesAuthoredSite},
 		{name: "rack and tray Site selection", run: testGeneratedRackAndTrayPaths_SelectSiteBeforeResource},
 		{name: "tray state selectors", run: testGeneratedTrayState_Selectors},
@@ -1961,6 +1968,133 @@ func testGeneratedTrayState_Selectors(t *testing.T) {
 				require.Len(t, requests, 1, "an explicit MAC bypasses inventory-name resolution")
 			}
 			assert.Equal(t, "GET "+path, <-requests)
+		})
+	}
+}
+
+func testRunGeneratedTUICommand_AutomationRules(t *testing.T) {
+	const siteID = "550e8400-e29b-41d4-a716-446655440000"
+	const policyID = "63f1c140-81c9-4711-8c3a-1664aaed2cd9"
+	const secondID = "70e8d05e-4509-4623-a178-3761ce3a3b14"
+	updateBody := `{"siteId":"` + siteID + `","enabled":true}`
+	bindingUpdateBody := `{"siteId":"` + siteID + `","trigger":"HardwareLeak","ruleId":"` + policyID + `","scopeType":"Rack","rackId":"rack-one","expectedRevision":"7"}`
+	bindingBody := `{"siteId":"` + siteID + `","trigger":"HardwareLeak","ruleId":"` + policyID + `","scopeType":"Rack","rackId":"rack-one"}`
+	for _, test := range []struct {
+		name      string
+		command   string
+		args      []string
+		scopeSite string
+		duplicate bool
+		wantID    string
+		body      string
+		binding   bool
+		wantError string
+	}{
+		{name: "select Site before policy", command: "task automation rule get", wantID: policyID},
+		{name: "exact ID among duplicate names in explicit Site", command: "task automation rule get", scopeSite: "old-site", duplicate: true, args: []string{"--site-id", siteID, secondID}, wantID: secondID},
+		{name: "ambiguous policy name", command: "task automation rule get", scopeSite: siteID, duplicate: true, args: []string{"Shared"}, wantError: "ambiguous automation-rule"},
+		{name: "update name resolved in JSON Site", command: "task automation rule update", scopeSite: "old-site", args: []string{"--data", updateBody, "Leakage"}, wantID: policyID, body: updateBody},
+		{name: "Rack binding uses JSON Site before Rack", command: "task automation rule binding create", scopeSite: "old-site", args: []string{"--data", bindingBody}, wantID: policyID, body: bindingBody, binding: true},
+		{name: "Rack binding update preserves revision", command: "task automation rule binding update", scopeSite: "old-site", args: []string{"--data", bindingUpdateBody}, wantID: policyID, body: bindingUpdateBody, binding: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			type request struct {
+				method string
+				path   string
+				query  url.Values
+				body   string
+			}
+			requests := make(chan request, 8)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				requests <- request{r.Method, r.URL.Path, r.URL.Query(), string(body)}
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v2/org/acme/nico/site":
+					_, _ = fmt.Fprintf(w, `[{"id":%q,"name":"Selected Site"}]`, siteID)
+				case "/v2/org/acme/nico/task/automation/rule":
+					assert.Equal(t, siteID, r.URL.Query().Get("siteId"))
+					name := "Leakage"
+					if test.duplicate {
+						name = "Shared"
+					}
+					items := []map[string]any{{"id": policyID, "name": name, "enabled": false, "readOnly": false}}
+					if test.duplicate {
+						items = append(items, map[string]any{"id": secondID, "name": name, "enabled": true, "readOnly": false})
+					}
+					assert.NoError(t, json.NewEncoder(w).Encode(items))
+				case "/v2/org/acme/nico/rack":
+					assert.Equal(t, siteID, r.URL.Query().Get("siteId"))
+					_, _ = io.WriteString(w, `[{"id":"rack-one","name":"Rack One"}]`)
+				case "/v2/org/acme/nico/task/automation/rule/" + policyID, "/v2/org/acme/nico/task/automation/rule/" + secondID:
+					_, _ = fmt.Fprintf(w, `{"id":%q,"name":"Leakage","enabled":true}`, test.wantID)
+				case "/v2/org/acme/nico/task/automation/rule/binding":
+					_, _ = fmt.Fprintf(w, `{"ruleId":%q,"trigger":"HardwareLeak","scopeType":"Rack","rackId":"rack-one"}`, policyID)
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
+			session.Scope.SiteID = test.scopeSite
+			session.Cache.Set("automation-rule", []NamedItem{{ID: "stale-policy", Name: "Leakage"}})
+			session.Cache.Set("rack", []NamedItem{{ID: "stale-rack", Name: "Rack One"}})
+			if test.scopeSite != "" {
+				session.Cache.Set("site", []NamedItem{{ID: siteID, Name: "Selected Site"}, {ID: "old-site", Name: "Old Site"}})
+			}
+			_, err := runSpecializedCommandWithInput(t, "y\n", func() error {
+				return requireTUICommand(t, test.command).Run(session, test.args)
+			})
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+			} else {
+				require.NoError(t, err)
+			}
+			if test.binding {
+				assert.Equal(t, test.scopeSite, session.Scope.SiteID)
+			} else {
+				assert.Equal(t, siteID, session.Scope.SiteID)
+			}
+			var recorded []request
+			for len(requests) > 0 {
+				recorded = append(recorded, <-requests)
+			}
+			if test.wantError != "" {
+				require.Len(t, recorded, 1)
+				assert.Equal(t, "/v2/org/acme/nico/task/automation/rule", recorded[0].path)
+				return
+			}
+			if test.binding {
+				require.Len(t, recorded, 1)
+			} else if test.scopeSite == "" {
+				require.Len(t, recorded, 3)
+				assert.Equal(t, "/v2/org/acme/nico/site", recorded[0].path)
+			} else {
+				require.Len(t, recorded, 2)
+			}
+			last := recorded[len(recorded)-1]
+			if test.binding {
+				method := http.MethodPost
+				if strings.HasSuffix(test.command, " update") {
+					method = http.MethodPatch
+				}
+				assert.Equal(t, method, last.method)
+				assert.Equal(t, "/v2/org/acme/nico/task/automation/rule/binding", last.path)
+			} else {
+				assert.Equal(t, "/v2/org/acme/nico/task/automation/rule/"+test.wantID, last.path)
+			}
+			if test.body != "" {
+				if !test.binding {
+					assert.Equal(t, http.MethodPatch, last.method)
+				}
+				assert.JSONEq(t, test.body, last.body)
+				assert.False(t, last.query.Has("siteId"))
+			} else {
+				assert.Equal(t, http.MethodGet, last.method)
+				assert.Equal(t, siteID, last.query.Get("siteId"))
+			}
 		})
 	}
 }

@@ -5,6 +5,7 @@ package error
 
 import (
 	"go.temporal.io/sdk/temporal"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -100,6 +101,13 @@ func WrapErr(err error) error {
 		case codes.Aborted:
 			return temporal.NewNonRetryableApplicationError(err.Error(), ErrTypeNICoAborted, err)
 		case codes.AlreadyExists:
+			// Preserve public resource identity through Temporal's error serialization.
+			for _, detail := range status.Details() {
+				resource, ok := detail.(*errdetails.ResourceInfo)
+				if ok {
+					return temporal.NewNonRetryableApplicationError(err.Error(), ErrTypeNICoAlreadyExists, err, resource)
+				}
+			}
 			return temporal.NewNonRetryableApplicationError(err.Error(), ErrTypeNICoAlreadyExists, err)
 		case codes.FailedPrecondition:
 			return temporal.NewNonRetryableApplicationError(err.Error(), ErrTypeNICoFailedPrecondition, err)

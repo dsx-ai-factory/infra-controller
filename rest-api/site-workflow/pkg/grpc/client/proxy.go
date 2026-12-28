@@ -65,8 +65,9 @@ func (cc *CoreGrpcClient) InvokeJSON(ctx context.Context, method string, reqJSON
 
 // InvokeJSON proxies a unary v1.Flow call: it transcodes reqJSON (protojson)
 // into the request message for method, invokes it on the Flow connection, and
-// returns the protojson-encoded response. An empty reqJSON is treated as the
-// zero-valued request message.
+// returns the protojson-encoded response with numeric enums so older REST
+// descriptors retain unrecognized list entries. An empty reqJSON is treated
+// as the zero-valued request message.
 func (fg *FlowGrpcClient) InvokeJSON(ctx context.Context, method string, reqJSON []byte) ([]byte, error) {
 	return invokeProxyJSONConn(ctx, fg.conn, grpcproxy.Flow, method, reqJSON)
 }
@@ -93,7 +94,10 @@ func invokeProxyJSONConn(ctx context.Context, conn grpc.ClientConnInterface, bac
 		return nil, invokeErr
 	}
 
-	respJSON, err := protojson.Marshal(out)
+	// DiscardUnknown drops unrecognized enum names from repeated fields.
+	// Numeric enum values survive decoding with older REST descriptors.
+	marshalOptions := protojson.MarshalOptions{UseEnumNumbers: backend.ServiceName == grpcproxy.Flow.ServiceName}
+	respJSON, err := marshalOptions.Marshal(out)
 	if err != nil {
 		return nil, fmt.Errorf("encode response for %q: %w", md.Name(), err)
 	}

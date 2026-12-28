@@ -170,6 +170,17 @@ var reservedBodyFlagNames = map[string]bool{
 // commandPathAliases adds concise aliases for generated commands. The original
 // generated paths remain available for compatibility.
 var commandPathAliases = map[string][]string{
+	"get-all-automation-rule":                           {"task", "automation", "rule", "list"},
+	"create-automation-rule":                            {"task", "automation", "rule", "create"},
+	"get-automation-rule":                               {"task", "automation", "rule", "get"},
+	"update-automation-rule":                            {"task", "automation", "rule", "update"},
+	"delete-automation-rule":                            {"task", "automation", "rule", "delete"},
+	"get-all-automation-rule-binding":                   {"task", "automation", "rule", "binding", "list"},
+	"create-automation-rule-binding":                    {"task", "automation", "rule", "binding", "create"},
+	"update-automation-rule-binding":                    {"task", "automation", "rule", "binding", "update"},
+	"delete-automation-rule-binding":                    {"task", "automation", "rule", "binding", "delete"},
+	"get-rack-automation-rule":                          {"task", "automation", "rule", "rack", "get"},
+	"get-all-automation-execution":                      {"task", "automation", "execution", "list"},
 	"get-machine-spectrumx-multiplane":                  {"machine", "spectrumx-multiplane", "get"},
 	"update-machine-spectrumx-multiplane":               {"machine", "spectrumx-multiplane", "update"},
 	"bringup-rack":                                      {"rack", "bringup"},
@@ -651,7 +662,9 @@ func detectPrimaryResource(ops []resolvedOp) string {
 	best := ""
 	bestCount := 0
 	for suffix, count := range counts {
-		if count > bestCount || (count == bestCount && len(suffix) < len(best)) {
+		// Equal-count, equal-length resources must not let map iteration choose
+		// different command paths on each invocation.
+		if count > bestCount || (count == bestCount && (len(suffix) < len(best) || (len(suffix) == len(best) && suffix < best))) {
 			bestCount = count
 			best = suffix
 		}
@@ -1323,6 +1336,8 @@ func buildRequestBody(c *cli.Context, bodyFields []bodyField) ([]byte, error) {
 	return json.Marshal(obj)
 }
 
+const skippedCountHeader = "X-Skipped-Count"
+
 type paginationHeader struct {
 	PageNumber int `json:"pageNumber"`
 	PageSize   int `json:"pageSize"`
@@ -1342,6 +1357,11 @@ func parsePaginationHeader(headers http.Header) *paginationHeader {
 }
 
 func printPaginationSummary(headers http.Header) {
+	skipped := headers.Get(skippedCountHeader)
+	if skipped != "" && skipped != "0" {
+		fmt.Fprintf(os.Stderr, "Skipped %s execution records that could not be converted.\n", skipped)
+	}
+
 	h := parsePaginationHeader(headers)
 	if h == nil {
 		return
@@ -1370,6 +1390,7 @@ func fetchAllPages(client *Client, method, path string, pathParams map[string]st
 
 	allItems := make([]json.RawMessage, 0)
 	totalFromHeader := 0
+	skippedRecords := false
 
 	for {
 		queryParams.Set("pageNumber", strconv.Itoa(pageNumber))
@@ -1381,21 +1402,28 @@ func fetchAllPages(client *Client, method, path string, pathParams map[string]st
 
 		var pageItems []json.RawMessage
 		if len(respBody) > 0 {
-			if err := json.Unmarshal(respBody, &pageItems); err != nil {
+			err = json.Unmarshal(respBody, &pageItems)
+			if err != nil {
 				return formatOutputWithOperation(respBody, outputFormat, operationID)
 			}
 		}
 		allItems = append(allItems, pageItems...)
+		skipped := respHeaders.Get(skippedCountHeader)
+		if skipped != "" && skipped != "0" {
+			skippedRecords = true
+			fmt.Fprintf(os.Stderr, "Page %d: skipped %s execution records that could not be converted.\n", pageNumber, skipped)
+		}
 
 		h := parsePaginationHeader(respHeaders)
 		if h != nil {
 			totalFromHeader = h.Total
 		}
 
-		if h != nil && h.Total > 0 && len(allItems) >= h.Total {
-			break
-		}
-		if len(pageItems) < maxPageSize {
+		if h != nil && h.PageSize > 0 {
+			if pageNumber*h.PageSize >= h.Total {
+				break
+			}
+		} else if len(pageItems) < maxPageSize {
 			break
 		}
 
@@ -1406,7 +1434,9 @@ func fetchAllPages(client *Client, method, path string, pathParams map[string]st
 		}
 	}
 
-	if totalFromHeader > 0 {
+	if skippedRecords {
+		fmt.Fprintf(os.Stderr, "Fetched %d items from %d matching records. Some execution records were skipped.\n", len(allItems), totalFromHeader)
+	} else if totalFromHeader > 0 {
 		fmt.Fprintf(os.Stderr, "Fetched all %d items\n", totalFromHeader)
 	} else {
 		fmt.Fprintf(os.Stderr, "Fetched %d items\n", len(allItems))

@@ -18,7 +18,7 @@ func CORS() echo.MiddlewareFunc {
 		MaxAge:           86400,
 		AllowMethods:     []string{"POST", "GET", "PUT", "DELETE", "PATCH", "HEAD"},
 		AllowHeaders:     []string{"*"},
-		ExposeHeaders:    []string{"Content-Length", pagination.ResponseHeaderName},
+		ExposeHeaders:    []string{"Content-Length", pagination.ResponseHeaderName, pagination.SkippedCountResponseHeaderName},
 		AllowCredentials: true,
 	})
 }
