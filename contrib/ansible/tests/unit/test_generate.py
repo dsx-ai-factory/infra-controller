@@ -4,6 +4,7 @@
 import os
 import re
 import sys
+from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
@@ -591,9 +592,11 @@ class TestSpecContractConformance:
                 source = f.read()
             config_match = re.search(r'RESOURCE_CONFIG = (\{.*?\})\n\n', source, re.DOTALL)
             spec_match = re.search(r'ARGUMENT_SPEC = (dict\(.*?\))\n\n', source, re.DOTALL)
+            return_match = re.search(r"RETURN = r'''(.*?)'''", source, re.DOTALL)
             modules[filename[:-3]] = {
                 'config': eval(config_match.group(1)) if config_match else None,
                 'arg_spec': eval(spec_match.group(1)) if spec_match else None,
+                'return_doc': yaml.safe_load(return_match.group(1)) if return_match else None,
             }
         return modules
 
@@ -622,6 +625,93 @@ class TestSpecContractConformance:
                     '%s offers waiting but its item path has no GET' % module_name
                 )
                 assert 'wait' not in (module['arg_spec'] or {}), module_name
+
+    def test_object_list_requests_keep_cursor_query(self, generated_modules):
+        """Object collection GETs are one request, with their own query.
+
+        Coverage and live machine status have no page. Job and fleet pages
+        keep pageToken and must not gain pageNumber.
+        """
+        plugins = os.path.join(os.path.dirname(__file__), '..', '..', 'plugins')
+        if plugins not in sys.path:
+            sys.path.insert(0, plugins)
+        from module_utils.resource import InfoResource
+
+        cases = {
+            'attestation_coverage_info': {
+                'params': {'site_id': 'site-1'},
+                'prefix': '/v2/org/test-org/nico/attestation/coverage?',
+                'present': ['siteId=site-1'],
+                'absent': ['pageNumber', 'pageToken', 'pageSize'],
+                'reply': {'entries': [], 'anyProfileMode': None},
+                'result': {'entries': [], 'any_profile_mode': None},
+            },
+            'attestation_job_info': {
+                'params': {
+                    'site_id': 'site-1', 'status': 'Passed', 'page_size': 10,
+                    'page_token': 'abc+1', 'order_by': 'JOB_ID_ASC',
+                },
+                'prefix': '/v2/org/test-org/nico/attestation/job?',
+                'present': [
+                    'siteId=site-1', 'status=Passed', 'pageSize=10',
+                    'pageToken=abc%2B1', 'orderBy=JOB_ID_ASC',
+                ],
+                'absent': ['pageNumber'],
+                'reply': {'jobs': [], 'nextPageToken': 'abc+2'},
+                'result': {'jobs': [], 'next_page_token': 'abc+2'},
+            },
+            'attestation_status_info': {
+                'params': {
+                    'site_id': 'site-1', 'status': 'Failed', 'machine_type': 'Host',
+                    'page_size': 5, 'page_token': 'tok', 'order_by': 'MACHINE_ID_ASC',
+                },
+                'prefix': '/v2/org/test-org/nico/attestation/status?',
+                'present': [
+                    'siteId=site-1', 'status=Failed', 'machineType=Host',
+                    'pageSize=5', 'pageToken=tok', 'orderBy=MACHINE_ID_ASC',
+                ],
+                'absent': ['pageNumber'],
+                'reply': {'statuses': [], 'nextPageToken': 'tok2'},
+                'result': {'statuses': [], 'next_page_token': 'tok2'},
+            },
+            'machine_attestation_status_info': {
+                'params': {'machine_id': 'm1', 'redfish_timeout_secs': 30},
+                'prefix': '/v2/org/test-org/nico/machine/m1/attestation/status?',
+                'present': ['redfishTimeoutSecs=30'],
+                'absent': ['pageNumber', 'pageToken', 'pageSize'],
+                'reply': {'machineId': 'm1', 'attestationStatus': 'Passed'},
+                'result': {'machine_id': 'm1', 'attestation_status': 'Passed'},
+            },
+        }
+        for module_name, case in cases.items():
+            contract = generated_modules[module_name]
+            config = contract['config']
+            assert config['list_is_object'] is True, module_name
+            assert 'page_number' not in config['filter_fields']
+            module = MagicMock()
+            module.params = dict(case['params'], id=None, org='test-org')
+            module.argument_spec = {}
+            client = MagicMock()
+            client.org = 'test-org'
+            client.get.return_value = case['reply']
+            with patch('module_utils.resource.NicoClient', return_value=client):
+                InfoResource(module, config).run()
+            client.list_all.assert_not_called()
+            client.get.assert_called_once()
+            path = client.get.call_args[0][0]
+            assert path.startswith(case['prefix']), path
+            for part in case['present']:
+                assert part in path, (module_name, path)
+            for part in case['absent']:
+                assert part not in path, (module_name, path)
+            module.exit_json.assert_called_once_with(changed=False, resource=case['result'])
+            assert set(contract['return_doc']) == {'resource'}, module_name
+            assert contract['return_doc']['resource']['returned'] == 'always', module_name
+
+    def test_existing_object_info_module_keeps_list_contract(self, generated_modules):
+        contract = generated_modules['credential_rotation_info']
+        assert not contract['config'].get('list_is_object', False)
+        assert contract['return_doc']['resources']['type'] == 'list'
 
     def test_info_id_lookup_only_with_item_get(self, generated_modules, resource_infos):
         """An info module's id lookup requires a GET on the item path.

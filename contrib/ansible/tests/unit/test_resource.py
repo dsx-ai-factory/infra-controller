@@ -1060,6 +1060,37 @@ class TestInfoResource:
         assert call_kwargs['resources'][0]['site_id'] == 'site-1'
 
     @patch('module_utils.resource.NicoClient')
+    def test_object_list_is_one_get(self, MockClient):
+        """A cursor page is one GET. list_all would add pageNumber and 400."""
+        config = {
+            'resource_path': '/v2/org/{org}/nico/attestation/job',
+            'filter_fields': ['site_id', 'status', 'page_size', 'page_token', 'order_by'],
+            'list_is_object': True,
+        }
+        module = make_module(
+            site_id='site-1', status='Passed', page_size=10,
+            page_token='abc+1', order_by='JOB_ID_ASC', id=None,
+        )
+        client = MockClient.return_value
+        client.org = 'test-org'
+        client.get.return_value = {'jobs': [], 'nextPageToken': 'next'}
+
+        InfoResource(module, config).run()
+
+        client.list_all.assert_not_called()
+        path = client.get.call_args[0][0]
+        assert path.startswith('/v2/org/test-org/nico/attestation/job?')
+        assert 'pageNumber' not in path
+        assert 'siteId=site-1' in path
+        assert 'status=Passed' in path
+        assert 'pageSize=10' in path
+        assert 'pageToken=abc%2B1' in path
+        assert 'orderBy=JOB_ID_ASC' in path
+        result = module.exit_json.call_args[1]['resource']
+        assert result['next_page_token'] == 'next'
+        assert result['jobs'] == []
+
+    @patch('module_utils.resource.NicoClient')
     def test_get_not_found(self, MockClient):
         config = {
             'resource_path': '/v2/org/{org}/nico/vpc',

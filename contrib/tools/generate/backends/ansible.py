@@ -692,8 +692,14 @@ def generate_examples(module_name, tag, is_info=False, is_batch=False, has_creat
     return '\n'.join(lines)
 
 
-def generate_return_doc(response_schema, spec, is_info=False, is_batch=False):
+def generate_return_doc(response_schema, spec, is_info=False, is_batch=False, list_is_object=False):
     """Generate RETURN documentation string."""
+    if is_info and list_is_object:
+        return textwrap.dedent('''\
+            resource:
+                description: Object returned by the request. Cursor pages include C(next_page_token).
+                type: dict
+                returned: always''')
     if is_info:
         return textwrap.dedent('''\
             resources:
@@ -1197,8 +1203,30 @@ def generate_info_module(resource_info, spec, overrides, version_added=None):
         )
         arg_spec['id'] = {'type': 'str', 'description': id_description}
 
+    # A collection GET that returns one object (a coverage report, or a
+    # cursor page of jobs) is not a numbered list. pageSize, orderBy, and
+    # pageToken are that response's own query, so they stay on the module.
+    # analyze_resource drops pageSize and orderBy because numbered lists
+    # inject them; pageNumber stays dropped because these routes reject it.
+    query_params = list(resource_info.get('list_query_params', []))
+    list_schema = resource_info.get('list_response_schema') or {}
+    list_is_object = overrides.get('list_is_object', False) and list_schema.get('type') == 'object'
+    if list_is_object:
+        seen_names = {param.get('name') for param in query_params}
+        collection_get = (spec.get('paths', {}).get(
+            resource_info.get('collection_path') or '', {},
+        ).get('get') or {})
+        for param in collection_get.get('parameters', []):
+            name = param.get('name', '')
+            if (param.get('in') != 'query' or name in seen_names
+                    or name in ('pageNumber', 'includeRelation')):
+                continue
+            if name in ('pageSize', 'orderBy', 'pageToken'):
+                query_params.append(param)
+                seen_names.add(name)
+
     filter_fields = []
-    for param in resource_info.get('list_query_params', []):
+    for param in query_params:
         param_name = param.get('name', '')
         snake_name = camel_to_snake(param_name)
         param_schema = param.get('schema', {})
@@ -1242,6 +1270,8 @@ def generate_info_module(resource_info, spec, overrides, version_added=None):
         'filter_fields': filter_fields,
         'item_filter_fields': item_filter_fields,
     }
+    if list_is_object:
+        resource_config['list_is_object'] = True
 
     arg_spec_str = format_argument_spec(arg_spec)
     resource_config_str = format_resource_config(resource_config)
@@ -1262,7 +1292,9 @@ def generate_info_module(resource_info, spec, overrides, version_added=None):
         get_example_name=get_example_name,
         id_placeholder=id_placeholder,
     )
-    return_str = generate_return_doc(resource_info.get('response_schema'), spec, is_info=True)
+    return_str = generate_return_doc(
+        resource_info.get('response_schema'), spec, is_info=True, list_is_object=list_is_object,
+    )
 
     code = '''\
 #!/usr/bin/python

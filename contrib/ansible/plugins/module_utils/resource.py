@@ -703,6 +703,7 @@ class InfoResource(object):
         self.id_param = config.get('id_param', 'id')
         self.filter_fields = config.get('filter_fields', [])
         self.item_filter_fields = config.get('item_filter_fields', [])
+        self.list_is_object = config.get('list_is_object', False)
 
     def run(self):
         params = self.module.params
@@ -772,6 +773,23 @@ class InfoResource(object):
                 self.resource_path, params, self.client.org,
             )
             _assert_path_resolved(self.module, collection_path)
+            if self.list_is_object:
+                # The collection GET returns one object, including a cursor
+                # page. A numbered list_all would send pageNumber and 400.
+                if query_params:
+                    from urllib.parse import urlencode
+                    collection_path = '%s?%s' % (
+                        collection_path, urlencode(query_params, doseq=True),
+                    )
+                result = self.client.get(collection_path)
+                if result is None:
+                    self.module.fail_json(msg='Resource not found')
+                    return
+                self.module.exit_json(
+                    changed=False,
+                    resource=convert_keys(result, camel_to_snake, self.opaque_fields),
+                )
+                return
             results = self.client.list_all(collection_path, params=query_params)
             self.module.exit_json(
                 changed=False,
