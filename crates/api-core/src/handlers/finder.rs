@@ -141,6 +141,14 @@ pub(crate) async fn identify_serial(
     crate::api::log_request_data(&request);
     let req = request.into_inner();
 
+    // A blank serial would match every machine in the non-exact search, and the
+    // caller would get an arbitrary one back.
+    if req.serial_number.trim().is_empty() {
+        return Err(
+            CarbideError::InvalidArgument("serial number missing from query".to_string()).into(),
+        );
+    }
+
     let machine_ids = if req.exact {
         db::machine_topology::find_by_serial(&api.database_connection, &req.serial_number).await?
     } else {

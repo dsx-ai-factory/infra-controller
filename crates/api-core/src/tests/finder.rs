@@ -678,3 +678,31 @@ async fn test_static_data_ip_finder(db_pool: sqlx::PgPool) -> Result<(), eyre::R
 
     Ok(())
 }
+
+/// A blank serial is refused rather than matching every machine. How the
+/// non-exact search matches its text is covered by `find_freetext`'s own test.
+#[crate::sqlx_test]
+async fn test_identify_serial_rejects_blank(db_pool: sqlx::PgPool) -> Result<(), eyre::Report> {
+    let env = create_test_env(db_pool.clone()).await;
+    create_managed_host_with_config(&env, ManagedHostConfig::default()).await;
+
+    for serial_number in ["", "   "] {
+        for exact in [false, true] {
+            let status = env
+                .api
+                .identify_serial(tonic::Request::new(rpc::forge::IdentifySerialRequest {
+                    serial_number: serial_number.to_string(),
+                    exact,
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                status.code(),
+                tonic::Code::InvalidArgument,
+                "{serial_number:?} exact={exact}: {status:?}"
+            );
+        }
+    }
+
+    Ok(())
+}
