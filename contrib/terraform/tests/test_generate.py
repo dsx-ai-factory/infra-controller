@@ -572,6 +572,44 @@ class TestGenerate:
         name_attrs = code.split('"name": schema.StringAttribute{')[1].split('},')[0]
         assert 'RequiresReplace' not in name_attrs
 
+    def test_attestation_profile_site_id_forces_replacement(self, tmp_path):
+        """An attestation profile's site_id selects the site client. Changing
+        it must plan a replacement, while name stays an in-place update.
+        """
+        spec = _spec()
+        spec['paths']['/v2/org/{org}/nico/attestation/profile/{id}'] = {
+            'get': _resp(['Attestation'], _obj({'id': {'type': 'string'}, 'name': {'type': 'string'}})),
+            'patch': {
+                'tags': ['Attestation'],
+                'requestBody': {'content': {'application/json': {'schema': _obj(
+                    {'name': {'type': 'string'}, 'siteId': {'type': 'string'}},
+                )}}},
+                'responses': {'200': {'content': {'application/json': {'schema': _obj(
+                    {'id': {'type': 'string'}, 'name': {'type': 'string'}},
+                )}}}},
+            },
+            'delete': {'tags': ['Attestation'], 'responses': {'204': {}}},
+        }
+        spec['paths']['/v2/org/{org}/nico/attestation/profile'] = {
+            'get': _resp(['Attestation'], {'type': 'array', 'items': _obj({'id': {'type': 'string'}})}),
+            'post': {
+                'tags': ['Attestation'],
+                'requestBody': {'content': {'application/json': {'schema': _obj(
+                    {'name': {'type': 'string'}, 'siteId': {'type': 'string'}}, required=['name', 'siteId'],
+                )}}},
+                'responses': {'201': {'content': {'application/json': {'schema': _obj(
+                    {'id': {'type': 'string'}},
+                )}}}},
+            },
+        }
+        root, out, generated = self._run(tmp_path, spec)
+        with open(os.path.join(out, 'resource_attestation_profile.go')) as f:
+            code = f.read()
+        attrs = code.split('"site_id": schema.StringAttribute{')[1].split('},')[0]
+        assert 'RequiresReplace' in attrs
+        name_attrs = code.split('"name": schema.StringAttribute{')[1].split('},')[0]
+        assert 'RequiresReplace' not in name_attrs
+
     def test_import_id_validated_before_state_write(self, tmp_path):
         """A wrong-arity composite import ID must produce a diagnostic, not
         a panic on a missing component.
