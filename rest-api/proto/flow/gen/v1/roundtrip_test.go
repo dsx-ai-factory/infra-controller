@@ -48,3 +48,47 @@ func TestDecommissionRackRequest_MarshalRoundTrip(t *testing.T) {
 	assert.Equal(t, flow.ConflictStrategy_CONFLICT_STRATEGY_REJECT, roundTripped.GetQueueOptions().GetConflictStrategy())
 	assert.Equal(t, "rule-uuid-5678", roundTripped.GetRuleId().GetId())
 }
+
+func TestGetEffectiveEventRuleRequest_MarshalRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		request    *flow.GetEffectiveEventRuleRequest
+		externalID string
+	}{
+		{
+			name: "canonical Rack UUID",
+			request: &flow.GetEffectiveEventRuleRequest{
+				Target: &flow.GetEffectiveEventRuleRequest_RackId{RackId: &flow.UUID{Id: "11111111-1111-4111-8111-111111111111"}},
+			},
+		},
+		{
+			name: "external Rack ID", externalID: "rack-17",
+			request: &flow.GetEffectiveEventRuleRequest{
+				Target: &flow.GetEffectiveEventRuleRequest_RackExternalId{RackExternalId: "rack-17"},
+			},
+		},
+		{
+			name: "UUID-shaped external ID", externalID: "22222222-2222-4222-8222-222222222222",
+			request: &flow.GetEffectiveEventRuleRequest{
+				Target: &flow.GetEffectiveEventRuleRequest_RackExternalId{RackExternalId: "22222222-2222-4222-8222-222222222222"},
+			},
+		},
+		{
+			name: "empty external ID retains target presence",
+			request: &flow.GetEffectiveEventRuleRequest{
+				Target: &flow.GetEffectiveEventRuleRequest_RackExternalId{},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.request.EventType = "hardware.leak.detected"
+			wire, err := proto.Marshal(tc.request)
+			require.NoError(t, err)
+			var decoded flow.GetEffectiveEventRuleRequest
+			require.NoError(t, proto.Unmarshal(wire, &decoded))
+			require.True(t, proto.Equal(tc.request, &decoded))
+			require.IsType(t, tc.request.GetTarget(), decoded.GetTarget())
+			require.Equal(t, tc.externalID, decoded.GetRackExternalId())
+		})
+	}
+}
