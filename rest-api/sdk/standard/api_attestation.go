@@ -47,6 +47,8 @@ CreateAttestationJobAction Trigger Attestation Job Action
 
 Request that every retained device entry of the job, across every Machine the job covers, end as `Waived` (`action` `Waive`) or `Failed` (`action` `Fail`). Unfinished devices finish after BMC cleanup. Completed devices keep their historical `phase`, while the latest waive or fail request decides the effective result; the request is recorded in each device's `cancellationTarget` and `cancellationRequestedAt`.
 
+If the reply is lost or the request times out, read the job and check each device's `cancellationTarget` before sending another action. A retry can override a decision made by another operator. Avoid automatic retries and confirm the intended outcome with the job owner if a different action is recorded.
+
 Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
@@ -165,6 +167,17 @@ func (a *AttestationAPIService) CreateAttestationJobActionExecute(r ApiCreateAtt
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 500 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 504 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {

@@ -2522,6 +2522,8 @@ paths:
       description: |-
         Request that every retained device entry of the job, across every Machine the job covers, end as `Waived` (`action` `Waive`) or `Failed` (`action` `Fail`). Unfinished devices finish after BMC cleanup. Completed devices keep their historical `phase`, while the latest waive or fail request decides the effective result; the request is recorded in each device's `cancellationTarget` and `cancellationRequestedAt`.
 
+        If the reply is lost or the request times out, read the job and check each device's `cancellationTarget` before sending another action. A retry can override a decision made by another operator. Avoid automatic retries and confirm the intended outcome with the job owner if a different action is recorded.
+
         Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
       requestBody:
         required: true
@@ -2550,6 +2552,9 @@ paths:
         '500':
           description: 'Unexpected failure.'
           $ref: '#/components/responses/GenericHttpError'
+        '504':
+          description: 'The request timed out. The Site may already have recorded the action.'
+          $ref: '#/components/responses/GatewayTimeoutError'
   '/v2/org/{org}/nico/attestation/status':
     parameters:
       - schema:
