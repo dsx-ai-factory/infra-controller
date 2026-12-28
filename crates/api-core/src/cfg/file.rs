@@ -4149,11 +4149,11 @@ impl CarbideConfig {
         conf.svpc_enabled
     }
 
-    /// Whether partial-multiplane maintenance is enabled for this site; defaults to true.
+    /// Whether partial-multiplane maintenance is enabled for this site; defaults to false.
     pub fn is_partial_multiplane_enabled(&self) -> bool {
         self.ewethers_config
             .as_ref()
-            .is_none_or(|config| config.partial_multiplane == PartialMultiplane::Enabled)
+            .is_some_and(|config| config.partial_multiplane == PartialMultiplane::Enabled)
     }
 
     pub fn is_astra_enabled(&self) -> bool {
@@ -9036,8 +9036,12 @@ enabled = true
 
     #[test]
     fn deserialize_dpa_config() {
+        let mut site_config = crate::test_support::default_config::get();
+        site_config.ewethers_config = None;
+        assert!(!site_config.is_partial_multiplane_enabled());
+
         for (setting, expected) in [
-            ("", PartialMultiplane::Enabled),
+            ("", PartialMultiplane::Disabled),
             ("partial-multiplane=\"enabled\"", PartialMultiplane::Enabled),
             (
                 "partial-multiplane=\"disabled\"",
@@ -9049,6 +9053,11 @@ enabled = true
                 .extract()
                 .unwrap();
             assert_eq!(config.partial_multiplane, expected);
+            site_config.ewethers_config = Some(config);
+            assert_eq!(
+                site_config.is_partial_multiplane_enabled(),
+                expected == PartialMultiplane::Enabled,
+            );
         }
         assert!(
             Figment::new()

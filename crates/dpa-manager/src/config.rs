@@ -244,9 +244,9 @@ impl Default for AstraConfig {
 #[serde(rename_all = "lowercase")]
 pub enum PartialMultiplane {
     /// Initialize planes in maintenance mode during provisioning.
-    #[default]
     Enabled,
     /// Skip maintenance initialization during provisioning. Runtime maintenance is unaffected.
+    #[default]
     Disabled,
 }
 
@@ -270,8 +270,8 @@ pub struct EwEthersConfig {
     #[serde(default)]
     pub astra_enabled: bool,
 
-    /// Initialize newly provisioned Astra planes in maintenance mode when `enabled` (default).
-    /// `disabled` skips initialization without restricting runtime requests or observations.
+    /// Initialize newly provisioned Astra planes in maintenance mode when `enabled`.
+    /// Defaults to `disabled`, skipping initialization without restricting runtime requests or observations.
     #[serde(default, rename = "partial-multiplane")]
     pub partial_multiplane: PartialMultiplane,
 
