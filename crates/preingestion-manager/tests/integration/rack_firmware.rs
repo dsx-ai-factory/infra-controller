@@ -223,6 +223,9 @@ async fn compute_submission_is_device_scoped_and_resumes_polling(
         &[addresses[1]],
         PreingestionState::RecheckVersionsAfterFailure {
             reason: "previous inventory check failed".to_string(),
+            retry_count: 0,
+            upgrade_type: None,
+            final_version: None,
         },
         txn.as_mut(),
     )
@@ -711,7 +714,7 @@ async fn expected_switch_skips_compute_firmware(
 
     assert!(matches!(
         endpoint(&pool, bmc_ip).await.preingestion_state,
-        PreingestionState::UpgradeFirmwareWait { .. }
+        PreingestionState::UpgradeFirmwareWait(_)
     ));
 
     Ok(())
