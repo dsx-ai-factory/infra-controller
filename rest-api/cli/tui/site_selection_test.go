@@ -106,7 +106,7 @@ func TestRequireRegisteredSiteScope(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			session := NewSession(nil, "acme", "")
-			session.Cache.Set("site", []NamedItem{
+			sites := []NamedItem{
 				{
 					ID:     "pending",
 					Status: "Pending",
@@ -115,17 +115,25 @@ func TestRequireRegisteredSiteScope(t *testing.T) {
 					ID:     "registered",
 					Status: "Registered",
 				},
+			}
+			session.Cache.Set("site", sites)
+			fetches := 0
+			session.Resolver.RegisterFetcher("site", func(context.Context) ([]NamedItem, error) {
+				fetches++
+				return sites, nil
 			})
 			session.Scope.SiteID = test.scope
 			id, err := requireRegisteredSiteScope(session, "Select a site.")
 			if test.wantError {
 				require.ErrorContains(t, err, "not in Registered state")
 				assert.Equal(t, test.scope, session.Scope.SiteID)
+				assert.Equal(t, 1, fetches)
 				return
 			}
 			require.NoError(t, err)
 			assert.Equal(t, "registered", id)
 			assert.Equal(t, id, session.Scope.SiteID)
+			assert.Zero(t, fetches)
 		})
 	}
 }
@@ -407,12 +415,13 @@ func TestGeneratedBodySiteSelection(t *testing.T) {
 func testRunGeneratedTUICommand_RegisteredSites(t *testing.T) {
 	t.Helper()
 	for _, test := range []struct {
-		name      string
-		command   string
-		args      []string
-		scope     string
-		fileBody  string
-		wantError bool
+		name        string
+		command     string
+		args        []string
+		scope       string
+		fileBody    string
+		cachedSites []NamedItem
+		wantError   bool
 	}{
 		{
 			name:      "explicit pending flag",
@@ -481,6 +490,12 @@ func testRunGeneratedTUICommand_RegisteredSites(t *testing.T) {
 			wantError: true,
 		},
 		{
+			name:        "attestation read refreshes a newly registered site",
+			command:     "attestation coverage get",
+			args:        []string{"--site-id", "registered"},
+			cachedSites: []NamedItem{{ID: "registered", Status: "Pending"}},
+		},
+		{
 			name:      "attestation job action with pending body site",
 			command:   "attestation job action",
 			args:      []string{"--data", `{"siteId":"pending","action":"Waive"}`, "4f0c6f0e-7f1d-4a43-9a52-6a1f6f4c0b11"},
@@ -493,21 +508,31 @@ func testRunGeneratedTUICommand_RegisteredSites(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			mutations := 0
+			requests := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				if request.Method == http.MethodGet {
-					assert.Equal(t, "/v2/org/acme/nico/site", request.URL.Path)
+				switch request.URL.Path {
+				case "/v2/org/acme/nico/site":
+					assert.Equal(t, http.MethodGet, request.Method)
 					_, _ = io.WriteString(w, `[{"id":"registered","name":"registered","status":"Registered"},{"id":"pending","name":"pending","status":"Pending"}]`)
-					return
+				case "/v2/org/acme/nico/attestation/coverage":
+					requests++
+					assert.Equal(t, http.MethodGet, request.Method)
+					assert.Equal(t, "registered", request.URL.Query().Get("siteId"))
+					_, _ = io.WriteString(w, `{"entries":[],"anyProfileMode":null}`)
+				default:
+					requests++
+					assert.NotEqual(t, http.MethodGet, request.Method)
+					w.WriteHeader(http.StatusCreated)
+					_, _ = io.WriteString(w, `{"id":"created"}`)
 				}
-				mutations++
-				w.WriteHeader(http.StatusCreated)
-				_, _ = io.WriteString(w, `{"id":"created"}`)
 			}))
 			defer server.Close()
 			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
 			session.Scope.SiteID = test.scope
+			if test.cachedSites != nil {
+				session.Cache.Set("site", test.cachedSites)
+			}
 			command := test.command
 			if command == "" {
 				command = "expected-switch create"
@@ -523,10 +548,10 @@ func testRunGeneratedTUICommand_RegisteredSites(t *testing.T) {
 			})
 			if test.wantError {
 				require.ErrorContains(t, err, "not in Registered state")
-				assert.Zero(t, mutations)
+				assert.Zero(t, requests)
 			} else {
 				require.NoError(t, err)
-				assert.Equal(t, 1, mutations)
+				assert.Equal(t, 1, requests)
 			}
 		})
 	}

@@ -44,20 +44,31 @@ func validateRegisteredSiteIDs(s *Session, ctx context.Context, ids []string) er
 	if len(ids) == 0 {
 		return nil
 	}
-	sites, err := registeredSiteItems(s, ctx)
-	if err != nil {
-		return err
-	}
-	registered := make(map[string]bool, len(sites))
-	for _, site := range sites {
-		registered[strings.ToLower(site.ID)] = true
-	}
-	for _, id := range ids {
-		if !registered[strings.ToLower(id)] {
-			return fmt.Errorf("site %q is unavailable or not in Registered state", id)
+	check := func() error {
+		sites, err := registeredSiteItems(s, ctx)
+		if err != nil {
+			return err
 		}
+		registered := make(map[string]bool, len(sites))
+		for _, site := range sites {
+			registered[strings.ToLower(site.ID)] = true
+		}
+		for _, id := range ids {
+			if !registered[strings.ToLower(id)] {
+				return fmt.Errorf("site %q is unavailable or not in Registered state", id)
+			}
+		}
+		return nil
 	}
-	return nil
+
+	usedCache := s.Resolver.cache.Get("site") != nil
+	err := check()
+	if err != nil && usedCache {
+		// A Site can become Registered while the session cache is still valid.
+		s.Resolver.cache.Invalidate("site")
+		return check()
+	}
+	return err
 }
 
 func requireRegisteredSiteScope(s *Session, missingSitePrompt string) (string, error) {
