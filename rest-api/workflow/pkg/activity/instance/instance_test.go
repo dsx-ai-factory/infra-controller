@@ -5615,6 +5615,36 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			},
 		},
 		{
+			// The metadata sync would push stored labels back to the Site, and a stale pending
+			// update would make inventory record an update the Site never applied.
+			name: "undeleted Instance clears stored labels and pending update the Site does not report",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				softDeleteStaleInstance(t, ctx, dbSession, f)
+				_, err := dbSession.DB.NewUpdate().Model((*cdbm.Instance)(nil)).WhereAllWithDeleted().Where("id = ?", f.instanceID).
+					Set("labels = ?", cdbm.Labels{"stored": "label"}).
+					Set("is_update_pending = ?", true).
+					Exec(ctx)
+				require.NoError(t, err)
+			},
+			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
+				report()
+				recovered, err := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, f.instanceID, nil, false)
+				require.NoError(t, err)
+				assert.Empty(t, recovered.Labels)
+				assert.False(t, recovered.IsUpdatePending)
+
+				util.TestInventoryAgeUpdatedTimestamp(ctx, t, dbSession, (*cdbm.Instance)(nil))
+				report()
+				details, _, err := cdbm.NewStatusDetailDAO(dbSession).GetAll(ctx, nil, cdbm.StatusDetailFilterInput{EntityIDs: []string{f.instanceID.String()}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)})
+				require.NoError(t, err)
+				for _, detail := range details {
+					require.NotNil(t, detail.Message)
+					assert.NotEqual(t, "Instance updates have successfully been applied", *detail.Message)
+				}
+			},
+			wantRecovered: true,
+		},
+		{
 			// Inventory sends REST metadata to the Site, so keeping the stored values would undo
 			// changes made on the Site after the REST delete.
 			name: "undeleted Instance takes its metadata from the Site",
@@ -5671,6 +5701,52 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 				f.wantInstanceTypeID = &instanceType.ID
 			},
 			wantRecovered: true,
+		},
+		{
+			// REST and Core keep the Instance Type from creation, so a different one means a
+			// different allocation.
+			name: "skips undeleted Instance whose Instance Type differs from the Site",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				softDeleteStaleInstance(t, ctx, dbSession, f)
+				instanceType := util.TestBuildInstanceType(t, dbSession, f.ip, f.site, "test-instance-type")
+				f.machine.InstanceTypeID = &instanceType.ID
+				_, err := dbSession.DB.NewUpdate().Model(f.machine).Column("instance_type_id").WherePK().Exec(ctx)
+				require.NoError(t, err)
+				f.reported.InstanceTypeId = cutil.GetPtr(instanceType.ID.String())
+			},
+		},
+		{
+			// An Instance PATCH requires the association, and a Templated iPXE Operating System
+			// re-enters Syncing during an artifact update.
+			name: "recovers Instance booting an Image Operating System associated with the Site in any status",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				os := util.TestBuildImageOperatingSystem(t, dbSession, nil, &f.tenant.ID, "test-os", f.tenant.Org, nil, cdbm.OperatingSystemStatusReady)
+				util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, os.ID, f.site.ID, cdbm.OperatingSystemSiteAssociationStatusSyncing, "1", false)
+				f.reported.Config.Os = &corev1.InstanceOperatingSystemConfig{
+					Variant: &corev1.InstanceOperatingSystemConfig_OsImageId{OsImageId: &corev1.UUID{Value: os.ID.String()}},
+				}
+			},
+			wantRecovered: true,
+		},
+		{
+			name: "skips Instance whose Operating System is not associated with the Site",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				os := util.TestBuildImageOperatingSystem(t, dbSession, nil, &f.tenant.ID, "test-os", f.tenant.Org, nil, cdbm.OperatingSystemStatusReady)
+				f.reported.Config.Os = &corev1.InstanceOperatingSystemConfig{
+					Variant: &corev1.InstanceOperatingSystemConfig_OsImageId{OsImageId: &corev1.UUID{Value: os.ID.String()}},
+				}
+			},
+		},
+		{
+			// REST sends only Templated iPXE Operating Systems as an Operating System ID.
+			name: "skips Instance whose Operating System type does not match its boot config",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				os := util.TestBuildImageOperatingSystem(t, dbSession, nil, &f.tenant.ID, "test-os", f.tenant.Org, nil, cdbm.OperatingSystemStatusReady)
+				util.TestBuildImageOperatingSystemSiteAssociation(t, dbSession, os.ID, f.site.ID, cdbm.OperatingSystemSiteAssociationStatusSynced, "1", false)
+				f.reported.Config.Os = &corev1.InstanceOperatingSystemConfig{
+					Variant: &corev1.InstanceOperatingSystemConfig_OperatingSystemId{OperatingSystemId: &corev1.OperatingSystemId{Value: os.ID.String()}},
+				}
+			},
 		},
 		{
 			// Core reports the old Interfaces until it promotes a staged update.

@@ -2697,6 +2697,8 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 
 	osConfig := config.GetOs()
 	var osID *uuid.UUID
+	// osType is the Operating System type REST sends as this variant.
+	var osType string
 	var dhcpOptionSetID *uuid.UUID
 	var ipxeScript *string
 	var userData *string
@@ -2714,6 +2716,7 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			return nil
 		}
 		osID = &id
+		osType = cdbm.OperatingSystemTypeTemplatedIPXE
 	case *corev1.InstanceOperatingSystemConfig_OsImageId:
 		id, perr := uuid.Parse(variant.OsImageId.GetValue())
 		if perr != nil {
@@ -2721,6 +2724,7 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			return nil
 		}
 		osID = &id
+		osType = cdbm.OperatingSystemTypeImage
 	case *corev1.InstanceOperatingSystemConfig_External:
 		id, perr := uuid.Parse(variant.External.GetDhcpOptionSetId().GetValue())
 		if perr != nil {
@@ -2753,6 +2757,12 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 	}
 	labels := cdbm.Labels{}
 	labels.FromProto(metadata.GetLabels())
+	// FromProto leaves nil for a Site without labels. An undelete writes labels only when
+	// non-nil, so nil would keep the deleted row's labels and the metadata sync would push
+	// them back to the Site.
+	if labels == nil {
+		labels = cdbm.Labels{}
+	}
 
 	// Recovered records have no REST user, so the Site is recorded as creator.
 	createdBy := site.ID
@@ -2845,6 +2855,11 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 		}
 		if existingInstance != nil && (existingInstance.MachineID == nil || *existingInstance.MachineID != machine.ID) {
 			logger.Warn().Msg("unable to create Instance found on Site: Machine differs in REST cache and Site record")
+			return nil, nil
+		}
+		// REST and Core keep the Instance Type from creation, and the undelete does not change it.
+		if existingInstance != nil && !util.PtrsEqual(existingInstance.InstanceTypeID, instanceTypeID) {
+			logger.Warn().Msg("unable to create Instance found on Site: Instance Type differs in REST cache and Site record")
 			return nil, nil
 		}
 
@@ -2959,6 +2974,24 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 				logger.Warn().Msg("unable to create Instance found on Site: Operating System is not usable by the Tenant")
 				return nil, nil
 			}
+			if operatingSystem.Type != osType {
+				logger.Warn().Msgf("unable to create Instance found on Site: Operating System type %s does not match the Site's boot config", operatingSystem.Type)
+				return nil, nil
+			}
+			// An Instance PATCH requires the Operating System's Site association, which the
+			// Operating System inventory creates, so a later inventory retries. Any status counts,
+			// since a Templated iPXE Operating System re-enters Syncing during an artifact update.
+			_, ossaCount, aerr := cdbm.NewOperatingSystemSiteAssociationDAO(mi.dbSession).GetAll(ctx, tx, cdbm.OperatingSystemSiteAssociationFilterInput{
+				OperatingSystemIDs: []uuid.UUID{*osID},
+				SiteIDs:            []uuid.UUID{site.ID},
+			}, cdbp.PageInput{Limit: cwutil.GetPtr(1)}, nil)
+			if aerr != nil {
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve Operating System Site association, DB error: %w", aerr)
+			}
+			if ossaCount == 0 {
+				logger.Warn().Msg("unable to create Instance found on Site: Operating System is not associated with the Site")
+				return nil, nil
+			}
 		}
 
 		if len(sshKeyGroupIDs) > 0 {
@@ -3061,6 +3094,9 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 				// recovery reads the stored one.
 				AutoNetwork: &network.autoNetwork,
 				Status:      &status,
+				// A pending update from before the delete would otherwise make the next
+				// inventory record that the update was applied.
+				IsUpdatePending: cwutil.GetPtr(false),
 			}
 			if name != existingInstance.Name {
 				updateInput.Name = &name
