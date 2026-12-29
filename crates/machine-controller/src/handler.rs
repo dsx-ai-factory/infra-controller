@@ -2535,6 +2535,7 @@ impl MachineStateHandler {
                                     lockdown_info: LockdownInfo {
                                         state: LockdownState::SetLockdown,
                                         mode: LockdownMode::Enable,
+                                        bios_retry_count: 0,
                                     },
                                 },
                             };
@@ -9427,6 +9428,7 @@ async fn handle_host_uefi_setup(
                                 lockdown_info: LockdownInfo {
                                     state: LockdownState::SetLockdown,
                                     mode: LockdownMode::Enable,
+                                    bios_retry_count: 0,
                                 },
                             },
                         },
@@ -9520,6 +9522,7 @@ async fn handle_host_uefi_setup(
                     lockdown_info: LockdownInfo {
                         state: LockdownState::SetLockdown,
                         mode: LockdownMode::Enable,
+                        bios_retry_count: 0,
                     },
                 },
             })
@@ -9532,6 +9535,7 @@ async fn handle_host_uefi_setup(
                     lockdown_info: LockdownInfo {
                         state: LockdownState::SetLockdown,
                         mode: LockdownMode::Enable,
+                        bios_retry_count: 0,
                     },
                 },
             },
@@ -9651,6 +9655,7 @@ impl StateHandler for HostMachineStateHandler {
                                     lockdown_info: LockdownInfo {
                                         state: LockdownState::SetLockdown,
                                         mode: LockdownMode::Disable,
+                                        bios_retry_count: *retry_count,
                                     },
                                 },
                             };
@@ -9974,6 +9979,7 @@ impl StateHandler for HostMachineStateHandler {
                                         lockdown_info: LockdownInfo {
                                             state: LockdownState::TimeWaitForDPUDown,
                                             mode: lockdown_info.mode.clone(),
+                                            bios_retry_count: lockdown_info.bios_retry_count,
                                         },
                                     },
                                 },
@@ -10010,6 +10016,7 @@ impl StateHandler for HostMachineStateHandler {
                                             lockdown_info: LockdownInfo {
                                                 state: LockdownState::PollingLockdownStatus,
                                                 mode: lockdown_info.mode.clone(),
+                                                bios_retry_count: lockdown_info.bios_retry_count,
                                             },
                                         },
                                     },
@@ -10032,6 +10039,7 @@ impl StateHandler for HostMachineStateHandler {
                                         lockdown_info: LockdownInfo {
                                             state: LockdownState::WaitForDPUUp,
                                             mode: lockdown_info.mode.clone(),
+                                            bios_retry_count: lockdown_info.bios_retry_count,
                                         },
                                     },
                                 };
@@ -10065,6 +10073,7 @@ impl StateHandler for HostMachineStateHandler {
                                         lockdown_info: LockdownInfo {
                                             state: LockdownState::PollingLockdownStatus,
                                             mode: lockdown_info.mode.clone(),
+                                            bios_retry_count: lockdown_info.bios_retry_count,
                                         },
                                     },
                                 };
@@ -10102,7 +10111,7 @@ impl StateHandler for HostMachineStateHandler {
                             } else {
                                 ManagedHostState::HostInit {
                                     machine_state: MachineState::WaitingForPlatformConfiguration {
-                                        retry_count: 0,
+                                        retry_count: lockdown_info.bios_retry_count,
                                     },
                                 }
                             };
@@ -12777,6 +12786,7 @@ impl HostUpgradeState {
                                 lockdown_info: LockdownInfo {
                                     state: LockdownState::SetLockdown | LockdownState::PollingLockdownStatus,
                                     mode: Enable,
+                                    ..
                                 },
                             },
                         }))
@@ -13070,6 +13080,7 @@ impl HostUpgradeState {
                                 lockdown_info: LockdownInfo {
                                     state: LockdownState::PollingLockdownStatus,
                                     mode: Enable,
+                                    bios_retry_count: 0,
                                 },
                             },
                         },

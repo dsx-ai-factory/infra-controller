@@ -2794,6 +2794,7 @@ async fn test_failed_state_host_discovery_recovery(pool: sqlx::PgPool) {
                 lockdown_info: model::machine::LockdownInfo {
                     state: model::machine::LockdownState::WaitForDPUUp,
                     mode: model::machine::LockdownMode::Enable,
+                    bios_retry_count: 0,
                 },
             },
         },
@@ -3732,6 +3733,7 @@ async fn test_measurement_host_init_failed_to_waiting_for_measurements_to_pendin
                 lockdown_info: model::machine::LockdownInfo {
                     state: model::machine::LockdownState::WaitForDPUUp,
                     mode: LockdownMode::Enable,
+                    bios_retry_count: 0,
                 },
             },
         },
@@ -4389,6 +4391,7 @@ async fn test_zero_dpu_lockdown_wait_preserves_mode_transition(pool: sqlx::PgPoo
             lockdown_info: model::machine::LockdownInfo {
                 state: model::machine::LockdownState::PollingLockdownStatus,
                 mode: LockdownMode::Disable,
+                bios_retry_count: 0,
             },
         },
     };
@@ -4401,6 +4404,7 @@ async fn test_zero_dpu_lockdown_wait_preserves_mode_transition(pool: sqlx::PgPoo
                 lockdown_info: model::machine::LockdownInfo {
                     state: model::machine::LockdownState::TimeWaitForDPUDown,
                     mode: LockdownMode::Disable,
+                    bios_retry_count: 0,
                 },
             },
         },
@@ -4433,6 +4437,7 @@ async fn test_zero_dpu_lockdown_wait_preserves_mode_transition(pool: sqlx::PgPoo
                 lockdown_info: model::machine::LockdownInfo {
                     state: model::machine::LockdownState::TimeWaitForDPUDown,
                     mode: LockdownMode::Enable,
+                    bios_retry_count: 0,
                 },
             },
         },
@@ -4456,6 +4461,47 @@ async fn test_zero_dpu_lockdown_wait_preserves_mode_transition(pool: sqlx::PgPoo
     );
 }
 
+/// Disabling lockdown during platform configuration must not reset the BIOS
+/// retry count, which limits the recovery attempts of the whole host init.
+#[crate::sqlx_test]
+async fn test_disabling_lockdown_keeps_bios_retry_count(pool: sqlx::PgPool) {
+    let env = create_zero_dpu_test_env(pool).await;
+    let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
+    let platform_configuration = ManagedHostState::HostInit {
+        machine_state: MachineState::WaitingForPlatformConfiguration { retry_count: 2 },
+    };
+    set_host_controller_state_stuck_in(&env, mh.host().id, &platform_configuration, 0).await;
+    env.redfish_sim
+        .set_lockdown(libredfish::EnabledDisabled::Enabled);
+
+    for state in [
+        model::machine::LockdownState::SetLockdown,
+        model::machine::LockdownState::TimeWaitForDPUDown,
+        model::machine::LockdownState::PollingLockdownStatus,
+    ] {
+        env.run_machine_state_controller_iteration().await;
+
+        let host = mh.host().db_machine(&env.pool).await;
+        assert_eq!(
+            host.current_state(),
+            &ManagedHostState::HostInit {
+                machine_state: MachineState::WaitingForLockdown {
+                    lockdown_info: model::machine::LockdownInfo {
+                        state,
+                        mode: LockdownMode::Disable,
+                        bios_retry_count: 2,
+                    },
+                },
+            },
+        );
+    }
+
+    env.run_machine_state_controller_iteration().await;
+
+    let host = mh.host().db_machine(&env.pool).await;
+    assert_eq!(host.current_state(), &platform_configuration);
+}
+
 /// Discovery completion must not publish a transient Ready state while a
 /// desired boot-interface version still needs controller convergence.
 #[crate::sqlx_test]
@@ -4475,6 +4521,7 @@ async fn test_discovered_host_with_pending_boot_config_enters_convergence(pool: 
                 lockdown_info: model::machine::LockdownInfo {
                     state: model::machine::LockdownState::PollingLockdownStatus,
                     mode: LockdownMode::Enable,
+                    bios_retry_count: 0,
                 },
             },
         },

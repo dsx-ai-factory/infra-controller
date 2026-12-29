@@ -145,6 +145,7 @@ async fn lenovo_ami_platform_setup_unlocks_and_reboots_before_password_setup(poo
                 lockdown_info: LockdownInfo {
                     state: LockdownState::SetLockdown,
                     mode: LockdownMode::Disable,
+                    bios_retry_count: 0,
                 },
             },
         }
@@ -158,6 +159,7 @@ async fn lenovo_ami_platform_setup_unlocks_and_reboots_before_password_setup(poo
                 lockdown_info: LockdownInfo {
                     state: LockdownState::TimeWaitForDPUDown,
                     mode: LockdownMode::Disable,
+                    bios_retry_count: 0,
                 },
             },
         }
@@ -361,6 +363,7 @@ async fn saved_setup_records_the_selected_version_or_an_unknown_legacy_version(p
                     lockdown_info: LockdownInfo {
                         state: LockdownState::SetLockdown,
                         mode: LockdownMode::Enable,
+                        bios_retry_count: 0,
                     },
                 },
             }

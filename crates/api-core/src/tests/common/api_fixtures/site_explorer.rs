@@ -890,6 +890,7 @@ impl<'a> MockExploredHost<'a> {
                                     lockdown_info: LockdownInfo {
                                         state: LockdownState::WaitForDPUUp,
                                         mode: LockdownMode::Enable,
+                                        bios_retry_count: 0,
                                     },
                                 },
                             } | ManagedHostState::BomValidating { .. }
@@ -1129,6 +1130,7 @@ impl<'a> MockExploredHost<'a> {
                         lockdown_info: LockdownInfo {
                             state: LockdownState::WaitForDPUUp,
                             mode: LockdownMode::Enable,
+                            bios_retry_count: 0,
                         },
                     },
                 },

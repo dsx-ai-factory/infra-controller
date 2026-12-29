@@ -145,6 +145,7 @@ async fn no_dpu_lockdown_enables_without_boot_wait_and_disable_still_polls(pool:
                 lockdown_info: model::machine::LockdownInfo {
                     state: model::machine::LockdownState::TimeWaitForDPUDown,
                     mode: mode.clone(),
+                    bios_retry_count: 0,
                 },
             },
         })
@@ -165,6 +166,7 @@ async fn no_dpu_lockdown_enables_without_boot_wait_and_disable_still_polls(pool:
                         lockdown_info: model::machine::LockdownInfo {
                             state: model::machine::LockdownState::PollingLockdownStatus,
                             mode,
+                            bios_retry_count: 0,
                         },
                     },
                 }
