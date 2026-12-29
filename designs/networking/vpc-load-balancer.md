@@ -731,7 +731,7 @@ message NatGatewayStatus {
 
 Both objects also carry `id`, `metadata`, `version`, `created_at` and `updated_at`.
 
-In a DPU's network config, a `TrayInternetLink` carries `load_balancers` (one `LoadBalancerRender` per load balancer the DPU's instance is a backend of, with `vip`, `backend_address`, `listeners` and `health_check`) and `nat_gateway` for distributed egress. An `GwVpc` carries one `NatGatewayRender` per gateway with an address, and the number of times this GW DPU prepends its ASN for the VPC, which is 0 on the preferred GW DPU. A `NatGatewayRender` holds `source_prefixes` and `translate_address`. An `GwVpc` with a border session also carries `nat_anchor`. A tray DPU's interface in a VPC with gateway addresses carries `vpc_nat_gateway_addresses`, which the DPU drops locally, and `vpc_nat_anchor`, which it originates. The DPU answers in `DpuNetworkStatus` with `applied_gw_config_version` and one `GwObjectStatus` per object, with `backend_healthy` set for load balancers.
+In a DPU's network config, a `TrayInternetLink` carries `load_balancers` (one `LoadBalancerRender` per load balancer the DPU's instance is a backend of, with `vip`, `backend_address`, `listeners` and `health_check`) and `nat_gateway` for distributed egress. A `GwVpc` carries one `NatGatewayRender` per gateway with an address, and `standby_prepend`, the number of times this GW DPU prepends its ASN for the VPC, which is 0 on the preferred GW DPU. A `NatGatewayRender` holds `source_prefixes` and `translate_address`. A `GwVpc` with a border session also carries `nat_anchor`. A tray DPU's interface in a VPC with gateway addresses carries them in `vpc_gw_addresses`, next to the VPC's public IPs in GW placement, which the DPU drops locally, and `vpc_nat_anchor`, which it originates. The DPU answers in `DpuNetworkStatus` with `applied_gw_config_version` and one `GwObjectStatus` per object, with `backend_healthy` set for load balancers.
 
 ### 3.13 Validation on Hardware
 
@@ -750,11 +750,11 @@ The `LoadBalancer` and `NatGateway` objects are new tables and RPCs. The fields 
 
 ### 3.15 Implementation Milestones
 
-Each step is one or more pull requests. Each pull request touches at most two of the review domains in `AGENTS.md` and leaves the tree working on a site with no GW DPU configured. GW groups, placement and the GW DPU's network config come from milestone 4 of `vpc-public-ip.md`.
+Each step is one or more pull requests. Each pull request touches at most two of the review domains in `AGENTS.md` and leaves the tree working on a site with no GW DPU configured. GW groups, placement and the GW DPU's network config come from milestone 4 of `vpc-public-ip.md`, and the order of a group's GW DPUs per VPC and the NAT anchor from the pull request that follows it.
 
 1. This document.
-2. Core: the `NatGateway` object, several gateways per VPC, its validation, its controller, the order of a group's GW DPUs per VPC, the gateways in the GW DPU's network config, and the anchor and gateway addresses in the tray DPU's network config.
-3. Agent: port translation on the GW DPU's internet slot, the border session with its filters and the standby prepend, and the anchor and gateway /32s on the tray DPUs. Check V5.
+2. Core: the `NatGateway` object, several gateways per VPC, its validation, its controller, the gateways in the GW DPU's network config, and the gateway addresses in the tray DPU's network config next to the anchor.
+3. Agent: port translation on the GW DPU's internet slot, the gateway addresses on the border session, and the gateway /32s on the tray DPUs. Check V5.
 4. Core and agent: distributed egress from `egress_pool`. This is milestone 7 of `vpc-public-ip.md` as well. Checks V6 here and V2, V3 there.
 5. Core: the `LoadBalancer` object, its validation, its controller and the network config fields.
 6. Agent: listener and reply rules. Check V1.
