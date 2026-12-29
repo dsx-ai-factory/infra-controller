@@ -36,6 +36,7 @@ use sqlx::PgConnection;
 use tonic::{Request, Response, Status};
 
 use crate::api::{Api, log_request_data};
+use crate::cfg::file::gw_nat_anchor_refusal;
 use crate::{CarbideError, CarbideResult};
 
 fn validate_site_prefix_attachment(
@@ -319,6 +320,17 @@ pub(crate) async fn create(
         return Err(CarbideError::InvalidArgument(format!(
             "the VPC prefix {prefix} overlaps the site's {name} {pool}"
         ))
+        .into());
+    }
+
+    if api
+        .runtime_config
+        .reserves_gw_nat_anchor_in(new_prefix.config.prefix)
+    {
+        return Err(CarbideError::InvalidArgument(gw_nat_anchor_refusal(format!(
+            "the VPC prefix {}",
+            new_prefix.config.prefix
+        )))
         .into());
     }
 

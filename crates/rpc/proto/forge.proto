@@ -6538,6 +6538,14 @@ message GwVpc {
   GwSlotConfig internet_slot = 4;
   // One-to-one translations, ordered by public address.
   repeated PublicIpMapping public_ips = 5;
+  // How many times this GW DPU prepends its own ASN for the VPC: on the slot
+  // routes it exports to the VPC's tray DPUs and on what it announces to the
+  // border. 0 on the VPC's preferred GW DPU.
+  uint32 standby_prepend = 6;
+  // With a border session: the address the VPC's tray DPUs originate. The GW
+  // DPU routes the VPC's public addresses through it and announces them to the
+  // border only while it resolves.
+  optional string nat_anchor = 7;
   // The VPC's GW route target. The routing instance imports it next to the
   // VPC's own target and exports under it only.
   common.RouteTarget gw_route_target = 9;
@@ -6873,6 +6881,16 @@ message FlatInterfaceConfig {
 
   // DHCP values from the instance's External DHCP option set.
   DhcpOptions tenant_dhcp_options = 109;
+
+  // Set in an FNN VPC at a site with GW DPUs. The DPU drops this address in the
+  // VPC, and exports it into EVPN while vpc_gw_addresses is not empty, so the
+  // VPC's GW DPUs announce those addresses only while a DPU of the VPC is
+  // reachable.
+  optional string vpc_nat_anchor = 110;
+
+  // The VPC's public addresses translated on its GW DPUs, without a prefix
+  // length, sorted. The DPU drops each in the VPC and keeps the route to itself.
+  repeated string vpc_gw_addresses = 111;
 }
 
 message FlatInterfaceRoutingProfile {

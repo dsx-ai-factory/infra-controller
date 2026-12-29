@@ -2289,6 +2289,8 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         vpc_routing_profile: None,
         interface_routing_profile: None,
         addresses: vec![],
+        vpc_nat_anchor: None,
+        vpc_gw_addresses: vec![],
     };
     assert_eq!(admin_interface.svi_ip, None);
 
@@ -2464,6 +2466,8 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         vpc_routing_profile: None,
         interface_routing_profile: None,
         addresses: vec![],
+        vpc_nat_anchor: None,
+        vpc_gw_addresses: vec![],
     };
 
     if include_ipv6_tenant {

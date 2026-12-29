@@ -573,6 +573,8 @@ fn comparison_interface(id: &str, vlan_id: u32, vni: u32) -> rpc::FlatInterfaceC
         internal_uuid: Some(::rpc::common::Uuid {
             value: id.to_string(),
         }),
+        vpc_nat_anchor: None,
+        vpc_gw_addresses: vec![],
     }
 }
 

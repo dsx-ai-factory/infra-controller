@@ -72,6 +72,7 @@ use model::network_security_group::{
     NetworkSecurityGroupRuleNet, NetworkSecurityGroupRuleProtocol,
 };
 use model::network_segment::NetworkDefinition;
+use model::public_ip::NAT_ANCHOR;
 use model::resource_pool::define::{ResourcePoolConfig, parse_integer_range_bound};
 use model::tenant::identity_config::SigningAlgorithm;
 pub use model::vpc::{PrefixFilterPolicyEntry, PrefixRouteTargetConfig, RouteTargetConfig};
@@ -393,6 +394,12 @@ pub struct CarbideConfig {
     /// L3 VNI interface.
     #[serde(default)]
     pub gw_l3vni_vlans: Option<GwL3VniVlans>,
+
+    /// How many times the first standby GW DPU of a VPC prepends its ASN, 1 to 10. The k-th
+    /// standby prepends it this number plus k - 1 times, and the preferred GW DPU not at all.
+    #[serde(default = "default_gw_standby_prepend")]
+    pub gw_standby_prepend: u32,
+
     /// How long a DPU's last report confirms the public IPs it renders. A public IP keeps its
     /// state when the report is older, and its status says since when it is not confirmed.
     /// Default is 3m.
@@ -3505,6 +3512,14 @@ const DEFAULT_GW_MAX_VPCS_PER_DPU: u32 = 20;
 const GW_MAX_VPCS_PER_DPU_LIMIT: u32 = 1000;
 /// Stands in for a four-byte ASN in two-byte fields (RFC 6793).
 const AS_TRANS: u32 = 23456;
+const DEFAULT_GW_STANDBY_PREPEND: u32 = 5;
+const GW_STANDBY_PREPEND_LIMIT: u32 = 10;
+/// The message for a prefix that a site with GW DPUs refuses because it covers `NAT_ANCHOR`.
+/// Tray DPUs originate the anchor in a VPC and GW DPUs route the VPC's public addresses
+/// through it, so no other route may cover it.
+pub(crate) fn gw_nat_anchor_refusal(what: impl fmt::Display) -> String {
+    format!("{what} covers {NAT_ANCHOR}, the address GW DPUs route public addresses through")
+}
 
 /// The VLANs HBN takes L3 VNI VLANs from itself by default. A fixed VLAN in
 /// it could collide with one HBN picks for another routing instance.
@@ -3531,6 +3546,10 @@ fn default_gw_group() -> String {
 
 fn default_gw_max_vpcs_per_dpu() -> u32 {
     DEFAULT_GW_MAX_VPCS_PER_DPU
+}
+
+fn default_gw_standby_prepend() -> u32 {
+    DEFAULT_GW_STANDBY_PREPEND
 }
 
 fn default_gw_report_stale_after() -> std::time::Duration {
@@ -4414,6 +4433,11 @@ impl CarbideConfig {
                     .is_some_and(|admin| admin.enabled),
             "[[gw_dpus]] needs fnn.admin_vpc enabled"
         );
+        eyre::ensure!(
+            (1..=GW_STANDBY_PREPEND_LIMIT).contains(&self.gw_standby_prepend),
+            "gw_standby_prepend must be between 1 and {GW_STANDBY_PREPEND_LIMIT}, got {}",
+            self.gw_standby_prepend
+        );
         let mut gw_dpu_ids = BTreeSet::new();
         for gw_dpu in &self.gw_dpus {
             gw_dpu
@@ -4438,6 +4462,9 @@ impl CarbideConfig {
                  some of them list internet slots",
                 gw_dpu.dpu_machine_id
             );
+        }
+        if !self.gw_dpus.is_empty() {
+            self.refuse_routes_over_gw_nat_anchor()?;
         }
         let has_internet = self.public_ip_pool.is_some()
             || self.tray_internet.is_some()
@@ -4570,6 +4597,55 @@ impl CarbideConfig {
             }
         }
         Ok(())
+    }
+
+    /// A GW DPU's static route to a public address is up only while the anchor resolves. A
+    /// route that covered the anchor would resolve it with no tray DPU behind it. The default
+    /// route does not, since the VPC's routing instance does not resolve next hops through it.
+    fn refuse_routes_over_gw_nat_anchor(&self) -> eyre::Result<()> {
+        let covers = |network: IpNetwork| network.contains(IpAddr::V4(NAT_ANCHOR));
+        for prefix in &self.site_fabric_prefixes {
+            eyre::ensure!(
+                !covers(*prefix),
+                gw_nat_anchor_refusal(format!("site_fabric_prefixes entry {prefix}"))
+            );
+        }
+        for (name, pool) in self.public_ip_site_pools() {
+            eyre::ensure!(
+                !covers(IpNetwork::V4(pool)),
+                gw_nat_anchor_refusal(format!("{name} {pool}"))
+            );
+        }
+        for gw_dpu in &self.gw_dpus {
+            let id = gw_dpu.dpu_machine_id;
+            for route in &gw_dpu.internet_routes {
+                eyre::ensure!(
+                    route.prefix() == 0 || !covers(IpNetwork::V4(*route)),
+                    gw_nat_anchor_refusal(format!("GW DPU {id} internet_routes entry {route}"))
+                );
+            }
+            for slot in &gw_dpu.internet_slots {
+                eyre::ensure!(
+                    !covers(IpNetwork::V4(slot.address)),
+                    gw_nat_anchor_refusal(format!(
+                        "GW DPU {id} internet slot {}.{} address {}",
+                        slot.uplink, slot.vlan_id, slot.address
+                    ))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A site with GW DPUs keeps `NAT_ANCHOR` out of every VPC and every tenant site prefix.
+    pub(crate) fn reserves_gw_nat_anchor_in(&self, prefix: IpNetwork) -> bool {
+        !self.gw_dpus.is_empty() && prefix.contains(IpAddr::V4(NAT_ANCHOR))
+    }
+
+    /// The GW route target at a site with GW DPUs, and nothing elsewhere. Tray DPUs get the
+    /// GW parts of their network config only then.
+    pub(crate) fn gw_site_route_target(&self) -> Option<GwRouteTargetConfig> {
+        self.gw_route_target.filter(|_| !self.gw_dpus.is_empty())
     }
 
     /// The site's public IP pool, link pool and egress pool. They are site
@@ -7320,10 +7396,11 @@ path = "credentials.yaml"
         assert!(valid.validate_public_ip_config().is_ok());
         assert_eq!(valid.public_ip_placement, PublicIpPlacement::Gw);
         assert_eq!(valid.gw_max_vpcs_per_dpu, 20);
+        assert_eq!(valid.gw_standby_prepend, 5);
         assert_eq!(valid.gw_dpus[0].group, "a");
 
         type Case = (&'static str, fn(&mut CarbideConfig), &'static str);
-        let cases: [Case; 21] = [
+        let cases: [Case; 27] = [
             (
                 "tray placement without its section",
                 |c| c.public_ip_placement = PublicIpPlacement::Tray,
@@ -7464,6 +7541,44 @@ path = "credentials.yaml"
                     )]));
                 },
                 "vlan-id pool range 1500 to 1600",
+            ),
+            (
+                "standby prepend of 0",
+                |c| c.gw_standby_prepend = 0,
+                "between 1 and 10",
+            ),
+            (
+                "standby prepend over 10",
+                |c| c.gw_standby_prepend = 11,
+                "between 1 and 10",
+            ),
+            (
+                "tenant space over the anchor",
+                |c| c.site_fabric_prefixes = vec!["192.0.0.0/16".parse().unwrap()],
+                "site_fabric_prefixes entry 192.0.0.0/16 covers 192.0.0.8",
+            ),
+            (
+                "public pool over the anchor",
+                |c| c.public_ip_pool = Some("192.0.0.8/29".parse().unwrap()),
+                "public_ip_pool 192.0.0.8/29 covers 192.0.0.8",
+            ),
+            (
+                "internet route over the anchor",
+                |c| {
+                    c.gw_dpus[0]
+                        .internet_routes
+                        .push("128.0.0.0/1".parse().unwrap())
+                },
+                "internet_routes entry 128.0.0.0/1 covers 192.0.0.8",
+            ),
+            (
+                "slot on the anchor",
+                |c| {
+                    let slot = &mut c.gw_dpus[0].internet_slots[0];
+                    slot.address = "192.0.0.8/31".parse().unwrap();
+                    slot.gateway = "192.0.0.9".parse().unwrap();
+                },
+                "address 192.0.0.8/31 covers 192.0.0.8",
             ),
         ];
         for (scenario, change, expected) in cases {

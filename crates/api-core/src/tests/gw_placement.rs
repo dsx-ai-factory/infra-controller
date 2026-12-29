@@ -20,10 +20,11 @@ use carbide_uuid::vpc::VpcId;
 use rpc::common::{RouteTarget, RouteTargets};
 use rpc::forge::forge_server::Forge;
 use rpc::forge::{
-    GwObjectState, GwSlotConfig as RpcGwSlotConfig, ManagedHostNetworkConfigRequest,
-    ManagedHostNetworkConfigResponse, MarkDpuFencedRequest, Metadata, PublicIpCreationRequest,
-    PublicIpDeletionRequest, VpcPeeringCreationRequest, VpcPrefixConfig, VpcPrefixCreationRequest,
-    VpcRoutingProfileOverrides, VpcUpdateRequest, VpcVirtualizationType,
+    FlatInterfaceConfig, GwObjectState, GwSlotConfig as RpcGwSlotConfig,
+    ManagedHostNetworkConfigRequest, ManagedHostNetworkConfigResponse, MarkDpuFencedRequest,
+    Metadata, PublicIpCreationRequest, PublicIpDeletionRequest, VpcPeeringCreationRequest,
+    VpcPrefixConfig, VpcPrefixCreationRequest, VpcRoutingProfileOverrides, VpcUpdateRequest,
+    VpcVirtualizationType,
 };
 use tonic::{Code, Request};
 
@@ -42,15 +43,21 @@ use crate::tests::common::rpc_builder::VpcCreationRequest;
 const GW_ASN: u32 = 65000;
 
 async fn gw_env(pool: sqlx::PgPool) -> TestEnv {
+    gw_env_with_site_prefixes(pool, None).await
+}
+
+/// `site_prefixes` replaces the fixture's site fabric prefixes when set.
+async fn gw_env_with_site_prefixes(
+    pool: sqlx::PgPool,
+    site_prefixes: Option<Vec<ipnetwork::IpNetwork>>,
+) -> TestEnv {
     let mut config = get_config();
     config.internet_routing_profiles = vec!["EXTERNAL".to_string()];
     config.public_ip_pool = Some("203.0.113.0/25".parse().unwrap());
     config.gw_route_target = Some(GwRouteTargetConfig { asn: GW_ASN });
-    let env = create_test_env_with_overrides(
-        pool,
-        TestEnvOverrides::with_config(config).with_fnn_config(None),
-    )
-    .await;
+    let mut overrides = TestEnvOverrides::with_config(config).with_fnn_config(None);
+    overrides.site_prefixes = site_prefixes;
+    let env = create_test_env_with_overrides(pool, overrides).await;
     create_fixture_tenant(&env, FIXTURE_TENANT_ORG_ID)
         .await
         .unwrap();
@@ -428,21 +435,7 @@ async fn site_pools_stay_out_of_every_vpc(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = gw_env(pool).await;
     let (vpc_id, _) = fnn_vpc(&env, "vpc 1", 0).await;
-    let error = env
-        .api
-        .create_vpc_prefix(Request::new(VpcPrefixCreationRequest {
-            id: None,
-            prefix: String::new(),
-            vpc_id: Some(vpc_id),
-            config: Some(VpcPrefixConfig {
-                prefix: "203.0.113.0/24".to_string(),
-            }),
-            metadata: Some(Metadata {
-                name: "over the public pool".to_string(),
-                ..Default::default()
-            }),
-            site_prefix_id: None,
-        }))
+    let error = create_vpc_prefix(&env, vpc_id, "203.0.113.0/24")
         .await
         .expect_err("the prefix covers the public IP pool");
     assert_eq!(error.code(), Code::InvalidArgument, "{error}");
@@ -660,5 +653,151 @@ async fn no_vpc_can_name_a_target_under_the_gw_asn(
         .await
         .expect_err("a VPC override names a target under 65010");
     assert!(error.to_string().contains("choose another asn"), "{error}");
+    Ok(())
+}
+
+/// `host`'s DPU's one tenant interface.
+async fn tenant_interface(env: &TestEnv, host: &TestManagedHost) -> FlatInterfaceConfig {
+    let config = dpu_config(env, host).await;
+    let [interface] = config.tenant_interfaces.try_into().unwrap();
+    interface
+}
+
+#[crate::sqlx_test]
+async fn a_vpcs_gw_dpus_prepend_by_its_order_and_its_dpus_drop_the_anchor_and_its_addresses(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = gw_env(pool).await;
+    let (vpc_id, segment_id) = fnn_vpc(&env, "vpc 1", 0).await;
+    let host = create_managed_host(&env).await;
+    let instance = host
+        .instance_builer(&env)
+        .tenant_org(FIXTURE_TENANT_ORG_ID)
+        .single_interface_network_config(segment_id)
+        .build()
+        .await;
+    let gw_hosts = [
+        create_managed_host(&env).await,
+        create_managed_host(&env).await,
+        create_managed_host(&env).await,
+    ];
+    // Without GW DPUs nothing routes through the anchor.
+    assert_eq!(tenant_interface(&env, &host).await.vpc_nat_anchor, None);
+
+    let env = with_gw_dpus(
+        &env,
+        gw_hosts
+            .iter()
+            .map(|gw_host| gw_dpu(gw_host, "a", &[3001]))
+            .collect(),
+    )
+    .await;
+    let interface = tenant_interface(&env, &host).await;
+    assert_eq!(interface.vpc_nat_anchor.as_deref(), Some("192.0.0.8"));
+    assert!(interface.vpc_gw_addresses.is_empty());
+
+    let public_ip = create_public_ip(&env, vpc_id, Some(instance.id)).await?;
+    let mut prepends = Vec::new();
+    let mut public_addresses = Vec::new();
+    for gw_host in &gw_hosts {
+        let [gw_vpc] = dpu_config(&env, gw_host).await.gw_vpcs.try_into().unwrap();
+        assert_eq!(gw_vpc.nat_anchor.as_deref(), Some("192.0.0.8"));
+        prepends.push(gw_vpc.standby_prepend);
+        public_addresses = gw_vpc
+            .public_ips
+            .into_iter()
+            .map(|mapping| mapping.public_address)
+            .collect();
+    }
+    // One preferred GW DPU, and two standbys that never tie.
+    let mut sorted = prepends.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, vec![0, 5, 6]);
+    for (gw_host, prepend) in gw_hosts.iter().zip(&prepends) {
+        assert_eq!(
+            dpu_config(&env, gw_host).await.gw_vpcs[0].standby_prepend,
+            *prepend
+        );
+    }
+    assert_eq!(public_addresses.len(), 1);
+    assert_eq!(
+        tenant_interface(&env, &host).await.vpc_gw_addresses,
+        public_addresses
+    );
+
+    delete_public_ip(&env, public_ip).await;
+    let interface = tenant_interface(&env, &host).await;
+    assert!(interface.vpc_gw_addresses.is_empty());
+    assert_eq!(interface.vpc_nat_anchor.as_deref(), Some("192.0.0.8"));
+    Ok(())
+}
+
+async fn create_vpc_prefix(
+    env: &TestEnv,
+    vpc_id: VpcId,
+    prefix: &str,
+) -> Result<(), tonic::Status> {
+    env.api
+        .create_vpc_prefix(Request::new(VpcPrefixCreationRequest {
+            id: None,
+            prefix: String::new(),
+            vpc_id: Some(vpc_id),
+            config: Some(VpcPrefixConfig {
+                prefix: prefix.to_string(),
+            }),
+            metadata: Some(Metadata {
+                name: prefix.to_string(),
+                ..Default::default()
+            }),
+            site_prefix_id: None,
+        }))
+        .await
+        .map(|_| ())
+}
+
+#[crate::sqlx_test]
+async fn nothing_in_a_vpc_covers_the_anchor_at_a_site_with_gw_dpus(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Without site fabric prefixes a VPC prefix may lie anywhere.
+    let env = gw_env_with_site_prefixes(pool, Some(vec![])).await;
+    let (vpc_id, _) = fnn_vpc(&env, "vpc 1", 0).await;
+    let gw_host = create_managed_host(&env).await;
+    // A site without GW DPUs leaves the address to its tenants.
+    create_vpc_prefix(&env, vpc_id, "192.0.0.0/24").await?;
+
+    let env = with_gw_dpus(&env, vec![gw_dpu(&gw_host, "a", &[3001])]).await;
+    let error = apply_site_config(&env.api)
+        .await
+        .expect_err("a stored VPC prefix covers the anchor");
+    assert!(error.to_string().contains("covers 192.0.0.8"), "{error}");
+
+    let error = create_vpc_prefix(&env, vpc_id, "192.0.0.8/31")
+        .await
+        .expect_err("the prefix covers the anchor");
+    assert_eq!(error.code(), Code::InvalidArgument, "{error}");
+    assert!(error.message().contains("covers 192.0.0.8"), "{error}");
+
+    let error = env
+        .api
+        .create_public_ip(Request::new(PublicIpCreationRequest {
+            id: None,
+            vpc_id: Some(vpc_id),
+            address: "192.0.0.8".to_string(),
+            target_instance_id: None,
+            release_with_instance: false,
+            metadata: Some(Metadata {
+                name: "anchor".to_string(),
+                ..Default::default()
+            }),
+            tenant_organization_id: FIXTURE_TENANT_ORG_ID.to_string(),
+        }))
+        .await
+        .expect_err("the address is the anchor");
+    assert_eq!(error.code(), Code::InvalidArgument, "{error}");
+    assert!(
+        error.message().contains("reserved for NAT gateway routing"),
+        "{error}"
+    );
     Ok(())
 }

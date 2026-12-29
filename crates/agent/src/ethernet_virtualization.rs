@@ -3858,6 +3858,7 @@ mod tests {
         unsupported_ipv6_link.service_interfaces[1].link_prefix = "2001:db8::ff/128".to_string();
 
         let translation = InterfaceTranslationMode::Prepend("d_".to_string());
+        // Boxed because six whole responses on the stack exceed clippy's large_stack_arrays limit.
         scenarios!(run = |(config, expected_error)| {
             // Convert the malformed response before submission and require its specific rejection.
             build_dhcp_service_config(&config, Some(&translation))
@@ -3870,17 +3871,17 @@ mod tests {
         };
             "invalid service topology" {
                 // Endpoints without inventory must fail instead of becoming an absent replacement.
-                (missing_inventory, "service interfaces require a service VPC slot inventory") => Fails,
+                (Box::new(missing_inventory), "service interfaces require a service VPC slot inventory") => Fails,
                 // Validate the supplied name before translation turns it into a nonempty name.
-                (empty_interface_name, "slot 0 has an empty HBN interface name") => Fails,
+                (Box::new(empty_interface_name), "slot 0 has an empty HBN interface name") => Fails,
                 // A slot index absent from the inventory must fail instead of inferring a listener.
-                (unknown_slot, "references unknown slot 7") => Fails,
+                (Box::new(unknown_slot), "references unknown slot 7") => Fails,
                 // A shared HBN slot cannot accept endpoints assigned to different VPCs.
-                (conflicting_vpc, "contains endpoints from VPCs") => Fails,
+                (Box::new(conflicting_vpc), "contains endpoints from VPCs") => Fails,
                 // Inventories without endpoints still require unique indices despite distinct names.
-                (duplicate_slot, "duplicate service VPC slot index 0") => Fails,
+                (Box::new(duplicate_slot), "duplicate service VPC slot index 0") => Fails,
                 // Unsupported links must fail before deriving an overflowing client address.
-                (unsupported_ipv6_link, "must be a canonical /127") => Fails,
+                (Box::new(unsupported_ipv6_link), "must be a canonical /127") => Fails,
             }
         );
     }
@@ -7876,6 +7877,8 @@ esac
             vpc_routing_profile: None,
             interface_routing_profile: None,
             addresses: vec![],
+            vpc_nat_anchor: None,
+            vpc_gw_addresses: vec![],
         };
         assert_eq!(admin_interface.svi_ip, None);
 
@@ -7960,6 +7963,8 @@ esac
                 }),
                 interface_routing_profile: None,
                 addresses: vec![],
+                vpc_nat_anchor: None,
+                vpc_gw_addresses: vec![],
             },
             rpc::FlatInterfaceConfig {
                 function_type: rpc::InterfaceFunctionType::Physical.into(),
@@ -8167,6 +8172,8 @@ esac
                 }),
                 interface_routing_profile: None,
                 addresses: vec![],
+                vpc_nat_anchor: None,
+                vpc_gw_addresses: vec![],
             },
         ];
 
@@ -8952,6 +8959,8 @@ esac
                     ..Default::default()
                 },
             ],
+            vpc_nat_anchor: None,
+            vpc_gw_addresses: vec![],
         };
 
         let mut admin_interface_with_mtu = admin_interface.clone();
@@ -8992,6 +9001,8 @@ esac
                 vpc_routing_profile: None,
                 interface_routing_profile: None,
                 addresses: vec![],
+                vpc_nat_anchor: None,
+                vpc_gw_addresses: vec![],
             },
             rpc::FlatInterfaceConfig {
                 function_type: rpc::InterfaceFunctionType::Physical.into(),
@@ -9027,6 +9038,8 @@ esac
                     prefix: "2001:db8:185::/127".to_string(),
                     ..Default::default()
                 }],
+                vpc_nat_anchor: None,
+                vpc_gw_addresses: vec![],
             },
         ];
 

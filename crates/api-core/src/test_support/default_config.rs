@@ -210,6 +210,7 @@ pub fn get() -> CarbideConfig {
             start: 1000,
             end: 1999,
         }),
+        gw_standby_prepend: 5,
         gw_report_stale_after: std::time::Duration::from_secs(3 * 60),
         public_address_reuse_delay: std::time::Duration::from_secs(5 * 60),
         common_tenant_host_asn: None,

@@ -32745,6 +32745,14 @@ type GwVpc struct {
 	InternetSlot *GwSlotConfig `protobuf:"bytes,4,opt,name=internet_slot,json=internetSlot,proto3" json:"internet_slot,omitempty"`
 	// One-to-one translations, ordered by public address.
 	PublicIps []*PublicIpMapping `protobuf:"bytes,5,rep,name=public_ips,json=publicIps,proto3" json:"public_ips,omitempty"`
+	// How many times this GW DPU prepends its own ASN for the VPC: on the slot
+	// routes it exports to the VPC's tray DPUs and on what it announces to the
+	// border. 0 on the VPC's preferred GW DPU.
+	StandbyPrepend uint32 `protobuf:"varint,6,opt,name=standby_prepend,json=standbyPrepend,proto3" json:"standby_prepend,omitempty"`
+	// With a border session: the address the VPC's tray DPUs originate. The GW
+	// DPU routes the VPC's public addresses through it and announces them to the
+	// border only while it resolves.
+	NatAnchor *string `protobuf:"bytes,7,opt,name=nat_anchor,json=natAnchor,proto3,oneof" json:"nat_anchor,omitempty"`
 	// The VPC's GW route target. The routing instance imports it next to the
 	// VPC's own target and exports under it only.
 	GwRouteTarget *RouteTarget `protobuf:"bytes,9,opt,name=gw_route_target,json=gwRouteTarget,proto3" json:"gw_route_target,omitempty"`
@@ -32811,6 +32819,20 @@ func (x *GwVpc) GetPublicIps() []*PublicIpMapping {
 		return x.PublicIps
 	}
 	return nil
+}
+
+func (x *GwVpc) GetStandbyPrepend() uint32 {
+	if x != nil {
+		return x.StandbyPrepend
+	}
+	return 0
+}
+
+func (x *GwVpc) GetNatAnchor() string {
+	if x != nil && x.NatAnchor != nil {
+		return *x.NatAnchor
+	}
+	return ""
 }
 
 func (x *GwVpc) GetGwRouteTarget() *RouteTarget {
@@ -34047,8 +34069,16 @@ type FlatInterfaceConfig struct {
 	InternalUuid *UUID `protobuf:"bytes,108,opt,name=internal_uuid,json=internalUuid,proto3,oneof" json:"internal_uuid,omitempty"`
 	// DHCP values from the instance's External DHCP option set.
 	TenantDhcpOptions *DhcpOptions `protobuf:"bytes,109,opt,name=tenant_dhcp_options,json=tenantDhcpOptions,proto3" json:"tenant_dhcp_options,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Set in an FNN VPC at a site with GW DPUs. The DPU drops this address in the
+	// VPC, and exports it into EVPN while vpc_gw_addresses is not empty, so the
+	// VPC's GW DPUs announce those addresses only while a DPU of the VPC is
+	// reachable.
+	VpcNatAnchor *string `protobuf:"bytes,110,opt,name=vpc_nat_anchor,json=vpcNatAnchor,proto3,oneof" json:"vpc_nat_anchor,omitempty"`
+	// The VPC's public addresses translated on its GW DPUs, without a prefix
+	// length, sorted. The DPU drops each in the VPC and keeps the route to itself.
+	VpcGwAddresses []string `protobuf:"bytes,111,rep,name=vpc_gw_addresses,json=vpcGwAddresses,proto3" json:"vpc_gw_addresses,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *FlatInterfaceConfig) Reset() {
@@ -34259,6 +34289,20 @@ func (x *FlatInterfaceConfig) GetInternalUuid() *UUID {
 func (x *FlatInterfaceConfig) GetTenantDhcpOptions() *DhcpOptions {
 	if x != nil {
 		return x.TenantDhcpOptions
+	}
+	return nil
+}
+
+func (x *FlatInterfaceConfig) GetVpcNatAnchor() string {
+	if x != nil && x.VpcNatAnchor != nil {
+		return *x.VpcNatAnchor
+	}
+	return ""
+}
+
+func (x *FlatInterfaceConfig) GetVpcGwAddresses() []string {
+	if x != nil {
+		return x.VpcGwAddresses
 	}
 	return nil
 }
@@ -90820,17 +90864,21 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x1a_use_admin_network_changedB\x1d\n" +
 	"\x1b_service_vpc_slot_inventoryB%\n" +
 	"#_accepted_lldp_snapshot_fingerprintB\x14\n" +
-	"\x12_gw_config_versionJ\x04\b\x01\x10\x02J\x04\bi\x10jJ\x04\bq\x10rR\x18traffic_intercept_config\"\xfd\x01\n" +
+	"\x12_gw_config_versionJ\x04\b\x01\x10\x02J\x04\bi\x10jJ\x04\bq\x10rR\x18traffic_intercept_config\"\xd9\x02\n" +
 	"\x05GwVpc\x12\x15\n" +
 	"\x06vpc_id\x18\x01 \x01(\tR\x05vpcId\x12\x10\n" +
 	"\x03vni\x18\x02 \x01(\rR\x03vni\x128\n" +
 	"\rinternet_slot\x18\x04 \x01(\v2\x13.forge.GwSlotConfigR\finternetSlot\x125\n" +
 	"\n" +
-	"public_ips\x18\x05 \x03(\v2\x16.forge.PublicIpMappingR\tpublicIps\x12;\n" +
+	"public_ips\x18\x05 \x03(\v2\x16.forge.PublicIpMappingR\tpublicIps\x12'\n" +
+	"\x0fstandby_prepend\x18\x06 \x01(\rR\x0estandbyPrepend\x12\"\n" +
+	"\n" +
+	"nat_anchor\x18\a \x01(\tH\x00R\tnatAnchor\x88\x01\x01\x12;\n" +
 	"\x0fgw_route_target\x18\t \x01(\v2\x13.common.RouteTargetR\rgwRouteTarget\x12\x1d\n" +
 	"\n" +
 	"l3vni_vlan\x18\n" +
-	" \x01(\rR\tl3vniVlan\"\xb6\x01\n" +
+	" \x01(\rR\tl3vniVlanB\r\n" +
+	"\v_nat_anchor\"\xb6\x01\n" +
 	"\x10TrayInternetLink\x12\x15\n" +
 	"\x06vpc_id\x18\x01 \x01(\tR\x05vpcId\x12\x10\n" +
 	"\x03vni\x18\x02 \x01(\rR\x03vni\x12'\n" +
@@ -90935,7 +90983,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x10quarantine_state\x18\x02 \x01(\v2!.forge.ManagedHostQuarantineStateH\x00R\x0fquarantineState\x88\x01\x01\x12)\n" +
 	"\x0eloopback_ip_v6\x18\x03 \x01(\tH\x01R\floopbackIpV6\x88\x01\x01B\x13\n" +
 	"\x11_quarantine_stateB\x11\n" +
-	"\x0f_loopback_ip_v6\"\xd5\v\n" +
+	"\x0f_loopback_ip_v6\"\xbd\f\n" +
 	"\x13FlatInterfaceConfig\x12A\n" +
 	"\rfunction_type\x18\x01 \x01(\x0e2\x1c.forge.InterfaceFunctionTypeR\ffunctionType\x12\x17\n" +
 	"\avlan_id\x18\x02 \x01(\rR\x06vlanId\x12\x10\n" +
@@ -90963,7 +91011,9 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\taddresses\x18\x16 \x03(\v2\x1d.forge.InterfaceAddressConfigR\taddresses\x12i\n" +
 	"\x16network_security_group\x18k \x01(\v2..forge.FlatInterfaceNetworkSecurityGroupConfigH\fR\x14networkSecurityGroup\x88\x01\x01\x126\n" +
 	"\rinternal_uuid\x18l \x01(\v2\f.common.UUIDH\rR\finternalUuid\x88\x01\x01\x12B\n" +
-	"\x13tenant_dhcp_options\x18m \x01(\v2\x12.forge.DhcpOptionsR\x11tenantDhcpOptionsB\n" +
+	"\x13tenant_dhcp_options\x18m \x01(\v2\x12.forge.DhcpOptionsR\x11tenantDhcpOptions\x12)\n" +
+	"\x0evpc_nat_anchor\x18n \x01(\tH\x0eR\fvpcNatAnchor\x88\x01\x01\x12(\n" +
+	"\x10vpc_gw_addresses\x18o \x03(\tR\x0evpcGwAddressesB\n" +
 	"\n" +
 	"\b_gatewayB\x05\n" +
 	"\x03_ipB\x13\n" +
@@ -90979,7 +91029,8 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x14_vpc_routing_profileB\x1c\n" +
 	"\x1a_interface_routing_profileB\x19\n" +
 	"\x17_network_security_groupB\x10\n" +
-	"\x0e_internal_uuid\"w\n" +
+	"\x0e_internal_uuidB\x11\n" +
+	"\x0f_vpc_nat_anchor\"w\n" +
 	"\x1bFlatInterfaceRoutingProfile\x12X\n" +
 	"\x18allowed_anycast_prefixes\x18\x01 \x03(\v2\x1e.forge.PrefixFilterPolicyEntryR\x16allowedAnycastPrefixes\"{\n" +
 	"\x17FlatInterfaceIpv6Config\x12\x0e\n" +
@@ -101721,6 +101772,7 @@ func file_nico_nico_proto_init() {
 	file_nico_nico_proto_msgTypes[339].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[340].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[346].OneofWrappers = []any{}
+	file_nico_nico_proto_msgTypes[347].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[349].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[352].OneofWrappers = []any{}
 	file_nico_nico_proto_msgTypes[355].OneofWrappers = []any{}

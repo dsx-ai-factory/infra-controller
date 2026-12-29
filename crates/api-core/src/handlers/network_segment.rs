@@ -44,6 +44,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
 use crate::api::{Api, log_request_data};
+use crate::cfg::file::gw_nat_anchor_refusal;
 use crate::{CarbideError, CarbideResult};
 
 pub(crate) async fn find_ids(
@@ -373,6 +374,14 @@ async fn validate_creation(
             .map(|prefix| prefix.prefix)
             .collect::<Vec<_>>();
         reject_vpc_prefix_overlaps(txn, &prefixes, Some(vpc_id)).await?;
+        if let Some(prefix) = prefixes
+            .iter()
+            .find(|prefix| api.runtime_config.reserves_gw_nat_anchor_in(**prefix))
+        {
+            return Err(CarbideError::InvalidArgument(gw_nat_anchor_refusal(
+                format!("the network segment prefix {prefix}"),
+            )));
+        }
     }
 
     validate_segment_persistence(txn, ns).await?;

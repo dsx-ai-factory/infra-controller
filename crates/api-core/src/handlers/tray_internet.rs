@@ -36,7 +36,7 @@ use db::ObjectColumnFilter;
 use model::instance::config::network::InstanceInterfaceConfig;
 use model::instance::snapshot::InstanceSnapshot;
 use model::machine::machine_search_config::MachineSearchConfig;
-use model::public_ip::PublicIpSearchFilter;
+use model::public_ip::{PublicIp, PublicIpSearchFilter};
 use sqlx::PgConnection;
 
 use crate::CarbideError;
@@ -176,21 +176,20 @@ pub(crate) async fn allocate_link(
     Ok(())
 }
 
-/// Returns the 1:1 translations of the VPC's public IPs, ordered by address:
-/// those that target `instance` when one is given, every one with a target
-/// otherwise. A public IP is left out while its target has no IPv4 address in
-/// the VPC, and so is an IPv6 public IP, a deleted one and one whose address a
-/// hold still waits on.
-pub(crate) async fn public_ip_mappings(
+/// The VPC's public IPs a DPU may translate, ordered by address: those that
+/// target `target_instance_id` when one is given, every one with a target
+/// otherwise. An IPv6 public IP is left out, and so is a deleted one and one
+/// whose address a hold still waits on.
+pub(crate) async fn translatable_public_ips(
     txn: &mut PgConnection,
     vpc_id: VpcId,
-    instance: Option<&InstanceSnapshot>,
-) -> Result<Vec<rpc::PublicIpMapping>, CarbideError> {
+    target_instance_id: Option<InstanceId>,
+) -> Result<Vec<PublicIp>, CarbideError> {
     let ids = db::public_ip::find_ids(
         &mut *txn,
         PublicIpSearchFilter {
             vpc_id: Some(vpc_id),
-            target_instance_id: instance.map(|instance| instance.id),
+            target_instance_id,
             ..Default::default()
         },
     )
@@ -215,6 +214,21 @@ pub(crate) async fn public_ip_mappings(
     let held = db::public_address_hold::held_addresses(&mut *txn, &addresses).await?;
     public_ips.retain(|public_ip| !held.contains(&public_ip.config.address));
     public_ips.sort_by_key(|public_ip| public_ip.config.address);
+    Ok(public_ips)
+}
+
+/// Returns the 1:1 translations of the VPC's public IPs, ordered by address:
+/// those that target `instance` when one is given, every one with a target
+/// otherwise. A public IP is left out while its target has no IPv4 address in
+/// the VPC, and so is an IPv6 public IP, a deleted one and one whose address a
+/// hold still waits on.
+pub(crate) async fn public_ip_mappings(
+    txn: &mut PgConnection,
+    vpc_id: VpcId,
+    instance: Option<&InstanceSnapshot>,
+) -> Result<Vec<rpc::PublicIpMapping>, CarbideError> {
+    let public_ips =
+        translatable_public_ips(&mut *txn, vpc_id, instance.map(|instance| instance.id)).await?;
 
     // The private side of each translation is the target's IPv4 address in the VPC, looked up
     // once per target. A GW DPU renders every public IP of the VPC, so their targets are loaded

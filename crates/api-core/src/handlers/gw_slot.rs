@@ -25,8 +25,13 @@
 //! A GW DPU carries every VPC of its group and routes between them and the
 //! border by VNI, so a VPC whose address space overlaps another VPC's gets no
 //! slot, and a VPC with a slot cannot come to overlap one.
+//!
+//! The GW DPUs of a group carry a VPC's traffic one at a time, in an order
+//! computed per VPC: the preferred GW DPU announces its routes as they are,
+//! and each standby prepends its ASN more times than the one before it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 
 use ::rpc::forge as rpc;
 use carbide_network::virtualization::VpcVirtualizationType;
@@ -36,11 +41,13 @@ use db::ObjectColumnFilter;
 use ipnetwork::IpNetwork;
 use model::ConfigValidationError;
 use model::gw_slot::{GwSlotAssignment, GwSlotKind};
+use model::public_ip::NAT_ANCHOR;
 use model::vpc::Vpc;
+use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 
 use crate::api::Api;
-use crate::cfg::file::{CarbideConfig, GwDpuConfig, GwRouteTargetConfig, GwSlotConfig};
+use crate::cfg::file::{CarbideConfig, GwDpuConfig, GwSlotConfig, gw_nat_anchor_refusal};
 use crate::handlers::tray_internet;
 use crate::{CarbideError, CarbideResult};
 
@@ -68,6 +75,45 @@ fn groups(config: &CarbideConfig) -> BTreeMap<&str, Vec<&GwDpuConfig>> {
         groups.entry(&gw_dpu.group).or_default().push(gw_dpu);
     }
     groups
+}
+
+/// The order in which a VPC uses the GW DPUs of a group: the preferred one
+/// first, then the standbys. Each GW DPU is ranked by a hash of the VPC id
+/// and its machine id (rendezvous hashing), so the order needs nothing stored,
+/// comes out the same on every build, and makes each GW DPU of a group the
+/// preferred one for about the same share of VPCs.
+fn gw_order<'a>(
+    vpc_id: VpcId,
+    group: impl IntoIterator<Item = &'a GwDpuConfig>,
+) -> Vec<&'a GwDpuConfig> {
+    let mut ranked: Vec<_> = group
+        .into_iter()
+        .map(|gw_dpu| {
+            let key = format!("{vpc_id}{}", gw_dpu.dpu_machine_id);
+            (Sha256::digest(key.as_bytes()).to_vec(), gw_dpu)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0));
+    ranked.into_iter().map(|(_, gw_dpu)| gw_dpu).collect()
+}
+
+/// How many times a GW DPU prepends its ASN for the VPC: never on the
+/// preferred GW DPU, and `gw_standby_prepend + k - 1` times on the k-th
+/// standby, so no two GW DPUs of the VPC announce paths of the same length.
+fn standby_prepend(config: &CarbideConfig, gw_dpu: &GwDpuConfig, vpc_id: VpcId) -> u32 {
+    let group = config
+        .gw_dpus
+        .iter()
+        .filter(|other| other.group == gw_dpu.group);
+    let standby = gw_order(vpc_id, group)
+        .iter()
+        .position(|other| other.dpu_machine_id == gw_dpu.dpu_machine_id)
+        .unwrap_or_default();
+    match u32::try_from(standby) {
+        Ok(0) => 0,
+        Ok(k) => config.gw_standby_prepend.saturating_add(k - 1),
+        Err(_) => u32::MAX,
+    }
 }
 
 /// The first internet slot of the GW DPU that is not taken.
@@ -298,8 +344,8 @@ pub(crate) async fn check_new_prefix(
 /// which are VPCs of its group only.
 pub(crate) async fn gw_vpcs_for_dpu(
     txn: &mut PgConnection,
+    config: &CarbideConfig,
     gw_dpu: &GwDpuConfig,
-    gw_route_target: Option<GwRouteTargetConfig>,
     dpu_machine_id: &DpuMachineId,
 ) -> CarbideResult<Vec<rpc::GwVpc>> {
     let mut gw_vpcs = Vec::new();
@@ -345,18 +391,36 @@ pub(crate) async fn gw_vpcs_for_dpu(
                 border_asn: gw_dpu.border_asn,
             }),
             public_ips,
-            gw_route_target: gw_route_target.map(|gw| gw.for_vni(vni)),
+            standby_prepend: standby_prepend(config, gw_dpu, vpc.id),
+            nat_anchor: gw_dpu.border_asn.map(|_| NAT_ANCHOR.to_string()),
+            gw_route_target: config.gw_route_target.map(|gw| gw.for_vni(vni)),
             l3vni_vlan: u32::from(assignment.l3vni_vlan),
         });
     }
     Ok(gw_vpcs)
 }
 
+/// The VPC's public addresses that its GW DPUs translate, for the VPC's tray
+/// DPUs to drop locally. A public IP whose target has no IPv4 address in the
+/// VPC yet is listed too, though no GW DPU translates it: the address is the
+/// VPC's either way, and the list needs no lookup per target.
+pub(crate) async fn gw_public_addresses(
+    txn: &mut PgConnection,
+    vpc_id: VpcId,
+) -> CarbideResult<Vec<String>> {
+    Ok(tray_internet::translatable_public_ips(txn, vpc_id, None)
+        .await?
+        .into_iter()
+        .map(|public_ip| public_ip.config.address.ip().to_string())
+        .collect())
+}
+
 /// Brings stored assignments in line with the configured GW DPUs before
 /// Core serves requests. Refuses to start when a site pool overlaps a stored
 /// VPC or segment prefix, when a stored VPC override names a target under
-/// the GW route target ASN, or when a GW DPU holds slots of another group
-/// than the one configured. A GW DPU added to a group takes an internet
+/// the GW route target ASN, when a stored VPC, segment or tenant site prefix
+/// covers the NAT anchor at a site with GW DPUs, or when a GW DPU holds slots
+/// of another group than the one configured. A GW DPU added to a group takes an internet
 /// slot for each VPC of the group, and Core refuses to start when it lacks
 /// them.
 pub(crate) async fn apply_site_config(api: &Api) -> CarbideResult<()> {
@@ -380,6 +444,23 @@ pub(crate) async fn apply_site_config(api: &Api) -> CarbideResult<()> {
             return Err(config_error(format!(
                 "{name} {pool} overlaps prefix {prefix} of VPC {vpc_id}"
             )));
+        }
+    }
+    if !config.gw_dpus.is_empty() {
+        let anchor = IpNetwork::from(IpAddr::V4(NAT_ANCHOR));
+        if let Some((vpc_id, prefix)) = db::gw_slot::find_prefix_in(&mut txn, &[anchor]).await? {
+            return Err(config_error(gw_nat_anchor_refusal(format!(
+                "prefix {prefix} of VPC {vpc_id}"
+            ))));
+        }
+        if let Some(prefix) = db::site_prefix::find_tenant_prefixes(&mut txn)
+            .await?
+            .into_iter()
+            .find(|prefix| prefix.contains(anchor.ip()))
+        {
+            return Err(config_error(gw_nat_anchor_refusal(format!(
+                "tenant site prefix {prefix}"
+            ))));
         }
     }
     // A GW DPU taken out of the configuration keeps its slots until it applied a config
@@ -464,4 +545,50 @@ pub(crate) async fn apply_site_config(api: &Api) -> CarbideResult<()> {
 
 fn config_error(message: String) -> CarbideError {
     CarbideError::InvalidConfiguration(ConfigValidationError::InvalidValue(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
+
+    use super::*;
+
+    fn gw_dpu(seed: u8) -> GwDpuConfig {
+        GwDpuConfig {
+            dpu_machine_id: MachineId::new(
+                MachineIdSource::ProductBoardChassisSerial,
+                [seed; 32],
+                MachineType::Dpu,
+            ),
+            group: "a".to_string(),
+            internet_routes: Vec::new(),
+            border_asn: None,
+            internet_slots: Vec::new(),
+        }
+    }
+
+    fn ids(order: Vec<&GwDpuConfig>) -> Vec<MachineId> {
+        order.iter().map(|gw_dpu| gw_dpu.dpu_machine_id).collect()
+    }
+
+    #[test]
+    fn each_gw_dpu_of_a_group_is_preferred_for_a_like_share_and_a_new_one_takes_only_its_own() {
+        let (a, b, c) = (gw_dpu(1), gw_dpu(2), gw_dpu(3));
+        let mut preferred_a = 0;
+        for n in 0..300u128 {
+            let vpc_id = VpcId::from(uuid::Uuid::from_u128(n));
+            let order = ids(gw_order(vpc_id, [&a, &b]));
+            assert_eq!(order, ids(gw_order(vpc_id, [&b, &a])));
+            if order[0] == a.dpu_machine_id {
+                preferred_a += 1;
+            }
+            // A GW DPU joining the group becomes preferred for some VPCs and changes nothing
+            // for the others.
+            let joined = ids(gw_order(vpc_id, [&a, &b, &c]));
+            if joined[0] != c.dpu_machine_id {
+                assert_eq!(joined[0], order[0]);
+            }
+        }
+        assert!((120..=180).contains(&preferred_a), "{preferred_a} of 300");
+    }
 }
