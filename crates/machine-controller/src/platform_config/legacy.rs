@@ -25,7 +25,7 @@ use libredfish::model::service_root::RedfishVendor;
 use libredfish::{BiosProfileVendor, HttpBootFamily, Redfish, RedfishError};
 
 use super::DpuSettings;
-use crate::config::{BiosProfileType, BiosProfiles, MachineStateHandlerSiteConfig};
+use crate::config::{MachineStateHandlerSiteConfig, PlatformProfileType, PlatformProfiles};
 
 /// Translate at the adapter boundary; the selected libredfish backend owns
 /// its firmware support and returns `NotSupported` for an unimplemented family.
@@ -158,7 +158,7 @@ const LIBREDFISH_PROFILE_VENDORS: [RedfishVendor; 2] = [RedfishVendor::Dell, Red
 
 /// The `profiles` libredfish reads, keyed by its vendors. Vendor keys are
 /// stored lowercase, so each matches libredfish's name in any case.
-fn libredfish_profiles(profiles: &BiosProfiles) -> BiosProfileVendor {
+fn libredfish_profiles(profiles: &PlatformProfiles) -> BiosProfileVendor {
     LIBREDFISH_PROFILE_VENDORS
         .into_iter()
         .filter_map(|vendor| {
@@ -183,10 +183,10 @@ fn libredfish_profiles(profiles: &BiosProfiles) -> BiosProfileVendor {
         .collect()
 }
 
-fn libredfish_profile_type(profile_type: BiosProfileType) -> libredfish::BiosProfileType {
+fn libredfish_profile_type(profile_type: PlatformProfileType) -> libredfish::BiosProfileType {
     match profile_type {
-        BiosProfileType::Performance => libredfish::BiosProfileType::Performance,
-        BiosProfileType::PowerEfficiency => libredfish::BiosProfileType::PowerEfficiency,
+        PlatformProfileType::Performance => libredfish::BiosProfileType::Performance,
+        PlatformProfileType::PowerEfficiency => libredfish::BiosProfileType::PowerEfficiency,
     }
 }
 

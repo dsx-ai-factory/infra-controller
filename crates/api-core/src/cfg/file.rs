@@ -35,8 +35,8 @@ pub use carbide_ib_fabric::config::UfmAuthMode;
 use carbide_ib_fabric::config::{IBFabricConfig, IbFabricDefinition};
 use carbide_machine_controller::config::power_manager::default_power_options;
 use carbide_machine_controller::config::{
-    BiosProfileType, BiosProfiles, BomValidationConfig, FirmwareGlobal,
-    MachineStateControllerConfig, MachineStateHandlerSiteConfig, MachineValidationConfig,
+    BomValidationConfig, FirmwareGlobal, MachineStateControllerConfig,
+    MachineStateHandlerSiteConfig, MachineValidationConfig, PlatformProfileType, PlatformProfiles,
     PowerManagerOptions, TimePeriod,
 };
 use carbide_network::ip::prefix::{IpNet, aggregate};
@@ -814,13 +814,13 @@ pub struct CarbideConfig {
     /// settings during ingestion. Vendor keys match in any
     /// case; two that differ only by case are rejected.
     #[serde(default)]
-    pub bios_profiles: BiosProfiles,
+    pub bios_profiles: PlatformProfiles,
 
     /// Default BIOS profile type (e.g., Performance,
     /// PowerEfficiency) applied to machines when no
     /// per-model override exists.
     #[serde(default)]
-    pub selected_profile: BiosProfileType,
+    pub selected_profile: PlatformProfileType,
 
     /// Vendor-specific iDRAC/BMC manager attributes applied during machine_setup,
     /// before BMC lockdown. Keyed by vendor → model → profile → attribute name.
@@ -839,7 +839,7 @@ pub struct CarbideConfig {
     /// "ServerPwr.1.PSRapidOn" = "Disabled"
     /// ```
     #[serde(default)]
-    pub oem_manager_profiles: BiosProfiles,
+    pub oem_manager_profiles: PlatformProfiles,
 
     /// EwEthersConfig refers to East West Ethernet (aka
     /// Cluster Interconnect Network) configuration

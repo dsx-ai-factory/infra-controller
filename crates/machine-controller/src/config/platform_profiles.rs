@@ -27,14 +27,14 @@ use serde_json::Value;
 /// Which of a system model's configured profiles a site applies.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum BiosProfileType {
+pub enum PlatformProfileType {
     #[default]
     Performance,
     PowerEfficiency,
 }
 
 /// One system model's attribute values, by profile type.
-type ModelProfiles = HashMap<BiosProfileType, BTreeMap<String, Value>>;
+type ModelProfiles = HashMap<PlatformProfileType, BTreeMap<String, Value>>;
 
 /// Attribute values a site configures by BMC vendor, system model and profile
 /// type. Vendor keys are stored lowercase and match the vendor a BMC's service
@@ -42,10 +42,10 @@ type ModelProfiles = HashMap<BiosProfileType, BTreeMap<String, Value>>;
 /// replaced by underscores.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(transparent)]
-pub struct BiosProfiles(pub(crate) HashMap<String, HashMap<String, ModelProfiles>>);
+pub struct PlatformProfiles(pub(crate) HashMap<String, HashMap<String, ModelProfiles>>);
 
 /// Lowercases vendor keys, rejecting two that differ only by case.
-impl<'de> Deserialize<'de> for BiosProfiles {
+impl<'de> Deserialize<'de> for PlatformProfiles {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let configured =
             HashMap::<String, HashMap<String, ModelProfiles>>::deserialize(deserializer)?;
@@ -55,7 +55,7 @@ impl<'de> Deserialize<'de> for BiosProfiles {
             let key = vendor.to_ascii_lowercase();
             if let Some(other) = spellings.insert(key.clone(), vendor.clone()) {
                 return Err(D::Error::custom(format!(
-                    "BIOS profile vendors `{other}` and `{vendor}` differ only by case"
+                    "profile vendor keys `{other}` and `{vendor}` differ only by case"
                 )));
             }
             profiles.insert(key, models);
@@ -64,13 +64,13 @@ impl<'de> Deserialize<'de> for BiosProfiles {
     }
 }
 
-impl BiosProfiles {
+impl PlatformProfiles {
     /// The attributes configured for the BMC with `identity` under
     /// `profile_type`, or none when no profile names its vendor and model.
     pub fn attributes(
         &self,
         identity: &PlatformIdentity,
-        profile_type: BiosProfileType,
+        profile_type: PlatformProfileType,
     ) -> BTreeMap<String, Value> {
         let Some(vendor) = identity.service_root.vendor.as_deref() else {
             return BTreeMap::new();
@@ -102,7 +102,7 @@ mod tests {
     /// underscores, names its model key.
     #[test]
     fn profiles_follow_the_configured_vendor_and_model() {
-        let profiles: BiosProfiles = serde_json::from_value(json!({
+        let profiles: PlatformProfiles = serde_json::from_value(json!({
             "Hpe": {"Model_X": {
                 "performance": {"Attribute": "Value"},
                 "powerefficiency": {"Attribute": "Saving"},
@@ -126,31 +126,31 @@ mod tests {
             (
                 "the configured vendor and model",
                 identity("HPE", "Model X"),
-                BiosProfileType::Performance,
+                PlatformProfileType::Performance,
                 attribute("Value"),
             ),
             (
                 "the vendor in another case",
                 identity("hpe", "Model X"),
-                BiosProfileType::Performance,
+                PlatformProfileType::Performance,
                 attribute("Value"),
             ),
             (
                 "another profile type",
                 identity("HPE", "Model X"),
-                BiosProfileType::PowerEfficiency,
+                PlatformProfileType::PowerEfficiency,
                 attribute("Saving"),
             ),
             (
                 "another model",
                 identity("HPE", "Model Y"),
-                BiosProfileType::Performance,
+                PlatformProfileType::Performance,
                 BTreeMap::new(),
             ),
             (
                 "another vendor",
                 identity("Dell", "Model X"),
-                BiosProfileType::Performance,
+                PlatformProfileType::Performance,
                 BTreeMap::new(),
             ),
         ] {
@@ -168,7 +168,7 @@ mod tests {
     fn vendors_differing_only_by_case_are_rejected() {
         let profile = json!({"Model_X": {"performance": {"Attribute": "Value"}}});
         let error =
-            serde_json::from_value::<BiosProfiles>(json!({"Dell": profile, "DELL": profile}))
+            serde_json::from_value::<PlatformProfiles>(json!({"Dell": profile, "DELL": profile}))
                 .expect_err("case-only duplicates are rejected");
         assert!(error.to_string().contains("differ only by case"), "{error}");
     }
