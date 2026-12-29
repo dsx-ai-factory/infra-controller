@@ -394,9 +394,10 @@ for the admin network segment lock. The nico-api chart exposes it as
 
 ### Host health thresholds
 
-`[host_health]` — `hardware_health_reports = "MonitorOnly"` or `"Enforce"`,
-plus thresholds for DPU agent compliance. Operators flip this from
-`MonitorOnly` to `Enforce` once their fleet's baseline is clean.
+`[host_health]` — `hardware_health_reports = "Disabled"` (default),
+`"MonitorOnly"` or `"Enabled"`, plus thresholds for DPU agent compliance.
+Operators flip this from `MonitorOnly` to `Enabled` once their fleet's baseline
+is clean.
 
 ### Site Explorer
 
@@ -1053,13 +1054,15 @@ nico-dhcp:
   config:
     kea:
       hookParameters:
-        nameservers: "<nico-dns VIP>"           # default: 127.0.0.1
+        nameservers: "<recursive resolver IP>"  # default: 127.0.0.1
         ntpServer: "<nico-ntp-0>,<nico-ntp-1>,<nico-ntp-2>"  # default: 127.0.0.1
         provisioningServer: "<nico-pxe VIP>"    # default: 127.0.0.1
 ```
 
-These IPs must equal the LoadBalancer VIPs you assigned to `nico-dns`,
-`nico-ntp` (one per replica), and `nico-pxe` in the same file.
+Set `nameservers` to the VIP of Unbound or another recursive resolver. Do not
+use a `nico-dns` VIP, because `nico-dns` serves authoritative zones only. The
+other IPs must equal the LoadBalancer VIPs you assigned to `nico-ntp` (one per
+replica) and `nico-pxe` in the same file.
 
 ---
 

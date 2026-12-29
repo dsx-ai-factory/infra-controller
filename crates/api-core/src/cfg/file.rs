@@ -829,13 +829,13 @@ pub struct CarbideConfig {
     /// `Managers/{id}/Oem/Dell/DellAttributes/{id}` on Dell), as opposed to
     /// `bios_profiles` which targets BIOS settings.
     ///
-    /// Model names are normalized to lowercase with spaces replaced by underscores
-    /// (e.g. `"PowerEdge R760"` → `"poweredge_r760"`).
+    /// A model key is the system model with spaces replaced by underscores
+    /// (e.g. `"PowerEdge R760"` → `"PowerEdge_R760"`). It is case-sensitive.
     ///
     /// Example (carbide.toml):
     /// ```toml
     /// # Disable PSU Hot Spare on Dell R760 to prevent fan spin-up (nvbugs-5834644)
-    /// [oem_manager_profiles.Dell.poweredge_r760.performance]
+    /// [oem_manager_profiles.Dell.PowerEdge_R760.performance]
     /// "ServerPwr.1.PSRapidOn" = "Disabled"
     /// ```
     #[serde(default)]

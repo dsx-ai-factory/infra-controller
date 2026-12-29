@@ -185,7 +185,7 @@ curl --fail --insecure --silent --show-error \
       }
     }
   }' \
-  https://127.0.0.1:1266/injection/rules
+  https://127.0.0.1:1266/Injection/rules
 ```
 
 After the next sensor poll, inspect the affected telemetry and the
@@ -201,7 +201,7 @@ Remove all injection rules to restore normal mock readings:
 ```bash
 curl --fail --insecure --silent --show-error \
   --request DELETE \
-  https://127.0.0.1:1266/injection/rules
+  https://127.0.0.1:1266/Injection/rules
 ```
 
 For a faster fault-injection loop, copy
