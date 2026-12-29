@@ -503,7 +503,7 @@ func (r ApiGetAllExpectedRackRequest) PageSize(pageSize int32) ApiGetAllExpected
 	return r
 }
 
-// Ordering for pagination query
+// Ordering for pagination query. Defaults to &#x60;CREATED_ASC&#x60;.
 func (r ApiGetAllExpectedRackRequest) OrderBy(orderBy string) ApiGetAllExpectedRackRequest {
 	r.orderBy = &orderBy
 	return r

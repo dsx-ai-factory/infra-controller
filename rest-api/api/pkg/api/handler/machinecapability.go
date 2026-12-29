@@ -43,7 +43,8 @@ func NewGetAllMachineCapabilityHandler(dbSession *cdb.Session) GetAllMachineCapa
 // @Produce json
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
-// @Param site_id query string true "Filter by site ID"
+// @Param siteId query string true "Filter by site ID"
+// @Param deviceType query string false "Filter by exact device type"
 // @Param inactiveDevices query []int false "Filter by inactiveDevices; repeat the parameter to specify multiple values" collectionFormat(multi)
 // @Success 200 {object} model.APIUser
 // @Router /v2/org/{org}/nico/machine-capability [get]
@@ -74,8 +75,25 @@ func (gamch GetAllMachineCapabilityHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "User does not have Provider Admin role with org", nil)
 	}
 
-	// Validate paginantion request
+	apiRequest := struct {
+		SiteID          *string `query:"siteId"`
+		HasInstanceType *bool   `query:"hasInstanceType"`
+		Type            *string `query:"type"`
+		Name            *string `query:"name"`
+		Frequency       *string `query:"frequency"`
+		Capacity        *string `query:"capacity"`
+		Vendor          *string `query:"vendor"`
+		InactiveDevices []int   `query:"inactiveDevices"`
+		Count           *int    `query:"count"`
+		DeviceType      *string `query:"deviceType"`
+	}{}
 	pageRequest := pagination.PageRequest{}
+	err = common.ValidateKnownQueryParams(c.QueryParams(), apiRequest, pageRequest)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
+	}
+
+	// Validate pagination request
 	err = c.Bind(&pageRequest)
 	if err != nil {
 		logger.Warn().Err(err).Msg("error binding pagination request data into API model")
@@ -193,7 +211,7 @@ func (gamch GetAllMachineCapabilityHandler) Handle(c echo.Context) error {
 		count = &countVal
 	}
 
-	deviceTypeParam := c.QueryParam("devicetype")
+	deviceTypeParam := c.QueryParam("deviceType")
 	if deviceTypeParam != "" {
 		deviceType = &deviceTypeParam
 	}

@@ -2099,6 +2099,17 @@ func testNewAppPreservesRepeatedQueryFlags(t *testing.T) {
 			wantQuery: url.Values{"siteId": {firstID}, "pageSize": {"25"}},
 		},
 		{
+			name:      "referenced integer rejects text before HTTP",
+			command:   []string{"vpc-peering", "list", "--page-number", "abc"},
+			wantError: "abc",
+		},
+		{
+			name:      "referenced integer sends the parsed value",
+			command:   []string{"vpc-peering", "list", "--page-number", "+3", "--output", "json"},
+			wantPath:  "/v2/org/test-org/nico/vpc-peering",
+			wantQuery: url.Values{"pageNumber": {"3"}},
+		},
+		{
 			name:      "scalar false",
 			command:   []string{"vpc-peering", "list", "--is-multi-tenant=false", "--output", "json"},
 			wantPath:  "/v2/org/test-org/nico/vpc-peering",
@@ -2568,6 +2579,20 @@ func TestNewApp(t *testing.T) {
 			name: "array enum values in help",
 			run:  testNewAppArrayEnumHelp,
 		},
+		{
+			name: "integer query defaults in help",
+			run: func(t *testing.T) {
+				app, err := NewApp(openapi.Spec)
+				require.NoError(t, err)
+				var output bytes.Buffer
+				app.Writer = &output
+				err = app.Run([]string{"nicocli", "machine", "capabilities", "list", "--help"})
+				require.NoError(t, err)
+				assert.Contains(t, output.String(), "--count ")
+				assert.NotRegexp(t, `--count [^\n]*\(default:`, output.String())
+				assert.Regexp(t, `--page-number [^\n]*\(default: 1\)`, output.String())
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -2713,6 +2738,18 @@ func testNewAppArrayEnumHelp(t *testing.T) {
 			name: "machine relations",
 			args: []string{"nicocli", "machine", "get", "--help"},
 			want: "[InfrastructureProvider, Site, InstanceType]",
+		},
+		{
+			// The status values come from a shared component schema.
+			name: "interface statuses",
+			args: []string{"nicocli", "interface", "list", "--help"},
+			want: "[Pending, Provisioning, Ready, Deleting, Error]",
+		},
+		{
+			// The status values come from a shared component schema on the array items.
+			name: "dhcp option set statuses",
+			args: []string{"nicocli", "dhcp-option-set", "list", "--help"},
+			want: "[Ready, Error]",
 		},
 	}
 	for _, test := range tests {

@@ -732,7 +732,7 @@ func buildActionCommandWithOptions(spec *Spec, ro resolvedOp, subResource string
 
 	allParams := ro.parameters()
 
-	for _, p := range allParams {
+	for i, p := range allParams {
 		if p.Name == "org" {
 			continue
 		}
@@ -741,7 +741,27 @@ func buildActionCommandWithOptions(spec *Spec, ro resolvedOp, subResource string
 			continue
 		}
 		if p.In == "query" {
-			flag := paramToFlag(ro.op.OperationID, p)
+			// Keep flag creation and request parsing on the same schema without
+			// changing shared components. A $ref can have a local default.
+			schema := spec.ResolveSchema(p.Schema)
+			valueSchema := schema
+			if schema != nil && (schema != p.Schema || schema.Type == "array") {
+				resolved := *schema
+				if p.Schema.Default != nil {
+					resolved.Default = p.Schema.Default
+				}
+				if schema.Type == "array" {
+					valueSchema = spec.ResolveSchema(schema.Items)
+					resolved.Items = valueSchema
+				}
+				p.Schema = &resolved
+				allParams[i] = p
+			}
+			var enum []string
+			if valueSchema != nil {
+				enum = valueSchema.Enum
+			}
+			flag := paramToFlag(ro.op.OperationID, p, enum)
 			flags = append(flags, flag)
 			queryParameter := GeneratedCommandQueryParameter{
 				Name:        p.Name,
@@ -749,13 +769,10 @@ func buildActionCommandWithOptions(spec *Spec, ro resolvedOp, subResource string
 				Description: p.Description,
 				Required:    p.Required,
 				Repeatable:  isRepeatableQueryParameter(p),
+				Enum:        append([]string(nil), enum...),
 			}
-			if schema := spec.ResolveSchema(p.Schema); schema != nil {
-				queryParameter.Type = schema.Type
-				queryParameter.Enum = append([]string(nil), schema.Enum...)
-			} else if p.Schema != nil {
+			if p.Schema != nil {
 				queryParameter.Type = p.Schema.Type
-				queryParameter.Enum = append([]string(nil), p.Schema.Enum...)
 			}
 			queryParameters = append(queryParameters, queryParameter)
 		}
@@ -1505,7 +1522,13 @@ func clientFromContext(c *cli.Context) (*Client, error) {
 	return client, nil
 }
 
-func paramToFlag(operationID string, p Parameter) cli.Flag {
+// IntFlag displays zero in help even when the API declares no default.
+type intFlagWithoutDefault struct{ *cli.IntFlag }
+
+func (f *intFlagWithoutDefault) GetDefaultText() string { return "" }
+func (f *intFlagWithoutDefault) String() string         { return cli.FlagStringer(f) }
+
+func paramToFlag(operationID string, p Parameter, enum []string) cli.Flag {
 	flagName := toKebab(p.Name)
 	usage := p.Description
 	if p.Deprecated {
@@ -1515,12 +1538,8 @@ func paramToFlag(operationID string, p Parameter) cli.Flag {
 		}
 		usage = deprecatedUsage
 	}
-	valueSchema := p.Schema
-	if valueSchema != nil && valueSchema.Type == "array" {
-		valueSchema = valueSchema.Items
-	}
-	if valueSchema != nil && len(valueSchema.Enum) > 0 {
-		usage += " [" + strings.Join(valueSchema.Enum, ", ") + "]"
+	if len(enum) > 0 {
+		usage += " [" + strings.Join(enum, ", ") + "]"
 	}
 
 	if isRepeatableQueryParameter(p) {
@@ -1544,11 +1563,11 @@ func paramToFlag(operationID string, p Parameter) cli.Flag {
 		switch schemaType {
 		case "integer":
 			f := &cli.IntFlag{Name: flagName, Usage: usage}
-			if p.Schema.Default != nil {
-				if v, ok := p.Schema.Default.(int); ok {
-					f.Value = v
-				}
+			value, ok := p.Schema.Default.(int)
+			if !ok {
+				return &intFlagWithoutDefault{f}
 			}
+			f.Value = value
 			return f
 		case "boolean":
 			return &cli.BoolFlag{Name: flagName, Usage: usage}

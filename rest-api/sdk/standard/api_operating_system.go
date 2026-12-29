@@ -368,7 +368,7 @@ func (r ApiGetAllOperatingSystemRequest) PageSize(pageSize int32) ApiGetAllOpera
 	return r
 }
 
-// Ordering for pagination query
+// Ordering for pagination query. Defaults to &#x60;CREATED_ASC&#x60;.
 func (r ApiGetAllOperatingSystemRequest) OrderBy(orderBy string) ApiGetAllOperatingSystemRequest {
 	r.orderBy = &orderBy
 	return r
