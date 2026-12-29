@@ -11,6 +11,9 @@ nv-rms/
 .gitignore
 *.bak
 values/*.dpf.bak
+# Helm stores every packaged file in the release Secret, which Kubernetes
+# limits to 1 MiB. Keep what setup.sh needs: it also runs from the package.
+/tests/
 # Common editor/VCS noise
 *.swp
 *.tmp

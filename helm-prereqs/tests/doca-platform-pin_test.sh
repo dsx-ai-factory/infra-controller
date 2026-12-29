@@ -34,6 +34,13 @@ if grep -qE '^(\*\.pin|doca-platform\.pin|doca-platform\*|\*)$' "${SCRIPT_DIR}/.
     exit 1
 fi
 
+# Helm stores the packaged files in the release Secret, which Kubernetes limits
+# to 1 MiB: the package leaves out the tests.
+if ! grep -qxF '/tests/' "${SCRIPT_DIR}/../.helmignore"; then
+    echo ".helmignore must exclude /tests/" >&2
+    exit 1
+fi
+
 # The DPF simulator reports the release in dpf-versions.toml as the installed
 # operator version. nico-api exits at startup on a simulated site when it is lower.
 dpf_version="$(python3 "${SCRIPT_DIR}/../read-dpf-version.py")"
