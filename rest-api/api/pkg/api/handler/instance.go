@@ -4597,12 +4597,9 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		}
 
 		nvlIfcDAO := cdbm.NewNVLinkInterfaceDAO(uih.dbSession)
+		nvLinkPage := cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}
 		newOrExistingNvlIfcs, _, derr = nvlIfcDAO.GetAll(ctx, tx,
-			cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{instanceID}},
-			cdbp.PageInput{
-				Limit:   cutil.GetPtr(cdbp.TotalLimit),
-				OrderBy: &cdbp.OrderBy{Field: cdbm.NVLinkInterfaceOrderByDefault, Order: cdbp.OrderAscending},
-			}, nil)
+			cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{instanceID}}, nvLinkPage, nil)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to retrieve NVLink Interfaces for Instance")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve NVLink interfaces for Instance, DB error", nil)
@@ -4621,12 +4618,34 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 			}
 			existing := newOrExistingNvlIfcs
 			indexByBinding := make(map[binding]int, len(existing))
+			var errorIDs []uuid.UUID
 			for i, row := range existing {
 				if row.Status == cdbm.NVLinkInterfaceStatusDeleting {
 					continue
 				}
+				if row.Status == cdbm.NVLinkInterfaceStatusError {
+					errorIDs = append(errorIDs, row.ID)
+				}
 				key := binding{row.NVLinkLogicalPartitionID, row.DeviceInstance}
 				indexByBinding[key] = i
+			}
+
+			retryableErrors := make(map[uuid.UUID]bool)
+			if len(errorIDs) > 0 && len(apiRequest.NVLinkInterfaces) > 0 {
+				// Select rows still in Error without a mismatch marker. A row that
+				// recovered between the reads must not be replaced.
+				rows, _, err := nvlIfcDAO.GetAll(ctx, tx, cdbm.NVLinkInterfaceFilterInput{
+					NVLinkInterfaceIDs: errorIDs,
+					Statuses:           []string{cdbm.NVLinkInterfaceStatusError},
+					PartitionMismatch:  cutil.GetPtr(false),
+				}, nvLinkPage, nil)
+				if err != nil {
+					logger.Error().Err(err).Msg("failed to retrieve retryable NVLink Interface errors")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve NVLink interfaces for Instance, DB error", nil)
+				}
+				for _, row := range rows {
+					retryableErrors[row.ID] = true
+				}
 			}
 
 			retained := make([]bool, len(existing))
@@ -4637,9 +4656,9 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 				i, found := indexByBinding[key]
 				if found {
 					row := existing[i]
-					// Keep existing bindings while the Site resyncs them, and give new Pending bindings time to sync.
+					// Inventory-reported partition loss can recover on the same binding. Other errors are retried.
 					if row.Status == cdbm.NVLinkInterfaceStatusReady ||
-						row.Status == cdbm.NVLinkInterfaceStatusProvisioning ||
+						(row.Status == cdbm.NVLinkInterfaceStatusError && !retryableErrors[row.ID]) ||
 						(row.Status == cdbm.NVLinkInterfaceStatusPending && row.Updated.After(pendingCutoff)) {
 						retained[i] = true
 						continue

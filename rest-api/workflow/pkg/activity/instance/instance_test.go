@@ -3575,9 +3575,10 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 		}{
 			{"absent status does not demote", nil, cdbm.NVLinkInterfaceStatusReady},
 			{"truncated status does not demote", &corev1.InstanceNVLinkStatus{GpuStatuses: missing[:3], ConfigsSynced: corev1.SyncState_PENDING}, cdbm.NVLinkInterfaceStatusReady},
-			{"missing GPU demotes only its binding", &corev1.InstanceNVLinkStatus{GpuStatuses: missing, ConfigsSynced: corev1.SyncState_PENDING}, cdbm.NVLinkInterfaceStatusProvisioning},
+			{"missing GPU marks only its binding Error", &corev1.InstanceNVLinkStatus{GpuStatuses: missing, ConfigsSynced: corev1.SyncState_PENDING}, cdbm.NVLinkInterfaceStatusError},
+			{"matching partition while Pending preserves the error", &corev1.InstanceNVLinkStatus{GpuStatuses: synced, ConfigsSynced: corev1.SyncState_PENDING}, cdbm.NVLinkInterfaceStatusError},
 			{"synced inventory restores the same binding", &corev1.InstanceNVLinkStatus{GpuStatuses: synced, ConfigsSynced: corev1.SyncState_SYNCED}, cdbm.NVLinkInterfaceStatusReady},
-			{"wrong partition demotes only its binding", &corev1.InstanceNVLinkStatus{GpuStatuses: wrongPartition, ConfigsSynced: corev1.SyncState_PENDING}, cdbm.NVLinkInterfaceStatusProvisioning},
+			{"wrong partition marks only its binding Error", &corev1.InstanceNVLinkStatus{GpuStatuses: wrongPartition, ConfigsSynced: corev1.SyncState_PENDING}, cdbm.NVLinkInterfaceStatusError},
 			{"next synced inventory restores the same binding", &corev1.InstanceNVLinkStatus{GpuStatuses: synced, ConfigsSynced: corev1.SyncState_SYNCED}, cdbm.NVLinkInterfaceStatusReady},
 		}
 		for _, tt := range tests {
@@ -3612,9 +3613,20 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 				instance, err := cdbm.NewInstanceDAO(fx.dbSession).GetByID(ctx, nil, fx.instance.ID, nil, false)
 				require.NoError(t, err)
 				assert.Equal(t, wantInstanceStatus, instance.Status)
-				rows, _, err := cdbm.NewNVLinkInterfaceDAO(fx.dbSession).GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{fx.instance.ID}}, cdbp.PageInput{}, nil)
+				dao := cdbm.NewNVLinkInterfaceDAO(fx.dbSession)
+				filter := cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{fx.instance.ID}}
+				rows, _, err := dao.GetAll(ctx, nil, filter, cdbp.PageInput{}, nil)
 				require.NoError(t, err)
 				require.Len(t, rows, len(bindings))
+				filter.PartitionMismatch = cutil.GetPtr(true)
+				mismatches, _, err := dao.GetAll(ctx, nil, filter, cdbp.PageInput{}, nil)
+				require.NoError(t, err)
+				if tt.wantStatus == cdbm.NVLinkInterfaceStatusError {
+					require.Len(t, mismatches, 1)
+					assert.Equal(t, bindings[1].ID, mismatches[0].ID)
+				} else {
+					assert.Empty(t, mismatches)
+				}
 				for _, row := range rows {
 					require.True(t, row.DeviceInstance >= 0 && row.DeviceInstance < len(bindings))
 					before := bindings[row.DeviceInstance]

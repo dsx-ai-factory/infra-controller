@@ -6058,7 +6058,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	assert.NotNil(t, inst13pfNvl4)
 
 	instNVLinkResync := testInstanceBuildInstance(t, dbSession, "test-instance-nvlink-resync", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, &mc5.ID, &os2.ID, nil, cdbm.InstanceStatusReady)
-	resyncBinding := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instNVLinkResync.ID, nvllp1.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr("NVIDIA GB200"), 0, cdbm.NVLinkInterfaceStatusProvisioning)
+	resyncBinding := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instNVLinkResync.ID, nvllp1.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr("NVIDIA GB200"), 0, cdbm.NVLinkInterfaceStatusReady)
 
 	// Re-requesting these four assignments creates new bindings and leaves the original rows Deleting.
 	instFourDeletingNVLink := testInstanceBuildInstance(t, dbSession, "test-instance-nvlink-four-all-deleting", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, cutil.GetPtr(mc5.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
@@ -9856,7 +9856,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			verifyChildSpanner:          true,
 		},
 		{
-			name:   "unchanged NVLink assignment retains a Provisioning binding past the Pending grace window",
+			name:   "unchanged NVLink assignment retains a partition mismatch Error past the Pending grace window",
 			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
 			args: args{
 				reqData: &model.APIInstanceUpdateRequest{
@@ -9871,8 +9871,16 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				respCode:                 http.StatusOK,
 				retainedNVLinkInterfaces: []*cdbm.NVLinkInterface{resyncBinding},
 				beforeHandle: func(t *testing.T) {
+					row, err := cdbm.NewNVLinkInterfaceDAO(dbSession).Update(t.Context(), nil, cdbm.NVLinkInterfaceUpdateInput{
+						NVLinkInterfaceID: resyncBinding.ID,
+						Status:            cutil.GetPtr(cdbm.NVLinkInterfaceStatusError),
+						PartitionMismatch: true,
+						ExpectedStatus:    cutil.GetPtr(cdbm.NVLinkInterfaceStatusReady),
+					})
+					require.NoError(t, err)
+					*resyncBinding = *row
 					stale := time.Now().UTC().Add(-2 * NVLinkInterfaceStatusSyncGraceWindow)
-					_, err := dbSession.DB.Exec("UPDATE nvlink_interface SET updated = ? WHERE id = ?", stale, resyncBinding.ID)
+					_, err = dbSession.DB.Exec("UPDATE nvlink_interface SET updated = ? WHERE id = ?", stale, resyncBinding.ID)
 					require.NoError(t, err)
 				},
 			},

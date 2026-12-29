@@ -1303,7 +1303,8 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					if nvlifc.Status == cdbm.NVLinkInterfaceStatusReady {
 						_, updateErr := nvlifcDAO.Update(ctx, nil, cdbm.NVLinkInterfaceUpdateInput{
 							NVLinkInterfaceID: nvlifc.ID,
-							Status:            cwutil.GetPtr(cdbm.NVLinkInterfaceStatusProvisioning),
+							Status:            cwutil.GetPtr(cdbm.NVLinkInterfaceStatusError),
+							PartitionMismatch: true,
 							ExpectedStatus:    cwutil.GetPtr(cdbm.NVLinkInterfaceStatusReady),
 						})
 						if updateErr != nil && updateErr != cdb.ErrDoesNotExist {
@@ -1342,17 +1343,18 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					continue
 				}
 
-				_, serr = nvlifcDAO.Update(
-					ctx,
-					nil,
-					cdbm.NVLinkInterfaceUpdateInput{
-						NVLinkInterfaceID: nvlifc.ID,
-						GpuGUID:           gpuGuid,
-						NVLinkDomainID:    nvLinkDomainID,
-						Status:            status,
-					},
-				)
-				if serr != nil {
+				update := cdbm.NVLinkInterfaceUpdateInput{
+					NVLinkInterfaceID: nvlifc.ID,
+					GpuGUID:           gpuGuid,
+					NVLinkDomainID:    nvLinkDomainID,
+					Status:            status,
+				}
+				recoveringError := status != nil && nvlifc.Status == cdbm.NVLinkInterfaceStatusError
+				if recoveringError {
+					update.ExpectedStatus = &nvlifc.Status
+				}
+				_, serr = nvlifcDAO.Update(ctx, nil, update)
+				if serr != nil && (!recoveringError || serr != cdb.ErrDoesNotExist) {
 					slogger.Error().Err(serr).Str("NVLink Interface ID", nvlifc.ID.String()).Msg("Failed to update NVLink Interface, DB error")
 				}
 			}

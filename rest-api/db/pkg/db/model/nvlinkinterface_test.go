@@ -713,7 +713,7 @@ func TestNVLinkInterfaceSQLDAO_Update(t *testing.T) {
 		wantStatus string
 		wantErr    error
 	}{
-		{name: "returns the updated Ready binding", status: NVLinkInterfaceStatusReady, wantStatus: NVLinkInterfaceStatusProvisioning},
+		{name: "returns the updated Ready binding", status: NVLinkInterfaceStatusReady, wantStatus: NVLinkInterfaceStatusError},
 		{name: "leaves a retiring binding unchanged", status: NVLinkInterfaceStatusDeleting, wantStatus: NVLinkInterfaceStatusDeleting, wantErr: db.ErrDoesNotExist},
 		{name: "leaves a soft-deleted Ready binding unchanged", status: NVLinkInterfaceStatusReady, softDelete: true, wantStatus: NVLinkInterfaceStatusReady, wantErr: db.ErrDoesNotExist},
 	}
@@ -726,7 +726,8 @@ func TestNVLinkInterfaceSQLDAO_Update(t *testing.T) {
 			}
 			got, err := dao.Update(ctx, nil, NVLinkInterfaceUpdateInput{
 				NVLinkInterfaceID: row.ID,
-				Status:            cutil.GetPtr(NVLinkInterfaceStatusProvisioning),
+				Status:            cutil.GetPtr(NVLinkInterfaceStatusError),
+				PartitionMismatch: true,
 				ExpectedStatus:    cutil.GetPtr(NVLinkInterfaceStatusReady),
 			})
 			if tt.wantErr == nil {
@@ -742,6 +743,10 @@ func TestNVLinkInterfaceSQLDAO_Update(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, rows, 1)
 			assert.Equal(t, tt.wantStatus, rows[0].Status)
+			var mismatch bool
+			err = session.DB.QueryRowContext(ctx, "SELECT partition_mismatch FROM nvlink_interface WHERE id = ?", row.ID).Scan(&mismatch)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantErr == nil, mismatch)
 			assert.Equal(t, tt.softDelete, rows[0].Deleted != nil)
 		})
 	}

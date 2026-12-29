@@ -105,6 +105,8 @@ type NVLinkInterfaceUpdateInput struct {
 	DeviceInstance    *int
 	GpuGUID           *string
 	Status            *string
+	// PartitionMismatch identifies a single status update to Error caused by loss of partition membership.
+	PartitionMismatch bool
 	// ExpectedStatus makes a single-row update conditional on the live row still having this status.
 	ExpectedStatus *string
 }
@@ -131,6 +133,7 @@ type NVLinkInterfaceFilterInput struct {
 	Devices                   []string
 	DeviceInstances           []int
 	SearchQuery               *string
+	PartitionMismatch         *bool
 	// IncludeDeleted returns soft-deleted rows in addition to active rows.
 	IncludeDeleted bool
 }
@@ -153,7 +156,9 @@ var _ bun.BeforeCreateTableHook = (*NVLinkInterface)(nil)
 
 // BeforeCreateTable is a hook that is called before the table is created
 func (ibi *NVLinkInterface) BeforeCreateTable(ctx context.Context, query *bun.CreateTableQuery) error {
-	query.ForeignKey(`("site_id") REFERENCES "site" ("id")`).
+	// Keep the persisted reason internal to reconciliation and PATCH.
+	query.ColumnExpr("partition_mismatch BOOLEAN NOT NULL DEFAULT false").
+		ForeignKey(`("site_id") REFERENCES "site" ("id")`).
 		ForeignKey(`("instance_id") REFERENCES "instance" ("id")`).
 		ForeignKey(`("nvlink_logical_partition_id") REFERENCES "nvlink_logical_partition" ("id")`)
 	return nil
@@ -249,6 +254,9 @@ func (nvlisd NVLinkInterfaceSQLDAO) GetAll(ctx context.Context, tx *db.Tx, filte
 	if filter.Statuses != nil {
 		query = query.Where("nvli.status IN (?)", bun.In(filter.Statuses))
 	}
+	if filter.PartitionMismatch != nil {
+		query = query.Where("nvli.partition_mismatch = ?", *filter.PartitionMismatch)
+	}
 	if filter.Devices != nil {
 		query = query.Where("nvli.device IN (?)", bun.In(filter.Devices))
 	}
@@ -338,6 +346,9 @@ func (nvlisd NVLinkInterfaceSQLDAO) UpdateMultiple(ctx context.Context, tx *db.T
 		if input.ExpectedStatus != nil && len(inputs) != 1 {
 			return nil, fmt.Errorf("expected status is only supported for a single NVLink Interface update")
 		}
+		if input.PartitionMismatch && (len(inputs) != 1 || input.Status == nil || *input.Status != NVLinkInterfaceStatusError) {
+			return nil, fmt.Errorf("partition mismatch requires a single NVLink Interface status update to Error")
+		}
 		nvli := &NVLinkInterface{
 			ID: input.NVLinkInterfaceID,
 		}
@@ -395,9 +406,13 @@ func (nvlisd NVLinkInterfaceSQLDAO) UpdateMultiple(ctx context.Context, tx *db.T
 		Model(&nvlIfcs).
 		Column(columns...).
 		Bulk()
+	if columnsSet["status"] {
+		// Any new status supersedes the previous reason; identity-only updates preserve it.
+		query.Set("partition_mismatch = ?", inputs[0].PartitionMismatch)
+	}
 	if expected := inputs[0].ExpectedStatus; expected != nil {
 		var result []NVLinkInterface
-		err := query.Where("nvli.status = ?", *expected).Returning("nvli.*").Scan(ctx, &result)
+		err := query.Where("nvli.status = ?", *expected).Returning("?TableColumns").Scan(ctx, &result)
 		if err != nil {
 			return nil, err
 		}
