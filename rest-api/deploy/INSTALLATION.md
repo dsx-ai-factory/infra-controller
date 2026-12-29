@@ -859,7 +859,7 @@ siteManager:
 keycloak:
   enabled: true
   baseURL: http://keycloak:8082
-  externalBaseURL: http://localhost:8082   # issuer base URL without a trailing slash
+  externalBaseURL: http://localhost:8082   # issuer base URL and browser login redirect host, no trailing slash
   realm: nico-dev
   clientID: nico-api
   clientSecretPath: /var/secrets/keycloak/client-secret

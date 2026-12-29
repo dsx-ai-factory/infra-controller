@@ -411,7 +411,7 @@ Key fields:
 
 - `enabled` turns on Keycloak integration.
 - `baseURL` is the internal Keycloak base URL the REST API uses to fetch signing keys and exchange authorization codes for tokens.
-- `externalBaseURL` is the Keycloak base URL used to construct the expected token issuer. Set it whenever Keycloak is enabled, including when browser login is not used, and omit the trailing `/`. The REST API expects `<externalBaseURL>/realms/<realm>` to exactly match the token's `iss` claim. In the example above, the issuer is `https://auth.nico.example.com/realms/nico`. An empty value or trailing `/` causes an issuer mismatch and token validation fails.
+- `externalBaseURL` is the Keycloak base URL used to construct the expected token issuer. Set it whenever Keycloak is enabled, including when browser login is not used, and omit the trailing `/`. The REST API expects `<externalBaseURL>/realms/<realm>` to exactly match the token's `iss` claim. In the example above, the issuer is `https://auth.nico.example.com/realms/nico`. An empty value or trailing `/` causes an issuer mismatch and token validation fails. Browser login also redirects users to `<externalBaseURL>/realms/<realm>/protocol/openid-connect/auth`, so their browsers must be able to reach this URL.
 - `realm` is the Keycloak realm.
 - `clientID` is the OAuth client ID.
 - `clientSecretPath` is the file path where the client secret is mounted.
@@ -437,8 +437,8 @@ The URL you use to call the REST API does not determine the token issuer. What m
 
 For local evaluation, check the deployed `externalBaseURL` before choosing where to request a token. These examples assume the bundled development Keycloak has no configured `KC_HOSTNAME`, so it derives the issuer from the token request's scheme, host, and port:
 
-- With the [Helm prerequisites defaults](/infra-controller/documentation/getting-started/quick-start-guide#acquire-a-keycloak-access-token), `externalBaseURL` is `http://keycloak.nico-rest:8082`. Use the Quick Start helper to obtain a service-account token inside the cluster, then forward the REST API to your workstation. A token requested from a `localhost` Keycloak port-forward has a different issuer.
-- With the Kustomize or `make kind-reset` defaults, `externalBaseURL` is `http://localhost:8082`; with the DevSpace default, it is `http://localhost:18082`. Forward Keycloak to the configured local port and request the token using that exact `localhost` URL. A different port or `127.0.0.1` produces a different issuer. An in-cluster request to `keycloak.nico-rest:8082` does not match these defaults.
+- With the [Helm prerequisites defaults](/infra-controller/documentation/getting-started/quick-start-guide#acquire-a-keycloak-access-token), `externalBaseURL` is `http://keycloak.nico-rest:8082`. Use the Quick Start helper to obtain a service-account token inside the cluster, then forward the REST API to your workstation. A token requested from a `localhost` Keycloak port-forward has a different issuer. To sign in from your workstation instead, see [How a Human User Signs In](/infra-controller/documentation/configuration-day-1/tenant-management-with-keycloak#how-a-human-user-signs-in).
+- With the Kustomize or `make kind-reset` defaults, `externalBaseURL` is `http://localhost:8082`; with the DevSpace or Tilt default, it is `http://localhost:18082`. Forward Keycloak to the configured local port and request the token using that exact `localhost` URL. A different port or `127.0.0.1` produces a different issuer. An in-cluster request to `keycloak.nico-rest:8082` does not match these defaults.
 
 #### Browser Login Flow
 
