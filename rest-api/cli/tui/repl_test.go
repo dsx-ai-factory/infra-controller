@@ -101,8 +101,53 @@ func TestLineCompletion_GetAllSuggestions(t *testing.T) {
 		{name: "manual alias", run: testGetAllSuggestions_PreservesManualAliasCompletion},
 		{name: "value flags", run: testGetAllSuggestions_GeneratedResourceAfterValueFlag},
 		{name: "rack selectors", run: testGetAllSuggestions_RackSelectors},
+		{name: "prefix names that look like options", run: testGetAllSuggestions_PrefixOptionNames},
 	} {
 		t.Run(test.name, test.run)
+	}
+}
+
+// testGetAllSuggestions_PrefixOptionNames runs the inserted completion through
+// the registered command so option-like names neither request help nor select
+// another resource when their whitespace differs.
+func testGetAllSuggestions_PrefixOptionNames(t *testing.T) {
+	const resourceID = "8c1d1a06-90a2-4863-8ee1-6029265b9f0a"
+	for _, test := range []struct{ label, resource, path, value, completion string }{
+		{label: "IP Block option name", resource: "ip-block", path: "ipblock", value: "--help", completion: "-- --help"},
+		{label: "VPC Prefix option name", resource: "vpc-prefix", path: "vpc-prefix", value: "--help", completion: "-- --help"},
+		{label: "VPC Prefix trailing space", resource: "vpc-prefix", path: "vpc-prefix", value: "--help ", completion: `-- "--help "`},
+	} {
+		t.Run(test.label, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, "/v2/org/acme/nico/"+test.path+"/"+resourceID, r.URL.Path)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"`+resourceID+`","name":"--help"}`)
+			}))
+			t.Cleanup(server.Close)
+			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
+			session.Scope.SiteID = "site-1"
+			command := test.resource + " get"
+			items := []NamedItem{{ID: resourceID, Name: test.value}}
+			expected := []string{command + " " + test.completion}
+			if test.value != "--help" {
+				// Trimming this name must not select the other prefix's UUID.
+				items = append(items, NamedItem{ID: "7c1d1a06-90a2-4863-8ee1-6029265b9f0a", Name: "--help"})
+				expected = append(expected, command+" -- --help")
+			}
+			session.Cache.Set(test.resource, items)
+			choices := new(lineCompletion).getAllSuggestions(session, command+" ", []string{command})
+			require.Equal(t, expected, suggestionLines(choices))
+			args, err := splitCommandArguments(choices[0].line[len(command)+1:])
+			require.NoError(t, err)
+			_, err = runSpecializedCommandWithInput(t, "", func() error {
+				return specializedRegressionCommand(t, command).Run(session, args)
+			})
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, calls.Load())
+		})
 	}
 }
 

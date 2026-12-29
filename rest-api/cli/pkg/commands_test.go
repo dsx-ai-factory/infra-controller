@@ -741,6 +741,11 @@ func TestValidateMissingFlagValues(t *testing.T) {
 			args:      []string{"resource", "list", "--status", "--output=json"},
 			wantError: "flag needs an argument: -status",
 		},
+		{
+			name:      "built-in help is not a flag value",
+			args:      []string{"resource", "list", "--status", "--help"},
+			wantError: "flag needs an argument: -status",
+		},
 		// Equals syntax makes a leading-dash value unambiguous.
 		{
 			name: "explicit leading-dash value",
@@ -1103,6 +1108,18 @@ func TestBuildActionCommand_BodyPropertyFlags(t *testing.T) {
 }
 
 func TestBuildRequestBody(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "resource ID list", run: testBuildRequestBodyResourceIDs},
+		{name: "VPC Prefix selectors", run: testBuildRequestBodyVpcPrefixSelectors},
+	} {
+		t.Run(test.name, test.run)
+	}
+}
+
+func testBuildRequestBodyResourceIDs(t *testing.T) {
 	var body []byte
 	app := &cli.App{
 		Flags: []cli.Flag{
@@ -1142,7 +1159,7 @@ func TestBuildRequestBody(t *testing.T) {
 	assert.JSONEq(t, `{"resourceIds":["resource-1"]}`, string(body))
 }
 
-func TestBuildRequestBody_VpcPrefixSelectors(t *testing.T) {
+func testBuildRequestBodyVpcPrefixSelectors(t *testing.T) {
 	tests := []struct {
 		name string
 		args []string
@@ -2527,6 +2544,7 @@ func TestNewApp(t *testing.T) {
 		{name: "VPC routing profile commands", run: testNewApp_VpcRoutingProfileCommands},
 		{name: "VPC prefix create selectors", run: testNewApp_VpcPrefixCreateSelectors},
 		{name: "VPC prefix selector validation", run: testNewApp_VpcPrefixCreateSelectorValidation},
+		{name: "tenant IP Block operations", run: testNewAppTenantIPBlocks},
 		{name: "DPU extension service create", run: testNewApp_DpuExtensionServiceCreate_DoesNotPanic},
 		// Exercise service VPC JSON bodies through the public generated commands.
 		{name: "DPU extension service interface bodies", run: testNewApp_DpuExtensionServiceServiceVpcInterfaces},

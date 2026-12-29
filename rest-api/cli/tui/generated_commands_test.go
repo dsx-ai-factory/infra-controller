@@ -206,7 +206,20 @@ func TestAllCommands_RegistersRepresentativeFormerGaps(t *testing.T) {
 	}
 }
 
-func TestAppendGeneratedCommandInfos_RegistersFutureOperation(t *testing.T) {
+func TestAppendGeneratedCommandInfos(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "future operation", run: testAppendGeneratedCommandInfos_RegistersFutureOperation},
+		{name: "pending measured boot operations", run: testAppendGeneratedCommandInfos_CoversPendingMeasuredBootOperations},
+		{name: "explicit IP Block and VPC Prefix input", run: testAppendGeneratedCommandInfosExplicitPrefixInput},
+	} {
+		t.Run(test.name, test.run)
+	}
+}
+
+func testAppendGeneratedCommandInfos_RegistersFutureOperation(t *testing.T) {
 	spec, err := appcli.ParseSpec([]byte(`
 info:
   title: test
@@ -230,7 +243,7 @@ paths:
 	assert.NotNil(t, commands[1].Run)
 }
 
-func TestAppendGeneratedCommandInfos_CoversPendingMeasuredBootOperations(t *testing.T) {
+func testAppendGeneratedCommandInfos_CoversPendingMeasuredBootOperations(t *testing.T) {
 	spec, err := appcli.ParseSpec([]byte(`
 info:
   title: measured boot parity
@@ -568,7 +581,7 @@ func testGeneratedCommand_HelpLikeValuesDoNotBypassConfirmation(t *testing.T) {
 	t.Helper()
 	for name, args := range map[string][]string{
 		"false help flag": {"--help=false", "--data", `{"kind":"Host"}`},
-		"help-like value": {"--data", "--help"},
+		"help-like value": {"--data=--help"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var calls atomic.Int32
@@ -1365,6 +1378,7 @@ func TestRunGeneratedTUICommand(t *testing.T) {
 		{name: "explicit pagination", run: testGeneratedCommand_ExplicitPaginationIsNotOverridden},
 		{name: "required query", run: testGeneratedCommand_PromptsForRequiredQuery},
 		{name: "mutation confirmation and cache invalidation", run: testGeneratedCommand_MutationConfirmsRedactsAndInvalidatesCache},
+		{name: "prefix mutation response validation", run: testRunGeneratedTUICommandPrefixResponses},
 		{name: "cancelled mutation", run: testGeneratedCommand_CancelledMutationDoesNotCallAPI},
 		{name: "machine force deletion", run: testGeneratedCommand_MachineDeleteOffersForceMode},
 		{name: "help-like values", run: testGeneratedCommand_HelpLikeValuesDoNotBypassConfirmation},
