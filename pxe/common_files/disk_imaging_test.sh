@@ -1155,7 +1155,7 @@ run_root_mount_tests() (
 			update_grub_template=yes update_grub_cfg=no)
 	}
 	mount() { echo "mount $*" >>"$calls"; return "$mount_status"; }
-	modify_grub_template() { echo grub-template >>"$calls"; }
+	modify_grub_template() { echo grub-template >>"$calls"; [[ "$scenario" != template-failure ]]; }
 	add_testing_user() { echo test-user >>"$calls"; }
 	umount() { echo "umount $*" >>"$calls"; return "$umount_status"; }
 	expand_root_fs() { echo expand >>"$calls"; [[ "$scenario" != expansion-failure ]]; }
@@ -1167,6 +1167,7 @@ run_root_mount_tests() (
 	for row in \
 		"mount failure|32|0|1|$mount_call|Failed to mount root filesystem /dev/test1 on /mnt (mount exited 32)" \
 		"unmount failure|0|32|1|$through_umount|Failed to unmount root filesystem /dev/test1 from /mnt (umount exited 32)" \
+		"template-failure|0|0|1|$mount_call,grub-template,umount /mnt|" \
 		"expansion-failure|0|0|1|$through_umount,expand|" \
 		"success|0|0|0|$through_umount,expand,firmware|"; do
 		IFS='|' builtin read -r scenario mount_status umount_status expected_status expected_calls diagnostic <<<"$row"
@@ -1942,48 +1943,51 @@ echo "update-grub: mount the selected boot filesystem over a stale root director
 	assert_eq "last cleanup action" 'umount /boot' "$(tail -1 "$actions")"
 ) || exit $?
 
-echo "modify_grub_template: preserves kernel arguments and discards trailing comments"
+echo "modify_grub_template: keeps the effective kernel arguments and replaces consoles"
 (
 	grub_root="$temp_dir/grub-root"
+	grub_file="$grub_root/etc/default/grub"
 	mkdir -p "$grub_root/etc/default"
 	grub_function=$(declare -f modify_grub_template)
 	eval "${grub_function//\/mnt/$grub_root}"
 	serial_port=ttyS0
 	serial_port_num=0
-	grub_marker="$grub_root/substitution-executed"
-	while IFS='|' read -r assignment expected_args; do
-		grub_file="$grub_root/etc/default/grub"
-		printf '%s\n' "$assignment" >"$grub_file"
-		bash -n "$grub_file" || fail "GRUB input is not valid shell"
-		modify_grub_template
-		bash -n "$grub_file" || fail "rewritten [$assignment] is not valid shell"
-		assert_eq "rewrite of [$assignment]" \
-			"GRUB_CMDLINE_LINUX=\"$expected_args console=tty0 console=ttyS0,115200\"" \
-			"$(grep '^GRUB_CMDLINE_LINUX=' "$grub_file")"
+	chroot() { shift; "${@//\/etc\/default\/grub/$grub_file}"; }
+	while IFS='|' read -r template expected_args; do
+		printf '%b' "$template" >"$grub_file"
+		modify_grub_template || fail "rejected [$template]"
+		assert_eq "effective arguments of [$template]" \
+			"console=tty0 console=ttyS0,115200${expected_args:+ $expected_args}" \
+			"$(GRUB_DEVICE_UUID=abc-123 sh -c '. "$1"; set -- $GRUB_CMDLINE_LINUX; printf %s "$*"' sh "$grub_file")"
 	done <<-'CASES'
+	GRUB_TIMEOUT=0\n|
 	GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
-	export GRUB_CMDLINE_LINUX="loglevel=3"|loglevel=3
-	GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
-	GRUB_CMDLINE_LINUX='quiet' # note|quiet
-	export GRUB_CMDLINE_LINUX='option="$value" path=a\b tag=`id`#suffix' # note|option=\"\$value\" path=a\\b tag=\`id\`#suffix
-	export GRUB_CMDLINE_LINUX="loglevel=3" # some comment|loglevel=3
-	export GRUB_CMDLINE_LINUX="loglevel=3"   |loglevel=3
-	export GRUB_CMDLINE_LINUX="some_option=value#suffix" # discard "this" comment|some_option=value#suffix
-	GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet"|some_option=\" #suffix\" quiet
-	export GRUB_CMDLINE_LINUX="some_option=\" #suffix\" quiet" # discard this comment|some_option=\" #suffix\" quiet
-	GRUB_CMDLINE_LINUX="some_option=value\\" # discard this comment|some_option=value\\
-	GRUB_CMDLINE_LINUX="$(printf " #tag") quiet"|$(printf " #tag") quiet
-	export GRUB_CMDLINE_LINUX="$(printf "%s" "$(printf " #tag")") quiet" # discard "this" comment|$(printf "%s" "$(printf " #tag")") quiet
-	GRUB_CMDLINE_LINUX="$(printf " #tag"; touch "$grub_marker") quiet" # discard this comment|$(printf " #tag"; touch "$grub_marker") quiet
+	GRUB_CMDLINE_LINUX="console=tty0 console=ttyS1,9600n8"\n|
+	GRUB_CMDLINE_LINUX="console=ttyS1\tquiet console=tty1"\n|quiet
+	GRUB_CMDLINE_LINUX="consoleblank=0 netconsole=@/eth0,@10.0.0.1/"\n|consoleblank=0 netconsole=@/eth0,@10.0.0.1/
+	export GRUB_CMDLINE_LINUX='option="$value" path=a\\b tag=`id`#suffix' # note\n|option="$value" path=a\b tag=`id`#suffix
+	GRUB_CMDLINE_LINUX="quiet"\nGRUB_CMDLINE_LINUX="loglevel=3"\n|loglevel=3
+	GRUB_CMDLINE_LINUX="quiet"\nGRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX loglevel=3"\n|quiet loglevel=3
+	GRUB_CMDLINE_LINUX="quiet \\\nloglevel=3"\n|quiet loglevel=3
+	GRUB_CMDLINE_LINUX="resume=UUID=$GRUB_DEVICE_UUID"\n|resume=UUID=abc-123
+	GRUB_CMDLINE_LINUX="quiet console=ttyS1 -- debug"\n|quiet -- debug
+	NOT_MOUNTED_YET=$(false)\nGRUB_CMDLINE_LINUX="quiet"\n|quiet
+	EXTRA='note="keep console=ttyS1 safe"'\nGRUB_CMDLINE_LINUX="quiet $EXTRA console=ttyS1"\n|quiet note="keep console=ttyS1 safe"
 	CASES
-	[ ! -e "$grub_marker" ] || fail "GRUB command substitution was executed"
-
-	printf "%s\n" "GRUB_CMDLINE_LINUX='console=ttyS0,115200 quiet'" >"$grub_file"
+	! sh -ec 'sed() { return 1; }; . "$1"' sh "$grub_file" || fail "hid a failed console filter"
+	printf 'GRUB_CMDLINE_LINUX="ro_arg=1"\n' >"$grub_file"
 	modify_grub_template
-	assert_eq "single-quoted GRUB arguments with an existing console" \
-		'GRUB_CMDLINE_LINUX="console=tty0 quiet console=ttyS0,115200"' \
-		"$(grep '^GRUB_CMDLINE_LINUX=' "$grub_file")"
-) || fail "GRUB assignment rewrite failed"
+	sed -i 's/GRUB_CMDLINE_LINUX="[^"]*/& iommu=pt/' "$grub_file"
+	assert_eq "unanchored tenant edit" "console=tty0 console=ttyS0,115200 ro_arg=1 iommu=pt iommu=pt" \
+		"$(sh -c '. "$1"; printf %s "$GRUB_CMDLINE_LINUX"' sh "$grub_file")"
+	for template in 'GRUB_CMDLINE_LINUX="quiet\n' 'GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,1152000"\nreturn 0\n'; do
+		printf '%b' "$template" >"$grub_file"
+		! modify_grub_template 2>/dev/null || fail "accepted [$template] without the consoles"
+	done
+	printf 'GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200 quiet"\n' >"$grub_file"
+	cat() { return 1; }
+	! modify_grub_template || fail "ignored a failed append"
+) || fail "GRUB template rewrite failed"
 
 echo "verify_sha: accepts a matching digest for every supported length"
 probe_file="$temp_dir/probe.bin"
