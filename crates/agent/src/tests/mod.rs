@@ -40,3 +40,23 @@ fn pretty_cmd_preserves_empty_and_multiple_arguments() {
         }
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn bash_command_timeout_quotes_the_command_and_preserves_the_cause() {
+    use crate::containerd::{BashCommand, Command};
+
+    let error = BashCommand::new("/bin/sh")
+        .args(vec!["-c", "exec /bin/sleep 60\n"])
+        .run()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        r#"timeout while running command: "/bin/sh -c exec /bin/sleep 60\n""#,
+    );
+    assert!(
+        error
+            .downcast_ref::<tokio::time::error::Elapsed>()
+            .is_some()
+    );
+}

@@ -75,9 +75,9 @@ use crate::runtime::{
 use crate::util::get_host_boot_timestamp;
 use crate::{
     FMDS_MINIMUM_HBN_VERSION, HBNDeviceNames, NVUE_MINIMUM_HBN_VERSION, astra_weave, command_line,
-    ethernet_virtualization, extension_services, get_non_empty_str, hbn, health,
-    instance_metadata_endpoint, lldp, machine_inventory_updater, managed_files, mtu, netlink, nvue,
-    periodic_config_fetcher, pretty_cmd, sysfs, upgrade,
+    command_timeout_message, ethernet_virtualization, extension_services, get_non_empty_str, hbn,
+    health, instance_metadata_endpoint, lldp, machine_inventory_updater, managed_files, mtu,
+    netlink, nvue, periodic_config_fetcher, sysfs, upgrade,
 };
 
 /// Runs the DPU main loop with network configuration and instance metadata fetched over Core gRPC.
@@ -2171,13 +2171,11 @@ async fn hack_dpu_os_to_load_atf_uefi_with_specific_versions() -> eyre::Result<(
         cmd.args(vec!["-c", "bfvcheck"]);
         cmd.kill_on_drop(true);
 
-        let cmd_str = pretty_cmd(cmd.as_std());
-
         // bfvcheck is taking around 11 seconds, and worse case is 30s
         // bump it to a minute just in case
         let output = tokio::time::timeout(crate::dpu::COMMAND_TIMEOUT * 6, cmd.output())
             .await
-            .wrap_err_with(|| format!("timeout while running command: {cmd_str:?}"))??;
+            .wrap_err_with(|| command_timeout_message(cmd.as_std()))??;
 
         String::from_utf8_lossy(&output.stdout).into_owned()
     };
@@ -2217,25 +2215,22 @@ ATF: v2.2(release):4.9.3-")
         ]);
         cmd.kill_on_drop(true);
 
-        let cmd_str = pretty_cmd(cmd.as_std());
-
         // This is not a typo, we have to run it twice as per NBU
         tokio::time::timeout(crate::dpu::COMMAND_TIMEOUT, cmd.output())
             .await
-            .wrap_err_with(|| format!("timeout while running command: {cmd_str:?}"))??;
+            .wrap_err_with(|| command_timeout_message(cmd.as_std()))??;
         // This is not a typo, we have to run it twice as per NBU
         tokio::time::timeout(crate::dpu::COMMAND_TIMEOUT, cmd.output())
             .await
-            .wrap_err_with(|| format!("timeout while running command: {cmd_str:?}"))??;
+            .wrap_err_with(|| command_timeout_message(cmd.as_std()))??;
 
         let mut cmd = tokio::process::Command::new("bash");
         cmd.args(vec!["-c", "sync"]);
         cmd.kill_on_drop(true);
 
-        let cmd_str = pretty_cmd(cmd.as_std());
         tokio::time::timeout(crate::dpu::COMMAND_TIMEOUT, cmd.output())
             .await
-            .wrap_err_with(|| format!("timeout while running command: {cmd_str:?}"))??;
+            .wrap_err_with(|| command_timeout_message(cmd.as_std()))??;
 
         // And now for the pièce de résistance, a reboot inline on the dpu OS, and this command
         // takes a LONG time so we will put an egregiously large reboot time
@@ -2243,10 +2238,9 @@ ATF: v2.2(release):4.9.3-")
         cmd.args(vec!["-c", "reboot"]);
         cmd.kill_on_drop(true);
 
-        let cmd_str = pretty_cmd(cmd.as_std());
         tokio::time::timeout(Duration::from_secs(60 * 10), cmd.output())
             .await
-            .wrap_err_with(|| format!("timeout while running command: {cmd_str:?}"))??;
+            .wrap_err_with(|| command_timeout_message(cmd.as_std()))??;
     }
 
     // This method will either reboot a card or just return ok.

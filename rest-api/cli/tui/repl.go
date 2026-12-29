@@ -832,6 +832,7 @@ func resourceItemSuggestions(
 		prefixParts = append(prefixParts, quoteCommandArgument(argument))
 	}
 	prefix := strings.Join(prefixParts, " ") + " "
+	escapeOptions := descriptor.ResourceType == "rack" || descriptor.ResourceType == "ip-block" || descriptor.ResourceType == "vpc-prefix"
 
 	var matches []commandSuggestion
 	for _, item := range items {
@@ -852,7 +853,7 @@ func resourceItemSuggestions(
 			}
 		}
 		argument := quoteCommandArgument(value)
-		if descriptor.ResourceType == "rack" && isGeneratedFlagToken(value) && !slices.Contains(completed, "--") {
+		if escapeOptions && isGeneratedFlagToken(value) && !slices.Contains(completed, "--") {
 			// Completion is parsed by the TUI before the generated CLI sees it.
 			argument = "-- " + argument
 		}

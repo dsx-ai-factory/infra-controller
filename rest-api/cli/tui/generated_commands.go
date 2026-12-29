@@ -61,14 +61,29 @@ func appendGeneratedCommands(commands []Command) []Command {
 }
 
 func appendGeneratedCommandInfos(commands []Command, infos []appcli.GeneratedCommandInfo) []Command {
-	registered := make(map[string]struct{}, len(commands))
-	for _, command := range commands {
-		registered[command.Name] = struct{}{}
+	registered := make(map[string]int, len(commands))
+	for index, command := range commands {
+		registered[command.Name] = index
 	}
 
 	generated := make([]Command, 0, len(infos))
 	for _, info := range infos {
-		if _, exists := registered[info.Name]; exists {
+		index, exists := registered[info.Name]
+		if exists {
+			switch info.Name {
+			case "ip-block create", "ip-block update", "ip-block list", "ip-block get", "ip-block delete",
+				"vpc-prefix create", "vpc-prefix update", "vpc-prefix list", "vpc-prefix get", "vpc-prefix delete":
+				// Bare commands and positional selections keep their interactive
+				// handlers. Options go through generated parsing, including help,
+				// filters, empty metadata, and diagnostics for misplaced flags.
+				wizard := commands[index].Run
+				commands[index].Run = func(s *Session, args []string) error {
+					if slices.ContainsFunc(args, isGeneratedFlagToken) {
+						return runGeneratedTUICommand(s, info, args)
+					}
+					return wizard(s, args)
+				}
+			}
 			continue
 		}
 		if _, excluded := generatedCommandExclusions[info.Name]; excluded {
@@ -191,13 +206,17 @@ func runGeneratedTUICommandWithSelection(s *Session, info appcli.GeneratedComman
 	}
 
 	logGeneratedCommand(s, info, preparedArgs)
-	if err := appcli.RunGeneratedCommand(embeddedGeneratedSpec, s.Client, info.Name, preparedArgs); err != nil {
-		return err
-	}
-	if info.Method != http.MethodGet && s.Cache != nil {
-		s.Cache.InvalidateAll()
-	}
-	return nil
+	return appcli.RunGeneratedCommandWithResponseHandler(embeddedGeneratedSpec, s.Client, info.Name, preparedArgs, func(response []byte) error {
+		if info.Method != http.MethodGet && s.Cache != nil {
+			s.Cache.InvalidateAll()
+		}
+		switch info.Name {
+		case "ip-block create", "ip-block update", "vpc-prefix create", "vpc-prefix update":
+			_, err := parseMutationResponseRequiringID(response, info.Name)
+			return err
+		}
+		return nil
+	})
 }
 
 func confirmGeneratedCommand(info appcli.GeneratedCommandInfo) (bool, error) {
@@ -260,6 +279,9 @@ func splitGeneratedArguments(info appcli.GeneratedCommandInfo, args []string) ([
 			return flagArgs, append([]string(nil), args[i+1:]...), nil
 		}
 		if !isGeneratedFlagToken(token) {
+			if slices.ContainsFunc(args[i+1:], isGeneratedFlagToken) {
+				return nil, nil, fmt.Errorf("options must appear before resource IDs for %s; use -- before a dash-prefixed ID", info.Name)
+			}
 			return flagArgs, append([]string(nil), args[i:]...), nil
 		}
 
@@ -273,8 +295,7 @@ func splitGeneratedArguments(info appcli.GeneratedCommandInfo, args []string) ([
 		if !takesValue || hasInlineValue {
 			continue
 		}
-		// Validate the site before its value can change the session scope.
-		if i >= len(args) || (name == "site-id" && generatedOptionNeedsValue(flagTakesValue, args[i])) {
+		if i >= len(args) || generatedOptionNeedsValue(flagTakesValue, args[i]) {
 			return nil, nil, fmt.Errorf("option --%s requires a value", name)
 		}
 		flagArgs = append(flagArgs, args[i])
