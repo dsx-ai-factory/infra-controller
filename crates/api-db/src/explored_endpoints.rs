@@ -27,7 +27,7 @@ use model::machine_boot_interface::MachineBootInterface;
 use model::site_explorer::{
     EndpointExplorationReport, ExploredEndpoint, GPU_CHASSIS_ID_PREFIX, GpuChassisSku,
     HardwareClassCount, InitialBmcResetPhase, InitialResetPhase, PowerDrainState,
-    PreingestionState, TimeSyncResetPhase,
+    PreingestionState, Service, TimeSyncResetPhase,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Row};
@@ -217,6 +217,29 @@ pub async fn find_report_by_ip(
         .into_iter()
         .next()
         .map(|endpoint| endpoint.report))
+}
+
+/// Reads only the stored Redfish service array for each requested BMC with no
+/// pending refresh or recorded exploration error. A missing service array
+/// yields an empty list. Missing or ineligible endpoints are omitted.
+pub async fn find_firmware_services_by_ips(
+    db: impl DbReader<'_>,
+    ips: &[IpAddr],
+) -> Result<HashMap<IpAddr, Vec<Service>>, DatabaseError> {
+    let query = "SELECT address, COALESCE(exploration_report->'Service', '[]'::jsonb)
+                 FROM explored_endpoints
+                 WHERE address = ANY($1)
+                   AND NOT waiting_for_explorer_refresh
+                   AND exploration_report->>'LastExplorationError' IS NULL";
+    let rows = sqlx::query_as::<_, (IpAddr, sqlx::types::Json<Vec<Service>>)>(query)
+        .bind(ips)
+        .fetch_all(db)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(rows
+        .into_iter()
+        .map(|(address, services)| (address, services.0))
+        .collect())
 }
 
 /// Serial numbers and Redfish SKUs of the GPU chassis, whose IDs start with
@@ -1402,6 +1425,63 @@ mod tests {
 
     use super::*;
     use crate::TransactionVending as _;
+
+    #[crate::sqlx_test]
+    async fn firmware_services_select_inventory_for_requested_eligible_bmcs(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let current = "192.0.2.1".parse()?;
+        let failed = "192.0.2.2".parse()?;
+        let empty = "192.0.2.3".parse()?;
+        let unrelated = "192.0.2.4".parse()?;
+        let missing = "192.0.2.5".parse()?;
+        let report = EndpointExplorationReport {
+            service: [("UpdateService", "BMC"), ("AdapterService", "NIC")]
+                .map(|(service, component)| Service {
+                    id: service.to_string(),
+                    inventories: vec![model::site_explorer::Inventory {
+                        id: component.to_string(),
+                        version: Some("1.0".to_string()),
+                        ..Default::default()
+                    }],
+                })
+                .into(),
+            ..Default::default()
+        };
+        let failed_report = EndpointExplorationReport {
+            last_exploration_error: Some(EndpointExplorationError::Other {
+                details: "exploration failed".to_string(),
+            }),
+            ..report.clone()
+        };
+        let mut conn = pool.acquire().await?;
+        for (address, observation) in [
+            (current, &report),
+            (failed, &failed_report),
+            (empty, &EndpointExplorationReport::default()),
+            (unrelated, &report),
+        ] {
+            insert(address, observation, false, &mut conn).await?;
+        }
+        // LastExplorationError is optional in stored reports.
+        sqlx::query(
+            "UPDATE explored_endpoints
+             SET exploration_report = exploration_report - 'LastExplorationError'
+             WHERE address = $1",
+        )
+        .bind(current)
+        .execute(conn.as_mut())
+        .await?;
+
+        let services =
+            find_firmware_services_by_ips(conn.as_mut(), &[current, failed, empty, missing])
+                .await?;
+        assert_eq!(
+            services,
+            HashMap::from([(current, report.service), (empty, Vec::new())])
+        );
+        Ok(())
+    }
 
     #[crate::sqlx_test]
     async fn completed_endpoint_reads_filter_addresses_and_state_before_decoding(

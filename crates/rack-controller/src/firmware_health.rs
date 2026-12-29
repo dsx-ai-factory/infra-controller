@@ -6,13 +6,13 @@
 //! Component evidence is retained separately; rack aggregate health summarizes it
 //! as one alert listing the number and details of outstanding mismatches.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::net::IpAddr;
 
 use health_report::{HealthAlertClassification, HealthProbeAlert, HealthProbeId, HealthReport};
 use model::rack::Rack;
-use model::site_explorer::EndpointExplorationReport;
+use model::site_explorer::Service;
 use state_controller::state_handler::StateHandlerError;
 
 pub(super) const SOURCE: &str = HealthReport::RACK_FIRMWARE_SOURCE;
@@ -21,7 +21,7 @@ pub(super) const SOURCE: &str = HealthReport::RACK_FIRMWARE_SOURCE;
 struct TrayFirmware<'a> {
     device_id: &'a str,
     address: Option<IpAddr>,
-    report: Option<&'a EndpointExplorationReport>,
+    services: &'a [Service],
 }
 
 #[derive(Clone, Copy)]
@@ -97,13 +97,8 @@ pub(super) async fn load_report(
     let addresses = groups
         .iter()
         .flat_map(|(_, devices)| devices.iter().filter_map(|(_, address)| *address))
-        .collect();
-    let endpoints = db::explored_endpoints::find_by_ips(pool, addresses).await?;
-    let reports = endpoints
-        .into_iter()
-        .filter(|endpoint| !endpoint.waiting_for_explorer_refresh)
-        .map(|endpoint| (endpoint.address, endpoint.report))
-        .collect::<HashMap<_, _>>();
+        .collect::<Vec<_>>();
+    let services = db::explored_endpoints::find_firmware_services_by_ips(pool, &addresses).await?;
     let previous_health_report = rack.health_reports.merges.get(SOURCE);
     let alerts = groups
         .into_iter()
@@ -113,7 +108,11 @@ pub(super) async fn load_report(
                 .map(|(device_id, address)| TrayFirmware {
                     device_id,
                     address: *address,
-                    report: address.and_then(|address| reports.get(&address)),
+                    services: address
+                        .as_ref()
+                        .and_then(|ip| services.get(ip))
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
                 })
                 .collect::<Vec<_>>();
             compare(kind, &trays, previous_health_report)
@@ -129,7 +128,7 @@ pub(super) async fn load_report(
 }
 
 /// Compare exact versions for matching inventory IDs within one tray type.
-/// Missing reports or versions cannot prove recovery of an existing alert.
+/// Missing inventory or versions cannot prove recovery of an existing alert.
 fn compare(
     kind: TrayType,
     trays: &[TrayFirmware<'_>],
@@ -141,10 +140,8 @@ fn compare(
     let inventories = trays
         .iter()
         .map(|tray| {
-            tray.report
-                .filter(|report| report.last_exploration_error.is_none())
-                .into_iter()
-                .flat_map(|report| &report.service)
+            tray.services
+                .iter()
                 .flat_map(|service| &service.inventories)
                 .filter_map(|entry| {
                     entry
@@ -221,33 +218,30 @@ fn compare(
 #[cfg(test)]
 mod tests {
     use carbide_test_support::{Check, check_values};
-    use model::site_explorer::{Inventory, Service};
+    use model::site_explorer::Inventory;
 
     use super::*;
 
-    fn tray(report: Option<&EndpointExplorationReport>) -> TrayFirmware<'_> {
+    fn tray(services: &[Service]) -> TrayFirmware<'_> {
         TrayFirmware {
             device_id: "test-tray",
             address: None,
-            report,
+            services,
         }
     }
 
-    fn report(entries: &[(&str, Option<&str>)]) -> EndpointExplorationReport {
-        EndpointExplorationReport {
-            service: vec![Service {
-                id: "UpdateService".to_string(),
-                inventories: entries
-                    .iter()
-                    .map(|(id, version)| Inventory {
-                        id: (*id).to_string(),
-                        version: version.map(str::to_string),
-                        ..Default::default()
-                    })
-                    .collect(),
-            }],
-            ..Default::default()
-        }
+    fn services(entries: &[(&str, Option<&str>)]) -> Vec<Service> {
+        vec![Service {
+            id: "UpdateService".to_string(),
+            inventories: entries
+                .iter()
+                .map(|(id, version)| Inventory {
+                    id: (*id).to_string(),
+                    version: version.map(str::to_string),
+                    ..Default::default()
+                })
+                .collect(),
+        }]
     }
 
     #[test]
@@ -257,42 +251,42 @@ mod tests {
                 Check {
                     scenario: "equal versions regardless of inventory order",
                     input: vec![
-                        report(&[("BMC", Some("1")), ("BIOS", Some("2"))]),
-                        report(&[("BIOS", Some("2")), ("BMC", Some("1"))]),
+                        services(&[("BMC", Some("1")), ("BIOS", Some("2"))]),
+                        services(&[("BIOS", Some("2")), ("BMC", Some("1"))]),
                     ],
                     expect: vec![],
                 },
                 Check {
                     scenario: "one mismatching component",
                     input: vec![
-                        report(&[("BMC", Some("1")), ("BIOS", Some("2"))]),
-                        report(&[("BMC", Some("3")), ("BIOS", Some("2"))]),
+                        services(&[("BMC", Some("1")), ("BIOS", Some("2"))]),
+                        services(&[("BMC", Some("3")), ("BIOS", Some("2"))]),
                     ],
                     expect: vec!["compute/BMC".to_string()],
                 },
                 Check {
                     scenario: "missing version is not a mismatch",
-                    input: vec![report(&[("BMC", Some("1"))]), report(&[("BMC", None)])],
+                    input: vec![services(&[("BMC", Some("1"))]), services(&[("BMC", None)])],
                     expect: vec![],
                 },
                 Check {
                     scenario: "different inventory IDs are not compared",
                     input: vec![
-                        report(&[("BMC", Some("1"))]),
-                        report(&[("BIOS", Some("2"))]),
+                        services(&[("BMC", Some("1"))]),
+                        services(&[("BIOS", Some("2"))]),
                     ],
                     expect: vec![],
                 },
                 Check {
                     scenario: "single tray",
-                    input: vec![report(&[("BMC", Some("1"))])],
+                    input: vec![services(&[("BMC", Some("1"))])],
                     expect: vec![],
                 },
             ],
-            |reports| {
-                let trays = reports
+            |group| {
+                let trays = group
                     .iter()
-                    .map(|report| tray(Some(report)))
+                    .map(|services| tray(services))
                     .collect::<Vec<_>>();
                 compare(TrayType::Compute, &trays, None)
                     .into_iter()
@@ -304,23 +298,23 @@ mod tests {
 
     #[test]
     fn mismatch_details_sort_versions_and_devices_within_each_group() {
-        let version_one = report(&[("BMC", Some("1"))]);
-        let version_two = report(&[("BMC", Some("2"))]);
+        let version_one = services(&[("BMC", Some("1"))]);
+        let version_two = services(&[("BMC", Some("2"))]);
         let trays = [
             TrayFirmware {
                 device_id: "z",
                 address: None,
-                report: Some(&version_two),
+                services: &version_two,
             },
             TrayFirmware {
                 device_id: "b",
                 address: Some("192.0.2.2".parse().unwrap()),
-                report: Some(&version_one),
+                services: &version_one,
             },
             TrayFirmware {
                 device_id: "a",
                 address: None,
-                report: Some(&version_two),
+                services: &version_two,
             },
         ];
         let alerts = compare(TrayType::Compute, &trays, None);
@@ -333,13 +327,9 @@ mod tests {
 
     #[test]
     fn recovery_requires_versions_from_every_remaining_tray() {
-        let first = report(&[("BMC", Some("1"))]);
-        let second = report(&[("BMC", Some("2"))]);
-        let alerts = compare(
-            TrayType::Switch,
-            &[tray(Some(&first)), tray(Some(&second))],
-            None,
-        );
+        let first = services(&[("BMC", Some("1"))]);
+        let second = services(&[("BMC", Some("2"))]);
+        let alerts = compare(TrayType::Switch, &[tray(&first), tray(&second)], None);
         assert_eq!(alerts[0].id.as_str(), "RackFirmwareMismatch");
         assert_eq!(
             alerts[0].classifications,
@@ -347,38 +337,27 @@ mod tests {
         );
         let mut previous = HealthReport::empty(SOURCE.to_string());
         previous.alerts = alerts;
-        let missing_version = report(&[("BMC", Some(""))]);
-        let failed = EndpointExplorationReport {
-            last_exploration_error: Some(model::site_explorer::EndpointExplorationError::Other {
-                details: "exploration failed".to_string(),
-            }),
-            ..first.clone()
-        };
+        let missing_version = services(&[("BMC", Some(""))]);
         check_values(
             [
                 Check {
-                    scenario: "missing endpoint preserves alert",
-                    input: vec![tray(Some(&first)), tray(None)],
+                    scenario: "tray without eligible inventory preserves alert",
+                    input: vec![tray(&first), tray(&[])],
                     expect: previous.alerts.clone(),
                 },
                 Check {
                     scenario: "empty version preserves alert",
-                    input: vec![tray(Some(&first)), tray(Some(&missing_version))],
+                    input: vec![tray(&first), tray(&missing_version)],
                     expect: previous.alerts.clone(),
                 },
                 Check {
                     scenario: "agreement clears alert",
-                    input: vec![tray(Some(&first)), tray(Some(&first))],
+                    input: vec![tray(&first), tray(&first)],
                     expect: vec![],
                 },
                 Check {
-                    scenario: "failed exploration cannot confirm agreement",
-                    input: vec![tray(Some(&first)), tray(Some(&failed))],
-                    expect: previous.alerts.clone(),
-                },
-                Check {
                     scenario: "removed tray clears mismatch",
-                    input: vec![tray(Some(&first))],
+                    input: vec![tray(&first)],
                     expect: vec![],
                 },
             ],
@@ -387,7 +366,7 @@ mod tests {
         assert!(
             compare(
                 TrayType::PowerShelf,
-                &[tray(Some(&first)), tray(None)],
+                &[tray(&first), tray(&[])],
                 Some(&previous)
             )
             .is_empty()
