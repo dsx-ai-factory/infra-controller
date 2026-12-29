@@ -24,7 +24,10 @@ import (
 func testVpcSetupSchema(t *testing.T, dbSession *db.Session) {
 	// Create tables
 
-	err := dbSession.DB.ResetModel(context.Background(), (*InfrastructureProvider)(nil))
+	err := dbSession.DB.ResetModel(context.Background(), (*User)(nil))
+	require.NoError(t, err)
+
+	err = dbSession.DB.ResetModel(context.Background(), (*InfrastructureProvider)(nil))
 	require.NoError(t, err)
 
 	err = dbSession.DB.ResetModel(context.Background(), (*Tenant)(nil))

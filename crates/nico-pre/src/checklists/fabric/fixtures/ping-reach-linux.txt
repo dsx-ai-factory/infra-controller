@@ -1,0 +1,34 @@
+== ping version
+ping from iputils 20240905
+libcap: yes, IDN: no, NLS: no, error.h: no, getrandom(): yes, __fpending(): yes
+
+== a gateway that answers (the container's own gateway)
+PING 172.17.0.1 (172.17.0.1) 56(84) bytes of data.
+64 bytes from 172.17.0.1: icmp_seq=1 ttl=64 time=1.58 ms
+64 bytes from 172.17.0.1: icmp_seq=2 ttl=64 time=0.145 ms
+64 bytes from 172.17.0.1: icmp_seq=3 ttl=64 time=0.141 ms
+
+--- 172.17.0.1 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 2066ms
+rtt min/avg/max/mdev = 0.141/0.621/1.578/0.676 ms
+exit=0
+
+== a gateway that is silent (ICMP echo ignored)
+PING 172.17.0.5 (172.17.0.5) 56(84) bytes of data.
+
+--- 172.17.0.5 ping statistics ---
+3 packets transmitted, 0 received, 100% packet loss, time 2096ms
+
+exit=1
+
+== an address on the link that nobody holds (host unreachable)
+PING 172.17.0.222 (172.17.0.222) 56(84) bytes of data.
+
+--- 172.17.0.222 ping statistics ---
+3 packets transmitted, 0 received, 100% packet loss, time 2079ms
+
+exit=1
+
+== no route to the gateway
+ping: connect: Network unreachable
+exit=2

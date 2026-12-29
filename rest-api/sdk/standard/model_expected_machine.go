@@ -51,6 +51,8 @@ type ExpectedMachine struct {
 	RackId NullableString `json:"rackId"`
 	// Optional BMC IP address (IPv4 or IPv6). When set, pre-allocates a reserved IP for the BMC.
 	BmcIpAddress NullableString `json:"bmcIpAddress"`
+	// Host BMC address policy stored by REST, including for machines without a `HostBmc` interface. Before inventory synchronization, this value can differ from the policy the Site selected.  If the Site omits the policy, REST returns null. The Site normally omits `Auto`, even when explicitly requested. REST returns `Auto` if the Site reports it explicitly. A policy name that REST does not recognize is treated as omitted. If REST receives an unknown numeric policy, it keeps the stored policy and address for an existing machine. A newly imported machine has no stored policy in that case.
+	BmcIpAllocation NullableString `json:"bmcIpAllocation,omitempty"`
 	// Display name for this component
 	Name NullableString `json:"name"`
 	// Manufacturer of this component
@@ -473,6 +475,49 @@ func (o *ExpectedMachine) GetBmcIpAddressOk() (*string, bool) {
 // SetBmcIpAddress sets field value
 func (o *ExpectedMachine) SetBmcIpAddress(v string) {
 	o.BmcIpAddress.Set(&v)
+}
+
+// GetBmcIpAllocation returns the BmcIpAllocation field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *ExpectedMachine) GetBmcIpAllocation() string {
+	if o == nil || IsNil(o.BmcIpAllocation.Get()) {
+		var ret string
+		return ret
+	}
+	return *o.BmcIpAllocation.Get()
+}
+
+// GetBmcIpAllocationOk returns a tuple with the BmcIpAllocation field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *ExpectedMachine) GetBmcIpAllocationOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.BmcIpAllocation.Get(), o.BmcIpAllocation.IsSet()
+}
+
+// HasBmcIpAllocation returns a boolean if a field has been set.
+func (o *ExpectedMachine) HasBmcIpAllocation() bool {
+	if o != nil && o.BmcIpAllocation.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetBmcIpAllocation gets a reference to the given NullableString and assigns it to the BmcIpAllocation field.
+func (o *ExpectedMachine) SetBmcIpAllocation(v string) {
+	o.BmcIpAllocation.Set(&v)
+}
+
+// SetBmcIpAllocationNil sets the value for BmcIpAllocation to be an explicit nil
+func (o *ExpectedMachine) SetBmcIpAllocationNil() {
+	o.BmcIpAllocation.Set(nil)
+}
+
+// UnsetBmcIpAllocation ensures that no value is present for BmcIpAllocation, not even an explicit nil
+func (o *ExpectedMachine) UnsetBmcIpAllocation() {
+	o.BmcIpAllocation.Unset()
 }
 
 // GetName returns the Name field value
@@ -926,6 +971,9 @@ func (o ExpectedMachine) ToMap() (map[string]interface{}, error) {
 	}
 	toSerialize["rackId"] = o.RackId.Get()
 	toSerialize["bmcIpAddress"] = o.BmcIpAddress.Get()
+	if o.BmcIpAllocation.IsSet() {
+		toSerialize["bmcIpAllocation"] = o.BmcIpAllocation.Get()
+	}
 	toSerialize["name"] = o.Name.Get()
 	toSerialize["manufacturer"] = o.Manufacturer.Get()
 	toSerialize["model"] = o.Model.Get()

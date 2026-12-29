@@ -36,6 +36,9 @@ type Client struct {
 	// RequestNotify, when set, is called once for every HTTP request the
 	// client sends, after the response body is read or the request fails.
 	RequestNotify func(RequestEvent)
+	// ExtraHeaders, when set, is added to every HTTP request the client
+	// sends, including retries.
+	ExtraHeaders http.Header
 }
 
 // RequestEvent describes one finished HTTP request for RequestNotify.
@@ -310,6 +313,13 @@ func (c *Client) do(ctx context.Context, method, pathTemplate string, pathParams
 		return nil, nil, fmt.Errorf("creating request: %w", err)
 	}
 
+	// Extra headers go first, so the headers the client sets below replace
+	// any extra value of the same name.
+	for name, values := range c.ExtraHeaders {
+		for _, value := range values {
+			req.Header.Add(name, value)
+		}
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -489,7 +499,7 @@ func formatDebugHeaders(headers http.Header) string {
 
 func isSensitiveHeader(key string) bool {
 	switch strings.ToLower(key) {
-	case "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token":
+	case "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key", "x-auth-token", "baggage":
 		return true
 	default:
 		return false

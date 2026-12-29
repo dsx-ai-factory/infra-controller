@@ -5,6 +5,7 @@ package processor
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,8 +14,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule/codec"
 	memorystore "github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule/store/memory"
 	eventtarget "github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule/target"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/deviceinfo"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
@@ -52,6 +55,7 @@ func TestProcessorProcessPersistsAtomicPlan(t *testing.T) {
 	require.Equal(t, envelope.Key, events[0].Key)
 	require.Equal(t, eventrule.ResourceIdentity{Kind: eventrule.ResourceKindRack, ID: rackID}, events[0].Resource)
 	require.Equal(t, rule.ID, events[0].AppliedRuleID)
+	require.Equal(t, rackID, events[0].RackID)
 	require.Len(t, events[0].EffectivePolicy.Actions, 1)
 	require.False(t, events[0].CreatedAt.IsZero())
 	require.NotContains(t, events[0].Summary, string(envelope.Payload))
@@ -186,38 +190,111 @@ func TestProcessorProcessPersistsEmptyEffectivePolicy(t *testing.T) {
 	require.EqualValues(t, 1, notifier.calls.Load())
 }
 
-func TestProcessorPlansConcreteSubmitTaskTargets(t *testing.T) {
-	rackID := uuid.New()
-	computeID := uuid.New()
-	nvSwitchID := uuid.New()
-	resolvedRack := rack.New(deviceinfo.DeviceInfo{ID: rackID}, location.Location{})
-	resolvedRack.Components = []component.Component{
-		component.New(devicetypes.ComponentTypeNVSwitch, &deviceinfo.DeviceInfo{ID: nvSwitchID}, "", nil),
-		component.New(devicetypes.ComponentTypeCompute, &deviceinfo.DeviceInfo{ID: computeID}, "", nil),
-	}
+func TestProcessor_planSubmitTask(t *testing.T) {
+	t.Run("Component and Source preserve their stored target semantics", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			version  int
+			strategy string
+			kind     eventrule.ResourceKind
+			wantErr  bool
+		}{
+			{name: "v1 Component targets component", version: 1, strategy: "component", kind: eventrule.ResourceKindComponent},
+			{name: "v1 Component rejects Rack", version: 1, strategy: "component", kind: eventrule.ResourceKindRack, wantErr: true},
+			{name: "v2 Component rejects Rack", version: 2, strategy: "component", kind: eventrule.ResourceKindRack, wantErr: true},
+			{name: "v2 Source targets component", version: 2, strategy: "source", kind: eventrule.ResourceKindComponent},
+			{name: "v2 Source targets Rack", version: 2, strategy: "source", kind: eventrule.ResourceKindRack},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rackID, componentID := uuid.New(), uuid.New()
+				compute := component.New(devicetypes.ComponentTypeCompute, &deviceinfo.DeviceInfo{ID: componentID}, "", nil)
+				compute.RackID = rackID
+				resolvedRack := rack.New(deviceinfo.DeviceInfo{ID: rackID}, location.Location{})
+				resolvedRack.Components = []component.Component{compute}
+				inventory := &processorInventory{rack: resolvedRack, component: &compute}
+				data := fmt.Sprintf(`{"version":%d,"name":"power_off","type":"submit_task","condition":{},"spec":{"operation":{"type":"power_control","code":"force_power_off","payload":{"operation":4}},"targetStrategy":%q,"conflictStrategy":"queue"}}`, tc.version, tc.strategy)
+				action, err := codec.UnmarshalAction([]byte(data))
+				require.NoError(t, err)
+				rule := processorRuntimeRule(noopAction("record_first"), action)
+				store := memorystore.New()
+				notifier := &countingNotifier{}
+				processor, err := New(Config{
+					Inventory: inventory,
+					Rules:     ruleResolverFunc(func(context.Context, eventrule.Type, uuid.UUID) (*eventrule.Rule, error) { return rule, nil }),
+					Store:     store,
+					Targets:   eventtarget.New(),
+					Notifier:  notifier,
+				})
+				require.NoError(t, err)
+				envelope := runtimeEnvelope(rackID)
+				if tc.kind == eventrule.ResourceKindComponent {
+					envelope.Resource = eventrule.Resource{Kind: tc.kind, ID: componentID}
+				}
+				err = processor.Process(t.Context(), envelope)
+				events, readErr := store.Events()
+				require.NoError(t, readErr)
+				executions, readErr := store.Executions()
+				require.NoError(t, readErr)
+				if tc.wantErr {
+					require.ErrorIs(t, err, ErrTerminal)
+					require.ErrorIs(t, err, eventtarget.ErrUnresolvable)
+					require.ErrorContains(t, err, "component target strategy requires a component resource")
+					require.Empty(t, events, "a failed plan must not become a NoAction handling")
+					require.Empty(t, executions, "planning failure must not commit the preceding no-op either")
+					require.Zero(t, notifier.calls.Load())
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, events, 1)
+				require.Len(t, executions, 2)
+				var taskPlan *eventrule.SubmitTaskPlan
+				for _, execution := range executions {
+					plan, ok := execution.Plan.(*eventrule.SubmitTaskPlan)
+					if ok {
+						taskPlan = plan
+					}
+				}
+				require.NotNil(t, taskPlan)
+				require.Len(t, taskPlan.Targets, 1)
+				require.Equal(t, rackID, taskPlan.Targets[0].RackID)
+				require.Equal(t, operation.ComponentsByType{devicetypes.ComponentTypeCompute: {componentID}}, taskPlan.Targets[0].ComponentsByType)
+				require.EqualValues(t, 1, notifier.calls.Load())
+			})
+		}
+	})
+	t.Run("Rack strategy materializes all Rack components", func(t *testing.T) {
+		rackID := uuid.New()
+		computeID := uuid.New()
+		nvSwitchID := uuid.New()
+		resolvedRack := rack.New(deviceinfo.DeviceInfo{ID: rackID}, location.Location{})
+		resolvedRack.Components = []component.Component{
+			component.New(devicetypes.ComponentTypeNVSwitch, &deviceinfo.DeviceInfo{ID: nvSwitchID}, "", nil),
+			component.New(devicetypes.ComponentTypeCompute, &deviceinfo.DeviceInfo{ID: computeID}, "", nil),
+		}
 
-	store := memorystore.New()
-	processor := runtimeProcessor(
-		t,
-		&processorInventory{rack: resolvedRack},
-		processorRuntimeRule(submitAction("power_off")),
-		store,
-		defaultTargetResolver(rackID),
-		nil,
-	)
+		store := memorystore.New()
+		processor := runtimeProcessor(
+			t,
+			&processorInventory{rack: resolvedRack},
+			processorRuntimeRule(submitAction("power_off")),
+			store,
+			defaultTargetResolver(rackID),
+			nil,
+		)
 
-	require.NoError(t, processor.Process(context.Background(), runtimeEnvelope(rackID)))
+		require.NoError(t, processor.Process(context.Background(), runtimeEnvelope(rackID)))
 
-	executions, err := store.Executions()
-	require.NoError(t, err)
+		executions, err := store.Executions()
+		require.NoError(t, err)
 
-	plan := executions[0].Plan.(*eventrule.SubmitTaskPlan)
-	require.Equal(t, operations.PowerOperationForcePowerOff.CodeString(), plan.Operation.Code)
-	require.Equal(t, "ForcePowerOff, forced false", plan.Description)
-	require.Len(t, plan.Targets, 1)
-	require.Equal(t, rackID, plan.Targets[0].RackID)
-	require.Equal(t, []uuid.UUID{computeID}, plan.Targets[0].ComponentsByType[devicetypes.ComponentTypeCompute])
-	require.Equal(t, []uuid.UUID{nvSwitchID}, plan.Targets[0].ComponentsByType[devicetypes.ComponentTypeNVSwitch])
+		plan := executions[0].Plan.(*eventrule.SubmitTaskPlan)
+		require.Equal(t, operations.PowerOperationForcePowerOff.CodeString(), plan.Operation.Code)
+		require.Equal(t, "ForcePowerOff, forced false", plan.Description)
+		require.Len(t, plan.Targets, 1)
+		require.Equal(t, rackID, plan.Targets[0].RackID)
+		require.Equal(t, []uuid.UUID{computeID}, plan.Targets[0].ComponentsByType[devicetypes.ComponentTypeCompute])
+		require.Equal(t, []uuid.UUID{nvSwitchID}, plan.Targets[0].ComponentsByType[devicetypes.ComponentTypeNVSwitch])
+	})
 }
 
 func TestProcessorPersistsNoTargetExecutionAsSkipped(t *testing.T) {

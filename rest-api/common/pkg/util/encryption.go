@@ -78,20 +78,28 @@ func EncryptData(data []byte, passphrase string) []byte {
 	return ciphertext
 }
 
-// DecryptData provides mechanism to decrypt arguments being passed into workflows
-func DecryptData(data []byte, passphrase string) []byte {
-	key := CreateHash(passphrase)
-	block, err := aes.NewCipher(key)
+// TryDecryptData decrypts data produced by EncryptData. It returns an error
+// when data is truncated or was not encrypted with passphrase.
+func TryDecryptData(data []byte, passphrase string) ([]byte, error) {
+	block, err := aes.NewCipher(CreateHash(passphrase))
 	if err != nil {
-		log.Panic().Err(err).Msg("failed to decrypt data, could not create cipher block")
+		return nil, fmt.Errorf("create cipher block: %w", err)
 	}
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		log.Panic().Err(err).Msg("failed to decrypt data, could not create GCM wrapped cipher block")
+		return nil, fmt.Errorf("create GCM: %w", err)
 	}
 	nonceSize := gcm.NonceSize()
-	nonce, ciphertext := data[:nonceSize], data[nonceSize:]
-	plaintext, err := gcm.Open(nil, nonce, ciphertext, nil)
+	if len(data) < nonceSize {
+		return nil, fmt.Errorf("ciphertext is %d bytes, shorter than its %d byte nonce", len(data), nonceSize)
+	}
+	return gcm.Open(nil, data[:nonceSize], data[nonceSize:], nil)
+}
+
+// DecryptData provides mechanism to decrypt arguments being passed into workflows.
+// It panics when TryDecryptData would return an error.
+func DecryptData(data []byte, passphrase string) []byte {
+	plaintext, err := TryDecryptData(data, passphrase)
 	if err != nil {
 		panic(err.Error())
 	}

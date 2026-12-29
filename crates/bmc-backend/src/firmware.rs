@@ -23,15 +23,19 @@ use bmc_platform::{
 };
 use bmc_runtime::BoundDriver;
 use carbide_redfish::nv_redfish::RedfishBmc;
+use libredfish::model::ODataId;
 use libredfish::model::service_root::RedfishVendor;
 use libredfish::model::update_service::{ComponentType, TransferProtocolType};
 use libredfish::{Redfish, RedfishError};
 use nv_redfish::schema::software_inventory::SoftwareInventory;
+use serde_json::Value;
 use tokio::fs::File;
 
 use crate::BackendBmc;
 use crate::convert::{platform_error, software_inventory_from_libredfish};
 use crate::status::redfish_task;
+
+const FIRMWARE_INVENTORY_URI: &str = "/redfish/v1/UpdateService/FirmwareInventory";
 
 impl BackendBmc {
     /// See [`bmc_runtime::ConnectedBmc::firmware`].
@@ -52,6 +56,8 @@ pub enum BackendFirmware<'a> {
 impl BackendFirmware<'_> {
     /// See [`Firmware::inventory`]. libredfish reads each member the
     /// collection lists; any member it fails to read fails the inventory.
+    /// Unlike the drivers, it normalizes versions as its vendor client does,
+    /// so Lenovo XCC and NVIDIA OpenBMC versions differ between the two.
     pub async fn inventory(&self) -> Result<Vec<Arc<SoftwareInventory>>, PlatformError> {
         match self {
             Self::Libredfish(client) => {
@@ -67,6 +73,47 @@ impl BackendFirmware<'_> {
                 Ok(inventories)
             }
             Self::Drivers(firmware) => firmware.inventory().await,
+        }
+    }
+
+    /// See [`Firmware::inventory_collection`]. libredfish reads the standard
+    /// collection URI.
+    pub async fn inventory_collection(&self) -> Result<Value, PlatformError> {
+        match self {
+            Self::Libredfish(client) => {
+                let collection = client
+                    .get_resource(ODataId {
+                        odata_id: FIRMWARE_INVENTORY_URI.into(),
+                    })
+                    .await
+                    .map_err(platform_error)?;
+                serde_json::from_str(collection.raw.get()).map_err(|error| {
+                    PlatformError::InvalidResponse {
+                        message: format!("firmware inventory collection: {error}"),
+                    }
+                })
+            }
+            Self::Drivers(firmware) => firmware.inventory_collection().await,
+        }
+    }
+
+    /// See [`Firmware::inventory_member`]. libredfish reads only members of
+    /// the standard collection, normalizing versions as its vendor client does.
+    pub async fn inventory_member(
+        &self,
+        member: &str,
+    ) -> Result<Arc<SoftwareInventory>, PlatformError> {
+        match self {
+            Self::Libredfish(client) => {
+                let id = member
+                    .strip_prefix(FIRMWARE_INVENTORY_URI)
+                    .and_then(|id| id.strip_prefix('/'))
+                    .ok_or(PlatformError::Unsupported)?;
+                software_inventory_from_libredfish(
+                    client.get_firmware(id).await.map_err(platform_error)?,
+                )
+            }
+            Self::Drivers(firmware) => firmware.inventory_member(member).await,
         }
     }
 

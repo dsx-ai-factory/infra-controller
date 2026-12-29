@@ -139,8 +139,7 @@ func (m *Metrics) toolCallMiddleware(tools map[string]bool) mcp.Middleware {
 			}
 			start := time.Now()
 			result, err := next(ctx, method, req)
-			toolResult, _ := result.(*mcp.CallToolResult)
-			m.observeToolCall(call.Params.Name, err != nil || toolResult == nil || toolResult.IsError, time.Since(start))
+			m.observeToolCall(call.Params.Name, toolCallErrorType(result, err) != "", time.Since(start))
 			return result, err
 		}
 	}

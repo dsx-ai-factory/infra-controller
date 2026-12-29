@@ -22,14 +22,11 @@ use std::fmt::Write;
 use carbide_rack_controller::context::RackStateHandlerContextObjects;
 use carbide_uuid::machine::MachineId;
 use carbide_uuid::rack::RackId;
-use db::{
-    TransactionVending as _, machine as db_machine, power_shelf as db_power_shelf, rack as db_rack,
-    switch as db_switch,
-};
+use db::{machine as db_machine, power_shelf as db_power_shelf, switch as db_switch};
 use model::DeletedFilter;
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::power_shelf::PowerShelfSearchFilter;
-use model::rack::{Rack, RackConfig, RackErrorRecoveryPolicy, RackState};
+use model::rack::{RackErrorRecoveryPolicy, RackState};
 use model::switch::SwitchSearchFilter;
 use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
@@ -42,26 +39,8 @@ const MACHINE_FAILED_STATE: &str = "failed";
 
 pub async fn handle_ready(
     id: &RackId,
-    state: &mut Rack,
-    config: &RackConfig,
     ctx: &mut StateHandlerContext<'_, RackStateHandlerContextObjects>,
 ) -> Result<StateHandlerOutcome<RackState>, StateHandlerError> {
-    if config.topology_changed {
-        tracing::info!(
-            rack_id = %id,
-            "Rack topology changed, transitioning from Ready to Discovering",
-        );
-        state.config.topology_changed = false;
-        let mut txn = ctx
-            .services
-            .db_pool
-            .txn_begin()
-            .await
-            .map_err(StateHandlerError::from_transaction)?;
-        db_rack::update(txn.as_mut(), id, &state.config).await?;
-        return Ok(StateHandlerOutcome::transition(RackState::Discovering).with_txn(txn));
-    }
-
     if let Some(cause) = detect_component_failure(id, ctx).await? {
         tracing::warn!(
             rack_id = %id,

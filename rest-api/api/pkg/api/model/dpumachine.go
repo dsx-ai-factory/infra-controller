@@ -17,7 +17,7 @@ import (
 
 // APIGetAllDpuMachineRequest binds query parameters for GET /dpu.
 type APIGetAllDpuMachineRequest struct {
-	SiteID string `query:"siteId"`
+	SiteID string `json:"siteId" query:"siteId"`
 }
 
 // Validate checks the DPU list query shape.
@@ -32,8 +32,8 @@ func (r *APIGetAllDpuMachineRequest) Validate() error {
 
 // APIGetDpuMachineRequest binds query parameters for GET /dpu/:id.
 type APIGetDpuMachineRequest struct {
-	SiteID               string `query:"siteId"`
-	IncludeNetworkConfig bool   `query:"includeNetworkConfig"`
+	SiteID               string `json:"siteId" query:"siteId"`
+	IncludeNetworkConfig bool   `json:"includeNetworkConfig" query:"includeNetworkConfig"`
 }
 
 // Validate checks the DPU retrieval query shape.

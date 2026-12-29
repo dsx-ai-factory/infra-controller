@@ -1014,7 +1014,7 @@ func TestDetailsReaderFromRegistry(t *testing.T) {
 				require.NoError(t, registry.Register(nicoprovider.NewFromClient(client)))
 			}
 
-			reader := detailsReaderFromRegistry(registry)
+			reader := coreClientFromRegistry(registry)
 			server, err := newServerImplementation(nil, nil, nil, nil, nil, nil, nil, nil, reader)
 			require.NoError(t, err)
 			require.Equal(t, reader, server.powerReader)

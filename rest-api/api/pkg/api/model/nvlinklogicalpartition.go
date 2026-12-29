@@ -20,6 +20,53 @@ var (
 	ErrValidationNVLinkLogicalPartitionAssociation = errors.New("at least one security group association is required")
 )
 
+// APINVLinkLogicalPartitionGetAllRequest captures query parameters for listing
+// NVLink Logical Partitions. The json tags key validation errors by query
+// parameter name.
+type APINVLinkLogicalPartitionGetAllRequest struct {
+	SiteID string   `json:"siteId" query:"siteId"`
+	Name   []string `json:"name" query:"name"`
+	Status string   `json:"status" query:"status"`
+	// Query registers the parameter for ValidateKnownQueryParams; handlers normalize it with common.GetSearchQuery.
+	Query             *string  `json:"query" query:"query"`
+	IncludeRelation   []string `json:"includeRelation" query:"includeRelation"`
+	IncludeInterfaces bool     `json:"includeInterfaces" query:"includeInterfaces"`
+	IncludeVpcs       bool     `json:"includeVpcs" query:"includeVpcs"`
+	IncludeStats      bool     `json:"includeStats" query:"includeStats"`
+}
+
+// Validate ensures the query parameter values passed in the request are acceptable.
+func (anlpgar *APINVLinkLogicalPartitionGetAllRequest) Validate() error {
+	statuses := make([]any, 0, len(cdbm.NVLinkLogicalPartitionStatusMap))
+	for status, ok := range cdbm.NVLinkLogicalPartitionStatusMap {
+		if ok {
+			statuses = append(statuses, string(status))
+		}
+	}
+
+	relations := make([]any, 0, len(cdbm.NVLinkLogicalPartitionRelatedEntities))
+	for relation, ok := range cdbm.NVLinkLogicalPartitionRelatedEntities {
+		if ok {
+			relations = append(relations, relation)
+		}
+	}
+
+	return validation.ValidateStruct(anlpgar,
+		validation.Field(&anlpgar.SiteID,
+			validation.When(anlpgar.SiteID != "", validationis.UUID.Error(validationErrorInvalidUUID)),
+		),
+		validation.Field(&anlpgar.Status,
+			validation.When(anlpgar.Status != "", validation.In(statuses...).Error("Invalid Status value in query")),
+		),
+		validation.Field(&anlpgar.IncludeRelation,
+			validation.Each(
+				validation.Required.Error(validationErrorValueRequired),
+				validation.In(relations...).Error("Invalid includeRelation value in query"),
+			),
+		),
+	)
+}
+
 // APINVLinkLogicalPartitionCreateRequest is the data structure to capture instance request to create a new NVLinkLogicalPartition
 type APINVLinkLogicalPartitionCreateRequest struct {
 	// Name is the name of the NVLinkLogicalPartition

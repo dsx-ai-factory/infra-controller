@@ -177,32 +177,7 @@ pub(crate) struct Hosts {
     pub(crate) build_host: Option<Host>,
     #[serde(default)]
     pub(crate) registry_host: Option<RegistryHost>,
-    /// A host in the BMC segment that can run the probe container.
-    #[serde(default)]
-    pub(crate) bmc_probe_host: Option<IpAddr>,
-    /// Vantage points for the fabric checks on the segments no utility host sits on,
-    /// before the site controllers are up.
-    #[serde(default)]
-    pub(crate) probe_hosts: Option<ProbeHosts>,
     pub(crate) site_controllers: Vec<SiteController>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct ProbeHosts {
-    /// A host on the admin segment.
-    #[serde(default)]
-    pub(crate) admin: Option<IpAddr>,
-    /// One host per `hostInband` segment, by the segment's `name`.
-    #[serde(default)]
-    pub(crate) host_inband: Vec<NamedProbe>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct NamedProbe {
-    pub(crate) name: String,
-    pub(crate) address: IpAddr,
 }
 
 #[derive(Debug, Deserialize)]
@@ -253,7 +228,7 @@ pub(crate) struct SiteController {
     #[serde(default)]
     pub(crate) tor_peers: Option<Vec<BgpPeer>>,
     /// SSH to the control-plane DPU's OS, for the fabric checks that read FRR and
-    /// LLDP on it. Without it those checks run only from media on the controller.
+    /// LLDP on it. Without it those checks report that DPU as deferred.
     #[serde(default)]
     pub(crate) dpu_ssh: Option<SshTarget>,
     /// The ToR each uplink is cabled to, as LLDP should report it.
@@ -745,6 +720,12 @@ pub(crate) fn decisions_of(value: &serde_yaml::Value) -> Result<IndexMap<String,
 pub(crate) fn parse(text: &str) -> Result<SiteDef> {
     // A template's placeholders are named before the parser trips over their type.
     let unfilled = crate::sitedef_template::unfilled(text);
+    // A placeholder under a key this version no longer has is a migration, not a value to fill.
+    if let Some((line, key)) = unfilled.iter().find(|(_, key)| {
+        key.starts_with("hosts.probeHosts") || key.starts_with("hosts.bmcProbeHost")
+    }) {
+        eyre::bail!("{key} (line {line}): {REMOVED_PROBE_KEYS}");
+    }
     if let [(line, key), rest @ ..] = unfilled.as_slice() {
         eyre::bail!(
             "{key} still {} (line {line}){}",
@@ -760,13 +741,29 @@ pub(crate) fn parse(text: &str) -> Result<SiteDef> {
     // decisions, `setup.env`, the route targets), where the tree refuses them naming the key
     // and the place. A key written twice is a file its author did not mean.
     serde_yaml::from_str::<serde_yaml::Value>(text)?;
-    let sd: SiteDef = serde_yaml::from_str(text)?;
+    let sd: SiteDef = serde_yaml::from_str(text).map_err(removed_keys_hint)?;
     eyre::ensure!(
         sd.schema_version == SCHEMA_VERSION,
         "schemaVersion {} is not supported; this nico-pre reads schemaVersion {SCHEMA_VERSION}",
         sd.schema_version
     );
     Ok(sd)
+}
+
+/// What to tell the operator whose site definition still has the removed probe-host keys.
+const REMOVED_PROBE_KEYS: &str = "`hosts.probeHosts` and `hosts.bmcProbeHost` were removed from the site definition; delete them. The checks that needed a host inside a managed segment are `nico-pre ingest` checks, which take the host to test with `--host` (planned)";
+
+/// The error of reading a site definition, with what to do when it names a key this version no
+/// longer has: `hosts.probeHosts` and `hosts.bmcProbeHost` were vantage points for checks that
+/// now run from a site controller or are `ingest` checks.
+fn removed_keys_hint(error: serde_yaml::Error) -> eyre::Report {
+    let message = error.to_string();
+    if message.contains("unknown field `probeHosts`")
+        || message.contains("unknown field `bmcProbeHost`")
+    {
+        return eyre::eyre!("{message}: {REMOVED_PROBE_KEYS}");
+    }
+    error.into()
 }
 
 impl SiteDef {
@@ -918,10 +915,6 @@ mod tests {
             sd.hosts.site_controllers[0].uplinks.as_ref().map(Vec::len),
             Some(2)
         );
-        assert_eq!(
-            sd.hosts.probe_hosts.as_ref().map(|p| p.host_inband.len()),
-            Some(1)
-        );
         assert!(matches!(
             sd.setup.env.get("REGISTRY_PULL_SECRET"),
             Some(EnvValue::Secret(SecretSource { from, .. })) if from == "env"
@@ -1024,5 +1017,37 @@ mod tests {
         );
         let v6: AddressPool = serde_yaml::from_str("prefix: 'fd00:10::/120'").unwrap();
         assert_eq!(v6.capacity(), 256);
+    }
+
+    /// The keys that were removed are refused with what to do, not with a bare unknown field.
+    #[test]
+    fn a_removed_key_says_it_was_removed() {
+        for key in [
+            "bmcProbeHost: 10.10.250.20",
+            "probeHosts: { admin: 10.10.60.250 }",
+        ] {
+            let text = SAMPLE.replacen(
+                "  stagingHost: { address: 10.10.0.5, sshUser: nico }\n",
+                &format!("  stagingHost: {{ address: 10.10.0.5, sshUser: nico }}\n  {key}\n"),
+                1,
+            );
+            let err = parse(&text).unwrap_err().to_string();
+            assert!(
+                err.contains("were removed from the site definition"),
+                "{key}: {err}"
+            );
+            assert!(err.contains("`--host` (planned)"), "{err}");
+        }
+        // Another unknown key keeps its plain message.
+        let text = SAMPLE.replacen(
+            "  stagingHost: { address: 10.10.0.5, sshUser: nico }\n",
+            "  stagingHost: { address: 10.10.0.5, sshUser: nico }\n  nonsense: 1\n",
+            1,
+        );
+        let err = parse(&text).unwrap_err().to_string();
+        assert!(
+            err.contains("unknown field `nonsense`") && !err.contains("removed"),
+            "{err}"
+        );
     }
 }

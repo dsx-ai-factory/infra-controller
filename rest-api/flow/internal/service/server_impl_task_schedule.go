@@ -921,8 +921,9 @@ func (rs *FlowServerImpl) buildUpdateFields(
 // resolveScope converts an internal TargetSpec into DB scope rows ready for
 // insertion (ScheduleID is not yet set). Rack and NVLink domain targets may
 // include a component-type filter; component targets identify specific
-// components. Domain membership is materialized to rack scopes when this method
-// runs, so later membership changes do not silently change an existing schedule.
+// components. Domain membership is materialized to component scopes when this
+// method runs, so later membership changes do not silently change an existing
+// schedule.
 func (rs *FlowServerImpl) resolveScope(
 	ctx context.Context,
 	ts operation.TargetSpec,
@@ -941,8 +942,9 @@ func (rs *FlowServerImpl) resolveNVLDomainScope(
 	ctx context.Context,
 	domains []operation.NVLDomainTarget,
 ) ([]*dbmodel.TaskScheduleScope, error) {
-	rackTargets, err := inventoryresolver.ResolveNVLDomainRackTargets(
+	componentTargets, err := inventoryresolver.ResolveNVLDomainComponentTargets(
 		ctx,
+		rs.nvLinkDomains,
 		rs.inventoryManager,
 		domains,
 	)
@@ -950,7 +952,7 @@ func (rs *FlowServerImpl) resolveNVLDomainScope(
 		return nil, fmt.Errorf("target_spec.nvl_domains: %w", err)
 	}
 
-	return rs.resolveRackScope(ctx, rackTargets)
+	return rs.resolveComponentScope(ctx, componentTargets)
 }
 
 // resolveScheduleScope is the shared prologue for AddTaskScheduleScope and

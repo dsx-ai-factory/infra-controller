@@ -6,14 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bmc_backend::BackendBmc;
-use bmc_platform::{PlatformError, PowerState as BmcPowerState, ResetType};
+use bmc_platform::{PlatformError, PowerState as BmcPowerState, ResetType, SoftwareInventory};
 use bmc_runtime::DriverConnector;
 use carbide_redfish::libredfish::RedfishClientPool;
 use carbide_secrets::credentials::Credentials;
 use carbide_utils::redfish::BmcAccessInfo;
 use futures_util::{StreamExt, stream};
-use libredfish::model::ODataId;
-use libredfish::model::software_inventory::SoftwareInventory;
 use mac_address::MacAddress;
 use model::component_manager::{ComputeTrayComponent, PowerAction};
 use model::machine::PowerState as MachinePowerState;
@@ -37,8 +35,8 @@ use crate::firmware_inventory::{
 /// Queued endpoints expire without being read; completed observations remain
 /// in input order, and duplicate endpoints are read separately. The request
 /// owns its futures, so dropping it cancels unfinished setup and reads.
-/// Firmware inventory reads use the same pool and direct endpoint credentials;
-/// the pool must support direct authentication. Firmware updates, update status,
+/// Firmware inventory reads connect with the endpoint credentials through the
+/// configured `bmc_backend`, as power reads do. Firmware updates, update status,
 /// and bundle listing remain unsupported. See `get_firmware_inventory` for its bounds.
 pub struct CoreComponentManager {
     redfish_pool: Arc<dyn RedfishClientPool>,
@@ -206,53 +204,34 @@ impl CoreComponentManager {
         endpoint: &ComputeTrayEndpoint,
         deadline: Instant,
     ) -> Result<Vec<FirmwareInventoryEntry>, FirmwareReadError> {
-        let Credentials::UsernamePassword { username, password } = &endpoint.bmc_credentials;
-        let client = firmware_read_before_deadline(
-            deadline,
-            self.redfish_pool.create_client(
-                &endpoint.bmc_ip.to_string(),
-                Some(443),
-                carbide_redfish::libredfish::RedfishAuth::Direct(
-                    username.clone(),
-                    password.clone(),
-                ),
-                map_vendor(endpoint.vendor),
-            ),
-        )
-        .await?;
-        // get_software_inventories discards pagination/count metadata and skips
-        // malformed links. The decorated raw GET retains that evidence so we
-        // can reject an incomplete collection before requesting its members.
-        let collection = ODataId {
-            odata_id: FIRMWARE_INVENTORY_URI.into(),
-        };
-        let ids = {
-            let resource =
-                firmware_read_before_deadline(deadline, client.get_resource(collection)).await?;
-            firmware_inventory_ids(resource.raw.get(), endpoint.bmc_ip, endpoint.bmc_mac)?
-        };
+        let bmc = firmware_read_before_deadline(deadline, self.connect_bmc(endpoint)).await?;
+        let firmware = bmc.firmware().map_err(|_| FirmwareReadError::ReadFailed)?;
+        let collection =
+            firmware_read_before_deadline(deadline, firmware.inventory_collection()).await?;
+        let members = firmware_inventory_members(&collection, endpoint.bmc_ip, endpoint.bmc_mac)?;
         if Instant::now() >= deadline {
             return Err(FirmwareReadError::DeadlineExceeded);
         }
-        let mut text_bytes: usize = ids.iter().map(String::len).sum();
+        let mut text_bytes: usize = members.iter().map(|member| member.id.len()).sum();
 
-        let reads = stream::iter(0..ids.len())
+        let reads = stream::iter(0..members.len())
             .map(|index| {
-                let client = client.as_ref();
-                let id = &ids[index];
+                let firmware = &firmware;
+                let link = members[index].link;
                 async move {
-                    let firmware = firmware_read_before_deadline(deadline, client.get_firmware(id))
-                        .await
-                        .and_then(firmware_component);
+                    let firmware =
+                        firmware_read_before_deadline(deadline, firmware.inventory_member(link))
+                            .await
+                            .and_then(|member| firmware_component(&member));
                     (index, firmware)
                 }
             })
             .buffer_unordered(FIRMWARE_MEMBER_CONCURRENCY);
         futures_util::pin_mut!(reads);
-        let mut entries: Vec<_> = ids
+        let mut entries: Vec<_> = members
             .iter()
-            .map(|id| FirmwareInventoryEntry {
-                inventory_id: Some(id.clone()),
+            .map(|member| FirmwareInventoryEntry {
+                inventory_id: Some(member.id.to_owned()),
                 firmware: Err(FirmwareReadError::DeadlineExceeded),
             })
             .collect();
@@ -288,11 +267,11 @@ impl CoreComponentManager {
 /// member lookup can reproduce are accepted; other links must not select a
 /// different resource merely because their last segment matches.
 /// Rejections log a fixed reason and endpoint, never response or parser text.
-fn firmware_inventory_ids(
-    raw: &str,
+fn firmware_inventory_members(
+    collection: &serde_json::Value,
     bmc_ip: IpAddr,
     bmc_mac: MacAddress,
-) -> Result<Vec<String>, FirmwareReadError> {
+) -> Result<Vec<FirmwareInventoryMember<'_>>, FirmwareReadError> {
     let reject = |reason: &'static str, error: FirmwareReadError| {
         tracing::warn!(
             bmc_ip_address = %bmc_ip,
@@ -302,10 +281,6 @@ fn firmware_inventory_ids(
         );
         error
     };
-    // The resource already contains valid JSON, but materializing its object can
-    // still fail (for example at the decoder's recursion limit).
-    let collection: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|_| reject("collection_decode_failed", FirmwareReadError::ReadFailed))?;
     let collection = collection
         .as_object()
         .ok_or_else(|| reject("collection_not_object", FirmwareReadError::ReadFailed))?;
@@ -338,38 +313,48 @@ fn firmware_inventory_ids(
         ));
     }
     let mut lookup_bytes = 0;
-    let mut ids = Vec::with_capacity(members.len());
+    let mut accepted = Vec::with_capacity(members.len());
     for member in members {
-        let id = member
+        let member = member
             .get("@odata.id")
             .and_then(serde_json::Value::as_str)
-            .and_then(|uri| uri.strip_prefix(FIRMWARE_INVENTORY_URI))
-            .and_then(|suffix| suffix.strip_prefix('/'))
-            .filter(|id| {
+            .and_then(|link| {
+                let id = link
+                    .strip_prefix(FIRMWARE_INVENTORY_URI)?
+                    .strip_prefix('/')?;
                 // Accept literal path-segment characters, including Dell's
                 // colon-bearing IDs. Encoded or navigational forms cannot be
                 // faithfully reconstructed by the string-based member API.
-                !id.is_empty()
-                    && *id != "."
-                    && *id != ".."
+                let literal = !id.is_empty()
+                    && id != "."
+                    && id != ".."
                     && id.bytes().all(|byte| {
                         byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&byte)
-                    })
+                    });
+                literal.then_some(FirmwareInventoryMember { id, link })
             })
             .ok_or_else(|| reject("member_uri_invalid", FirmwareReadError::ReadFailed))?;
-        if id.len() > FIRMWARE_TEXT_LIMIT {
+        if member.id.len() > FIRMWARE_TEXT_LIMIT {
             return Err(reject("member_id_limit", FirmwareReadError::LimitExceeded));
         }
-        lookup_bytes += id.len();
+        lookup_bytes += member.id.len();
         if lookup_bytes > FIRMWARE_INVENTORY_TEXT_LIMIT {
             return Err(reject(
                 "lookup_text_limit",
                 FirmwareReadError::LimitExceeded,
             ));
         }
-        ids.push(id.to_owned());
+        accepted.push(member);
     }
-    Ok(ids)
+    Ok(accepted)
+}
+
+/// A collection member that passed validation: the link the BMC listed and
+/// the inventory ID it names.
+#[derive(Debug, PartialEq)]
+struct FirmwareInventoryMember<'a> {
+    id: &'a str,
+    link: &'a str,
 }
 
 /// Checks both sides of a firmware I/O attempt because Tokio may poll a ready
@@ -396,13 +381,22 @@ async fn firmware_read_before_deadline<T, E>(
 
 /// Retains the backend's metadata, including any vendor version normalization.
 /// Oversized text makes this member unavailable instead of clipping its values.
-fn firmware_component(value: SoftwareInventory) -> Result<FirmwareComponent, FirmwareReadError> {
+fn firmware_component(value: &SoftwareInventory) -> Result<FirmwareComponent, FirmwareReadError> {
+    let component = FirmwareComponent {
+        id: Some(value.id.clone()),
+        resource_uri: Some(value.odata_id.to_string()),
+        name: None,
+        update_target: None,
+        description: value.description.clone().flatten(),
+        version: value.version.clone().flatten(),
+        release_date: value.release_date.flatten().map(|date| date.to_string()),
+    };
     if [
-        Some(value.id.as_str()),
-        Some(value.odata.odata_id.as_str()),
-        value.description.as_deref(),
-        value.version.as_deref(),
-        value.release_date.as_deref(),
+        component.id.as_deref(),
+        component.resource_uri.as_deref(),
+        component.description.as_deref(),
+        component.version.as_deref(),
+        component.release_date.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -410,15 +404,7 @@ fn firmware_component(value: SoftwareInventory) -> Result<FirmwareComponent, Fir
     {
         return Err(FirmwareReadError::LimitExceeded);
     }
-    Ok(FirmwareComponent {
-        id: Some(value.id),
-        resource_uri: Some(value.odata.odata_id),
-        name: None,
-        update_target: None,
-        description: value.description,
-        version: value.version,
-        release_date: value.release_date,
-    })
+    Ok(component)
 }
 
 fn map_vendor(vendor: ComputeTrayVendor) -> Option<libredfish::model::service_root::RedfishVendor> {
@@ -655,7 +641,9 @@ mod tests {
     use carbide_redfish::libredfish::{RedfishAuth, RedfishClientCreationError};
     use carbide_secrets::credentials::CredentialReader;
     use carbide_test_support::value_scenarios;
+    use libredfish::model::ODataId;
     use libredfish::model::service_root::RedfishVendor;
+    use libredfish::model::software_inventory::SoftwareInventory;
     use libredfish::{PowerState as RedfishPowerState, Redfish, RedfishError, RedfishFuture};
     use mac_address::MacAddress;
     use model::machine::PowerState;

@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/nicoapi"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
 	identifier "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/Identifier"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/deviceinfo"
@@ -27,14 +28,11 @@ import (
 type mockTargetFetcher struct {
 	racks                  map[uuid.UUID]*rack.Rack
 	racksByName            map[string]*rack.Rack
-	domainRacks            map[uuid.UUID][]*rack.Rack
-	domainRacksByName      map[string][]*rack.Rack
 	components             map[uuid.UUID]*component.Component
 	componentsByExternalID map[string][]*component.Component
 
 	// Error injection
 	getRackErr      error
-	getDomainErr    error
 	getComponentErr error
 	getExternalErr  error
 }
@@ -43,25 +41,9 @@ func newMockTargetFetcher() *mockTargetFetcher {
 	return &mockTargetFetcher{
 		racks:                  make(map[uuid.UUID]*rack.Rack),
 		racksByName:            make(map[string]*rack.Rack),
-		domainRacks:            make(map[uuid.UUID][]*rack.Rack),
-		domainRacksByName:      make(map[string][]*rack.Rack),
 		components:             make(map[uuid.UUID]*component.Component),
 		componentsByExternalID: make(map[string][]*component.Component),
 	}
-}
-
-func (m *mockTargetFetcher) GetRacksForNVLDomain(
-	_ context.Context,
-	id identifier.Identifier,
-	_ bool,
-) ([]*rack.Rack, error) {
-	if m.getDomainErr != nil {
-		return nil, m.getDomainErr
-	}
-	if id.ID != uuid.Nil {
-		return m.domainRacks[id.ID], nil
-	}
-	return m.domainRacksByName[id.Name], nil
 }
 
 func (m *mockTargetFetcher) GetRackByIdentifier(
@@ -191,7 +173,7 @@ func TestResolveTargetSpecToRacks_InvalidTargetSpec(t *testing.T) {
 	// Empty target spec
 	targetSpec := &operation.TargetSpec{}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	assert.Error(t, err)
 	assert.Nil(t, result)
@@ -218,7 +200,7 @@ func TestResolveTargetSpecToRacks_SingleRackTarget(t *testing.T) {
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	require.NoError(t, err)
 	require.Len(t, result, 1)
@@ -245,7 +227,7 @@ func TestResolveTargetSpecToRacks_RackTargetByName(t *testing.T) {
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	require.NoError(t, err)
 	require.Len(t, result, 1)
@@ -278,7 +260,7 @@ func TestResolveTargetSpecToRacks_RackTargetWithComponentTypeFilter(t *testing.T
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	require.NoError(t, err)
 	require.Len(t, result, 1)
@@ -312,7 +294,7 @@ func TestResolveTargetSpecToRacks_MultipleRackTargets(t *testing.T) {
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	require.NoError(t, err)
 	require.Len(t, result, 2)
@@ -347,7 +329,7 @@ func TestResolveTargetSpecToRacks_DuplicateRackTargets_MergesComponents(t *testi
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	require.NoError(t, err)
 	require.Len(t, result, 1)
@@ -368,7 +350,7 @@ func TestResolveTargetSpecToRacks_RackNotFound(t *testing.T) {
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	assert.Error(t, err)
 	assert.Nil(t, result)
@@ -387,7 +369,7 @@ func TestResolveTargetSpecToRacks_RackFetchError(t *testing.T) {
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	assert.Error(t, err)
 	assert.Nil(t, result)
@@ -404,7 +386,7 @@ func TestResolveTargetSpecToRacks_RackFetchErrorTakesPrecedenceOverNilRack(t *te
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	require.Error(t, err)
 	assert.Nil(t, result)
@@ -414,65 +396,53 @@ func TestResolveTargetSpecToRacks_RackFetchErrorTakesPrecedenceOverNilRack(t *te
 }
 
 func TestResolveTargetSpecToRacks_NVLinkDomainTargets(t *testing.T) {
-	domainID := uuid.New()
-	rackOneID := uuid.New()
-	rackTwoID := uuid.New()
+	domainID := "group-01"
+	rackID := uuid.New()
 	computeID := uuid.New()
 	nvSwitchID := uuid.New()
-	rackOne := newTestRack(rackOneID, "rack-1")
-	rackOne.AddComponent(newTestComponent(
-		computeID,
-		rackOneID,
-		devicetypes.ComponentTypeCompute,
-		"compute-1",
-	))
-	rackOne.AddComponent(newTestComponent(
-		nvSwitchID,
-		rackOneID,
-		devicetypes.ComponentTypeNVSwitch,
-		"nvswitch-1",
-	))
-	rackTwo := newTestRack(rackTwoID, "rack-2")
-	rackTwo.AddComponent(newTestComponent(
-		uuid.New(),
-		rackTwoID,
-		devicetypes.ComponentTypeCompute,
-		"compute-2",
-	))
-
-	testCases := map[string]identifier.Identifier{
-		"by ID":   {ID: domainID},
-		"by name": {Name: "domain-1"},
+	fetcher := newMockTargetFetcher()
+	fetcher.addRack(newTestRack(rackID, "rack-1"))
+	for _, c := range []*component.Component{
+		newTestComponentWithRackID(computeID, rackID, devicetypes.ComponentTypeCompute, "compute-1"),
+		newTestComponentWithRackID(nvSwitchID, rackID, devicetypes.ComponentTypeNVSwitch, "nvswitch-1"),
+	} {
+		fetcher.addComponent(c)
+		fetcher.addComponentByExternalID(c.ComponentID, c)
 	}
-	for name, domainIdentifier := range testCases {
-		t.Run(name, func(t *testing.T) {
-			fetcher := newMockTargetFetcher()
-			fetcher.addRack(rackOne)
-			fetcher.addRack(rackTwo)
-			fetcher.domainRacks[domainID] = []*rack.Rack{rackOne, rackTwo}
-			fetcher.domainRacksByName["domain-1"] = []*rack.Rack{rackOne, rackTwo}
+	domains := fakeNVLinkDomainReader{&nicoapi.NVLinkDomain{
+		ID: domainID,
+		Members: []nicoapi.NVLinkDomainMember{
+			{SlotIndex: 1, ComponentType: "Compute"},
+			{SlotIndex: 2, ComponentType: "Switch"},
+		},
+		ComputeMachineIDs: []string{"compute-1"},
+		SwitchIDs:         []string{"nvswitch-1"},
+	}}
 
-			result, err := resolveTargetSpecToRacks(
-				context.Background(),
-				fetcher,
-				&operation.TargetSpec{
-					NVLDomains: []operation.NVLDomainTarget{
-						{
-							Identifier: domainIdentifier,
-							ComponentTypes: []devicetypes.ComponentType{
-								devicetypes.ComponentTypeCompute,
-							},
-						},
-					},
-				},
-			)
-			require.NoError(t, err)
-			require.Len(t, result, 2)
-			require.Len(t, result[rackOneID].Components, 1)
-			require.Equal(t, computeID, result[rackOneID].Components[0].Info.ID)
-			require.Len(t, result[rackTwoID].Components, 1)
-		})
+	result, err := resolveTargetSpecToRacks(
+		context.Background(),
+		fetcher,
+		domains,
+		&operation.TargetSpec{
+			NVLDomains: []operation.NVLDomainTarget{{
+				Identifier:     identifier.Identifier{ExternalID: domainID},
+				ComponentTypes: []devicetypes.ComponentType{devicetypes.ComponentTypeCompute},
+			}},
+		},
+	)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	require.Len(t, result[rackID].Components, 1)
+	require.Equal(t, computeID, result[rackID].Components[0].Info.ID)
+}
+
+type fakeNVLinkDomainReader struct{ domain *nicoapi.NVLinkDomain }
+
+func (f fakeNVLinkDomainReader) GetNVLinkDomain(_ context.Context, id string) (*nicoapi.NVLinkDomain, error) {
+	if f.domain == nil || f.domain.ID != id {
+		return nil, status.Error(codes.NotFound, "no domain")
 	}
+	return f.domain, nil
 }
 
 func TestResolveTargetSpecToRacks_ComponentTargetByUUID(t *testing.T) {
@@ -494,7 +464,7 @@ func TestResolveTargetSpecToRacks_ComponentTargetByUUID(t *testing.T) {
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	require.NoError(t, err)
 	require.Len(t, result, 1)
@@ -528,7 +498,7 @@ func TestResolveTargetSpecToRacks_ComponentTargetByExternalRef(t *testing.T) {
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	require.NoError(t, err)
 	require.Len(t, result, 1)
@@ -559,7 +529,7 @@ func TestResolveTargetSpecToRacks_MultipleComponentTargets_SameRack(t *testing.T
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	require.NoError(t, err)
 	require.Len(t, result, 1)
@@ -593,7 +563,7 @@ func TestResolveTargetSpecToRacks_MultipleComponentTargets_DifferentRacks(t *tes
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	require.NoError(t, err)
 	require.Len(t, result, 2)
@@ -615,7 +585,7 @@ func TestResolveTargetSpecToRacks_ComponentNotFound(t *testing.T) {
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	assert.Error(t, err)
 	assert.Nil(t, result)
@@ -636,7 +606,7 @@ func TestResolveTargetSpecToRacks_ExternalComponentNotFound(t *testing.T) {
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	assert.Error(t, err)
 	assert.Nil(t, result)
@@ -655,7 +625,7 @@ func TestResolveTargetSpecToRacks_ComponentFetchError(t *testing.T) {
 		},
 	}
 
-	result, err := resolveTargetSpecToRacks(ctx, fetcher, targetSpec)
+	result, err := resolveTargetSpecToRacks(ctx, fetcher, nil, targetSpec)
 
 	assert.Error(t, err)
 	assert.Nil(t, result)

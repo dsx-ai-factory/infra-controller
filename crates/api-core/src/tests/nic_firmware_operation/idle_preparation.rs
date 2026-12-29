@@ -24,7 +24,7 @@ pub(super) fn manager(env: &TestEnv) -> MachineUpdateManager {
         env.config.clone(),
         env.test_meter.meter(),
         env.api.work_lock_manager_handle.clone(),
-        None,
+        env.api.dpf_sdk.clone(),
         env.api.instrumentation.clone(),
     )
 }

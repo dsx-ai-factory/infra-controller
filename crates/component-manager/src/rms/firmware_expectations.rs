@@ -170,6 +170,8 @@ impl RmsRackFirmwareUpdateManager {
                     }),
                     component_filters: component_filters.clone(),
                     node_descriptor_component_filters: node_descriptor_component_filters.clone(),
+                    object_id: String::new(),
+                    inventory_components: Vec::new(),
                 };
                 if Instant::now() >= deadline {
                     return Ok(results);

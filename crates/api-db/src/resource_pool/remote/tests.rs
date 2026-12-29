@@ -2361,6 +2361,117 @@ async fn provider_string_indexes_preserve_allocations_with_a_live_writer(
     Ok(())
 }
 
+#[crate::sqlx_test]
+async fn postgres_binding_migration_preserves_existing_allocations(
+    pool: PgPool,
+) -> eyre::Result<()> {
+    const VERSION: i64 = 20261215171354;
+    const MIGRATION: &str =
+        include_str!("../../../migrations/20261215171354_resource_pool_postgres_binding.sql");
+    crate::migrations::migrate_before(&pool, VERSION).await;
+
+    let request = new_request(&pool, "existing-grpc", ResourcePoolValueDomain::Integer).await?;
+    let authority = controller_authority();
+    let previous = begin(&pool, &request, &authority).await?;
+    let mut txn = pool.txn_begin().await?;
+    bind_or_verify(
+        &mut txn,
+        &ResourcePoolSelection {
+            pool_name: "existing-integrated".to_owned(),
+            value_domain: ResourcePoolValueDomain::Integer,
+            backend_name: None,
+            backend_kind: ResourcePoolBackendKind::Integrated,
+            authority_id: model::resource_pool::binding::INTEGRATED_AUTHORITY_ID.to_owned(),
+            remote_pool: "existing-integrated".to_owned(),
+        },
+    )
+    .await?;
+    let previous_bindings = crate::resource_pool::binding::all(&mut *txn).await?;
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *txn)
+        .await?;
+
+    let migrations = sqlx::migrate!("./migrations");
+    assert_eq!(
+        migrations
+            .iter()
+            .find(|migration| migration.version == VERSION)
+            .expect("PostgreSQL binding migration")
+            .sql
+            .as_ref(),
+        MIGRATION
+    );
+    let migrate = async {
+        crate::migrations::migrate(&pool).await?;
+        Ok::<_, eyre::Report>(())
+    };
+    let commit_writer = async {
+        wait_for_blocked_query(
+            &mut PgPoolReader::from(pool.clone()),
+            writer_pid,
+            "resource_pool_binding_backend_kind_check",
+        )
+        .await;
+        txn.commit().await?;
+        Ok::<_, eyre::Report>(())
+    };
+    tokio::time::timeout(Duration::from_secs(40), async {
+        tokio::try_join!(migrate, commit_writer)
+    })
+    .await??;
+    assert_eq!(
+        crate::resource_pool::binding::all(&pool).await?,
+        previous_bindings
+    );
+    assert_eq!(load(&pool, request.request_id).await?, Some(previous));
+
+    let mut txn = pool.txn_begin().await?;
+    let binding = bind_or_verify(
+        &mut txn,
+        &ResourcePoolSelection {
+            pool_name: "postgres".to_owned(),
+            value_domain: ResourcePoolValueDomain::Integer,
+            backend_name: Some("postgres".to_owned()),
+            backend_kind: ResourcePoolBackendKind::Postgres,
+            authority_id: "postgres-provider".to_owned(),
+            remote_pool: "tenant-vnis".to_owned(),
+        },
+    )
+    .await?;
+    txn.commit().await?;
+    let request = RemoteAllocationRequest {
+        request_id: Uuid::new_v4(),
+        binding_id: binding.binding_id,
+        pool: RemotePoolIdentity {
+            authority_id: binding.authority_id,
+            logical_pool: binding.pool_name,
+            pool_id: "tenant-vnis".to_owned(),
+        },
+        owner: AllocationOwner {
+            owner_id: Uuid::new_v4().to_string(),
+            ..request.owner
+        },
+        ..request
+    };
+    let saved = begin(&pool, &request, &authority).await?;
+    assert_saved_request(&saved, &request, &authority);
+    assert_eq!(load(&pool, request.request_id).await?, Some(saved));
+
+    let error = sqlx::query(
+        "UPDATE resource_pool_binding SET backend_kind = 'unknown' WHERE pool_name = 'postgres'",
+    )
+    .execute(&pool)
+    .await
+    .expect_err("unknown backend kinds must remain invalid");
+    assert_eq!(
+        error
+            .as_database_error()
+            .and_then(|error| error.constraint()),
+        Some("resource_pool_binding_backend_kind_check")
+    );
+    Ok(())
+}
+
 /// Owner retries need the greatest saved generation even after cleanup or a pool
 /// change; lexical ordering would choose generation 9 over generation 10.
 /// An attached lookup also locks its row until owner removal can request release.

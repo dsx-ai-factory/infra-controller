@@ -106,9 +106,7 @@ func testVpcPeeringSetupSchema(t *testing.T, dbSession *db.Session) {
 	t.Helper()
 	testVpcSetupSchema(t, dbSession)
 
-	err := dbSession.DB.ResetModel(context.Background(), (*User)(nil))
-	require.NoError(t, err)
-	err = dbSession.DB.ResetModel(context.Background(), (*VpcPeering)(nil))
+	err := dbSession.DB.ResetModel(context.Background(), (*VpcPeering)(nil))
 	require.NoError(t, err)
 }
 

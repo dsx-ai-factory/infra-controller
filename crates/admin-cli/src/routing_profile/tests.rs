@@ -127,6 +127,7 @@ async fn dispatch_routing_profile_request(
     };
     let mut captured = CapturedOutput::new();
     let ctx = RuntimeContext {
+        color_output: false,
         api_client: ApiClient(CarbideApiClient::new(
             &ApiConfig::new(&format!("http://{address}"), &client_config),
             carbide_instrument::Instrumentation::noop(),

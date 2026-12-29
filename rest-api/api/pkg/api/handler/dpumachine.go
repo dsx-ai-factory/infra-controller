@@ -4,12 +4,14 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"slices"
 	"sort"
 
 	"github.com/labstack/echo/v4"
+	tclient "go.temporal.io/sdk/client"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
@@ -17,6 +19,7 @@ import (
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
+	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
 
@@ -89,11 +92,10 @@ func (gadmh GetAllDpuMachinesHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to validate pagination request data", err)
 	}
 
-	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
+	site, apiErr := common.AuthorizeProviderSite(common.AuthorizeProviderSiteForCoreInput{
 		Ctx:       ctx,
 		Logger:    logger,
 		DBSession: gadmh.dbSession,
-		SCP:       gadmh.scp,
 		Org:       org,
 		User:      dbUser,
 		SiteID:    apiRequest.SiteID,
@@ -101,11 +103,14 @@ func (gadmh GetAllDpuMachinesHandler) Handle(c echo.Context) error {
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
 	}
-	site, err := common.GetSiteFromIDString(ctx, nil, siteID, gadmh.dbSession)
-	if err != nil {
-		logger.Error().Err(err).Msg("failed to retrieve authorized Site")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site due to DB error", nil)
+	stc, apiErr := common.GetRegisteredSiteClient(logger, gadmh.scp, site)
+	if apiErr != nil {
+		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
 	}
+
+	// Share one deadline across the DPU Machine ID and Machine lookups.
+	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+	defer cancel()
 
 	var idList corev1.MachineIdList
 	apiErr = common.ExecuteCoreGRPC(
@@ -114,7 +119,7 @@ func (gadmh GetAllDpuMachinesHandler) Handle(c echo.Context) error {
 		corev1.Forge_FindMachineIds_FullMethodName,
 		&corev1.MachineSearchConfig{IncludeDpus: true, ExcludeHosts: true},
 		&idList,
-		siteID,
+		"",
 	)
 	if apiErr != nil {
 		logAPIError(logger, apiErr, "failed to retrieve DPU Machine IDs from Site")
@@ -151,7 +156,7 @@ func (gadmh GetAllDpuMachinesHandler) Handle(c echo.Context) error {
 			corev1.Forge_FindMachinesByIds_FullMethodName,
 			&corev1.MachinesByIdsRequest{MachineIds: machineIDs},
 			&machineList,
-			siteID,
+			"",
 		)
 		if apiErr != nil {
 			logAPIError(logger, apiErr, "failed to retrieve DPU Machines by ID")
@@ -237,8 +242,12 @@ func (gdmh GetDpuMachineHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating DPU Machine retrieval request data", err)
 	}
 
+	// Share one deadline across the DPU Machine lookup and the network configuration request.
+	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+	defer cancel()
+
 	dpuMachineID := c.Param("id")
-	stc, siteID, apiErr := common.AuthorizeProviderSiteForCore(common.AuthorizeProviderSiteForCoreInput{
+	stc, site, machine, apiErr := resolveDpuMachine(common.AuthorizeProviderSiteForCoreInput{
 		Ctx:       ctx,
 		Logger:    logger,
 		DBSession: gdmh.dbSession,
@@ -246,58 +255,9 @@ func (gdmh GetDpuMachineHandler) Handle(c echo.Context) error {
 		Org:       org,
 		User:      dbUser,
 		SiteID:    apiRequest.SiteID,
-	})
+	}, dpuMachineID)
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
-	}
-	site, err := common.GetSiteFromIDString(ctx, nil, siteID, gdmh.dbSession)
-	if err != nil {
-		logger.Error().Err(err).Msg("failed to retrieve authorized Site")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site due to DB error", nil)
-	}
-
-	var idList corev1.MachineIdList
-	apiErr = common.ExecuteCoreGRPC(
-		ctx,
-		stc,
-		corev1.Forge_FindMachineIds_FullMethodName,
-		&corev1.MachineSearchConfig{IncludeDpus: true, ExcludeHosts: true},
-		&idList,
-		siteID,
-	)
-	if apiErr != nil {
-		logAPIError(logger, apiErr, "failed to retrieve DPU Machine IDs from Site")
-		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
-	}
-	if !slices.ContainsFunc(idList.GetMachineIds(), func(machineID *corev1.MachineId) bool {
-		return machineID.GetId() == dpuMachineID
-	}) {
-		return cutil.NewAPIErrorResponse(c, http.StatusNotFound, "Could not find DPU Machine with specified ID", nil)
-	}
-
-	var machineList corev1.MachineList
-	apiErr = common.ExecuteCoreGRPC(
-		ctx,
-		stc,
-		corev1.Forge_FindMachinesByIds_FullMethodName,
-		&corev1.MachinesByIdsRequest{MachineIds: []*corev1.MachineId{{Id: dpuMachineID}}},
-		&machineList,
-		siteID,
-	)
-	if apiErr != nil {
-		logAPIError(logger, apiErr, "failed to retrieve DPU Machine by ID")
-		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
-	}
-
-	var machine *corev1.Machine
-	for _, candidate := range machineList.GetMachines() {
-		if candidate.GetId().GetId() == dpuMachineID && candidate.GetMachineType() == corev1.MachineType_DPU {
-			machine = candidate
-			break
-		}
-	}
-	if machine == nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusNotFound, "Could not find DPU Machine with specified ID", nil)
 	}
 
 	dpuMachine := &corev1.DpuMachine{Machine: machine}
@@ -309,7 +269,7 @@ func (gdmh GetDpuMachineHandler) Handle(c echo.Context) error {
 			corev1.Forge_GetManagedHostNetworkConfig_FullMethodName,
 			&corev1.ManagedHostNetworkConfigRequest{DpuMachineId: &corev1.MachineId{Id: dpuMachineID}},
 			networkConfig,
-			siteID,
+			"",
 		)
 		if apiErr != nil {
 			logAPIError(logger, apiErr, "failed to retrieve DPU Machine network configuration")
@@ -327,4 +287,62 @@ func (gdmh GetDpuMachineHandler) Handle(c echo.Context) error {
 
 	logger.Info().Str("dpuMachineId", dpuMachineID).Msg("finishing API handler")
 	return c.JSON(http.StatusOK, apiDpuMachine)
+}
+
+// resolveDpuMachine authorizes a Provider Admin for the Site and retrieves the
+// DPU Machine from Core. DPU Machines are not stored in the REST Machine
+// table, so Core is the only source. An ID that Core does not list as a DPU,
+// including a host Machine ID, yields 404.
+func resolveDpuMachine(authInput common.AuthorizeProviderSiteForCoreInput, dpuMachineID string) (tclient.Client, *cdbm.Site, *corev1.Machine, *cutil.APIError) {
+	if dpuMachineID == "" {
+		return nil, nil, nil, cutil.NewAPIError(http.StatusBadRequest, "DPU Machine ID was not specified in URL", nil)
+	}
+	site, apiErr := common.AuthorizeProviderSite(authInput)
+	if apiErr != nil {
+		return nil, nil, nil, apiErr
+	}
+	stc, apiErr := common.GetRegisteredSiteClient(authInput.Logger, authInput.SCP, site)
+	if apiErr != nil {
+		return nil, nil, nil, apiErr
+	}
+
+	var idList corev1.MachineIdList
+	apiErr = common.ExecuteCoreGRPC(
+		authInput.Ctx,
+		stc,
+		corev1.Forge_FindMachineIds_FullMethodName,
+		&corev1.MachineSearchConfig{IncludeDpus: true, ExcludeHosts: true},
+		&idList,
+		"",
+	)
+	if apiErr != nil {
+		logAPIError(authInput.Logger, apiErr, "failed to retrieve DPU Machine IDs from Site")
+		return nil, nil, nil, cutil.NewAPIError(apiErr.Code, apiErr.Message, nil)
+	}
+	if !slices.ContainsFunc(idList.GetMachineIds(), func(machineID *corev1.MachineId) bool {
+		return machineID.GetId() == dpuMachineID
+	}) {
+		return nil, nil, nil, cutil.NewAPIError(http.StatusNotFound, "Could not find DPU Machine with specified ID", nil)
+	}
+
+	var machineList corev1.MachineList
+	apiErr = common.ExecuteCoreGRPC(
+		authInput.Ctx,
+		stc,
+		corev1.Forge_FindMachinesByIds_FullMethodName,
+		&corev1.MachinesByIdsRequest{MachineIds: []*corev1.MachineId{{Id: dpuMachineID}}},
+		&machineList,
+		"",
+	)
+	if apiErr != nil {
+		logAPIError(authInput.Logger, apiErr, "failed to retrieve DPU Machine by ID")
+		return nil, nil, nil, cutil.NewAPIError(apiErr.Code, apiErr.Message, nil)
+	}
+
+	for _, candidate := range machineList.GetMachines() {
+		if candidate.GetId().GetId() == dpuMachineID && candidate.GetMachineType() == corev1.MachineType_DPU {
+			return stc, site, candidate, nil
+		}
+	}
+	return nil, nil, nil, cutil.NewAPIError(http.StatusNotFound, "Could not find DPU Machine with specified ID", nil)
 }

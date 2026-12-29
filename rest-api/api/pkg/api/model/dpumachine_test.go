@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	validation "github.com/go-ozzo/ozzo-validation/v4"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -18,6 +19,58 @@ import (
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
+
+func TestAPIGetAllDpuMachineRequest_Validate(t *testing.T) {
+	tests := []struct {
+		name    string
+		siteID  string
+		wantErr bool
+	}{
+		{name: "accepts a UUID Site ID", siteID: "5a0c3f0e-6b0e-4d7c-9a54-1f3b8d1c2e77"},
+		{name: "requires a Site ID", wantErr: true},
+		{name: "requires a UUID Site ID", siteID: "site-1", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := APIGetAllDpuMachineRequest{SiteID: tt.siteID}
+			err := req.Validate()
+			if !tt.wantErr {
+				assert.NoError(t, err)
+				return
+			}
+			var validationErrs validation.Errors
+			require.ErrorAs(t, err, &validationErrs)
+			assert.Contains(t, validationErrs, "siteId")
+		})
+	}
+}
+
+func TestAPIGetDpuMachineRequest_Validate(t *testing.T) {
+	tests := []struct {
+		name    string
+		siteID  string
+		wantErr bool
+	}{
+		{name: "accepts a UUID Site ID", siteID: "5a0c3f0e-6b0e-4d7c-9a54-1f3b8d1c2e77"},
+		{name: "requires a Site ID", wantErr: true},
+		{name: "requires a UUID Site ID", siteID: "site-1", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := APIGetDpuMachineRequest{SiteID: tt.siteID}
+			err := req.Validate()
+			if !tt.wantErr {
+				assert.NoError(t, err)
+				return
+			}
+			var validationErrs validation.Errors
+			require.ErrorAs(t, err, &validationErrs)
+			assert.Contains(t, validationErrs, "siteId")
+		})
+	}
+}
 
 func TestAPIDpuMachine_FromProto(t *testing.T) {
 	const maxUint32 = uint32(1<<32 - 1)

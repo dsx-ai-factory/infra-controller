@@ -18,6 +18,7 @@
 //! DPF SDK - High-level interface for DPF operations.
 
 mod bmc_credentials;
+mod host_snapshot;
 mod node_identity;
 mod service_vpc;
 mod version;
@@ -1575,6 +1576,58 @@ pub fn with_dhcp_on_all_static_vfs(
                 format!("d_{}_if", interface.name),
             ));
         }
+    }
+    interfaces
+}
+
+/// Highest VF ID that the topology-free static inventory may claim with
+/// [`with_static_vfs_through_vf15`]. Matches the intercept-bridging `vf_id <= 15` bound.
+const STATIC_INVENTORY_MAX_VF_ID: u32 = 15;
+
+/// Extends a topology-free static inventory with `pf0vf14` and `pf0vf15`, each chaining HBN and
+/// the DHCP server.
+///
+/// The legacy static inventory claims VF0 through VF13 although BF3 and generic BF4 provision 16
+/// host VFs by default and the topology-free DHCP ACL already covers `pf0vf0_if` through
+/// `pf0vf15_if`. Instances admitted on VF14 or VF15 therefore get neither an HBN port nor a DHCP
+/// endpoint. This opt-in adds each missing VF directly after its predecessor, only while the
+/// VF ID is below `num_of_vfs` and not above VF15, using the same names intercept bridging uses
+/// (`pf0vfN_if`, `d_pf0vfN_if`). Each added VF consumes two SFs from the legacy
+/// `dpf.pf_total_sf_reserved` pool, adds one HBN interface, and adds two ServiceInterfaces, so
+/// enabling it on an existing site is an inventory transition that requires DPU re-ingestion.
+/// The function is idempotent and leaves inventories without the preceding static VF, such as
+/// intercept-topology inventories, unchanged.
+pub fn with_static_vfs_through_vf15(
+    mut interfaces: Vec<DpuServiceInterfaceTemplateDefinition>,
+    num_of_vfs: u32,
+) -> Vec<DpuServiceInterfaceTemplateDefinition> {
+    for vf_id in 14..=STATIC_INVENTORY_MAX_VF_ID.min(num_of_vfs.saturating_sub(1)) {
+        let name = format!("pf0vf{vf_id}");
+        if interfaces.iter().any(|interface| interface.name == name) {
+            continue;
+        }
+        // Insert after the preceding static VF so the inventory keeps its VF order. Without that
+        // VF this is not the static layout, so leave it unchanged.
+        let previous = format!("pf0vf{}", vf_id - 1);
+        let Some(position) = interfaces.iter().position(|interface| {
+            interface.name == previous
+                && matches!(interface.iface_type, DpuServiceInterfaceTemplateType::Vf)
+        }) else {
+            break;
+        };
+        interfaces.insert(
+            position + 1,
+            DpuServiceInterfaceTemplateDefinition {
+                iface_type: DpuServiceInterfaceTemplateType::Vf,
+                pf_id: 0,
+                vf_id: i64::from(vf_id),
+                chained_svc_if: Some(vec![
+                    (DOCA_HBN_SERVICE_NAME.to_string(), format!("{name}_if")),
+                    (DHCP_SERVER_SERVICE_NAME.to_string(), format!("d_{name}_if")),
+                ]),
+                name,
+            },
+        );
     }
     interfaces
 }
@@ -4786,6 +4839,13 @@ impl<R: DpuRepository + DpuNodeRepository + DpuDeviceRepository, L: ResourceLabe
     }
 }
 
+struct HostSnapshotResources {
+    summary: HostDpfSnapshot,
+    node: Option<DPUNode>,
+    devices: BTreeMap<String, DPUDevice>,
+    dpus: Vec<DPU>,
+}
+
 impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L> {
     /// Read a curated snapshot of the DPUNode, DPUDevices, and DPUs for a
     /// single host. `node_name` is the full `DPUNode` CR name (e.g.
@@ -4796,6 +4856,10 @@ impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L>
     /// yet) are silently skipped — the resulting snapshot reflects what's
     /// currently in K8s.
     pub async fn snapshot_host(&self, node_name: &str) -> Result<HostDpfSnapshot, DpfError> {
+        Ok(self.read_host_snapshot(node_name).await?.summary)
+    }
+
+    async fn read_host_snapshot(&self, node_name: &str) -> Result<HostSnapshotResources, DpfError> {
         let node = DpuNodeRepository::get(&*self.repo, node_name, &self.namespace).await?;
 
         let device_refs: Vec<String> = node
@@ -4815,10 +4879,13 @@ impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L>
 
         let mut dpu_devices = Vec::with_capacity(device_refs.len());
         let mut dpus = Vec::with_capacity(device_refs.len());
+        let mut device_resources = BTreeMap::new();
+        let mut dpu_resources = Vec::with_capacity(device_refs.len());
         for device_ref in &device_refs {
             if let Some(dev) =
                 DpuDeviceRepository::get(&*self.repo, device_ref, &self.namespace).await?
             {
+                device_resources.insert(device_ref.clone(), dev.clone());
                 dpu_devices.push(DpuDeviceSummary {
                     name: dev.metadata.name.clone().unwrap_or_default(),
                     labels: dev.metadata.labels.clone().unwrap_or_default(),
@@ -4836,6 +4903,7 @@ impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L>
                 .unwrap_or(device_ref.as_str());
             let dpu_cr = dpu_cr_name(raw_device_id, dpf_id);
             if let Some(d) = DpuRepository::get(&*self.repo, &dpu_cr, &self.namespace).await? {
+                dpu_resources.push(d.clone());
                 dpus.push(DpuSummary {
                     name: d.metadata.name.clone().unwrap_or_default(),
                     labels: d.metadata.labels.clone().unwrap_or_default(),
@@ -4859,10 +4927,15 @@ impl<R: DpuNodeRepository + DpuDeviceRepository + DpuRepository, L> DpfSdk<R, L>
             }
         }
 
-        Ok(HostDpfSnapshot {
-            dpu_node,
-            dpu_devices,
-            dpus,
+        Ok(HostSnapshotResources {
+            summary: HostDpfSnapshot {
+                dpu_node,
+                dpu_devices,
+                dpus,
+            },
+            node,
+            devices: device_resources,
+            dpus: dpu_resources,
         })
     }
 }
@@ -5506,6 +5579,134 @@ mod tests {
         ));
         assert!(calculate_pf_total_sf(&interfaces, None, DEFAULT_PF_TOTAL_SF_RESERVED, 0).is_err());
         assert_eq!(calculate_pf_total_sf(&interfaces, None, 40, 0).unwrap(), 40);
+    }
+
+    /// Verifies the VF14/VF15 opt-in claims each missing VF in order with HBN and DHCP, without
+    /// touching any other entry.
+    #[test]
+    fn static_vfs_through_vf15_claims_vf14_and_vf15_in_order() {
+        let legacy = with_dhcp_on_all_static_vfs(build_effective_dpu_interfaces(16, None));
+        let extended = with_static_vfs_through_vf15(legacy.clone(), 16);
+
+        // Two VFs gain one HBN and one DHCP endpoint each: 18 HBN become 20, 15 DHCP become 17.
+        assert_eq!(interface_counts(&legacy), (14, 18, 18, 15, 1));
+        assert_eq!(interface_counts(&extended), (16, 20, 20, 17, 1));
+
+        // VF14 and VF15 follow VF13 directly and use the intercept-bridging endpoint names.
+        let names: Vec<_> = extended
+            .iter()
+            .map(|interface| interface.name.as_str())
+            .collect();
+        let vf13 = names
+            .iter()
+            .position(|name| *name == "pf0vf13")
+            .expect("static VF13 should be present");
+        assert_eq!(&names[vf13..vf13 + 3], ["pf0vf13", "pf0vf14", "pf0vf15"]);
+        for vf_id in 14..=15 {
+            let name = format!("pf0vf{vf_id}");
+            let interface = extended
+                .iter()
+                .find(|interface| interface.name == name)
+                .expect("claimed VF should be present");
+            assert!(matches!(
+                interface.iface_type,
+                DpuServiceInterfaceTemplateType::Vf
+            ));
+            assert_eq!((interface.pf_id, interface.vf_id), (0, i64::from(vf_id)));
+            assert_eq!(
+                interface.chained_svc_if,
+                Some(vec![
+                    (DOCA_HBN_SERVICE_NAME.to_string(), format!("{name}_if")),
+                    (DHCP_SERVER_SERVICE_NAME.to_string(), format!("d_{name}_if")),
+                ])
+            );
+        }
+
+        // Every pre-existing entry is unchanged, and applying the opt-in twice adds nothing.
+        let without_claimed: Vec<_> = extended
+            .iter()
+            .filter(|interface| interface.name != "pf0vf14" && interface.name != "pf0vf15")
+            .cloned()
+            .collect();
+        assert_eq!(without_claimed, legacy);
+        assert_eq!(with_static_vfs_through_vf15(extended.clone(), 16), extended);
+    }
+
+    /// Verifies the VF14/VF15 opt-in follows the provisioned VF count, stops at VF15, and leaves
+    /// inventories without the static layout alone.
+    #[test]
+    fn static_vfs_through_vf15_follows_inventory_it_is_given() {
+        value_scenarios!(
+            run = |num_of_vfs| interface_counts(&with_static_vfs_through_vf15(
+                build_effective_dpu_interfaces(num_of_vfs, None),
+                num_of_vfs,
+            ));
+            "hardware without VF14" {
+                // VF14 does not exist, so nothing is claimed.
+                8 => (8, 12, 12, 9, 1),
+                14 => (14, 18, 18, 9, 1),
+            }
+
+            "hardware with VF14 only" {
+                15 => (15, 19, 19, 10, 1),
+            }
+
+            "default and maximum VF population" {
+                // VF15 is the highest claimed VF, matching the intercept-bridging bound.
+                16 => (16, 20, 20, 11, 1),
+                126 => (16, 20, 20, 11, 1),
+            }
+        );
+
+        // A configured intercept inventory has no static VF entries and stays unchanged.
+        let topology = configured_topology();
+        let configured = build_effective_dpu_interfaces(16, Some(&topology));
+        assert_eq!(
+            with_static_vfs_through_vf15(configured.clone(), 16),
+            configured
+        );
+    }
+
+    /// Verifies VF14 and VF15 stay below HBN's interface limit and must fit the legacy pool, so a
+    /// too-small pool fails at startup instead of leaving services without SFs on the DPU.
+    #[test]
+    fn static_vfs_through_vf15_fits_hbn_limit_and_must_fit_legacy_sf_pool() {
+        for (deployment_type, hbn, endpoints) in [
+            (DpuDeploymentType::Bf3, 19, 37),
+            (DpuDeploymentType::Bf4Generic, 20, 38),
+        ] {
+            let interfaces = with_static_vfs_through_vf15(
+                with_dhcp_on_all_static_vfs(build_deployment_dpu_interfaces(
+                    deployment_type,
+                    16,
+                    None,
+                )),
+                16,
+            );
+            let (_, _, hbn_count, dhcp_count, fmds_count) = interface_counts(&interfaces);
+            assert_eq!(hbn_count, hbn, "{deployment_type:?}");
+            assert!(
+                hbn_count <= MAX_HBN_SERVICE_INTERFACES,
+                "{deployment_type:?}"
+            );
+            assert_eq!(
+                hbn_count + dhcp_count + fmds_count,
+                endpoints,
+                "{deployment_type:?}"
+            );
+
+            let endpoints = u32::try_from(endpoints).unwrap();
+            assert!(
+                calculate_pf_total_sf(&interfaces, None, endpoints - 1, 0).is_err(),
+                "{deployment_type:?}"
+            );
+            assert_eq!(
+                calculate_pf_total_sf(&interfaces, None, endpoints, 0).unwrap(),
+                endpoints,
+                "{deployment_type:?}"
+            );
+            assert_eq!(calculate_pf_total_sf(&interfaces, None, 48, 0).unwrap(), 48);
+        }
     }
 
     /// Verifies configured intercept bridging is the complete PF/VF inventory and service policy.
@@ -6688,6 +6889,18 @@ mod tests {
 
     #[async_trait]
     impl DpuServiceRepository for SdkMock {
+        async fn list_by_selector(
+            &self,
+            ns: &str,
+            selector: &str,
+        ) -> Result<Vec<DPUService>, DpfError> {
+            Ok(DpuServiceRepository::list(self, ns)
+                .await?
+                .into_iter()
+                .filter(|service| Self::matches_selector(service, Some(selector)))
+                .collect())
+        }
+
         async fn get(&self, name: &str, ns: &str) -> Result<Option<DPUService>, DpfError> {
             Ok(self
                 .services

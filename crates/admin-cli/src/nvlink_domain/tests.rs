@@ -136,6 +136,7 @@ async fn public_commands_and_output() {
                         state: state.to_owned(),
                         ..Default::default()
                     }),
+                    discovered_members: Vec::new(),
                 }),
                 deleted: deleted_at.map(|value| {
                     value
@@ -295,6 +296,7 @@ async fn dispatch(
     };
     let mut captured = CapturedOutput::new();
     let context = RuntimeContext {
+        color_output: false,
         api_client: ApiClient(CarbideApiClient::new(
             &ApiConfig::new(&format!("http://{address}"), &config),
             carbide_instrument::Instrumentation::noop(),

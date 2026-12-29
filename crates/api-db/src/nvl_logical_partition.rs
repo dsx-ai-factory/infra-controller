@@ -19,7 +19,8 @@ use carbide_uuid::nvlink::NvLinkLogicalPartitionId;
 use config_version::ConfigVersion;
 use model::metadata::Metadata;
 use model::nvl_logical_partition::{
-    LogicalPartition, LogicalPartitionSnapshotPgJson, LogicalPartitionState, NewLogicalPartition,
+    LogicalPartition, LogicalPartitionSnapshotPgJson, LogicalPartitionState,
+    MulticastGroupsLimitScope, NewLogicalPartition,
 };
 use sqlx::PgConnection;
 
@@ -65,9 +66,8 @@ pub async fn create(
                 labels,
                 tenant_organization_id,
                 config_version,
-                partition_state,
-                scale_multicast_with_gpu_count)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                partition_state)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING row_to_json(nvlink_logical_partitions.*)";
 
     let partition: LogicalPartitionSnapshotPgJson = sqlx::query_as(query)
@@ -78,7 +78,6 @@ pub async fn create(
         .bind(&config.tenant_organization_id)
         .bind(config_version)
         .bind(sqlx::types::Json(&state))
-        .bind(config.scale_multicast_with_gpu_count)
         .fetch_one(txn)
         .await
         .map_err(|e| DatabaseError::new(query, e))?;
@@ -201,8 +200,7 @@ pub async fn mark_as_deleted(
 pub struct LogicalPartitionNotCurrent;
 
 /// `update` changes metadata and advances the config version only while the
-/// partition still has the snapshot's version. `scale_multicast_with_gpu_count`
-/// is written only when given; `None` keeps the stored value.
+/// partition still has the snapshot's version.
 ///
 /// Returns `Applied(partition_id)` on success, or
 /// `NotApplied(LogicalPartitionNotCurrent)` for a missing or changed partition.
@@ -210,12 +208,10 @@ pub struct LogicalPartitionNotCurrent;
 pub async fn update(
     partition: &LogicalPartition,
     metadata: &Metadata,
-    scale_multicast_with_gpu_count: Option<bool>,
     txn: &mut PgConnection,
 ) -> Result<ConditionalWrite<NvLinkLogicalPartitionId, LogicalPartitionNotCurrent>, DatabaseError> {
     let next_version = partition.config_version.increment();
-    let query = "UPDATE nvlink_logical_partitions SET name=$1, description=$2, labels=$3, updated=NOW(), config_version=$4,
-                 scale_multicast_with_gpu_count=COALESCE($7, scale_multicast_with_gpu_count)
+    let query = "UPDATE nvlink_logical_partitions SET name=$1, description=$2, labels=$3, updated=NOW(), config_version=$4
                  WHERE id=$5::uuid AND config_version=$6 RETURNING id";
 
     let updated_id: Option<NvLinkLogicalPartitionId> = sqlx::query_as(query)
@@ -225,7 +221,6 @@ pub async fn update(
         .bind(next_version)
         .bind(partition.id)
         .bind(partition.config_version)
-        .bind(scale_multicast_with_gpu_count)
         .fetch_optional(txn)
         .await
         .map_err(|e| DatabaseError::new(query, e))?;
@@ -234,6 +229,55 @@ pub async fn update(
         Some(partition_id) => ConditionalWrite::Applied(partition_id),
         None => ConditionalWrite::NotApplied(LogicalPartitionNotCurrent),
     })
+}
+
+/// Sets or clears the multicast groups limit an admin chose for a logical
+/// partition in one scope (rack or chassis serial), leaving its other scopes
+/// alone. Skips partitions marked deleted. The config version is left alone, so
+/// a concurrent tenant update is not rejected.
+///
+/// Returns the updated partition, or `None` if there is no such partition.
+pub async fn set_multicast_groups_limit(
+    partition_id: NvLinkLogicalPartitionId,
+    scope: &MulticastGroupsLimitScope,
+    multicast_groups_limit: Option<u32>,
+    txn: &mut PgConnection,
+) -> Result<Option<LogicalPartition>, DatabaseError> {
+    let (query, key) = match scope {
+        MulticastGroupsLimitScope::Rack(rack_id) => (
+            "UPDATE nvlink_logical_partitions SET
+                 rack_multicast_groups_limits = CASE
+                     WHEN $1::integer IS NULL THEN rack_multicast_groups_limits - $2::text
+                     ELSE jsonb_set(rack_multicast_groups_limits, ARRAY[$2::text], to_jsonb($1::integer))
+                 END,
+                 updated=NOW()
+             WHERE id=$3 AND deleted IS NULL
+             RETURNING row_to_json(nvlink_logical_partitions.*)",
+            rack_id.as_str(),
+        ),
+        MulticastGroupsLimitScope::ChassisSerial(serial) => (
+            "UPDATE nvlink_logical_partitions SET
+                 chassis_serial_multicast_groups_limits = CASE
+                     WHEN $1::integer IS NULL THEN chassis_serial_multicast_groups_limits - $2::text
+                     ELSE jsonb_set(chassis_serial_multicast_groups_limits, ARRAY[$2::text], to_jsonb($1::integer))
+                 END,
+                 updated=NOW()
+             WHERE id=$3 AND deleted IS NULL
+             RETURNING row_to_json(nvlink_logical_partitions.*)",
+            serial.as_str(),
+        ),
+    };
+    let partition: Option<LogicalPartitionSnapshotPgJson> = sqlx::query_as(query)
+        .bind(multicast_groups_limit.map(i64::from))
+        .bind(key)
+        .bind(partition_id)
+        .fetch_optional(txn)
+        .await
+        .map_err(|e| DatabaseError::new(query, e))?;
+    partition
+        .map(TryInto::try_into)
+        .transpose()
+        .map_err(|e| DatabaseError::new(query, e))
 }
 
 /// Hard-deletes the given logical partitions, except those an
@@ -296,7 +340,6 @@ mod tests {
                         ..Default::default()
                     },
                     tenant_organization_id: "example".parse().unwrap(),
-                    scale_multicast_with_gpu_count: false,
                 },
             },
             &mut pool.acquire().await.unwrap(),
@@ -349,12 +392,15 @@ mod tests {
             .await
             .unwrap();
 
-        let logical_partitions = find_by(&pool, ObjectColumnFilter::<IdColumn>::All)
-            .await
-            .unwrap();
-        assert_eq!(logical_partitions.len(), 1);
+        let scaled: bool = sqlx::query_scalar(
+            "SELECT scale_multicast_with_gpu_count FROM nvlink_logical_partitions WHERE id = $1",
+        )
+        .bind(logical_partition_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert!(
-            !logical_partitions[0].scale_multicast_with_gpu_count,
+            !scaled,
             "an existing logical partition keeps the flat limit"
         );
 
@@ -423,7 +469,6 @@ mod tests {
                     description: format!("{name} description"),
                     ..Default::default()
                 },
-                None,
                 &mut txn,
             )
             .await
@@ -442,7 +487,6 @@ mod tests {
                         ..Default::default()
                     },
                     tenant_organization_id: "example".parse().unwrap(),
-                    scale_multicast_with_gpu_count: false,
                 },
             },
             &mut txn,
@@ -500,7 +544,6 @@ mod tests {
                             ..Default::default()
                         },
                         tenant_organization_id: "example".parse().unwrap(),
-                        scale_multicast_with_gpu_count: false,
                     },
                 },
                 txn,
@@ -563,7 +606,6 @@ mod tests {
                             ..Default::default()
                         },
                         tenant_organization_id: "example".parse().unwrap(),
-                        scale_multicast_with_gpu_count: false,
                     },
                 },
                 txn,
@@ -643,5 +685,92 @@ mod tests {
             .expect("purge completes once the insert commits")
             .unwrap();
         assert_eq!(deleted, vec![unreferenced]);
+    }
+
+    /// Each scope is set and cleared on its own; a tenant metadata update and the
+    /// config version are left alone, and a deleted partition is not updated.
+    #[crate::sqlx_test]
+    async fn multicast_groups_limits_survive_metadata_updates_and_skip_deleted(pool: sqlx::PgPool) {
+        let mut txn = pool.txn_begin().await.unwrap();
+        let partition = create(
+            &NewLogicalPartition {
+                id: uuid::Uuid::new_v4().into(),
+                config: LogicalPartitionConfig {
+                    metadata: Metadata {
+                        name: "rack-tenant".to_string(),
+                        ..Default::default()
+                    },
+                    tenant_organization_id: "example".parse().unwrap(),
+                },
+            },
+            &mut txn,
+        )
+        .await
+        .unwrap();
+        let rack_a = MulticastGroupsLimitScope::Rack("rack-a".parse().unwrap());
+        let rack_b = MulticastGroupsLimitScope::Rack("rack-b".parse().unwrap());
+        let chassis = MulticastGroupsLimitScope::ChassisSerial("1821220000001".to_string());
+        let limits = |partition: &LogicalPartition| {
+            [&rack_a, &rack_b, &chassis].map(|scope| partition.multicast_groups_limit(scope))
+        };
+        assert_eq!(limits(&partition), [None, None, None]);
+
+        let mut latest = partition.clone();
+        for (scope, limit) in [(&rack_a, 1020), (&rack_b, 512), (&chassis, 256)] {
+            latest = set_multicast_groups_limit(partition.id, scope, Some(limit), &mut txn)
+                .await
+                .unwrap()
+                .expect("the partition exists");
+        }
+        assert_eq!(limits(&latest), [Some(1020), Some(512), Some(256)]);
+        assert_eq!(
+            latest.config_version, partition.config_version,
+            "an admin limit change leaves the tenant config version alone"
+        );
+
+        let renamed = update(
+            &latest,
+            &Metadata {
+                name: "renamed".to_string(),
+                ..Default::default()
+            },
+            &mut txn,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(renamed, ConditionalWrite::Applied(_)));
+        let after_update = find_by(
+            txn.as_mut(),
+            ObjectColumnFilter::One(IdColumn, &partition.id),
+        )
+        .await
+        .unwrap()
+        .remove(0);
+        assert_eq!(
+            limits(&after_update),
+            [Some(1020), Some(512), Some(256)],
+            "a tenant metadata update keeps the admin limits"
+        );
+
+        for scope in [&rack_a, &chassis] {
+            latest = set_multicast_groups_limit(partition.id, scope, None, &mut txn)
+                .await
+                .unwrap()
+                .expect("the partition exists");
+        }
+        assert_eq!(
+            limits(&latest),
+            [None, Some(512), None],
+            "clearing a scope leaves the others"
+        );
+
+        mark_as_deleted(&latest, &mut txn).await.unwrap();
+        assert!(
+            set_multicast_groups_limit(partition.id, &rack_a, Some(56), &mut txn)
+                .await
+                .unwrap()
+                .is_none(),
+            "a deleted partition is not updated"
+        );
     }
 }

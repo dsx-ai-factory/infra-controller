@@ -47,6 +47,7 @@ mod setup_cmd;
 mod sitedef;
 mod sitedef_template;
 mod sizing;
+mod sshauth;
 mod template;
 mod toml_keys;
 
@@ -82,7 +83,7 @@ enum Command {
     /// Step 2a: the build host can produce the ISO and the images
     Build(ChecklistArgs),
     /// Step 2b: the staging host can run setup.sh and reach every site controller and BMC
-    Stage(ChecklistArgs),
+    Stage(StageArgs),
     /// Step 3: each site controller over Redfish, before the control-plane DPU is provisioned
     Host(ChecklistArgs),
     /// Step 4: the fabric from a site controller and its DPU, against the datacenter worksheet
@@ -92,7 +93,7 @@ enum Command {
     /// Step 6: NICo as a system after setup.sh, nothing ingested
     Install(ChecklistArgs),
     /// Step 7: ingestion readiness before the first host is approved
-    Ingest(ChecklistArgs),
+    Ingest(IngestArgs),
     /// Parse a site definition and run the gate alone: schema, decisions, rules, arithmetic
     Validate(ValidateArgs),
     /// The decision register: list it, or write the `decisions` section of a site definition
@@ -113,13 +114,44 @@ enum Command {
 struct FabricArgs {
     #[command(flatten)]
     common: ChecklistArgs,
-    /// Run only the checks that can run before the fabric is up, from this host, and report the
-    /// others as deferred: `services` is DNS, NTP and the DHCP relay, from this host (the staging
-    /// host) and the BMC probe host, before any site controller is on the fabric; `pre-dpu` is
-    /// the MTU, DNS and NTP checks on the admin segment, from a site controller's installed OS
-    /// before its DPU is set up. A check named in `--only` that the scope leaves out is an error
+    /// Run only the checks of one stage of the bring-up and report the others as deferred:
+    /// `dpf-installed` is the DPF registry and the DPU-cluster endpoint, after setup.sh phase 5b and
+    /// before Core; `core-installed` is the DHCP path to the NICo API (a relayed DHCP request from
+    /// a site controller reaches the DHCP server and its hook reaches the API) and the pods' nodes,
+    /// after setup.sh phase 6; `all` is the whole table, those two included.
+    /// Without a scope the whole table runs except the `dpf-installed` and `core-installed` checks,
+    /// which are deferred. A check named in `--only` that the scope leaves out is an error
     #[arg(long, value_enum)]
     scope: Option<checklists::fabric::Scope>,
+}
+
+/// The stage checklist's arguments: the common ones, and the flag `fabric` and `ingest` have too.
+#[derive(Args, Clone)]
+struct StageArgs {
+    #[command(flatten)]
+    common: ChecklistArgs,
+    /// Run only the checks of one stage of the bring-up and report the others as deferred:
+    /// `core-installed` is the check that a DHCP request sent to a managed-host gateway is
+    /// forwarded to the NICo DHCP server, after setup.sh phase 6; `all` is the whole table. Without
+    /// a scope the checks that need no Core run and the others are deferred. A check named in
+    /// `--only` that the scope leaves out is an error
+    #[arg(long, value_enum)]
+    scope: Option<checklists::stage::Scope>,
+}
+
+/// The ingest checklist's arguments: the common ones, and the flag only it and `fabric` have.
+#[derive(Args, Clone)]
+struct IngestArgs {
+    #[command(flatten)]
+    common: ChecklistArgs,
+    /// Run only the checks made from one vantage point and report the others as deferred; without
+    /// a scope the checks that need no host run. `admin-data` is a managed host in the admin
+    /// network; `admin-dpu-data` is its DPU; `mh-dpu-oob` is the DPU of a managed host over its OOB
+    /// network; `mh-dpu-data` is the DPU of a host in a tenant network; `mh-data` is a host in a
+    /// tenant network. The scopes' checks are planned for v2.7. A check named in `--only` that the
+    /// run leaves out is an error
+    #[arg(long, value_enum)]
+    scope: Option<checklists::ingest::Scope>,
 }
 
 /// The config checklist's arguments: the common ones, and the flag only it has.
@@ -151,7 +183,8 @@ struct ChecklistArgs {
     /// Text report: passed and skipped checks as full paragraphs too
     #[arg(short, long)]
     verbose: bool,
-    /// Run only these check ids (comma-separated); the gate always runs
+    /// Run only these check ids (comma-separated). The gate still runs first: its rows are shown
+    /// only when it blocks the run
     #[arg(long, value_delimiter = ',', value_name = "ID")]
     only: Vec<String>,
     /// Skip these check ids (comma-separated); the gate always runs
@@ -258,6 +291,15 @@ fn layout(width: Option<usize>, verbose: bool) -> report::Layout {
 }
 
 fn main() -> std::process::ExitCode {
+    // `ssh` starts this program to ask it for a password (`SSH_ASKPASS`); the runner marks that
+    // one `ssh` with the value. Answer and end, before anything else.
+    if let Some(file) = std::env::var_os(sshauth::HELPER_FILE) {
+        return sshauth::askpass(
+            std::env::args_os().nth(1).as_deref(),
+            &file,
+            std::env::var_os(sshauth::HELPER_FOR).as_deref(),
+        );
+    }
     // A usage error is a tool failure (3), not "a check blocks" (2), which clap's own
     // exit status would say; help and version output stay exit 0.
     let cli = match Cli::try_parse_from(expand_alias(std::env::args_os())) {
@@ -275,7 +317,10 @@ fn main() -> std::process::ExitCode {
         Command::Config(a) if a.show_derived => show_derived(&a.common),
         Command::Config(a) => run_checklist(Checklist::Config, &a.common),
         Command::Build(a) => run_checklist(Checklist::Build, &a),
-        Command::Stage(a) => run_checklist(Checklist::Stage, &a),
+        Command::Stage(a) => {
+            checklists::stage::configure_scope(a.scope);
+            run_checklist(Checklist::Stage, &a.common)
+        }
         Command::Host(a) => run_checklist(Checklist::Host, &a),
         Command::Fabric(a) => {
             checklists::fabric::configure_scope(a.scope);
@@ -283,7 +328,10 @@ fn main() -> std::process::ExitCode {
         }
         Command::Platform(a) => run_checklist(Checklist::Platform, &a),
         Command::Install(a) => run_checklist(Checklist::Install, &a),
-        Command::Ingest(a) => run_checklist(Checklist::Ingest, &a),
+        Command::Ingest(a) => {
+            checklists::ingest::configure_scope(a.scope);
+            run_checklist(Checklist::Ingest, &a.common)
+        }
         Command::Validate(a) => validate(&a),
         Command::Decisions(a) => decisions(&a),
         Command::SiteDef(a) => site_def_template(&a),
@@ -349,6 +397,13 @@ fn run_checklist(checklist: Checklist, args: &ChecklistArgs) -> ExitCode {
         Ok(sd) => {
             let mut rows = gate::run(&sd, reg);
             let blocked = check::blocks(&rows);
+            // A gate that passes is the precondition of the run, not part of what `--only` asked
+            // for: its rows are shown when it blocks, and left out when it does not.
+            // A warning does not block, but it still sets the degraded exit status, so only the
+            // rows that passed are left out.
+            if !blocked && !args.only.is_empty() {
+                rows.retain(|r| r.status != check::Status::Pass);
+            }
             if !blocked {
                 // The override shapes checklist rows only, so it is read once the gate has
                 // had its say: a missing site definition reports `sitedef.schema` first. A
@@ -724,7 +779,8 @@ fn site_def_template(args: &SiteDefArgs) -> ExitCode {
 mod tests {
     use super::*;
 
-    /// `--scope` is a flag of `fabric` only, takes `services` or `pre-dpu`, and is optional.
+    /// `--scope` is a flag of `fabric` and `ingest`; on `fabric` it takes `dpf-installed`,
+    /// `core-installed` or `all`, and is optional.
     #[test]
     fn scope_is_a_fabric_flag() {
         use checklists::fabric::Scope;
@@ -739,18 +795,34 @@ mod tests {
         };
         assert_eq!(scope(&["fabric", "--site-def", "s.yaml"]), None);
         assert_eq!(
-            scope(&["fabric", "--site-def", "s.yaml", "--scope", "services"]),
-            Some(Scope::Services)
+            scope(&["fabric", "--site-def", "s.yaml", "--scope", "dpf-installed"]),
+            Some(Scope::DpfInstalled)
         );
         assert_eq!(
-            scope(&["fabric", "--site-def", "s.yaml", "--scope", "pre-dpu"]),
-            Some(Scope::PreDpu)
+            scope(&[
+                "fabric",
+                "--site-def",
+                "s.yaml",
+                "--scope",
+                "core-installed"
+            ]),
+            Some(Scope::CoreInstalled)
         );
+        assert_eq!(
+            scope(&["fabric", "--site-def", "s.yaml", "--scope", "all"]),
+            Some(Scope::All)
+        );
+        // The scopes that ran the probes from the staging host are gone.
+        for gone in ["services", "pre-dpu"] {
+            assert!(parse(&["fabric", "--site-def", "s.yaml", "--scope", gone]).is_err());
+        }
         let err = parse(&["fabric", "--site-def", "s.yaml", "--scope", "underlay"])
             .err()
             .expect("refused");
         assert!(
-            err.to_string().contains("services") && err.to_string().contains("pre-dpu"),
+            ["dpf-installed", "core-installed", "all"]
+                .iter()
+                .all(|v| err.to_string().contains(v)),
             "{err}"
         );
         assert!(parse(&["config", "--site-def", "s.yaml", "--scope", "services"]).is_err());
@@ -831,5 +903,92 @@ mod tests {
             let expected: Vec<OsString> = expected.iter().map(OsString::from).collect();
             assert_eq!(got, expected, "{argv0}");
         }
+    }
+
+    /// The result file of a `config` run over the example, with `only` as `--only` and the site
+    /// name as the site definition states it.
+    fn config_result(only: &[&str], site_name: &str) -> String {
+        let ex = crate::fixture::Example::new();
+        ex.splice(
+            "site-def.yaml",
+            "name: site1",
+            &format!("name: {site_name}"),
+        );
+        let results = tempfile::tempdir().unwrap();
+        let args = ChecklistArgs {
+            site_def: ex.path("site-def.yaml"),
+            output: Output::Json,
+            width: None,
+            verbose: false,
+            only: only.iter().map(|s| s.to_string()).collect(),
+            skip: Vec::new(),
+            evidence: None,
+            results: Some(results.path().to_path_buf()),
+            sizing_table: None,
+            ssh: probe::SshOptions::default(),
+        };
+        run_checklist(Checklist::from_name("config").unwrap(), &args);
+        let file = std::fs::read_dir(results.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .expect("a result file");
+        std::fs::read_to_string(file.path()).unwrap()
+    }
+
+    /// With `--only` a gate that passes is not in the result; without it, it is; a gate that
+    /// blocks the run is shown either way.
+    #[test]
+    fn only_leaves_out_a_gate_that_passes() {
+        let named = config_result(&["config.consistency.pools"], "site1");
+        assert!(named.contains("\"config.consistency.pools\""), "{named}");
+        assert!(!named.contains("\"sitedef."), "{named}");
+
+        let all = config_result(&[], "site1");
+        assert!(all.contains("\"sitedef.site.name\""), "{all}");
+
+        let blocked = config_result(&["config.consistency.pools"], "'bad name'");
+        assert!(blocked.contains("\"sitedef.site.name\""), "{blocked}");
+        assert!(
+            !blocked.contains("\"config.consistency.pools\""),
+            "the checklist did not run: {blocked}"
+        );
+    }
+
+    /// `ingest` takes `--scope` too, with its own five vantage points and not `fabric`'s stages.
+    #[test]
+    fn ingest_takes_its_own_scopes() {
+        use checklists::ingest::Scope;
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["nico-pre"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv)
+        };
+        let scope = |name: &str| match parse(&["ingest", "--site-def", "s.yaml", "--scope", name])
+            .expect("parses")
+            .command
+        {
+            Command::Ingest(a) => a.scope,
+            _ => panic!("not ingest"),
+        };
+        for s in [
+            Scope::AdminData,
+            Scope::AdminDpuData,
+            Scope::MhDpuOob,
+            Scope::MhDpuData,
+            Scope::MhData,
+        ] {
+            assert_eq!(scope(s.name()), Some(s));
+        }
+        match parse(&["ingest", "--site-def", "s.yaml"])
+            .expect("parses")
+            .command
+        {
+            Command::Ingest(a) => assert_eq!(a.scope, None),
+            _ => panic!("not ingest"),
+        }
+        assert!(parse(&["ingest", "--site-def", "s.yaml", "--scope", "services"]).is_err());
+        assert!(parse(&["ingest", "--site-def", "s.yaml", "--scope", "all"]).is_err());
+        assert!(parse(&["fabric", "--site-def", "s.yaml", "--scope", "admin-data"]).is_err());
     }
 }

@@ -293,6 +293,29 @@ pub async fn lock_for_update(txn: &mut PgConnection, id: &NvLinkDomainId) -> Dat
     Ok(locked.is_some())
 }
 
+/// Lock the Domain after a step called a backend, so the step can record what
+/// the backend accepted. Only a controller state change invalidates the
+/// iteration: a configuration change made meanwhile, such as a termination
+/// request, is handled on the next iteration and must not lose the record.
+pub async fn lock_controller_state(
+    txn: &mut PgConnection,
+    snapshot: &NvLinkDomainSnapshot,
+) -> DatabaseResult<ConditionalWrite<(), ControllerStateNotCurrent>> {
+    let query = "SELECT id FROM nvlink_domains WHERE id=$1 AND controller_state_version=$2
+        FOR UPDATE";
+    let id: Option<NvLinkDomainId> = sqlx::query_scalar(query)
+        .bind(&snapshot.domain.id)
+        .bind(snapshot.controller_state.version)
+        .fetch_optional(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(if id.is_some() {
+        ConditionalWrite::Applied(())
+    } else {
+        ConditionalWrite::NotApplied(ControllerStateNotCurrent)
+    })
+}
+
 /// Lock a current snapshot until the iteration's state, history, and outcome commit.
 /// Configuration or state changes invalidate the entire iteration.
 pub async fn lock_snapshot(

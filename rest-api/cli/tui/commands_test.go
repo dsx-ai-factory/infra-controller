@@ -2324,13 +2324,33 @@ func TestBuildIPBlockSelectItems(t *testing.T) {
 		id         string
 		labelParts []string
 		protocol   string
+		managed    string
 	}
 	tests := []struct {
 		name     string
 		blocks   []NamedItem
+		siteID   string
 		tenantID string
 		want     []expectedItem
 	}{
+		{
+			name:     "tenant roots require IPv4, readiness, owner, and the selected Site",
+			siteID:   "site-a",
+			tenantID: "tenant-a",
+			blocks: []NamedItem{
+				{Name: "private", ID: "private-id", Status: "Ready", Extra: map[string]string{"siteId": "site-a", "tenantId": "tenant-a", "protocolVersion": "IPv4"}, Raw: map[string]interface{}{"managed": false}},
+				{ID: "other-site", Status: "Ready", Extra: map[string]string{"siteId": "site-b", "tenantId": "tenant-a", "protocolVersion": "IPv4"}, Raw: map[string]interface{}{"managed": false}},
+				{ID: "managed-other-site", Status: "Ready", Extra: map[string]string{"siteId": "site-b", "tenantId": "tenant-a", "protocolVersion": "IPv4"}, Raw: map[string]interface{}{"managed": true}},
+				{ID: "other-owner", Status: "Ready", Extra: map[string]string{"siteId": "site-a", "tenantId": "tenant-b", "protocolVersion": "IPv4"}, Raw: map[string]interface{}{"managed": false}},
+				{ID: "pending", Status: "Provisioning", Extra: map[string]string{"siteId": "site-a", "tenantId": "tenant-a", "protocolVersion": "IPv4"}, Raw: map[string]interface{}{"managed": false}},
+				{ID: "deleting", Status: "Deleting", Extra: map[string]string{"siteId": "site-a", "tenantId": "tenant-a", "protocolVersion": "IPv4"}, Raw: map[string]interface{}{"managed": false}},
+				{ID: "ipv6", Status: "Ready", Extra: map[string]string{"siteId": "site-a", "tenantId": "tenant-a", "protocolVersion": "IPv6"}, Raw: map[string]interface{}{"managed": false}},
+			},
+			want: []expectedItem{
+				{id: "private-id", labelParts: []string{"private", "tenant-created", "IPv4", "Ready"}, protocol: "IPv4", managed: "false"},
+				{id: ipBlockManualEntrySentinel, labelParts: []string{"Enter IP block ID manually"}},
+			},
+		},
 		{
 			name: "maps blocks and appends the manual sentinel",
 			blocks: []NamedItem{
@@ -2368,7 +2388,7 @@ func TestBuildIPBlockSelectItems(t *testing.T) {
 		{
 			name: "skips blocks without IDs and uses the ID for a blank name",
 			blocks: []NamedItem{
-				{Name: "no-id", ID: "  "},
+				{Name: "no-id", ID: "  ", Status: "Ready", Extra: map[string]string{"tenantId": "tenant-x"}},
 				{Name: "  ", ID: "id-x", Status: "Ready", Extra: map[string]string{"tenantId": "tenant-x"}},
 			},
 			tenantID: "tenant-x",
@@ -2381,7 +2401,7 @@ func TestBuildIPBlockSelectItems(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			items := buildIPBlockSelectItems(test.blocks, test.tenantID)
+			items := buildIPBlockSelectItems(test.blocks, test.siteID, test.tenantID)
 			require.Len(t, items, len(test.want))
 			for index := range items {
 				assert.Equal(t, test.want[index].id, items[index].ID)
@@ -2389,6 +2409,7 @@ func TestBuildIPBlockSelectItems(t *testing.T) {
 					assert.Contains(t, items[index].Label, labelPart)
 				}
 				assert.Equal(t, test.want[index].protocol, items[index].Extra["protocolVersion"])
+				assert.Equal(t, test.want[index].managed, items[index].Extra[ipBlockManagedField])
 			}
 		})
 	}

@@ -16,7 +16,7 @@ import (
 )
 
 func TestStoreContract(t *testing.T) {
-	storetest.RunRuleBindingContract(t, func() (eventrule.RuleStore, eventrule.BindingStore) {
+	storetest.RunRuleBindingContract(t, func(_ *testing.T, _ ...uuid.UUID) (eventrule.RuleStore, eventrule.BindingStore) {
 		store := New()
 
 		return store, store
@@ -25,6 +25,52 @@ func TestStoreContract(t *testing.T) {
 	storetest.RunExecutionContract(t, func(now *time.Time) storetest.EventExecutionStore {
 		return NewWithClock(func() time.Time { return *now })
 	})
+}
+
+func TestStore_Update(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		clockOffset time.Duration
+		update      eventrule.RuleUpdate
+	}{
+		{name: "equal clock advances description update", update: eventrule.RuleUpdate{Description: new("updated description")}},
+		{name: "backward clock advances enabled update", clockOffset: -time.Hour, update: eventrule.RuleUpdate{Enabled: new(true)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Date(2026, 8, 7, 12, 0, 0, 0, time.UTC)
+			store := NewWithClock(func() time.Time { return now })
+			created, err := store.Create(ctx, &eventrule.Rule{
+				ID: uuid.New(), Origin: eventrule.RuleOriginPersisted, Name: "policy", Description: "original description", EventType: "test.event",
+				Policy: eventrule.Policy{Actions: []eventrule.Action{{Name: "record", Spec: &eventrule.Noop{}}}},
+			})
+			require.NoError(t, err)
+			now = now.Add(tc.clockOffset)
+			updated, err := store.Update(ctx, created.ID, tc.update)
+			require.NoError(t, err)
+			expected := created.Clone()
+			if tc.update.Description != nil {
+				expected.Description = *tc.update.Description
+			}
+			if tc.update.Enabled != nil {
+				expected.Enabled = *tc.update.Enabled
+			}
+			expected.UpdatedAt = created.UpdatedAt.Add(time.Nanosecond)
+			require.Equal(t, &expected, updated)
+			persisted, err := store.GetByID(ctx, created.ID)
+			require.NoError(t, err)
+			require.Equal(t, &expected, persisted)
+
+			// A later clock reading must not change a no-op update's timestamp.
+			now = expected.UpdatedAt.Add(time.Hour)
+			unchanged, err := store.Update(ctx, created.ID, tc.update)
+			require.NoError(t, err)
+			require.Equal(t, &expected, unchanged)
+			persisted, err = store.GetByID(ctx, created.ID)
+			require.NoError(t, err)
+			require.Equal(t, &expected, persisted)
+		})
+	}
 }
 
 func TestBindingScansIgnoreUnrelatedInvalidRecords(t *testing.T) {
@@ -56,11 +102,15 @@ func TestBindingScansIgnoreUnrelatedInvalidRecords(t *testing.T) {
 		EventType: rule.EventType,
 		Scope:     scope,
 	}
-	require.NoError(t, store.Bind(ctx, binding))
+	_, _, err = store.Bind(ctx, binding, 0)
+	require.NoError(t, err)
 
 	found, err := store.GetForScope(ctx, rule.EventType, scope)
 	require.NoError(t, err)
+	require.Positive(t, found.Revision)
+	binding.Revision = found.Revision
 	require.Equal(t, &binding, found)
+	require.NoError(t, store.Unbind(ctx, rule.EventType, scope, rule.ID, 0))
 	require.NoError(t, store.Delete(ctx, rule.ID))
 }
 

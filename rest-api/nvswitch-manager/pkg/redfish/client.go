@@ -21,7 +21,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/stmcginnis/gofish"
-	"github.com/stmcginnis/gofish/redfish"
+	redfish "github.com/stmcginnis/gofish/schemas"
 )
 
 // RedfishClient manages a gofish API client and BMC context to perform typed Redfish operations against a device.
@@ -157,7 +157,14 @@ func (c *RedfishClient) ResetBMC(resetType ResetBMCType) (*http.Response, error)
 
 // UpdateService returns the Redfish UpdateService resource.
 func (c *RedfishClient) UpdateService() (*redfish.UpdateService, error) {
-	return c.Service.UpdateService()
+	service, err := c.Service.UpdateService()
+	if err != nil {
+		return nil, err
+	}
+	if service == nil {
+		return nil, fmt.Errorf("redfish service root does not advertise UpdateService")
+	}
+	return service, nil
 }
 
 // FirmwareInventories lists software/firmware inventories.
@@ -167,7 +174,7 @@ func (c *RedfishClient) FirmwareInventories() ([]*redfish.SoftwareInventory, err
 		return nil, err
 	}
 
-	return updateService.FirmwareInventories()
+	return updateService.FirmwareInventory()
 }
 
 // GetHttpPushUriApplyTime returns the current HttpPushUriApplyTime setting from UpdateService.
@@ -178,12 +185,7 @@ func (c *RedfishClient) GetHttpPushUriApplyTime() (string, error) {
 		return "", fmt.Errorf("failed to get UpdateService: %w", err)
 	}
 
-	// Access HTTPPushURIOptions.HTTPPushURIApplyTime.ApplyTime
-	if updateService.HTTPPushURIOptions.HTTPPushURIApplyTime.ApplyTime != "" {
-		return string(updateService.HTTPPushURIOptions.HTTPPushURIApplyTime.ApplyTime), nil
-	}
-
-	return "", nil
+	return string(updateService.HTTPPushURIOptions.HTTPPushURIApplyTime.ApplyTime), nil //nolint:staticcheck // NVSwitch uses octet-stream uploads, which still use HttpPushUriOptions.
 }
 
 // SetHttpPushUriApplyTimeImmediate configures firmware apply time to Immediate on UpdateService.

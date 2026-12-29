@@ -5,13 +5,203 @@ use std::sync::Arc;
 
 use carbide_utils::test_support::test_meter::TestMeter;
 use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
+use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
 use model::power_manager::PowerState;
 
 use super::idle_allocation::prepared_idle_update;
 use super::idle_preflight::{idle_config, idle_environment};
 use super::*;
 use crate::machine_update_manager::MachineUpdateManager;
+use crate::tests::common::api_fixtures::reboot_completed;
 use crate::tests::common::postgres::pending_at;
+
+/// Power holds and DPF service sync accepted after post-DPU preflight return
+/// the host to Ready before a NIC write. Ingestion retains its own admission policy.
+#[crate::sqlx_test]
+async fn combined_nic_check_yields_to_a_late_power_hold(pool: sqlx::PgPool) {
+    use model::machine_pending_action::MachinePendingActionKind::DpuServiceSync;
+
+    let (fixture, [combined, sync_host, ingestion, recovering]) =
+        super::initial_preparation::initial_nic_update_candidates::<4>(pool).await;
+    let mut config = (*fixture.config).clone();
+    config.power_manager_options.enabled = true;
+    let env = fixture.restart_with_config(config).await;
+    let manager = super::idle_preparation::manager(&env);
+
+    // The hosts have qualified inventory and lockdown readback. Only
+    // the post-DPU checks have a reserved slot and no submitted NIC target.
+    let mut setup = env.db_txn().await;
+    for id in [combined, sync_host, recovering] {
+        db::machine::mark_machine_ingestion_done_with_dpf(setup.as_mut(), &id.into())
+            .await
+            .unwrap();
+        db::nic_firmware::baseline::update(&mut setup, id, |baseline| {
+            baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
+            baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+                cards: Vec::new(),
+                submitted: Vec::new(),
+            });
+        })
+        .await
+        .unwrap();
+    }
+    // Only Ready polls power. Its last Off observation and recovery timer
+    // can survive the DPU window even though the host has since rebooted.
+    let mut options = db::power_options::get_by_ids(&[recovering], &mut *setup)
+        .await
+        .unwrap()
+        .remove(0);
+    db::power_options::update_desired_state(
+        &recovering,
+        PowerState::On,
+        &options.desired_power_state_version,
+        setup.as_mut(),
+    )
+    .await
+    .unwrap();
+    options.last_fetched_power_state = PowerState::Off;
+    options.wait_until_time_before_performing_next_power_action =
+        Utc::now() + chrono::Duration::minutes(15);
+    db::power_options::persist(&options, setup.as_mut())
+        .await
+        .unwrap();
+    db::machine::update_reboot_time(&machine(&env, recovering).await, setup.as_mut())
+        .await
+        .unwrap();
+    setup.commit().await.unwrap();
+    let before = machine(&env, combined).await;
+    let reserved = saved_baseline(&env, combined).await;
+
+    // Commit Off on the ingestion peer. Keep the combined host's real policy
+    // writer open so admission must yield even before it can read the new value.
+    let mut ingestion_writer = env.db_txn().await;
+    let mut writer = env.db_txn().await;
+    for (id, txn) in [(ingestion, &mut ingestion_writer), (combined, &mut writer)] {
+        let options = db::power_options::get_by_ids(&[id], &mut *txn)
+            .await
+            .unwrap();
+        db::power_options::update_desired_state(
+            &id,
+            PowerState::Off,
+            &options[0].desired_power_state_version,
+            txn.as_mut(),
+        )
+        .await
+        .unwrap();
+    }
+    ingestion_writer.commit().await.unwrap();
+
+    // Commit the watcher's notification after this pass chose its prepared
+    // candidates. The sync has no corresponding host revision change.
+    let mut gate = env.db_txn().await;
+    db::nic_firmware_artifact::lock_retention(gate.as_mut())
+        .await
+        .unwrap();
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(gate.as_mut())
+        .await
+        .unwrap();
+    let pass = manager.run_single_iteration();
+    tokio::pin!(pass);
+    pending_at(
+        pass.as_mut(),
+        &env.pool,
+        pid,
+        "SELECT pg_advisory_xact_lock(",
+    )
+    .await;
+    let requested = db::machine_pending_action::request(gate.as_mut(), &sync_host, DpuServiceSync)
+        .await
+        .unwrap();
+    gate.commit().await.unwrap();
+    pass.await.unwrap();
+    assert_eq!(
+        machine(&env, combined).await.current_version(),
+        before.current_version()
+    );
+    assert_eq!(saved_baseline(&env, combined).await, reserved);
+    assert_eq!(operation(&env, ingestion).await.targets.len(), 1);
+    assert!(matches!(
+        machine(&env, sync_host).await.current_state(),
+        ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { .. }
+        }
+    ));
+    writer.commit().await.unwrap();
+
+    // The writer has released its lock. Its committed policy must now prevent
+    // admission and let the controller release this window to the Ready power handler.
+    manager.run_single_iteration().await.unwrap();
+    assert_eq!(
+        machine(&env, combined).await.current_version(),
+        before.current_version()
+    );
+    // The committed power hold must release the slot even when Scout has yet
+    // to replace the qualifying inventory from before this reboot.
+    reboot_completed(&env, combined).await;
+    assert!(db::nic_firmware::initial::current_inventory(&machine(&env, combined).await).is_none());
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    for (id, reason) in [
+        (
+            combined,
+            "waiting for desired power state to permit maintenance",
+        ),
+        (sync_host, "waiting for DPF service synchronization"),
+    ] {
+        assert_eq!(
+            machine(&env, id).await.current_state(),
+            &ManagedHostState::Ready
+        );
+        let released = saved_baseline(&env, id).await;
+        assert!(released.initial_preparation.is_none());
+        assert!(matches!(released.idle_update,
+            Some(NicFirmwareIdleUpdate::Pending { preparation, scout: None })
+                if preparation.diagnostic.as_deref() == Some(reason)
+                    && preparation.targets.is_empty()
+                    && preparation.preflight_inventory_received_at.is_none()));
+    }
+    assert_eq!(
+        db::machine_pending_action::find_outstanding_by_machine_ids(
+            &env.pool,
+            DpuServiceSync,
+            &[sync_host]
+        )
+        .await
+        .unwrap(),
+        vec![requested],
+    );
+
+    // The old NIC report cannot qualify a post-reboot flash. Keeping the slot
+    // lets the same window proceed once Scout supplies fresh evidence.
+    assert!(matches!(machine(&env, recovering).await.current_state(),
+        ManagedHostState::HostInit { machine_state: MachineState::CheckingNicFirmware { preparation } }
+        if preparation.targets.is_empty()));
+    assert_eq!(
+        saved_baseline(&env, recovering).await.idle_update,
+        Some(NicFirmwareIdleUpdate::Started)
+    );
+    let report = stored_inventory(&env.pool, recovering).await.unwrap();
+    inventory(
+        &env,
+        recovering,
+        report.devices.into_iter().map(Into::into).collect(),
+    )
+    .await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    let card = fixtures::target();
+    report_lockdown(&env, recovering, &card, status(&card, false)).await;
+    manager.run_single_iteration().await.unwrap();
+    assert_eq!(
+        operation(&env, recovering).await.targets[0].selector,
+        NicFirmwareCardSelector::Guid(device(&card).base_guid.unwrap())
+    );
+    assert_eq!(
+        saved_baseline(&env, recovering).await.idle_update,
+        Some(NicFirmwareIdleUpdate::Started)
+    );
+}
 
 /// A power hold committed after preflight must still prevent reservation, even
 /// when no allocation-blocking maintenance alert remains on the Ready host.

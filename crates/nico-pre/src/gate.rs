@@ -1331,47 +1331,6 @@ fn hosts(sd: &SiteDef, rows: &mut Vec<Row>) {
             .with_fix("correct the MAC or leave p0Mac out until post-power-cycle.sh fills it in"),
         );
     }
-
-    // Optional vantage points: when stated, every hostInband probe names a segment.
-    if let Some(probes) = &sd.hosts.probe_hosts {
-        let segments: HashSet<&str> = sd
-            .network
-            .segments
-            .host_inband
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect();
-        let unknown: Vec<&str> = probes
-            .host_inband
-            .iter()
-            .map(|p| p.name.as_str())
-            .filter(|n| !segments.contains(n))
-            .collect();
-        if unknown.is_empty() {
-            rows.push(Row::pass(
-                "sitedef.hosts.probe-hosts",
-                "every hostInband probe names a hostInband segment",
-                format!(
-                    "{} hostInband probes{}",
-                    probes.host_inband.len(),
-                    if probes.admin.is_some() {
-                        ", one admin probe"
-                    } else {
-                        ""
-                    }
-                ),
-            ));
-        } else {
-            rows.push(
-                Row::fail(
-                    "sitedef.hosts.probe-hosts",
-                    "every hostInband probe names a hostInband segment",
-                    format!("no segment named {}", unknown.join(", ")),
-                )
-                .with_fix("use the segment's `name` from network.segments.hostInband"),
-            );
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1664,7 +1623,7 @@ mod tests {
         let rows = run(&sd, Register::builtin());
         let failures: Vec<_> = rows.iter().filter(|r| r.status != Status::Pass).collect();
         assert!(failures.is_empty(), "{failures:#?}");
-        assert_eq!(rows.len(), 17, "one pass row per invariant: {rows:#?}");
+        assert_eq!(rows.len(), 16, "one pass row per invariant: {rows:#?}");
     }
 
     /// Combinations the register supports must pass the gate: a reviewer found the
@@ -2100,24 +2059,6 @@ mod tests {
             });
             assert!(hit, "{name}: {rows:#?}");
         }
-    }
-
-    #[test]
-    fn a_probe_on_an_unknown_segment_fails_the_gate() {
-        let text = SAMPLE.replacen(
-            "{ name: rack1, address: 10.10.72.250 }",
-            "{ name: rack9, address: 10.10.72.250 }",
-            1,
-        );
-        assert_ne!(text, SAMPLE, "splice target missing");
-        let sd = parse(&text).expect("parses");
-        let rows = run(&sd, Register::builtin());
-        let row = rows
-            .iter()
-            .find(|r| r.id == "sitedef.hosts.probe-hosts")
-            .expect("row");
-        assert_eq!(row.status, Status::Fail);
-        assert!(row.observed.contains("rack9"), "{}", row.observed);
     }
 
     #[test]

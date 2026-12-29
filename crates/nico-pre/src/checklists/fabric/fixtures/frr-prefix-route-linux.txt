@@ -1,0 +1,86 @@
+== frr version
+FRRouting 9.1_git (d0953ab8a74e) on Linux(6.8.0-50-generic).
+
+== show ip route 10.10.250.2 json: an address under an aggregate (a /24 static route for a /25 segment)
+{
+  "10.10.250.0/24":[
+    {
+      "prefix":"10.10.250.0/24",
+      "prefixLen":24,
+      "protocol":"static",
+      "vrfId":0,
+      "vrfName":"default",
+      "selected":true,
+      "destSelected":true,
+      "distance":1,
+      "metric":0,
+      "installed":true,
+      "table":254,
+      "internalStatus":16,
+      "internalFlags":73,
+      "internalNextHopNum":1,
+      "internalNextHopActiveNum":1,
+      "nexthopGroupId":6,
+      "installedNexthopGroupId":6,
+      "uptime":"00:00:04",
+      "nexthops":[
+        {
+          "flags":3,
+          "fib":true,
+          "ip":"172.17.0.1",
+          "afi":"ipv4",
+          "interfaceIndex":297,
+          "interfaceName":"eth0",
+          "active":true,
+          "weight":1
+        }
+      ]
+    }
+  ]
+}
+
+== show ip route 10.10.251.2 json: an address only the default route covers
+{
+  "0.0.0.0/0":[
+    {
+      "prefix":"0.0.0.0/0",
+      "prefixLen":0,
+      "protocol":"kernel",
+      "vrfId":0,
+      "vrfName":"default",
+      "selected":true,
+      "destSelected":true,
+      "distance":0,
+      "metric":0,
+      "installed":true,
+      "table":254,
+      "internalStatus":16,
+      "internalFlags":8,
+      "internalNextHopNum":1,
+      "internalNextHopActiveNum":1,
+      "nexthopGroupId":4,
+      "installedNexthopGroupId":4,
+      "uptime":"00:00:04",
+      "nexthops":[
+        {
+          "flags":3,
+          "fib":true,
+          "ip":"172.17.0.1",
+          "afi":"ipv4",
+          "interfaceIndex":297,
+          "interfaceName":"eth0",
+          "active":true
+        }
+      ]
+    }
+  ]
+}
+
+== show ip route 10.10.251.2 json: an address nothing covers
+{
+  "0.0.0.0/0":[
+  ]
+}
+
+== show ip route vrf vpc_60020 10.10.250.2 json: a VRF FRR does not have
+% VRF vpc_60020 not found

@@ -249,6 +249,8 @@ pub(super) struct CoreFirmwareDelivery {
     operation_id: String,
     digests: FirmwareArtifactDigests,
     limits: DownloadLimits,
+    #[cfg(test)]
+    retry_started_before_deadline: std::sync::atomic::AtomicBool,
 }
 
 impl CoreFirmwareDelivery {
@@ -269,6 +271,8 @@ impl CoreFirmwareDelivery {
                 max_bytes: super::artifact_writer::MAX_ARTIFACT_BYTES,
                 retry_delay: Duration::from_secs(1),
             },
+            #[cfg(test)]
+            retry_started_before_deadline: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -434,6 +438,11 @@ impl CoreFirmwareDelivery {
         }
         let delay = self.limits.retry_delay * (1_u32 << *failures);
         *failures += 1;
+        #[cfg(test)]
+        self.retry_started_before_deadline.store(
+            Instant::now() < deadline,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         timeout_at(deadline, tokio::time::sleep(delay))
             .await
             .map_err(|_| self.timed_out())?;

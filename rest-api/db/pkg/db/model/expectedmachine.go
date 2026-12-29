@@ -64,6 +64,60 @@ func (p *ExpectedMachineDpuPolicy) FromProto(mode corev1.DpuMode) {
 	}
 }
 
+// ExpectedMachineBmcIPAllocation selects how the host BMC gets its address,
+// independently of any Host or DPU sharing the machine's interface list.
+type ExpectedMachineBmcIPAllocation string
+
+// Supported Host BMC policies. Auto uses a configured BMC address when present.
+const (
+	ExpectedMachineBmcIPAllocationAuto      ExpectedMachineBmcIPAllocation = "Auto"
+	ExpectedMachineBmcIPAllocationDynamic   ExpectedMachineBmcIPAllocation = "Dynamic"
+	ExpectedMachineBmcIPAllocationFixed     ExpectedMachineBmcIPAllocation = "Fixed"
+	ExpectedMachineBmcIPAllocationRetained  ExpectedMachineBmcIPAllocation = "Retained"
+	ExpectedMachineBmcIPAllocationPreserved ExpectedMachineBmcIPAllocation = "Preserved"
+)
+
+// ToProto returns the selected Host BMC policy. An absent or unsupported
+// setting is not an explicit request for Auto.
+func (p *ExpectedMachineBmcIPAllocation) ToProto() *corev1.BmcIpAllocationType {
+	if p == nil {
+		return nil
+	}
+	switch *p {
+	case ExpectedMachineBmcIPAllocationAuto:
+		return corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_AUTO.Enum()
+	case ExpectedMachineBmcIPAllocationDynamic:
+		return corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_DYNAMIC.Enum()
+	case ExpectedMachineBmcIPAllocationFixed:
+		return corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_FIXED.Enum()
+	case ExpectedMachineBmcIPAllocationRetained:
+		return corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_RETAINED.Enum()
+	case ExpectedMachineBmcIPAllocationPreserved:
+		return corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_PRESERVED.Enum()
+	default:
+		return nil
+	}
+}
+
+// FromProto maps a reported policy. Core treats an explicit Unspecified as
+// Auto. An unknown numeric value has no REST spelling.
+func (p *ExpectedMachineBmcIPAllocation) FromProto(policy corev1.BmcIpAllocationType) {
+	switch policy {
+	case corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_UNSPECIFIED, corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_AUTO:
+		*p = ExpectedMachineBmcIPAllocationAuto
+	case corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_DYNAMIC:
+		*p = ExpectedMachineBmcIPAllocationDynamic
+	case corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_FIXED:
+		*p = ExpectedMachineBmcIPAllocationFixed
+	case corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_RETAINED:
+		*p = ExpectedMachineBmcIPAllocationRetained
+	case corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_PRESERVED:
+		*p = ExpectedMachineBmcIPAllocationPreserved
+	default:
+		*p = ""
+	}
+}
+
 const (
 	// ExpectedMachineOrderByDefault default field to be used for ordering when none specified
 	ExpectedMachineOrderByDefault = "created"
@@ -123,6 +177,9 @@ type ExpectedMachine struct {
 	Created                  time.Time                  `bun:"created,nullzero,notnull,default:current_timestamp"`
 	Updated                  time.Time                  `bun:"updated,nullzero,notnull,default:current_timestamp"`
 	CreatedBy                uuid.UUID                  `bun:"type:uuid,notnull"`
+
+	// BmcIpAllocation may be set even when Interfaces has no HostBmc entry.
+	BmcIpAllocation *ExpectedMachineBmcIPAllocation `bun:"bmc_ip_allocation"`
 }
 
 // ExpectedMachineInterface is host NIC intent persisted by REST and forwarded
@@ -260,6 +317,7 @@ func (em *ExpectedMachine) ToProto(creds ExpectedMachineCredentials) *corev1.Exp
 		ChassisSerialNumber:      em.ChassisSerialNumber,
 		FallbackDpuSerialNumbers: em.FallbackDpuSerialNumbers,
 		SkuId:                    em.SkuID,
+		BmcIpAllocation:          em.BmcIpAllocation.ToProto(),
 	}
 	proto.HostNics = make([]*corev1.ExpectedHostNic, 0, len(em.Interfaces))
 	for _, expectedInterface := range em.Interfaces {
@@ -378,6 +436,12 @@ func (em *ExpectedMachine) FromProto(proto *corev1.ExpectedMachine, linkedMachin
 		em.Interfaces = append(em.Interfaces, restInterface)
 	}
 	em.BmcIpAddress = proto.BmcIpAddress
+	em.BmcIpAllocation = nil
+	if proto.BmcIpAllocation != nil {
+		var policy ExpectedMachineBmcIPAllocation
+		policy.FromProto(*proto.BmcIpAllocation)
+		em.BmcIpAllocation = cutil.GetPtrIfNotZero(policy)
+	}
 	if proto.RackId != nil {
 		rackID := proto.RackId.Id
 		em.RackID = &rackID
@@ -434,6 +498,9 @@ type ExpectedMachineCreateInput struct {
 	RetainBmcCredentials     *bool                      `json:"RetainBmcCredentials"`
 	HostLifecycleProfile     HostLifecycleProfile       `json:"HostLifecycleProfile"`
 	CreatedBy                uuid.UUID                  `json:"CreatedBy"`
+
+	// BmcIpAllocation is optional in both new requests and stored pending batches.
+	BmcIpAllocation *ExpectedMachineBmcIPAllocation `json:"BmcIpAllocation"`
 }
 
 // ToExpectedMachine constructs the nonsecret record sent to Core or stored after confirmation.
@@ -453,6 +520,7 @@ func (input ExpectedMachineCreateInput) ToExpectedMachine() ExpectedMachine {
 		FallbackDpuSerialNumbers: input.FallbackDpuSerialNumbers,
 		Interfaces:               input.Interfaces,
 		BmcIpAddress:             input.BmcIpAddress,
+		BmcIpAllocation:          input.BmcIpAllocation,
 		RackID:                   input.RackID,
 		Name:                     input.Name,
 		Manufacturer:             input.Manufacturer,
@@ -482,6 +550,7 @@ type ExpectedMachineUpdateInput struct {
 	FallbackDpuSerialNumbers []string
 	Interfaces               []ExpectedMachineInterface
 	BmcIpAddress             *string
+	BmcIpAllocation          *ExpectedMachineBmcIPAllocation
 	RackID                   *string
 	Name                     *string
 	Manufacturer             *string
@@ -505,6 +574,7 @@ type ExpectedMachineClearInput struct {
 	MachineID                bool
 	FallbackDpuSerialNumbers bool
 	BmcIpAddress             bool
+	BmcIpAllocation          bool
 	RackID                   bool
 	Name                     bool
 	Manufacturer             bool
@@ -996,6 +1066,7 @@ func (emsd ExpectedMachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx,
 	// `bmc_ip_address` is applied only to rows that provide it. The shared
 	// column list would otherwise clear rows whose PATCH input omitted it.
 	bmcIPUpdates := make([]*ExpectedMachine, 0, len(inputs))
+	var bmcIPAllocationUpdates []*ExpectedMachine
 	// Server names have the same omission semantics: update only supplied rows.
 	serverNameUpdates := make([]*ExpectedMachine, 0, len(inputs))
 	// Zero-DPU REST fields use the same per-row omission semantics as BMC IP.
@@ -1044,6 +1115,12 @@ func (emsd ExpectedMachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx,
 			bmcIPUpdates = append(bmcIPUpdates, &ExpectedMachine{
 				ID:           input.ExpectedMachineID,
 				BmcIpAddress: input.BmcIpAddress,
+			})
+		}
+		if input.BmcIpAllocation != nil {
+			bmcIPAllocationUpdates = append(bmcIPAllocationUpdates, &ExpectedMachine{
+				ID:              input.ExpectedMachineID,
+				BmcIpAllocation: input.BmcIpAllocation,
 			})
 		}
 		if input.RackID != nil {
@@ -1132,6 +1209,9 @@ func (emsd ExpectedMachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx,
 		if len(bmcIPUpdates) > 0 {
 			traceColumns = append(traceColumns, "bmc_ip_address")
 		}
+		if len(bmcIPAllocationUpdates) > 0 {
+			traceColumns = append(traceColumns, "bmc_ip_allocation")
+		}
 		if len(serverNameUpdates) > 0 {
 			traceColumns = append(traceColumns, "server_name")
 		}
@@ -1176,6 +1256,17 @@ func (emsd ExpectedMachineSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx,
 		_, err = db.GetIDB(tx, emsd.dbSession).NewUpdate().
 			Model(&serverNameUpdates).
 			Column("server_name").
+			Bulk().
+			Exec(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(bmcIPAllocationUpdates) > 0 {
+		_, err = db.GetIDB(tx, emsd.dbSession).NewUpdate().
+			Model(&bmcIPAllocationUpdates).
+			Column("bmc_ip_allocation").
 			Bulk().
 			Exec(ctx)
 		if err != nil {
@@ -1269,6 +1360,9 @@ func (emsd ExpectedMachineSQLDAO) Clear(ctx context.Context, tx *db.Tx, input Ex
 	if input.BmcIpAddress {
 		em.BmcIpAddress = nil
 		updatedFields = append(updatedFields, "bmc_ip_address")
+	}
+	if input.BmcIpAllocation {
+		updatedFields = append(updatedFields, "bmc_ip_allocation")
 	}
 	if input.RackID {
 		em.RackID = nil

@@ -6,14 +6,15 @@ package protobuf
 import (
 	"testing"
 
+	"github.com/stretchr/testify/require"
+
 	pb "github.com/NVIDIA/infra-controller/rest-api/powershelf-manager/internal/proto/v1"
 	"github.com/NVIDIA/infra-controller/rest-api/powershelf-manager/pkg/common/vendor"
 	"github.com/NVIDIA/infra-controller/rest-api/powershelf-manager/pkg/objects/pmc"
 	"github.com/NVIDIA/infra-controller/rest-api/powershelf-manager/pkg/objects/powershelf"
 	"github.com/NVIDIA/infra-controller/rest-api/powershelf-manager/pkg/objects/powersupply"
 
-	rfcommon "github.com/stmcginnis/gofish/common"
-	gofish "github.com/stmcginnis/gofish/redfish"
+	gofish "github.com/stmcginnis/gofish/schemas"
 )
 
 // pickValidVendor returns a supported vendor code; hard-fails if not accepted.
@@ -197,7 +198,7 @@ func TestThresholdTo(t *testing.T) {
 			in: nil,
 		},
 		"valid threshold": {
-			in:       &gofish.Threshold{Reading: 42.5},
+			in:       &gofish.Threshold{Reading: new(42.5)},
 			wantRead: 42.5,
 		},
 	}
@@ -229,10 +230,10 @@ func TestThresholdsTo(t *testing.T) {
 		},
 		"valid thresholds": {
 			in: &gofish.Thresholds{
-				LowerCaution:  gofish.Threshold{Reading: 1.0},
-				LowerCritical: gofish.Threshold{Reading: 2.0},
-				UpperCaution:  gofish.Threshold{Reading: 3.0},
-				UpperCritical: gofish.Threshold{Reading: 4.0},
+				LowerCaution:  gofish.Threshold{Reading: new(1.0)},
+				LowerCritical: gofish.Threshold{Reading: new(2.0)},
+				UpperCaution:  gofish.Threshold{Reading: new(3.0)},
+				UpperCritical: gofish.Threshold{Reading: new(4.0)},
 			},
 			wantLC:  1.0,
 			wantLCR: 2.0,
@@ -268,40 +269,46 @@ func TestThresholdsTo(t *testing.T) {
 
 func TestSensorTo(t *testing.T) {
 	testCases := map[string]struct {
-		in        *gofish.Sensor
-		wantID    string
-		wantName  string
-		wantRead  float32
-		wantType  string
-		wantUnits string
+		in           *gofish.Sensor
+		wantID       string
+		wantName     string
+		wantRead     float32
+		wantMin      float32
+		wantMax      float64
+		wantCritical float32
+		wantType     string
+		wantUnits    string
 	}{
 		"nil input": {
 			in: nil,
 		},
+		"missing readings": {in: &gofish.Sensor{}},
 		"valid sensor": {
 			in: &gofish.Sensor{
-				// Set embedded common.Entity fields via the field name "Entity"
-				Entity: rfcommon.Entity{
+				Entity: gofish.Entity{
 					ID:   "sensor-1",
 					Name: "Temp",
 				},
-				Reading:         55.0,
-				ReadingRangeMax: 100.0,
-				ReadingRangeMin: 0.0,
+				Reading:         new(55.0),
+				ReadingRangeMax: new(100.125),
+				ReadingRangeMin: new(-1.5),
 				ReadingType:     gofish.ReadingType("Temperature"),
 				ReadingUnits:    "C",
 				Thresholds: gofish.Thresholds{
-					LowerCaution:  gofish.Threshold{Reading: 10.0},
-					LowerCritical: gofish.Threshold{Reading: 5.0},
-					UpperCaution:  gofish.Threshold{Reading: 80.0},
-					UpperCritical: gofish.Threshold{Reading: 90.0},
+					LowerCaution:  gofish.Threshold{Reading: new(10.0)},
+					LowerCritical: gofish.Threshold{Reading: new(5.0)},
+					UpperCaution:  gofish.Threshold{Reading: new(80.0)},
+					UpperCritical: gofish.Threshold{Reading: new(90.0)},
 				},
 			},
-			wantID:    "sensor-1",
-			wantName:  "Temp",
-			wantRead:  55.0,
-			wantType:  "Temperature",
-			wantUnits: "C",
+			wantID:       "sensor-1",
+			wantName:     "Temp",
+			wantRead:     55.0,
+			wantMin:      -1.5,
+			wantMax:      100.125,
+			wantCritical: 90,
+			wantType:     "Temperature",
+			wantUnits:    "C",
 		},
 	}
 
@@ -309,32 +316,20 @@ func TestSensorTo(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			got := SensorTo(tc.in)
 			if tc.in == nil {
-				if got != nil {
-					t.Fatalf("expected nil, got %#v", got)
-				}
+				require.Nil(t, got)
 				return
 			}
-			if got.Id != tc.wantID {
-				t.Errorf("Id = %q; want %q", got.Id, tc.wantID)
-			}
-			if got.Name != tc.wantName {
-				t.Errorf("Name = %q; want %q", got.Name, tc.wantName)
-			}
-			if got.Reading != tc.wantRead {
-				t.Errorf("Reading = %v; want %v", got.Reading, tc.wantRead)
-			}
-			if got.ReadingType != tc.wantType {
-				t.Errorf("ReadingType = %q; want %q", got.ReadingType, tc.wantType)
-			}
-			if got.ReadingUnits != tc.wantUnits {
-				t.Errorf("ReadingUnits = %q; want %q", got.ReadingUnits, tc.wantUnits)
-			}
-			if got.Thresholds == nil {
-				t.Fatalf("Thresholds is nil")
-			}
-			if got.Thresholds.UpperCritical.Reading != 90.0 {
-				t.Errorf("UpperCritical.Reading = %v; want %v", got.Thresholds.UpperCritical.Reading, 90.0)
-			}
+			require.NotNil(t, got)
+			require.Equal(t, tc.wantID, got.Id)
+			require.Equal(t, tc.wantName, got.Name)
+			require.Equal(t, tc.wantRead, got.Reading)
+			require.Equal(t, tc.wantType, got.ReadingType)
+			require.Equal(t, tc.wantUnits, got.ReadingUnits)
+			require.Equal(t, tc.wantMin, got.ReadingRangeMin)
+			require.Equal(t, tc.wantMax, got.ReadingRangeMax)
+			require.NotNil(t, got.Thresholds)
+			require.NotNil(t, got.Thresholds.UpperCritical)
+			require.Equal(t, tc.wantCritical, got.Thresholds.UpperCritical.Reading)
 		})
 	}
 }
@@ -351,8 +346,8 @@ func TestPSUTo(t *testing.T) {
 		},
 		"valid psu": {
 			in: &powersupply.PowerSupply{
-				// Set embedded common.Entity via field name "Entity"
-				Entity: rfcommon.Entity{
+				// Set embedded gofish.Entity via field name "Entity"
+				Entity: gofish.Entity{
 					ID:   "psu-1",
 					Name: "PSU Name",
 				},
@@ -364,20 +359,20 @@ func TestPSUTo(t *testing.T) {
 				PowerState:      true,
 				Sensors: []*gofish.Sensor{
 					{
-						Entity: rfcommon.Entity{
+						Entity: gofish.Entity{
 							ID:   "s1",
 							Name: "Temp",
 						},
-						Reading:         42.0,
-						ReadingRangeMax: 100.0,
-						ReadingRangeMin: 0.0,
+						Reading:         new(42.0),
+						ReadingRangeMax: new(100.0),
+						ReadingRangeMin: new(0.0),
 						ReadingType:     gofish.ReadingType("Temperature"),
 						ReadingUnits:    "C",
 						Thresholds: gofish.Thresholds{
-							LowerCaution:  gofish.Threshold{Reading: 5.0},
-							LowerCritical: gofish.Threshold{Reading: 2.0},
-							UpperCaution:  gofish.Threshold{Reading: 80.0},
-							UpperCritical: gofish.Threshold{Reading: 90.0},
+							LowerCaution:  gofish.Threshold{Reading: new(5.0)},
+							LowerCritical: gofish.Threshold{Reading: new(2.0)},
+							UpperCaution:  gofish.Threshold{Reading: new(80.0)},
+							UpperCritical: gofish.Threshold{Reading: new(90.0)},
 						},
 					},
 				},
@@ -452,8 +447,8 @@ func TestPowershelfTo(t *testing.T) {
 						Manufacturer: "CHMfg",
 					},
 					PowerSupplies: []*powersupply.PowerSupply{
-						{Entity: rfcommon.Entity{ID: "psu-1"}},
-						{Entity: rfcommon.Entity{ID: "psu-2"}},
+						{Entity: gofish.Entity{ID: "psu-1"}},
+						{Entity: gofish.Entity{ID: "psu-2"}},
 					},
 				}
 			}(),

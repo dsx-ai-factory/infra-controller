@@ -141,16 +141,18 @@ fn dpu_cluster_pairs(sd: &SiteDef, vip: IpAddr) -> Vec<Pair> {
 }
 
 /// An address of the prefix other than its gateway, to ask the kernel about.
-fn probe_address(prefix: &IpNet, gateway: Option<IpAddr>) -> Option<IpAddr> {
+pub(super) fn probe_address(prefix: &IpNet, gateway: Option<IpAddr>) -> Option<IpAddr> {
     prefix.hosts().find(|a| Some(*a) != gateway)
 }
 
-/// Every VIP with every prefix of its address family.
+/// Every IPv4 VIP with every IPv4 prefix. The next hop of the plan is one IPv4 address, the DPU end
+/// of the control-plane /31, and the control plane has no IPv6: an IPv6 reply cannot be judged
+/// against it, so those pairs are counted by [`unchecked_ipv6`] and named, not looked up.
 fn pairs(vips: &[(String, IpAddr)], dests: &[(String, IpNet, Option<IpAddr>)]) -> Vec<Pair> {
     let mut out = Vec::new();
     for (vip_name, vip) in vips {
         for (dest_name, prefix, gateway) in dests {
-            if vip.is_ipv4() != prefix.addr().is_ipv4() {
+            if !(vip.is_ipv4() && prefix.addr().is_ipv4()) {
                 continue;
             }
             if let Some(probe) = probe_address(prefix, *gateway) {
@@ -166,15 +168,29 @@ fn pairs(vips: &[(String, IpAddr)], dests: &[(String, IpNet, Option<IpAddr>)]) -
     out
 }
 
+/// The IPv6 replies the check does not look up: every IPv6 VIP with every IPv6 prefix.
+fn unchecked_ipv6(vips: &[(String, IpAddr)], dests: &[(String, IpNet, Option<IpAddr>)]) -> usize {
+    vips.iter()
+        .filter(|(_, vip)| vip.is_ipv6())
+        .map(|_| {
+            dests
+                .iter()
+                .filter(|(_, prefix, gateway)| {
+                    prefix.addr().is_ipv6() && probe_address(prefix, *gateway).is_some()
+                })
+                .count()
+        })
+        .sum()
+}
+
 /// The script one controller runs. It holds only addresses from the site definition. Each section
 /// starts with a `@@` line; errors go into the section, where they are read as the answer.
 fn script(pairs: &[Pair]) -> String {
     let mut s = String::new();
     for (i, p) in pairs.iter().enumerate() {
-        let family = if p.vip.is_ipv6() { "-6 " } else { "" };
         writeln!(
             s,
-            "echo '@@get {i}'; ip {family}-j route get {} from {} iif lo 2>&1",
+            "echo '@@get {i}'; ip -j route get {} from {} iif lo 2>&1",
             p.probe, p.vip
         )
         .ok();
@@ -401,12 +417,25 @@ fn describe(host: &str, pairs: &[Pair], next_hop: IpAddr, via: &str, f: &Finding
     }
 }
 
+/// `; IPv6 reply paths not checked (n): ...` for a result, or nothing when there are none. Every
+/// result that leaves a run unfinished carries it, so the coverage is said whatever the verdict.
+fn ipv6_note(ipv6: usize) -> String {
+    if ipv6 == 0 {
+        String::new()
+    } else {
+        format!("; IPv6 reply paths not checked ({ipv6}): the control plane has no IPv6")
+    }
+}
+
 fn summarize(
     pairs: &[Pair],
     vips: usize,
     prefixes: usize,
+    ipv6: usize,
     hosts: &[HostReport],
 ) -> eyre::Result<Outcome> {
+    // Said whatever the verdict: the replies the check did not look up.
+    let note = ipv6_note(ipv6);
     let mut fails = Vec::new();
     let mut warns = Vec::new();
     let mut unreached = Vec::new();
@@ -470,6 +499,7 @@ fn summarize(
         if !unreached.is_empty() {
             write!(observed, "; not reached: {}", unreached.join("; ")).ok();
         }
+        observed.push_str(&note);
         return Ok(Outcome::Fail {
             observed,
             fix: "the host's default route, or its static route toward the prefix (netplan), or \
@@ -479,13 +509,13 @@ fn summarize(
     }
     if !unreached.is_empty() {
         return Err(eyre!(
-            "could not read the routes of {}",
+            "could not read the routes of {}{note}",
             unreached.join("; ")
         ));
     }
     if !warns.is_empty() {
         return Ok(Outcome::Warn {
-            observed: named(&warns),
+            observed: format!("{}{note}", named(&warns)),
             fix: "set `net.ipv4.conf.<interface>.rp_filter` (and `all`) to 2 (loose) or 0 on the \
                   interface the replies leave by, so a reply from a VIP the host does not hold \
                   is not dropped"
@@ -494,7 +524,7 @@ fn summarize(
     }
     let via = hosts.first().map_or("", |h| h.via);
     Ok(Outcome::Pass(format!(
-        "{} site controllers, {vips} VIPs, {prefixes} prefixes ({} replies): every one leaves via {via}",
+        "{} site controllers, {vips} VIPs, {prefixes} prefixes ({} replies): every one leaves via {via}{note}",
         hosts.len(),
         pairs.len()
     )))
@@ -509,19 +539,27 @@ fn check(
     let mut vips = boot_path_vips(sd);
     let dests = destinations(sd);
     let mut pairs = pairs(&vips, &dests);
+    let mut ipv6 = unchecked_ipv6(&vips, &dests);
     if let Some(vip) = dpu_cluster_vip {
         pairs.extend(dpu_cluster_pairs(sd, vip));
+        let admin = &sd.network.segments.admin;
+        ipv6 += unchecked_ipv6(
+            &[(DPU_CLUSTER_VIP.to_string(), vip)],
+            &[(ADMIN.to_string(), admin.prefix, Some(admin.gateway))],
+        );
         vips.push((DPU_CLUSTER_VIP.to_string(), vip));
     }
     if pairs.is_empty() {
-        return Ok(Outcome::Skip(
-            "no boot-path VIP shares an address family with a prefix it must answer".to_string(),
-        ));
+        let note = ipv6_note(ipv6);
+        return Ok(Outcome::Skip(format!(
+            "no IPv4 boot-path VIP shares an address family with a prefix it must answer{note}"
+        )));
     }
     if sd.hosts.site_controllers.is_empty() {
-        return Ok(Outcome::Skip(
-            "no site controller is stated, so no reply was looked up".to_string(),
-        ));
+        return Ok(Outcome::Skip(format!(
+            "no site controller is stated, so no reply was looked up{}",
+            ipv6_note(ipv6)
+        )));
     }
     let derived = derived_values::derive(sd, control_plane_dpu);
     let script = script(&pairs);
@@ -553,7 +591,7 @@ fn check(
             result,
         });
     }
-    summarize(&pairs, vips.len(), dests.len(), &hosts)
+    summarize(&pairs, vips.len(), dests.len(), ipv6, &hosts)
 }
 
 #[cfg(test)]
@@ -795,8 +833,8 @@ mod tests {
         assert_eq!(facts.rp_filter.get("all"), Some(&2));
     }
 
-    /// A VIP is paired only with prefixes of its own family, and the address probed is never the
-    /// gateway.
+    /// Only IPv4 VIPs are paired with IPv4 prefixes, and the address probed is never the gateway;
+    /// the IPv6 pairs are counted, not looked up.
     #[test]
     fn pairs_follow_the_address_family_and_skip_the_gateway() {
         let vips = vec![
@@ -814,7 +852,14 @@ mod tests {
                 "10.20.0.0/16".parse().unwrap(),
                 None,
             ),
+            (
+                "hostInband v6".to_string(),
+                "fd00:1::/64".parse().unwrap(),
+                Some("fd00:1::1".parse().unwrap()),
+            ),
         ];
+        // The IPv6 VIP with the IPv6 prefix is the one reply not looked up.
+        assert_eq!(unchecked_ipv6(&vips, &dests), 1);
         let got = pairs(&vips, &dests);
         let shown: Vec<String> = got
             .iter()
@@ -832,19 +877,19 @@ mod tests {
     }
 
     /// The script holds one lookup per pair, in the form that works for a VIP the host does not
-    /// hold, and nothing but addresses.
+    /// hold, and nothing but addresses; no lookup is for IPv6.
     #[test]
     fn the_script_asks_for_each_pair_as_a_forwarded_packet() {
         let s = script(&[
             pair("10.10.126.201", "10.10.60.2"),
-            pair("fd00::5", "fd00:1::2"),
+            pair("10.10.126.202", "10.10.72.2"),
         ]);
         assert!(
             s.contains("echo '@@get 0'; ip -j route get 10.10.60.2 from 10.10.126.201 iif lo 2>&1"),
             "{s}"
         );
         assert!(
-            s.contains("echo '@@get 1'; ip -6 -j route get fd00:1::2 from fd00::5 iif lo 2>&1"),
+            s.contains("echo '@@get 1'; ip -j route get 10.10.72.2 from 10.10.126.202 iif lo 2>&1"),
             "{s}"
         );
         assert!(s.contains("@@rules") && s.contains("@@rpfilter"), "{s}");
@@ -1052,5 +1097,46 @@ mod tests {
                 "{outcome:?}"
             );
         });
+    }
+
+    /// The replies the check did not look up are named whatever the verdict: in a pass, a failure
+    /// and a skip; with none there is no note.
+    #[test]
+    fn the_ipv6_replies_not_looked_up_are_named() {
+        let report = |result| HostReport {
+            host: "sc1".to_string(),
+            next_hop: DPU_END.parse().unwrap(),
+            via: "the DPU end of its control-plane /31",
+            result,
+        };
+        let p = [pair("10.10.126.201", "10.10.60.2")];
+        let note = "IPv6 reply paths not checked (2): the control plane has no IPv6";
+
+        let Outcome::Pass(text) = summarize(&p, 1, 1, 2, &[report(Ok(vec![]))]).unwrap() else {
+            panic!("not a pass")
+        };
+        assert!(text.ends_with(note), "{text}");
+        let Outcome::Pass(text) = summarize(&p, 1, 1, 0, &[report(Ok(vec![]))]).unwrap() else {
+            panic!("not a pass")
+        };
+        assert!(!text.contains("IPv6"), "{text}");
+
+        let misrouted = Finding::NoRoute {
+            pair: 0,
+            why: "unreachable".to_string(),
+        };
+        let Outcome::Fail { observed, .. } =
+            summarize(&p, 1, 1, 2, &[report(Ok(vec![misrouted]))]).unwrap()
+        else {
+            panic!("not a failure")
+        };
+        assert!(observed.ends_with(note), "{observed}");
+
+        // A run that could not read the routes says it too, and so does one with no controllers.
+        let err = summarize(&p, 1, 1, 2, &[report(Err("no route to host".to_string()))])
+            .unwrap_err()
+            .to_string();
+        assert!(err.ends_with(note), "{err}");
+        assert_eq!(ipv6_note(0), "");
     }
 }

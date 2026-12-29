@@ -3,7 +3,7 @@
 
 //! Apply explicit additive growth through the pool's saved backend selection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use db::resource_pool::{DefineResourcePoolError, binding};
 use db::{DatabaseError, Transaction, TransactionVending as _};
@@ -11,6 +11,7 @@ use model::resource_pool::binding::INTEGRATED_AUTHORITY_ID;
 use model::resource_pool::{
     ResourcePoolBackendKind, ResourcePoolDef, ResourcePoolSelection, ValueType,
 };
+use prost::Message;
 use sqlx::PgPool;
 
 use crate::registration::{self, RegistrationError};
@@ -194,8 +195,15 @@ impl ResourcePoolRegistry {
             domain: selected.binding.value_domain,
             entries: accepted.eligibility,
         };
+        // Membership is indexed separately so accepted entries keep their order
+        // without a growing linear scan for every new declaration.
+        let mut seen: HashSet<_> = eligibility
+            .entries
+            .iter()
+            .map(Message::encode_to_vec)
+            .collect();
         for entry in delta.entries {
-            if !eligibility.entries.contains(&entry) {
+            if seen.insert(entry.encode_to_vec()) {
                 eligibility.entries.push(entry);
             }
         }

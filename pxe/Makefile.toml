@@ -193,7 +193,6 @@ dependencies = [
   "mkdir-static",
   "cleanup-pxe-submodule",
   { name = "package-scout-x86_64-release-local", path = "${REPO_ROOT}" },
-  "build",
   "create-ephemeral-image-x86-host",
   "ipxe-x86_64",
   "setup-apt-repo-amd64",
@@ -203,7 +202,6 @@ dependencies = [
 dependencies = [
   "mkdir-static",
   { name = "package-scout-x86_64-release-local", path = "${REPO_ROOT}" },
-  "build",
   "create-ephemeral-image-x86-host",
   "ipxe-x86_64",
   "setup-apt-repo-amd64",
@@ -224,7 +222,6 @@ dependencies = [
   "cleanup-pxe-submodule",
   { name = "package-scout-aarch64-release-cross", path = "${REPO_ROOT}" },
   { name = "build-forge-dpu-deb-local", path = "${REPO_ROOT}/bluefield" },
-  "build",
   "create-ephemeral-image-arm-host",
   "ipxe-aarch64",
   "setup-apt-repo-arm64",

@@ -173,9 +173,9 @@ tags:
   - name: VPC Prefix
     x-displayName: VPC Prefix
     description: |-
-      VPC Prefix is a network prefix belonging to an IP Block allocated to a Tenant. Tenant can use VPC Prefixes to enable network connectivity between their Instances.
+      Tenants use VPC Prefixes to connect Instances in an FNN VPC.
 
-      VPC Prefixes configure FNN VPCs and use IPv4 or IPv6 IP Blocks granted to the Tenant through an Allocation (`managed: true`). Tenant-created roots (`managed: false`) are not supported; see https://github.com/dsx-ai-factory/infra-controller/issues/3900. VPCs whose `networkVirtualizationType` is `ETHERNET_VIRTUALIZER` use IPv4 Subnets instead.
+      VPC Prefixes use provider-allocated IPv4 or IPv6 IP Blocks or an exact private IPv4 range from a tenant-created IP Block. VPCs whose `networkVirtualizationType` is `ETHERNET_VIRTUALIZER` use IPv4 Subnets instead.
   - name: Subnet
     description: |-
       Subnet is a network prefix belonging to an IP Block allocated to a Tenant. Tenant can use Subnets to enable network connectivity between their Instances.
@@ -258,13 +258,13 @@ tags:
     description: |-
       A DPU (Data Processing Unit) is a programmable network device installed in a Machine that runs its own operating system, so NICo tracks each DPU as a Machine of its own alongside the host Machine it is attached to. NICo provisions the DPU and uses it to enforce network isolation and Machine trust for the host, including when that host moves between Tenants.
 
-      These endpoints are read-only and Site-scoped, reporting the DPU Machines that NICo Core discovered at the Site. A host Machine lists the DPUs attached to it in `associatedDpuMachineIds`, and `dpuNetworkConfig` is only populated when retrieving a single DPU Machine with `includeNetworkConfig` set to `true`. To re-provision a Machine's DPUs, use the DPU reprovision operation under Machine.
+      These endpoints are Site-scoped and operate on the DPU Machines that NICo Core discovered at the Site. A host Machine lists the DPUs attached to it in `associatedDpuMachineIds`, and `dpuNetworkConfig` is only populated when retrieving a single DPU Machine with `includeNetworkConfig` set to `true`. DPU Machine health reports are read-only. Power control acts on the DPU itself and can interrupt the host Machine's network through this DPU. To re-provision a Machine's DPUs, use the DPU reprovision operation under Machine.
   - name: Rack
     description: |-
       Rack is a physical enclosure that contains a number of Machines. Racks are the physical building blocks of a Site.
   - name: Domain
     description: |-
-      Domain endpoints expose fabric inventory and operations by domain type. The `nvlink` subpath provides NVLink Domain detail and list reads, power control, and firmware updates.
+      Domain endpoints expose fabric inventory and operations by domain type. The `nvlink` subpath provides NVLink Domain detail and list reads, deletion, power control, and firmware updates. NICo Core owns NVLink Domains. A Domain operation targets the trays at the Domain's declared members and fails with 412 Precondition Failed when the Domain is being deleted, or when any member is not yet discovered by Core or ingested into Flow.
   - name: DNS Domain
     description: |-
       A DNS Domain is a DNS zone on a Site. NICo Core owns DNS Domains; these endpoints pass requests through to Core and keep no copy.
@@ -1415,7 +1415,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
         '409':
-          description: Another Site owned by this provider already has the requested name, or a concurrent Site change or tenant IP Block mutation prevents the capability update.
+          description: Another Site owned by this provider already has the requested name, or a concurrent operation prevents the capability update. Conflicting operations include a Site capability change, Site deletion, modification of a tenant-created IP Block, and creation of a VPC Prefix from such a block.
           content:
             application/json:
               schema:
@@ -1439,7 +1439,7 @@ paths:
       description: |-
         Update a specific Site
 
-        Setting `capabilities.tenantSitePrefix` can return 409 during another Site capability change, Site deletion, or tenant IP Block mutation. Retry when the conflicting operations finish. Sustained tenant IP Block activity can cause repeated 409 responses. Only the owning Site provider can renew the registration token. A combined token renewal starts after the capability update gains admission. If renewal fails after rotation, repeat it successfully before distributing the token. Disabling creation preserves existing blocks. An earlier create whose response was lost may still become visible.
+        Setting `capabilities.tenantSitePrefix` can return 409 while another request changes the capability, deletes the Site, modifies a tenant-created IP Block, or creates a VPC Prefix from one. Retry when the conflicting operations finish. Sustained activity can cause repeated 409 responses. Only the owning Site provider can renew the registration token. A combined token renewal starts after the capability update gains admission. If renewal fails after rotation, repeat it successfully before distributing the token. Disabling creation preserves existing blocks and their VPC Prefixes. A block or VPC Prefix created before the change may still become visible if its create response was lost.
 
         User must have authorization role with `PROVIDER_ADMIN` suffix.
 
@@ -1508,7 +1508,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/NICoAPIError'
         '409':
-          description: A concurrent capability update, Site deletion, or tenant IP Block mutation prevents deletion.
+          description: Another request is changing the tenantSitePrefix capability, deleting the Site, modifying a tenant-created IP Block, or creating a VPC Prefix from one.
           content:
             application/json:
               schema:
@@ -1534,7 +1534,7 @@ paths:
 
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
-        Delete all Allocations before deleting the Site. A conflicting mutation returns 409 before deletion starts. Retry when the conflicting operations finish. Sustained tenant IP Block activity can cause repeated 409 responses. Resolve any tenant operation with an uncertain outcome before deleting the Site, because subsequent inventory can no longer recover a block there.
+        Delete all Allocations before deleting the Site. Deletion returns 409 while another request changes the tenantSitePrefix capability, deletes the Site, modifies a tenant-created IP Block, or creates a VPC Prefix from one. Retry when the conflicting operations finish. Sustained activity can cause repeated 409 responses. Resolve any tenant operation with an uncertain outcome before deleting the Site. After deletion, inventory can no longer recover a block or VPC Prefix there.
       parameters:
         - schema:
             type: boolean
@@ -3065,7 +3065,7 @@ paths:
 
         A successful tenant creation returns 201, a block in Provisioning status, and its Location. Initial tenant setup at a Site shares the creation request deadline. Concurrent creation can return 503 until setup completes. If the response is lost, the block can still appear with its original ID. Check for it before retrying creation.
 
-        Tenant-created blocks remain outside cloud IPAM. Allocated tenant blocks keep their Allocation workflow and `managed: true`. VPC Prefix and Subnet creation accept only allocated blocks.
+        Tenant-created blocks remain outside cloud IPAM. Allocated tenant blocks keep their Allocation workflow and `managed: true`. Tenant-created blocks support exact VPC Prefix creation. Subnet creation requires an allocated block.
       requestBody:
         content:
           application/json:
@@ -3282,7 +3282,7 @@ paths:
 
         Allocated tenant blocks remain managed through Allocations.
 
-        A `TENANT_ADMIN` can retire its own tenant-created block at a Registered Site, including after losing Site access or after tenant creation is disabled. A successful request returns 202, including when the prefix is already absent and the block is still visible. Retry an uncertain DELETE. The block remains Deleting until a complete inventory confirms absence and the recent-resource protection interval has elapsed. Poll GET until it returns 404.
+        A `TENANT_ADMIN` can retire its own tenant-created block at a Registered Site, including after losing Site access or after tenant creation is disabled. A successful request returns 202, including when the prefix is already absent and the block is still visible. Retry an uncertain DELETE. Delete every VPC Prefix attached to the block. Core keeps the block in Deleting until it physically removes the last child. REST removes the block after a complete inventory confirms absence and the recent-resource protection interval has elapsed. Poll GET until it returns 404.
 
         Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot delete tenant-created blocks unless they also have the owning tenant's admin role.
       tags:
@@ -5050,20 +5050,33 @@ paths:
               schema:
                 $ref: '#/components/schemas/VpcPrefix'
         '400':
+          description: The request is invalid. This includes an ipBlockId for which REST cannot find a Ready block owned by the Tenant at the VPC's Site.
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: REST resolved the request, but the Site could not find the VPC identified by vpcId or the parent network identified by ipBlockId.
+          $ref: '#/components/responses/NotFoundError'
         '409':
-          description: A VPC Prefix with the requested name already exists for the Tenant at the Site.
+          description: A VPC Prefix with the requested name already exists for the Tenant at the Site, or another request holds the lock for that name, the Site, or the tenant-created IP Block. Retry lock conflicts after the other request finishes.
           $ref: '#/components/responses/ConflictError'
+        '412':
+          description: Tenant-created IP Blocks are disabled at the Site, or the Site rejected the request because a precondition failed, such as the parent network no longer being Ready.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
       description: |-
         Create a VPC Prefix for the org.
 
         Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
 
-        The VPC must be Ready and use FNN, and its Site must be Registered. `ipBlockId` must identify a Ready IP Block granted to the Tenant through an Allocation (`managed: true`) at the VPC's Site. Tenant-created roots (`managed: false`) are not supported; see https://github.com/dsx-ai-factory/infra-controller/issues/3900. The selected IP Block determines whether the VPC Prefix uses IPv4 or IPv6.
+        The VPC must be Ready and use FNN, and its Site must be Registered. The selected IP Block must be Ready and belong to the Tenant at the VPC's Site.
 
-        Specify exactly one allocation selector. `prefixLength` lets NICo IPAM choose an available CIDR. `prefix` requests an exact, network-aligned CIDR contained by the selected IP Block. Both modes share the same allocation state; an unavailable explicit CIDR is rejected rather than replaced. A prefix equal to its IP Block reserves the whole block.
+        For a provider-allocated block (`managed: true`), supply either `prefixLength` for automatic allocation or `prefix` to reserve an exact, available CIDR. A prefix equal to the block reserves the whole block.
+
+        For a tenant-created block (`managed: false`), supply an exact, network-aligned RFC1918 IPv4 `prefix` contained by the block. The Tenant needs Site access and the Site must enable `tenantSitePrefix`. Tenant-created prefixes use per-VPC accounting outside cloud IPAM.
+
+        Only prefixes from tenant-created blocks can reuse an identical CIDR across distinct, isolated FNN VPCs. In addition to enabling `tenantSitePrefix`, the provider must set `tenant_prefix_overlap_enabled = true` in the Core configuration for the Site and `tenant_prefix_overlap_eligible = true` on the base routing profile of each VPC. Both Core settings default to `false`. If Core records a prefix as globally exclusive at creation, it continues to block reuse of its CIDR even after the configuration changes. The request returns 400 if routing or peerings make reuse unsafe, or if prefixes overlap within one VPC or nest. See [Tenant prefix overlap checks](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#tenant-prefix-overlap-checks) for the full isolation requirements.
       requestBody:
         content:
           application/json:
@@ -5137,6 +5150,9 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: Another operation holds the tenant-created parent IP Block lock. Retry deletion after that operation finishes.
+          $ref: '#/components/responses/ConflictError'
         '412':
           description: The Site rejected deletion because a precondition was not satisfied. The VPC Prefix's REST status is unchanged. Retry the request; contact support if it continues to fail.
           content:
@@ -5147,6 +5163,8 @@ paths:
         Delete a specific VPC Prefix by ID.
 
         Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
+
+        Inventory finishes deletion after the Site stops reporting the VPC Prefix, including when its parent IP Block has already been retired.
       tags:
         - VPC Prefix
     patch:
@@ -5164,7 +5182,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '409':
-          description: Another VPC Prefix with the requested name already exists for the Tenant at the Site.
+          description: Another VPC Prefix uses the requested name for the Tenant at the Site, or a concurrent operation holds the lock for that name. Retry lock conflicts after the other operation finishes.
           $ref: '#/components/responses/ConflictError'
       tags:
         - VPC Prefix
@@ -5704,6 +5722,12 @@ paths:
       operationId: replace-all-expected-machine
       description: |-
         Replace the complete Expected Machine set for one Site. On success, entries omitted from the request are deleted, and entries in the request are created with new REST IDs. The `expectedMachines` array may be empty to clear the Site's set.
+
+        To reuse Site inventory, wait for inventory synchronization after the last write and collect every page for the same `siteId`. Keep each machine's synchronized `bmcIpAllocation` and `bmcIpAddress`. An export cannot reproduce a Site policy that REST does not recognize.
+
+        GET omits `defaultBmcUsername` and `defaultBmcPassword`. Supply any BMC credential defaults you want to keep from a protected source. REST replacement resets Core's `default_pause_ingestion_and_poweron` to false. Use Core for replacement if any machine must keep that pause enabled.
+
+        Submit the complete set in one request of at most 100 machines. For larger sets, use incremental changes. Splitting the set across replacement requests deletes the machines omitted from each request.
 
         For a BMC MAC retained in the replacement set, stored DPU loopbacks are preserved unless its `interfaces` include a `DpuLoopback` declaration (including one whose omitted role is preserved), or its `replaceDpuLoopbacks` is true. Either case replaces the complete loopback subset. Physical interfaces are always replaced; omitted or empty `interfaces` clears the physical subset.
 
@@ -8777,6 +8801,19 @@ paths:
                 type: string
                 example: '{"pageNumber":1,"pageSize":20,"total":30,"orderBy": "CREATED_DESC"}'
               description: Pagination result in JSON format
+        '400':
+          description: The request has invalid query parameters, or the organization has no associated Tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                invalid-site-id:
+                  value:
+                    source: nico
+                    message: Failed to validate request query parameters
+                    data:
+                      siteId: must be a valid UUID
         '403':
           $ref: '#/components/responses/ForbiddenError'
       operationId: get-all-nvlink-logical-partition
@@ -8796,6 +8833,15 @@ paths:
           in: query
           name: status
           description: Filter NVLink Logical Partitions by Status
+        - schema:
+            type: array
+            items:
+              type: string
+          in: query
+          name: name
+          description: Filter NVLink Logical Partitions by Name. Repeat the parameter to match any of the specified names. Empty values are ignored.
+          style: form
+          explode: true
         - schema:
             type: string
           in: query
@@ -11909,7 +11955,7 @@ paths:
               type: string
           in: query
           name: nvLinkDomainId
-          description: Filter NVLink Interfaces by Core-reported NVLink domain UUID, not the rack group ID returned by the Domain API. Can be specified multiple times to filter on more than one UUID.
+          description: Filter NVLink Interfaces by Core-reported NVLink domain UUID. This is the NMX-C domain UUID that the Domain API reports as nmxcClusterId, not the Domain id. Can be specified multiple times to filter on more than one UUID.
           style: form
           explode: true
         - schema:
@@ -14502,6 +14548,10 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
   '/v2/org/{org}/nico/dpu/{dpuMachineId}':
     parameters:
       - schema:
@@ -14552,6 +14602,152 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
+  '/v2/org/{org}/nico/dpu/{dpuMachineId}/health-report':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+        name: dpuMachineId
+        in: path
+        required: true
+        description: ID of the DPU Machine
+    get:
+      operationId: get-all-dpu-machine-health-report
+      summary: Retrieve all DPU Machine health reports
+      description: |
+        Retrieve the health reports of a DPU Machine, one entry per report source. The `health` attribute of the DPU Machine is built from these reports.
+
+        User must have authorization role with `PROVIDER_ADMIN` suffix on the org that owns the Site.
+      tags:
+        - DPU Machine
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          in: query
+          name: siteId
+          required: true
+          description: ID of the Site
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MachineHealthReportEntry'
+              examples:
+                dpu-health-reports:
+                  value:
+                    - source: forge-dpu-agent
+                      triggeredBy: ''
+                      observedAt: '2026-06-24T12:00:00Z'
+                      successes:
+                        - id: DpuDiskUtilizationCheck
+                          target: null
+                      alerts:
+                        - id: BgpPeeringTor
+                          target: p0_if
+                          inAlertSince: '2026-06-24T11:58:30Z'
+                          message: 'Session p0_if is not Established, but in state Idle'
+                          tenantMessage: null
+                          classifications:
+                            - PreventAllocations
+                      mode: Merge
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
+  '/v2/org/{org}/nico/dpu/{dpuMachineId}/power':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+        name: dpuMachineId
+        in: path
+        required: true
+        description: ID of the DPU Machine
+    patch:
+      operationId: update-dpu-machine-power
+      summary: DPU Machine power control
+      description: |
+        Execute a power control action on a DPU Machine. The action applies to the DPU only, but it can interrupt the host Machine's network through this DPU while the DPU is off or restarting.
+
+        When an Instance is attached to the DPU's host Machine, or that host Machine is not in the Site's Machine inventory, `acknowledgeAttachedInstance` must be `true`.
+
+        This operation does not return a task or expose live DPU power state. To check progress, poll `GET /v2/org/{org}/nico/dpu/{dpuMachineId}/health-report` and inspect `observedAt` on the `forge-dpu-agent` entry: it stops advancing while the DPU is off or restarting (apart from a single `HeartbeatTimeout` alert written after extended silence) and advances again once the DPU is running and reporting.
+
+        A `504` response means the request timed out before confirmation, so the power action may still take effect. Check the DPU's health reports before retrying.
+
+        User must have authorization role with `PROVIDER_ADMIN` suffix on the org that owns the Site.
+      tags:
+        - DPU Machine
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DpuMachinePowerUpdateRequest'
+            examples:
+              force-restart:
+                value:
+                  siteId: 550e8400-e29b-41d4-a716-446655440000
+                  action: ForceRestart
+              force-restart-with-attached-instance:
+                value:
+                  siteId: 550e8400-e29b-41d4-a716-446655440000
+                  action: ForceRestart
+                  acknowledgeAttachedInstance: true
+      responses:
+        '202':
+          description: |-
+            DPU Machine power control request was accepted. No task or completion status is tracked for this action. The message is empty unless a power-manager warning is returned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+              examples:
+                example-1:
+                  value:
+                    message: ''
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: |-
+            The power action is declined before sending if the DPU's BMC target changed, the DPU is attached to more than one host, a NIC firmware update is active on its host or a queued Instance reboot on its host is unfinished. The response message identifies the failed precondition.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
   '/v2/org/{org}/nico/machine/{machineId}/dpu':
     parameters:
       - schema:
@@ -15224,16 +15420,10 @@ paths:
       summary: Retrieve all NVLink Domains
       operationId: get-all-nvlink-domain
       description: |-
-        Retrieve NVLink Domains for a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role. Set includeComponents=true to include components.
+        Retrieve NVLink Domains for a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role.
       tags:
         - Domain
       parameters:
-        - name: includeComponents
-          in: query
-          description: Include component details in the response.
-          schema:
-            type: boolean
-            default: false
         - name: siteId
           in: query
           required: true
@@ -15263,7 +15453,7 @@ paths:
             default: 20
         - name: orderBy
           in: query
-          description: Order by name; immutable Rack UUID ascending breaks ties.
+          description: Order by name. Domain names are not unique; Domain ID ascending breaks ties.
           schema:
             type: string
             enum: [NAME_ASC, NAME_DESC]
@@ -15302,7 +15492,7 @@ paths:
       - name: id
         in: path
         required: true
-        description: Case-sensitive NVLink Domain ID
+        description: NICo Core NVLink Domain ID. A Core-managed Domain uses its rack group ID.
         schema:
           type: string
           minLength: 1
@@ -15311,16 +15501,10 @@ paths:
       summary: Retrieve an NVLink Domain
       operationId: get-nvlink-domain
       description: |-
-        Retrieve an NVLink Domain for a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role. Set includeComponents=true to include components.
+        Retrieve an NVLink Domain for a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role.
       tags:
         - Domain
       parameters:
-        - name: includeComponents
-          in: query
-          description: Include component details in the response.
-          schema:
-            type: boolean
-            default: false
         - name: siteId
           in: query
           required: true
@@ -15343,6 +15527,43 @@ paths:
           $ref: '#/components/responses/NotFoundError'
         '412':
           description: Site does not have NICo Flow enabled.
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
+    delete:
+      summary: Delete an NVLink Domain
+      operationId: delete-nvlink-domain
+      description: |-
+        Ask NICo Core to delete an NVLink Domain at a Flow-enabled Site. Requires an Infrastructure Provider and the PROVIDER_ADMIN role.
+
+        Deletion is asynchronous. Until it completes, the Domain is still returned with `deletionRequestedAt` set, and operations that target it fail.
+      tags:
+        - Domain
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '202':
+          description: Deletion request was accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MessageResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: Site does not have NICo Flow enabled.
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
           $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
@@ -15375,8 +15596,8 @@ paths:
                 value:
                   siteId: 550e8400-e29b-41d4-a716-446655440000
                   domainIds:
-                    - 650e8400-e29b-41d4-a716-446655440001
-                    - 750e8400-e29b-41d4-a716-446655440002
+                    - group-01
+                    - group-02
                   state: 'Off'
       responses:
         '200':
@@ -15391,6 +15612,12 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: The NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
         '503':
@@ -15497,7 +15724,7 @@ paths:
                           nvSwitch: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
                           powerShelf: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
                       nvLinkDomainIds:
-                        - 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                        - group-01
                       taskStats:
                         pendingTaskCount: 0
                         activeTaskCount: 0
@@ -15598,7 +15825,7 @@ paths:
                         nvSwitch: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
                         powerShelf: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
                     nvLinkDomainIds:
-                      - 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                      - group-01
                     taskStats:
                       pendingTaskCount: 0
                       activeTaskCount: 0
@@ -16599,7 +16826,7 @@ paths:
                         trayIdx: 0
                         hostId: 1
                       rackId: rack-01
-                      nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                      nvLinkDomainId: group-01
                       nvosPorts: null
                       taskStats:
                         pendingTaskCount: 0
@@ -16644,7 +16871,7 @@ paths:
                               address: 198.51.100.21
                           isPrimary: false
                       rackId: rack-01
-                      nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                      nvLinkDomainId: group-01
                       taskStats:
                         pendingTaskCount: 0
                         activeTaskCount: 0
@@ -18102,6 +18329,12 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: The NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
         '503':
@@ -18138,8 +18371,8 @@ paths:
                 value:
                   siteId: 550e8400-e29b-41d4-a716-446655440000
                   domainIds:
-                    - 650e8400-e29b-41d4-a716-446655440001
-                    - 750e8400-e29b-41d4-a716-446655440002
+                    - group-01
+                    - group-02
                   version: '24.11.0'
       responses:
         '200':
@@ -18154,6 +18387,12 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: The NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
         '503':
@@ -18214,6 +18453,12 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: The NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
         '500':
           $ref: '#/components/responses/GenericHttpError'
         '503':
@@ -18281,7 +18526,7 @@ paths:
                       trayIdx: 0
                       hostId: 1
                     rackId: rack-01
-                    nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                    nvLinkDomainId: group-01
                     nvosPorts: null
                     taskStats:
                       pendingTaskCount: 0
@@ -18327,7 +18572,7 @@ paths:
                             address: 198.51.100.21
                         isPrimary: false
                     rackId: rack-01
-                    nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+                    nvLinkDomainId: group-01
                     taskStats:
                       pendingTaskCount: 0
                       activeTaskCount: 0
@@ -21798,7 +22043,7 @@ paths:
         - name: id
           in: path
           required: true
-          description: Domain ID returned by GET /domain/nvlink, identifying the Flow inventory Domain. This is distinct from a Core nvlink-domain CLI declaration UUID.
+          description: NICo Core NVLink Domain ID, as returned by GET /domain/nvlink.
           schema: {type: string}
       requestBody:
         required: true
@@ -21831,7 +22076,7 @@ paths:
           description: A conflicting rack task prevents reset admission.
           $ref: '#/components/responses/ConflictError'
         '412':
-          description: Selected switches are not linked to actual inventory.
+          description: Selected switches are not linked to actual inventory, the NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
           $ref: '#/components/responses/GenericHttpError'
         '500':
           description: Internal failure.
@@ -23899,6 +24144,35 @@ components:
           description: Acknowledges that an Instance is currently attached to the Machine and this action may disrupt Tenant workload on the Instance.
       examples:
         - action: ForceRestart
+          acknowledgeAttachedInstance: true
+    DpuMachinePowerUpdateRequest:
+      type: object
+      title: DpuMachinePowerUpdateRequest
+      description: Request to power control a DPU Machine
+      required:
+        - siteId
+        - action
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site that the DPU Machine belongs to.
+        action:
+          type: string
+          description: Redfish power control action to apply to the DPU Machine.
+          enum:
+            - 'On'
+            - GracefulShutdown
+            - ForceOff
+            - GracefulRestart
+            - ForceRestart
+            - ACPowercycle
+        acknowledgeAttachedInstance:
+          type: boolean
+          description: Acknowledges that an Instance is, or may be, attached to the DPU's host Machine and this action may disrupt Tenant workload on the Instance.
+      examples:
+        - siteId: 550e8400-e29b-41d4-a716-446655440000
+          action: ForceRestart
           acknowledgeAttachedInstance: true
     MachineValidationRunCreateRequest:
       type: object
@@ -26838,7 +27112,7 @@ components:
           vpcId: 0b1c53a0-a27e-4714-98d7-0cd3bc579db2
           ipBlockId: 20d7dd4f-ae43-4245-a9d9-d093296009c4
           prefix: 10.217.98.0/25
-      description: Specify exactly one non-null allocation selector. Use `prefixLength` for automatic allocation or `prefix` to reserve an exact CIDR. The allocated prefix is immutable.
+      description: Specify exactly one non-null allocation selector. Tenant-created blocks require an exact `prefix`. Provider-allocated blocks also accept `prefixLength` for automatic allocation. The allocated prefix is immutable.
       properties:
         name:
           type: string
@@ -26861,12 +27135,12 @@ components:
         prefix:
           type: [string, 'null']
           minLength: 1
-          description: Exact network-aligned IPv4 or IPv6 CIDR to reserve. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise. The CIDR must be contained by the selected IP Block, match its address family, and not overlap an existing reservation. An IPv4-mapped IPv6 CIDR is not accepted. Mutually exclusive with `prefixLength`.
+          description: Exact network-aligned CIDR. Tenant-created blocks require RFC1918 IPv4. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise. The CIDR must fit the selected block. Provider allocations must be available in IPAM. Tenant-created blocks permit identical CIDRs across eligible VPCs. An IPv4-mapped IPv6 CIDR is not accepted. Mutually exclusive with `prefixLength`.
         prefixLength:
           type: [integer, 'null']
           minimum: 8
           maximum: 126
-          description: Prefix length for automatic allocation. IPv4 accepts 8 through 31. IPv6 accepts 8 through 63 when the FNN VPC has `slaacEnabled=true`, or 8 through 126 otherwise. The selected IP Block must contain a prefix of the requested length. Mutually exclusive with `prefix`.
+          description: Prefix length for automatic allocation from a provider-allocated block. IPv4 accepts 8 through 31. IPv6 accepts 8 through 63 when the FNN VPC has `slaacEnabled=true`, or 8 through 126 otherwise. The selected IP Block must contain a prefix of the requested length. Mutually exclusive with `prefix`.
       oneOf:
         - title: VpcPrefixAutomaticCreateRequest
           required:
@@ -26923,7 +27197,7 @@ components:
             prefix:
               type: string
               minLength: 1
-              description: Exact network-aligned IPv4 or IPv6 CIDR to reserve. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise.
+              description: Exact network-aligned CIDR. Tenant-created blocks require RFC1918 IPv4. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise.
           not:
             required:
               - prefixLength
@@ -30924,7 +31198,7 @@ components:
             - string
             - 'null'
           format: uuid
-          description: Core-reported NVLink domain UUID associated with this Interface, not the rack group ID returned by the Domain API.
+          description: Core-reported NVLink domain UUID associated with this Interface. This is the NMX-C domain UUID that the Domain API reports as nmxcClusterId, not the Domain id.
         deviceInstance:
           type: integer
           description: 'Index of the device, used to identify the GPU associated with this Interface'
@@ -31112,7 +31386,7 @@ components:
               nvSwitch: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
               powerShelf: {ready: 0, inUse: 0, initializing: 0, error: 0, deleting: 0, unknown: 0}
           nvLinkDomainIds:
-            - 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+            - group-01
           taskStats:
             pendingTaskCount: 0
             activeTaskCount: 0
@@ -31194,7 +31468,7 @@ components:
             snapshot, not a guarantee that an operation is permitted.
         nvLinkDomainIds:
           type: array
-          description: Domain external IDs (rack group IDs) containing this Rack. Empty when no rack-group Domain is assigned.
+          description: IDs of the NVLink Domains with a discovered member in this Rack, in ascending order. Empty when no Domain has a discovered member here or when Domain membership is unavailable.
           items:
             type: string
         location:
@@ -31556,7 +31830,7 @@ components:
               macAddress: '00:11:22:33:44:55'
               ipAddress: 192.168.1.100
           rackId: rack-01
-          nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+          nvLinkDomainId: group-01
           nvosPorts: null
           taskStats:
             pendingTaskCount: 3
@@ -31602,7 +31876,7 @@ components:
                   address: 198.51.100.21
               isPrimary: false
           rackId: rack-01
-          nvLinkDomainId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
+          nvLinkDomainId: group-01
           taskStats:
             pendingTaskCount: 0
             activeTaskCount: 0
@@ -31687,7 +31961,7 @@ components:
           type:
             - string
             - 'null'
-          description: Domain external ID (rack group ID) containing this Tray's Rack. Null when no rack-group Domain is assigned.
+          description: ID of the NVLink Domain whose discovered members include this Tray. Null when the Tray is not a discovered member of any Domain or when Domain membership is unavailable.
         taskStats:
           $ref: '#/components/schemas/TaskStats'
         health:
@@ -31820,7 +32094,7 @@ components:
     NVLinkDomain:
       title: NVLinkDomain
       type: object
-      description: NVLink Domain inventory and its components.
+      description: NVLink Domain declared in NICo Core, with the tray discovered at each declared member position.
       required:
         - id
         - rackGroupId
@@ -31828,40 +32102,89 @@ components:
         - name
         - topology
         - operationStatus
-        - components
+        - members
       properties:
         id:
           type: string
-          description: Case-sensitive Domain external ID, equal to its rack group ID.
+          description: NICo Core NVLink Domain ID. A Core-managed Domain uses its rack group ID.
         rackGroupId:
           type: string
-          description: Rack group ID, identical to id.
+          description: ID of the Expected Rack Group the Domain's members are declared in. Several Domains can share a rack group.
         nmxcClusterId:
           type: [string, 'null']
           format: uuid
-          description: NMX-C cluster UUID observed on the group's switches. Null when no valid observation is available. Conflicting observations are logged and preserve the last valid cluster without interrupting inventory sync.
+          description: NMX-C domain UUID that NICo Core observed on the Domain's member NVLink switches. Null when no member switch has an observation, or when the observations disagree.
         name:
           type: string
-          description: Domain display name. Empty for newly inventory-created Domains; inventory sync preserves existing names.
+          description: Domain name. Empty when none was given. Names are not unique.
         topology:
           type: [string, 'null']
-          description: Common member-rack profile ID without the qualified vendor and optional _NO_POWERSHELF suffix. Null when unavailable, unrecognized, or inconsistent across member racks.
+          description: Topology named by the rack profiles of the racks holding the Domain's discovered members, such as `GB200_NVL72R1_C2G4`. Null when there is no such rack, a rack has no profile or its profile names no topology, or the racks disagree.
         operationStatus:
           type: string
-          description: Operability phase aggregated across member racks, not the Core lifecycle state.
-        components:
-          type: [array, 'null']
+          description: Operability phase aggregated across the Flow components of the discovered members, not the Core lifecycle state.
+        lifecycleState:
+          type: [string, 'null']
+          description: Core lifecycle state in snake_case, such as `ready` or `error`. Null before Core initializes it.
+        lifecycleError:
+          type: [string, 'null']
+          description: Cause of the Core `error` state, or else the message of the last failed Core controller run. Null otherwise.
+        deletionRequestedAt:
+          type: [string, 'null']
+          format: date-time
+          description: When Core accepted deletion. Null unless deletion is in progress.
+        members:
+          type: array
           items:
-            $ref: '#/components/schemas/RackComponent'
-          description: Components belonging to this Domain. Null when includeComponents is false; an empty array when requested but none are known.
+            $ref: '#/components/schemas/NVLinkDomainMember'
+          description: Declared member positions, ordered by rack index, slot index, then component type.
       examples:
-        - id: group-01
+        - id: 6f1c2b3a-0d4e-4f5a-8b6c-7d8e9f0a1b2c
           rackGroupId: group-01
-          nmxcClusterId: 59202b81-65fb-45ec-b3b8-91ab0ad3f34a
-          name: ''
+          nmxcClusterId: 2d8f4c1e-7a3b-4e5d-9c6f-1b2a3c4d5e6f
+          name: nvl72-a
           topology: GB200_NVL72R1_C2G4
           operationStatus: Ready
-          components: []
+          lifecycleState: ready
+          lifecycleError: null
+          deletionRequestedAt: null
+          members:
+            - rackIndex: 0
+              slotIndex: 1
+              componentType: Compute
+              componentId: fm100ht4v4mce2qstjnl8970nnj3ie6ecek4mtjn27pea4kre5gsa49jg0g
+            - rackIndex: 0
+              slotIndex: 2
+              componentType: Compute
+              componentId: null
+    NVLinkDomainMember:
+      title: NVLinkDomainMember
+      type: object
+      description: A declared tray position of an NVLink Domain and the tray NICo Core discovered at it.
+      required:
+        - rackIndex
+        - slotIndex
+        - componentType
+        - componentId
+      properties:
+        rackIndex:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          description: Zero-based position of the rack in the Expected Rack Group.
+        slotIndex:
+          type: integer
+          format: uint32
+          minimum: 0
+          maximum: 4294967295
+          description: Slot of the tray in the rack, matched against the slot the tray reports.
+        componentType:
+          type: string
+          description: NICo Core component type of the tray, such as `Compute` or `Switch`.
+        componentId:
+          type: [string, 'null']
+          description: ID of the tray NICo Core discovered at this position, the same ID the tray's component reports. A machine ID for a `Compute` position and a switch ID for a `Switch` position. Null until NICo Core discovers the tray.
     BatchUpdateNVLinkDomainPowerStateRequest:
       title: BatchUpdateNVLinkDomainPowerStateRequest
       type: object
@@ -31920,8 +32243,8 @@ components:
       examples:
         - siteId: 550e8400-e29b-41d4-a716-446655440000
           domainIds:
-            - 650e8400-e29b-41d4-a716-446655440001
-            - 750e8400-e29b-41d4-a716-446655440002
+            - group-01
+            - group-02
           state: Cycle
     NVLinkDomainFirmwareUpdateRequest:
       title: NVLinkDomainFirmwareUpdateRequest
@@ -31942,7 +32265,7 @@ components:
             - 'null'
           description: |-
             Target firmware input. NVLink Domain targets resolve to their member
-            racks. For rack-scale RMS components, an omitted, null, empty, or
+            trays. For rack-scale RMS components, an omitted, null, empty, or
             whitespace-only value uses the owning rack profile's configured
             firmware object. Resolution or fetch failures are reported by the
             asynchronous task.
@@ -32003,7 +32326,7 @@ components:
             - 'null'
           description: |-
             Target firmware input. NVLink Domain targets resolve to their member
-            racks. For rack-scale RMS components, an omitted, null, empty, or
+            trays. For rack-scale RMS components, an omitted, null, empty, or
             whitespace-only value uses the owning rack profile's configured
             firmware object. Resolution or fetch failures are reported by the
             asynchronous task.
@@ -32034,8 +32357,8 @@ components:
       examples:
         - siteId: 550e8400-e29b-41d4-a716-446655440000
           domainIds:
-            - 650e8400-e29b-41d4-a716-446655440001
-            - 750e8400-e29b-41d4-a716-446655440002
+            - group-01
+            - group-02
           version: '24.11.0'
     BatchUpdateRackPowerStateRequest:
       title: BatchUpdateRackPowerStateRequest
@@ -37997,9 +38320,9 @@ components:
 
             An explicit `Fixed`, `Retained`, or `Dynamic` policy releases a family's reservation only with a successful new infrastructure allocation for that family. Omitting the policy, sending `Unspecified`, or allocating in a Tenant segment leaves the infrastructure reservation in place.
 
-            `Preserved` applies to `Host`, `DpuOs`, `DpuBmc`, and `HostBmc` on `Admin`, `Underlay`, or `HostInband` segments. A host admin link served by a DPU cannot use it, because the address can move to another MAC during DPU failover. Core checks the segment and topology. A MAC is needed to apply the policy; a declaration identified only by Astra names remains inventory until a MAC is supplied, except for the stricter `retainHbnConfigOnBoot` requirements. `HostBmc` uses `bmcMacAddress`.
+            `Preserved` applies to `Host`, `DpuOs`, `DpuBmc`, and `HostBmc` on `Admin`, `Underlay`, or `HostInband` segments. A host admin link served by a DPU cannot use it, because the address can move to another MAC during DPU failover. Core checks the segment and topology. A `HostBmc` identified only by Astra names uses the machine's `bmcMacAddress`; no MAC is needed on the interface itself. For other roles, an Astra-only declaration remains inventory until a MAC is supplied. The stricter `retainHbnConfigOnBoot` requirements still apply.
 
-            For `HostBmc`, a nonempty top-level `bmcIpAddress` selects automatic inference and overrides the nested policy. On full replacement, Core can ignore an unchanged scalar copied from its previous record. To select `Preserved`, omit `bmcIpAddress` on create or replacement; when changing an addressed BMC by PATCH, send `bmcIpAddress: ""` together with the nested policy so REST also clears its stored address.
+            To select `Preserved` through a `HostBmc` declaration on create or full replacement, omit both top-level fields, `bmcIpAddress` and `bmcIpAllocation`. For PATCH, send `bmcIpAddress: ""` with the nested policy when switching from a configured BMC address.
     ExpectedMachineInterfaceIdentifier:
       title: ExpectedMachineInterfaceIdentifier
       type: object
@@ -38056,6 +38379,7 @@ components:
           siteId: f97df110-f4de-492e-8849-4a6af68026b0
           bmcMacAddress: '00:1A:2B:3C:4D:5E'
           bmcIpAddress: '192.168.1.100'
+          bmcIpAllocation: Fixed
           chassisSerialNumber: CHASSIS-12345
           fallbackDPUSerialNumbers:
             - DPU-001
@@ -38177,6 +38501,13 @@ components:
             - string
             - 'null'
           description: Optional BMC IP address (IPv4 or IPv6). When set, pre-allocates a reserved IP for the BMC.
+        bmcIpAllocation:
+          type: [string, 'null']
+          enum: [Auto, Dynamic, Fixed, Retained, Preserved, null]
+          description: |-
+            Host BMC address policy stored by REST, including for machines without a `HostBmc` interface. Before inventory synchronization, this value can differ from the policy the Site selected.
+
+            If the Site omits the policy, REST returns null. The Site normally omits `Auto`, even when explicitly requested. REST returns `Auto` if the Site reports it explicitly. A policy name that REST does not recognize is treated as omitted. If REST receives an unknown numeric policy, it keeps the stored policy and address for an existing machine. A newly imported machine has no stored policy in that case.
         name:
           type:
             - string
@@ -38273,6 +38604,7 @@ components:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           bmcMacAddress: '00:1A:2B:3C:4D:5E'
           bmcIpAddress: '192.168.1.100'
+          bmcIpAllocation: Fixed
           defaultBmcUsername: admin
           defaultBmcPassword: password123
           chassisSerialNumber: CHASSIS-12345
@@ -38360,6 +38692,17 @@ components:
             - string
             - 'null'
           description: Optional BMC IP address (IPv4 or IPv6). When set, pre-allocates a reserved IP for the BMC. It must not be unspecified, multicast, or IPv4 limited broadcast.
+        bmcIpAllocation:
+          type: [string, 'null']
+          enum: [Auto, Dynamic, Fixed, Retained, Preserved, null]
+          description: |-
+            Sets the Host BMC policy on create or full replacement, even without a `HostBmc` interface. A top-level policy overrides the nested `HostBmc.ipAllocation`. With no top-level policy, a supplied `bmcIpAddress` selects `Auto`.
+
+            `Auto` uses the configured address or retains a DHCP address for the lifetime of the interface. `Fixed` requires `bmcIpAddress` or a nested `HostBmc.fixedIp`. `Dynamic`, `Retained`, and `Preserved` use DHCP. They discard a nested `fixedIp` and do not accept a nonempty `bmcIpAddress`. `Preserved` reserves the learned address for the BMC MAC after interface deletion.
+
+            Omission or null sends no top-level policy. On full replacement with a `HostBmc` declaration, Core ignores top-level BMC values copied from its previous record if neither supplied value changed. This lets you edit the nested address or policy. If either top-level value changes, the supplied top-level values take precedence. With no `HostBmc` declaration, omitting the policy resets it to `Auto`.
+
+            You can keep a `Host` that shares the BMC MAC only if the destination Site already has that same `Host` declaration and you leave it unchanged.
         name:
           type:
             - string
@@ -38579,7 +38922,9 @@ components:
             - string
             - 'null'
           description: |-
-            Optional BMC IP address (IPv4 or IPv6). A non-empty address sets the value and pre-allocates a reserved IP for the BMC. It must not be unspecified, multicast, or IPv4 limited broadcast. An empty string clears the value. Omission or null preserves the current value.
+            A nonempty IPv4 or IPv6 address selects `Auto` and preallocates that address for the BMC. The address must not be unspecified, multicast, or IPv4 limited broadcast. An empty string clears the address only if the resulting policy allows DHCP. Omission or null leaves the top-level address out of the update.
+
+            Single and batch PATCH requests return HTTP 400 if a machine includes a top-level `bmcIpAllocation`, even if its value is null. To set the policy, use `ipAllocation` on the `HostBmc` entry in `interfaces`.
         name:
           type:
             - string

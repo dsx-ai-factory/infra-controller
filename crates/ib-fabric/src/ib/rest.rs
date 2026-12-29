@@ -18,6 +18,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use model::ib::{
@@ -69,11 +70,17 @@ pub(super) fn auth_method(auth: &str, spiffe_cert_dir: &Path) -> AuthMethod {
 }
 
 /// Builds a client for the UFM at `addr` that authenticates with `auth`, as
-/// [`auth_method`] resolved it.
-pub(super) fn new_client(addr: &str, auth: AuthMethod) -> Result<Arc<dyn IBFabric>, IbError> {
+/// [`auth_method`] resolved it, and limits each connect, read, and write of a
+/// request to `timeout`.
+pub(super) fn new_client(
+    addr: &str,
+    auth: AuthMethod,
+    timeout: Duration,
+) -> Result<Arc<dyn IBFabric>, IbError> {
     let conf = UFMConfig {
         address: addr.to_string(),
         auth,
+        timeout,
     };
 
     let ufm = ufmclient::new_client(conf).map_err(IbError::from)?;
@@ -544,6 +551,7 @@ mod tests {
         let client = new_client(
             &format!("http://{address}"),
             AuthMethod::Token("test-token".to_string()),
+            crate::config::IbFabricDefinition::default_request_timeout(),
         )
         .unwrap();
 

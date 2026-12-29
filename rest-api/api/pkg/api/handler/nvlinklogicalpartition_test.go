@@ -1045,6 +1045,10 @@ func TestNVLinkLogicalPartitionHandler_GetAll(t *testing.T) {
 		reqOrgName               string
 		user                     *cdbm.User
 		querySiteID              *string
+		queryName                []string
+		extraQuery               url.Values
+		expectedMessage          string
+		expectedNames            []string
 		querySearch              *string
 		queryStatus              *string
 		queryIncludeRelations1   *string
@@ -1253,6 +1257,82 @@ func TestNVLinkLogicalPartitionHandler_GetAll(t *testing.T) {
 			expectedTotal:      cutil.GetPtr(1),
 			expectedFirstEntry: &nvllps[0],
 		},
+		{
+			name:            "error when unknown query parameter",
+			reqOrgName:      tnOrg1,
+			user:            tnu1,
+			extraQuery:      url.Values{"unexpected": {"value"}},
+			expectedErr:     true,
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: "unknown query parameter specified in request: unexpected",
+		},
+		{
+			name:            "error when invalid includeInterfaces",
+			reqOrgName:      tnOrg1,
+			user:            tnu1,
+			extraQuery:      url.Values{"includeInterfaces": {"invalid"}},
+			expectedErr:     true,
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: "Failed to parse request query parameters",
+		},
+		{
+			name:            "error when invalid includeVpcs",
+			reqOrgName:      tnOrg1,
+			user:            tnu1,
+			extraQuery:      url.Values{"includeVpcs": {"invalid"}},
+			expectedErr:     true,
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: "Failed to parse request query parameters",
+		},
+		{
+			name:            "error when invalid includeStats",
+			reqOrgName:      tnOrg1,
+			user:            tnu1,
+			extraQuery:      url.Values{"includeStats": {"invalid"}},
+			expectedErr:     true,
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: "Failed to parse request query parameters",
+		},
+		{
+			name:           "success when empty name filter is ignored",
+			reqOrgName:     tnOrg1,
+			user:           tnu1,
+			querySiteID:    cutil.GetPtr(site1.ID.String()),
+			queryName:      []string{""},
+			expectedStatus: http.StatusOK,
+			expectedCnt:    paginator.DefaultLimit,
+			expectedTotal:  &totalCount,
+		},
+		{
+			name:               "success when exact name filter is specified",
+			reqOrgName:         tnOrg1,
+			user:               tnu1,
+			querySiteID:        cutil.GetPtr(site1.ID.String()),
+			queryName:          []string{nvllps[0].Name},
+			expectedStatus:     http.StatusOK,
+			expectedCnt:        1,
+			expectedTotal:      cutil.GetPtr(1),
+			expectedFirstEntry: &nvllps[0],
+		},
+		{
+			name:           "success when multiple name filters are specified",
+			reqOrgName:     tnOrg1,
+			user:           tnu1,
+			querySiteID:    cutil.GetPtr(site1.ID.String()),
+			queryName:      []string{nvllps[0].Name, "", nvllps[1].Name, "nonexistent-partition"},
+			expectedNames:  []string{nvllps[0].Name, nvllps[1].Name},
+			expectedStatus: http.StatusOK,
+			expectedCnt:    2,
+			expectedTotal:  cutil.GetPtr(2),
+		},
+		{
+			name:           "success when prefix or other tenant name does not match",
+			reqOrgName:     tnOrg1,
+			user:           tnu1,
+			queryName:      []string{"test-nvllp", nvllp1.Name},
+			expectedStatus: http.StatusOK,
+			expectedCnt:    0,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1261,6 +1341,12 @@ func TestNVLinkLogicalPartitionHandler_GetAll(t *testing.T) {
 			e := echo.New()
 
 			q := url.Values{}
+			for k, vals := range tc.extraQuery {
+				q[k] = append([]string(nil), vals...)
+			}
+			for _, name := range tc.queryName {
+				q.Add("name", name)
+			}
 			if tc.querySiteID != nil {
 				q.Add("siteId", *tc.querySiteID)
 			}
@@ -1325,12 +1411,22 @@ func TestNVLinkLogicalPartitionHandler_GetAll(t *testing.T) {
 			}
 
 			require.Equal(t, tc.expectedStatus, rec.Code)
+			if tc.expectedMessage != "" {
+				assert.Contains(t, rec.Body.String(), tc.expectedMessage)
+			}
 
 			if !tc.expectedErr {
 				rsp := []model.APINVLinkLogicalPartition{}
 				err := json.Unmarshal(rec.Body.Bytes(), &rsp)
 				assert.Nil(t, err)
 				assert.Equal(t, tc.expectedCnt, len(rsp))
+				if tc.expectedNames != nil {
+					returnedNames := make([]string, 0, len(rsp))
+					for _, partition := range rsp {
+						returnedNames = append(returnedNames, partition.Name)
+					}
+					assert.ElementsMatch(t, tc.expectedNames, returnedNames)
+				}
 				header := rec.Header().Get(pagination.ResponseHeaderName)
 				require.NotEmpty(t, header)
 				page := &pagination.PageResponse{}

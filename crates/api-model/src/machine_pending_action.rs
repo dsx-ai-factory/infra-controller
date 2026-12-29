@@ -34,7 +34,7 @@ pub enum MachinePendingActionKind {
     DpuServiceSync,
 }
 
-/// Who completed a pending action.
+/// Who requested or completed a machine maintenance action.
 ///
 /// Mirrors the `machine_pending_action_actor` Postgres enum
 /// (`20260814102046_machine_pending_action_completed_by.sql`) and the
@@ -43,7 +43,7 @@ pub enum MachinePendingActionKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, sqlx::Type)]
 #[sqlx(type_name = "machine_pending_action_actor", rename_all = "snake_case")]
 pub enum MachinePendingActionActor {
-    /// Carbide, having confirmed on its own that the work was safe to do.
+    /// Core requested or completed the action automatically.
     Automatic,
     /// An operator, through the admin API.
     AdminCli,

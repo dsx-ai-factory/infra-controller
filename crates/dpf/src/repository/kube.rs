@@ -576,6 +576,18 @@ impl DpuServiceNADRepository for KubeRepository {
 
 #[async_trait]
 impl DpuServiceRepository for KubeRepository {
+    async fn list_by_selector(
+        &self,
+        namespace: &str,
+        selector: &str,
+    ) -> Result<Vec<DPUService>, DpfError> {
+        let api = self.api(namespace);
+        Ok(api
+            .list(&ListParams::default().labels(selector))
+            .await?
+            .items)
+    }
+
     async fn get(&self, name: &str, namespace: &str) -> Result<Option<DPUService>, DpfError> {
         let api = self.api(namespace);
         Ok(api.get_opt(name).await?)

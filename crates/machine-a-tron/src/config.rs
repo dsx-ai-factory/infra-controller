@@ -39,14 +39,17 @@ use rpc::forge::DesiredFirmwareVersionEntry;
 use rpc::protos::carbide_api_client::CarbideApiClient;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use tpm_mock::LabCa;
 use ufm_mock::UfmMockConfig;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::BmcMockRegistry;
 use crate::api_client::ApiClient;
 use crate::lifecycle_timings::LifecycleTimingOverrides;
 use crate::machine_state_machine::OsImage;
 use crate::rack::{RackMemberRegistration, RackRegistration};
+use crate::tpm::{CaCertificate, CaPrivateKey, EkCertificate, EkPrivateKey};
 
 #[derive(Parser, Debug, Serialize, Deserialize)]
 #[clap(name = "machine-sim")]
@@ -493,6 +496,31 @@ pub enum LogFormat {
     Logfmt,
 }
 
+/// Host TPM simulation. `GET /tpm/ca` returns the lab CA certificate in DER.
+/// With `persist_dir`, each machine snapshot includes its own endorsement key.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TpmConfig {
+    /// Optional RSA signing key in PKCS#8 DER. Instances using the same key
+    /// publish the same lab CA. Omit to generate an issuer local to this MAT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_key_path: Option<PathBuf>,
+    /// Synthetic firmware measurement. Changing it changes the signed PCR profile.
+    #[serde(default = "default_tpm_measurement")]
+    pub measurement: String,
+}
+
+fn default_tpm_measurement() -> String {
+    "firmware1".into()
+}
+
+// The issuer belongs to the lab. Storing it once keeps its private key out of host snapshots.
+#[derive(Deserialize, Serialize)]
+struct PersistedTpmCa {
+    private_key: CaPrivateKey,
+    certificate: CaCertificate,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct MachineATronConfig {
     #[serde(default)]
@@ -545,6 +573,10 @@ pub struct MachineATronConfig {
     #[serde(default)]
     /// Set this to the path of a directory that can be used to persist machine info between runs
     pub persist_dir: Option<PathBuf>,
+
+    /// Enable measured-boot simulation. Omit to keep certificate-only discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpm: Option<TpmConfig>,
 
     #[serde(default)]
     /// Set this to true to delete created machines from the API on quit
@@ -665,6 +697,18 @@ impl MachineATronConfig {
         );
         if let Some(ufm_mock) = self.ufm_mock.as_ref() {
             ufm_mock.validate()?;
+        }
+        if let Some(tpm) = &self.tpm {
+            if let Some(path) = &tpm.ca_key_path {
+                eyre::ensure!(
+                    !path.as_os_str().is_empty(),
+                    "tpm.ca_key_path must not be empty"
+                );
+            }
+            eyre::ensure!(
+                (1..=128).contains(&tpm.measurement.len()),
+                "tpm.measurement must be 1 to 128 bytes"
+            );
         }
 
         if let DhcpType::UdpRelay {
@@ -810,26 +854,30 @@ impl MachineATronConfig {
             return Ok(None);
         };
 
-        let devices_by_config_section: HashMap<String, Vec<PersistedDevice>> =
-            std::fs::read_dir(devices_persist_dir)?
-                .map(|f| {
-                    let f = f?;
-                    let filename = f.file_name().to_string_lossy().into_owned();
-                    let Some(config_section) = filename.strip_suffix(".json") else {
-                        return Ok(None);
-                    };
-                    Ok(Some((
-                        config_section.to_string(),
-                        serde_json::from_reader(std::fs::File::open(f.path())?)?,
-                    )))
-                })
-                // Ensure no errors
-                .collect::<eyre::Result<Vec<_>>>()?
-                // Drop None's
-                .into_iter()
-                .flatten()
-                // Build the HashMap
-                .collect();
+        let entries = match std::fs::read_dir(devices_persist_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let devices_by_config_section: HashMap<String, Vec<PersistedDevice>> = entries
+            .map(|f| {
+                let f = f?;
+                let filename = f.file_name().to_string_lossy().into_owned();
+                let Some(config_section) = filename.strip_suffix(".json") else {
+                    return Ok(None);
+                };
+                Ok(Some((
+                    config_section.to_string(),
+                    serde_json::from_reader(std::fs::File::open(f.path())?)?,
+                )))
+            })
+            // Ensure no errors
+            .collect::<eyre::Result<Vec<_>>>()?
+            // Drop None's
+            .into_iter()
+            .flatten()
+            // Build the HashMap
+            .collect();
         Ok(Some(devices_by_config_section))
     }
 
@@ -857,7 +905,7 @@ impl MachineATronConfig {
             // Write-then-rename so a crash mid-write can never leave a
             // truncated snapshot behind.
             let final_path = devices_persist_dir.join(format!("{config_section}.json"));
-            let bytes = serde_json::to_vec(&persisted_devices)?;
+            let bytes = Zeroizing::new(serde_json::to_vec(&persisted_devices)?);
             match bmc_mock::persistence::atomic_write(&final_path, &bytes) {
                 Ok(()) => {}
                 Err(error @ bmc_mock::persistence::PersistenceError::Replaced { .. }) => {
@@ -872,6 +920,47 @@ impl MachineATronConfig {
 
     fn devices_persist_dir(&self) -> Option<PathBuf> {
         self.persist_dir.as_ref().map(|d| d.join("machines"))
+    }
+
+    /// One issuer signs all hosts, including hosts added after a restart.
+    pub(super) fn tpm_ca(&self, has_saved_eks: bool) -> eyre::Result<Option<LabCa>> {
+        let Some(tpm) = &self.tpm else {
+            return Ok(None);
+        };
+        // A configured issuer is managed outside MAT. Never copy its key into a snapshot
+        // or substitute a different issuer if the key cannot be read.
+        if let Some(path) = &tpm.ca_key_path {
+            let key = CaPrivateKey(
+                std::fs::read(path)
+                    .wrap_err_with(|| format!("reading TPM CA key from {}", path.display()))?,
+            );
+            let ca =
+                LabCa::from_key_der(&key.as_der()).wrap_err("loading TPM CA key as PKCS#8 DER")?;
+            return Ok(Some(ca));
+        }
+        let Some(dir) = &self.persist_dir else {
+            return Ok(Some(LabCa::generate()?));
+        };
+
+        let snapshot = dir.join("tpm-ca.json");
+        if has_saved_eks || snapshot.try_exists()? {
+            let file = std::fs::File::open(&snapshot).wrap_err("opening TPM lab CA snapshot")?;
+            let saved: PersistedTpmCa = serde_json::from_reader(file)?;
+            return Ok(Some(LabCa::from_der(
+                &saved.private_key.as_der(),
+                saved.certificate.into_der(),
+            )?));
+        }
+
+        let ca = LabCa::generate()?;
+        let saved = PersistedTpmCa {
+            private_key: ca.private_key_der().into(),
+            certificate: ca.certificate_der().into(),
+        };
+        std::fs::create_dir_all(dir)?;
+        let bytes = Zeroizing::new(serde_json::to_vec(&saved)?);
+        bmc_mock::persistence::atomic_write(&snapshot, &bytes)?;
+        Ok(Some(ca))
     }
 }
 
@@ -928,7 +1017,11 @@ pub struct PersistedDevice {
     pub switch_serial_number: Option<String>,
     pub observed_machine_id: Option<MachineId>,
     pub installed_os: OsImage,
-    pub tpm_ek_certificate: Option<Vec<u8>>,
+    pub tpm_ek_certificate: Option<EkCertificate>,
+    /// The simulated EK paired with `tpm_ek_certificate`. Older and
+    /// certificate-only snapshots omit the private key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpm_ek_private_key: Option<EkPrivateKey>,
     #[serde(default)]
     pub hw_mac_addr_pool: Option<MacAddressPoolConfig>,
     /// Active host firmware inventory at the time this snapshot was taken.
@@ -1100,7 +1193,7 @@ pub struct MachineATronContext {
 
 impl MachineATronContext {
     pub fn api_client(&self) -> ApiClient {
-        self.carbide_api_client.clone().into()
+        ApiClient::new(self.carbide_api_client.clone(), &self.carbide_client_config)
     }
 }
 
@@ -1131,7 +1224,7 @@ scout_run_interval = "5s"
         );
         let carbide_api_client =
             CarbideApiClient::new(&api_config, carbide_instrument::Instrumentation::noop());
-        let api_client: ApiClient = carbide_api_client.clone().into();
+        let api_client = ApiClient::new(carbide_api_client.clone(), &carbide_client_config);
         let pool_config =
             bmc_mock::mac_address_pool::PoolConfig::new(MacAddress::new([2, 0, 0, 0, 0, 0]), 24)
                 .expect("test MAC pool must be valid");
@@ -1190,7 +1283,7 @@ mod tests {
     use std::fmt::Debug;
 
     use carbide_test_support::Outcome::*;
-    use carbide_test_support::{Case, Check, check_cases, check_values};
+    use carbide_test_support::{Case, Check, check_cases, check_values, scenarios};
     use carbide_uuid::rack::RackGroupId;
     use model::expected_rack::derive_rack_profile_id;
     use rpc::forge::{ExpectedRack, ExpectedRackGroup};
@@ -1199,9 +1292,7 @@ mod tests {
     use super::*;
     use crate::api_client::{ExpectedRecord, existing_rack_has_profile};
 
-    fn rack_config() -> MachineATronConfig {
-        toml::from_str(
-            r#"
+    const RACK_CONFIG_TOML: &str = r#"
 carbide_api_url = "https://carbide-api.forge:443"
 log_file = "mat.log"
 pxe_server_host = "192.168.176.7"
@@ -1224,9 +1315,58 @@ run_interval_working = "100ms"
 run_interval_idle = "1s"
 network_status_run_interval = "5s"
 scout_run_interval = "5s"
-    "#,
-        )
-        .expect("Could not parse config")
+"#;
+
+    fn rack_config() -> MachineATronConfig {
+        toml::from_str(RACK_CONFIG_TOML).expect("Could not parse config")
+    }
+
+    #[test]
+    fn tpm_config_is_opt_in() {
+        let run = |tpm_table| -> eyre::Result<_> {
+            let config: MachineATronConfig =
+                toml::from_str(&format!("{RACK_CONFIG_TOML}\n{tpm_table}"))?;
+            config.validate()?;
+            Ok(config.tpm)
+        };
+        let too_many_bytes = format!("[tpm]\nmeasurement = '{}'", "é".repeat(65));
+        scenarios!(run = |input| run(input).map_err(drop);
+            "TPM simulation omitted" {
+                "" => Yields(None),
+            }
+            "TPM simulation enabled" {
+                "[tpm]" => Yields(Some(TpmConfig {
+                    ca_key_path: None,
+                    measurement: "firmware1".into(),
+                })),
+                "[tpm]\nca_key_path = '/keys/ca-key.der'\nmeasurement = 'firmware2'" => Yields(Some(TpmConfig {
+                    ca_key_path: Some("/keys/ca-key.der".into()),
+                    measurement: "firmware2".into(),
+                })),
+            }
+            "invalid TPM settings" {
+                "[tpm]\nmeasurement = ''" => Fails,
+                "[tpm]\nca_key_path = ''" => Fails,
+                too_many_bytes.as_str() => Fails,
+            }
+        );
+    }
+
+    #[test]
+    fn configured_tpm_key_never_falls_back_to_a_local_issuer() -> eyre::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key_path = dir.path().join("ca-key.der");
+        let mut config = rack_config();
+        config.persist_dir = Some(dir.path().to_owned());
+        config.tpm = Some(TpmConfig {
+            ca_key_path: Some(key_path.clone()),
+            measurement: default_tpm_measurement(),
+        });
+        assert!(config.tpm_ca(false).is_err());
+        std::fs::write(&key_path, b"invalid key")?;
+        assert!(config.tpm_ca(false).is_err());
+        assert!(!dir.path().join("tpm-ca.json").exists());
+        Ok(())
     }
 
     #[test]
@@ -2280,6 +2420,7 @@ server_address = "127.0.0.1:6767""#,
             observed_machine_id: None,
             installed_os: OsImage::None,
             tpm_ek_certificate: None,
+            tpm_ek_private_key: None,
             hw_mac_addr_pool: None,
             active_host_firmware: None,
             bmc_state: None,

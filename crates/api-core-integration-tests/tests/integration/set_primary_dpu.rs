@@ -38,6 +38,7 @@ async fn test_set_primary_dpu_rejects_zero_dpu_host(
     // Zero-DPU host ingestion needs a HostInband network segment whose CIDR
     // covers the relay address; the default test env doesn't define one.
     let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
         .with_resource_pools(
             ResourcePoolBuilder::default()
                 .with_vlan_ids(1, 3)
@@ -119,7 +120,10 @@ async fn test_set_primary_dpu_rejects_zero_dpu_host(
 async fn test_set_primary_dpu_rejects_a_stale_host_relationship_without_writes(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = TestHarness::builder(pool).build().await;
+    let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = env.test_domain().await;
     let network_controller = env.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;

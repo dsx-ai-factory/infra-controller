@@ -503,6 +503,7 @@ func TestGeneratedCommandInfos(t *testing.T) {
 				assert.Equal(t, "machine-power-control-machine", operations["machine power"])
 				assert.Equal(t, "get-all-dpu-machines", operations["dpu-machine list"])
 				assert.Equal(t, "get-dpu-machine", operations["dpu-machine get"])
+				assert.Equal(t, "get-all-dpu-machine-health-report", operations["dpu-machine health-report list"])
 				assert.Equal(t,
 					"machine-power-control-machine",
 					operations["machine power-control-machine machine-power-control-machine"],
@@ -738,6 +739,11 @@ func TestValidateMissingFlagValues(t *testing.T) {
 		{
 			name:      "missing value before recognized flag",
 			args:      []string{"resource", "list", "--status", "--output=json"},
+			wantError: "flag needs an argument: -status",
+		},
+		{
+			name:      "built-in help is not a flag value",
+			args:      []string{"resource", "list", "--status", "--help"},
 			wantError: "flag needs an argument: -status",
 		},
 		// Equals syntax makes a leading-dash value unambiguous.
@@ -1102,6 +1108,18 @@ func TestBuildActionCommand_BodyPropertyFlags(t *testing.T) {
 }
 
 func TestBuildRequestBody(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "resource ID list", run: testBuildRequestBodyResourceIDs},
+		{name: "VPC Prefix selectors", run: testBuildRequestBodyVpcPrefixSelectors},
+	} {
+		t.Run(test.name, test.run)
+	}
+}
+
+func testBuildRequestBodyResourceIDs(t *testing.T) {
 	var body []byte
 	app := &cli.App{
 		Flags: []cli.Flag{
@@ -1141,7 +1159,7 @@ func TestBuildRequestBody(t *testing.T) {
 	assert.JSONEq(t, `{"resourceIds":["resource-1"]}`, string(body))
 }
 
-func TestBuildRequestBody_VpcPrefixSelectors(t *testing.T) {
+func testBuildRequestBodyVpcPrefixSelectors(t *testing.T) {
 	tests := []struct {
 		name string
 		args []string
@@ -1759,6 +1777,7 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		{name: "DNS Domain delete", path: []string{"dns-domain", "delete"}},
 		{name: "NVLink Domain list", path: []string{"domain", "list"}},
 		{name: "NVLink Domain get", path: []string{"domain", "get"}},
+		{name: "NVLink Domain delete", path: []string{"domain", "delete"}},
 		{name: "tenant current", path: []string{"tenant", "current"}},
 		{name: "infrastructure provider current", path: []string{"infrastructure-provider", "current"}},
 		{name: "service account current", path: []string{"service-account", "current"}},
@@ -1766,6 +1785,7 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		{name: "machine multiplane update", path: []string{"machine", "spectrumx-multiplane", "update"}},
 		{name: "machine health report delete", path: []string{"machine", "health-report", "delete"}},
 		{name: "machine health report list", path: []string{"machine", "health-report", "list"}},
+		{name: "DPU Machine health report list", path: []string{"dpu-machine", "health-report", "list"}},
 		{name: "machine health report update", path: []string{"machine", "health-report", "update"}},
 		{name: "machine BMC reset", path: []string{"machine", "bmc", "reset"}},
 		{name: "machine DPU reprovision", path: []string{"machine", "dpu", "reprovision"}},
@@ -2524,6 +2544,7 @@ func TestNewApp(t *testing.T) {
 		{name: "VPC routing profile commands", run: testNewApp_VpcRoutingProfileCommands},
 		{name: "VPC prefix create selectors", run: testNewApp_VpcPrefixCreateSelectors},
 		{name: "VPC prefix selector validation", run: testNewApp_VpcPrefixCreateSelectorValidation},
+		{name: "tenant IP Block operations", run: testNewAppTenantIPBlocks},
 		{name: "DPU extension service create", run: testNewApp_DpuExtensionServiceCreate_DoesNotPanic},
 		// Exercise service VPC JSON bodies through the public generated commands.
 		{name: "DPU extension service interface bodies", run: testNewApp_DpuExtensionServiceServiceVpcInterfaces},
@@ -2603,6 +2624,15 @@ func testNewAppPowerCommands(t *testing.T) {
 			method:   http.MethodPatch,
 			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","state":"On"}`,
 			wantPath: "/v2/org/test-org/nico/rack/rack-01/power",
+		},
+		{
+			// The DPU Machine alias must send the Site in the body, not the query.
+			name:     "change DPU Machine power",
+			command:  []string{"dpu-machine", "power"},
+			args:     []string{"--site-id", siteID, "--action", "ForceRestart", "dpu-01"},
+			method:   http.MethodPatch,
+			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","action":"ForceRestart"}`,
+			wantPath: "/v2/org/test-org/nico/dpu/dpu-01/power",
 		},
 	}
 

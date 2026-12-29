@@ -2818,6 +2818,20 @@ func buildIPBlockCreateBody(name, siteID, prefix string, prefixLength int, proto
 }
 
 func cmdIPBlockCreate(s *Session, _ []string) error {
+	// `infrastructure-provider/current` permits Viewers and can create a Provider.
+	// Its read-only stats endpoint requires Admin, matching POST /ipblock's
+	// provider precedence. Leave tenant admission to POST: tenant/current can
+	// provision tenant records even if the operator cancels this wizard.
+	_, _, err := s.Client.Do("GET", apiPath(s, "infrastructure-provider/current/stats"), nil, nil, nil)
+	providerPrompts := err == nil
+	if err != nil {
+		apiErr := &cli.APIError{}
+		if !errors.As(err, &apiErr) || (apiErr.StatusCode != http.StatusForbidden && apiErr.StatusCode != http.StatusNotFound) {
+			// Keep the original choices when access is unknown; POST still validates them.
+			providerPrompts = true
+			fmt.Printf("Could not check provider access (%v). Showing all IP Block options; the API will validate the request.\n", err)
+		}
+	}
 	site, err := s.Resolver.Resolve(context.Background(), "site", "Site")
 	if err != nil {
 		return err
@@ -2826,19 +2840,26 @@ func cmdIPBlockCreate(s *Session, _ []string) error {
 	if err != nil {
 		return err
 	}
-	protocolVersion, err := PromptChoice("Protocol version", ipBlockProtocolVersions, ipBlockProtocolVersions[0])
+	protocolVersion, routingType := "IPv4", "DatacenterOnly"
+	prefixPrompt, lengthPrompt := "RFC1918 IPv4 prefix (e.g. 10.0.0.0)", "Prefix length (8-31)"
+	if providerPrompts {
+		protocolVersion, err = PromptChoice("Protocol version", ipBlockProtocolVersions, ipBlockProtocolVersions[0])
+		if err != nil {
+			return err
+		}
+		routingType, err = PromptChoice("Routing type", ipBlockRoutingTypes, ipBlockRoutingTypes[0])
+		if err != nil {
+			return err
+		}
+		prefixPrompt, lengthPrompt = "Prefix (e.g. 10.0.0.0)", "Prefix length (e.g. 16)"
+	} else {
+		fmt.Println("Tenant IP blocks use private IPv4 space (RFC1918) with DatacenterOnly routing.")
+	}
+	prefix, err := PromptText(prefixPrompt, true)
 	if err != nil {
 		return err
 	}
-	routingType, err := PromptChoice("Routing type", ipBlockRoutingTypes, ipBlockRoutingTypes[0])
-	if err != nil {
-		return err
-	}
-	prefix, err := PromptText("Prefix (e.g. 10.0.0.0)", true)
-	if err != nil {
-		return err
-	}
-	prefixLen, err := PromptText("Prefix length (e.g. 16)", true)
+	prefixLen, err := PromptText(lengthPrompt, true)
 	if err != nil {
 		return err
 	}
@@ -2846,7 +2867,8 @@ func cmdIPBlockCreate(s *Session, _ []string) error {
 	if err != nil {
 		return fmt.Errorf("prefix length must be a number, got %q", prefixLen)
 	}
-	if err := validateIPBlockPrefixLength(protocolVersion, pl); err != nil {
+	err = validateIPBlockPrefixLength(protocolVersion, pl)
+	if err != nil {
 		return err
 	}
 	LogCmd(s, "ip-block", "create",
@@ -2926,7 +2948,7 @@ func cmdIPBlockDelete(s *Session, args []string) error {
 		return fmt.Errorf("deleting IP block: %w", err)
 	}
 	s.Cache.Invalidate("ip-block")
-	fmt.Printf("%s IP block deleted: %s\n", Green("OK"), block.Name)
+	fmt.Printf("%s IP block deletion requested: %s. Use ip-block list to check its status.\n", Green("OK"), block.Name)
 	return nil
 }
 
@@ -3209,22 +3231,26 @@ func cmdVPCPrefixCreate(s *Session, _ []string) error {
 		promptLabel = fmt.Sprintf("Prefix length (%d-%d; API validates the IP block and VPC limit)", vpcprefix.PrefixLengthMinimum, maximumLength)
 	}
 
-	allocationMode, err := Select("Allocation mode:", []SelectItem{
-		{ID: vpcPrefixAllocationAutomatic, Label: "Automatic (select by prefix length)"},
-		{ID: vpcPrefixAllocationExplicit, Label: "Explicit CIDR"},
-	})
-	if err != nil {
-		return err
+	allocationMode := vpcPrefixAllocationExplicit
+	if ipBlock.Extra[ipBlockManagedField] != "false" {
+		selected, err := Select("Allocation mode:", []SelectItem{
+			{ID: vpcPrefixAllocationAutomatic, Label: "Automatic (select by prefix length)"},
+			{ID: vpcPrefixAllocationExplicit, Label: "Explicit CIDR"},
+		})
+		if err != nil {
+			return err
+		}
+		allocationMode = selected.ID
 	}
 	allocationPrompt := promptLabel
-	if allocationMode.ID == vpcPrefixAllocationExplicit {
+	if allocationMode == vpcPrefixAllocationExplicit {
 		allocationPrompt = "VPC prefix CIDR"
 	}
 	allocationValue, err := PromptText(allocationPrompt, true)
 	if err != nil {
 		return err
 	}
-	allocation, err := parseVPCPrefixAllocation(allocationMode.ID, allocationValue, family, maximumLength)
+	allocation, err := parseVPCPrefixAllocation(allocationMode, allocationValue, family, maximumLength)
 	if err != nil {
 		return err
 	}
@@ -3295,10 +3321,10 @@ func promptVPCPrefixIPBlock(ctx context.Context, s *Session) (SelectItem, error)
 		fmt.Fprintf(os.Stderr, "%s could not list current tenant IP blocks (%v); falling back to manual entry\n", Dim("note:"), err)
 		return promptVPCPrefixIPBlockRaw()
 	}
-	items := buildIPBlockSelectItems(blocks, tenantID)
+	items := buildIPBlockSelectItems(blocks, s.Scope.SiteID, tenantID)
 	if len(items) == 1 {
 		// Only the manual-entry sentinel: no usable tenant IP blocks for this site.
-		fmt.Fprintf(os.Stderr, "%s no Ready tenant IP blocks found for this site; create an allocation or enter an IP block ID manually\n", Dim("note:"))
+		fmt.Fprintf(os.Stderr, "%s no Ready tenant IP blocks found for this site; create an IP block, request an allocation, or enter an IP block ID manually\n", Dim("note:"))
 		return promptVPCPrefixIPBlockRaw()
 	}
 	selected, err := Select("IP block:", items)
@@ -3306,7 +3332,16 @@ func promptVPCPrefixIPBlock(ctx context.Context, s *Session) (SelectItem, error)
 		return SelectItem{}, err
 	}
 	if selected.ID == ipBlockManualEntrySentinel {
-		return promptVPCPrefixIPBlockRaw()
+		manual, err := promptVPCPrefixIPBlockRaw()
+		if err != nil {
+			return SelectItem{}, err
+		}
+		for _, item := range items {
+			if item.ID == manual.ID {
+				return item, nil
+			}
+		}
+		return manual, nil
 	}
 	return *selected, nil
 }
@@ -3321,24 +3356,25 @@ func promptVPCPrefixIPBlockRaw() (SelectItem, error) {
 	return SelectItem{ID: strings.TrimSpace(raw)}, nil
 }
 
-// buildIPBlockSelectItems turns the resolver's Ready tenant IP blocks into
-// picker options whose ID is the IP block UUID and whose label surfaces the
-// block name (falling back to the UUID when unnamed), protocol version, and
-// status. It also preserves the protocol version for the prefix prompt for
-// that family. Provider IP blocks and tenant IP blocks that are not Ready
-// cannot back a VPC prefix and are skipped. A trailing sentinel for manual
-// entry is always appended so the operator can still type a raw UUID for a
-// block that isn't listed.
-func buildIPBlockSelectItems(blocks []NamedItem, tenantID string) []SelectItem {
+// buildIPBlockSelectItems offers Ready blocks owned by this tenant, at siteID
+// when set. Tenant-created roots must be IPv4; their label and managed marker
+// let the VPC Prefix wizard request an exact CIDR. An omitted managed field
+// retains older servers' provider-allocation behavior. Manual entry stays available.
+func buildIPBlockSelectItems(blocks []NamedItem, siteID, tenantID string) []SelectItem {
+	siteID = strings.TrimSpace(siteID)
 	tenantID = strings.TrimSpace(tenantID)
 	items := make([]SelectItem, 0, len(blocks)+1)
 	for _, b := range blocks {
-		// Private roots become usable by VPC Prefixes in issue #3900.
-		raw, _ := b.Raw.(map[string]interface{})
-		if raw[ipBlockManagedField] == false {
+		if strings.TrimSpace(b.Extra["tenantId"]) != tenantID || !strings.EqualFold(strings.TrimSpace(b.Status), "Ready") {
 			continue
 		}
-		if strings.TrimSpace(b.Extra["tenantId"]) != tenantID || !strings.EqualFold(strings.TrimSpace(b.Status), "Ready") {
+		if siteID != "" && strings.TrimSpace(b.Extra["siteId"]) != siteID {
+			continue
+		}
+		protocolVersion := strings.TrimSpace(b.Extra["protocolVersion"])
+		raw, _ := b.Raw.(map[string]interface{})
+		tenantCreated := raw[ipBlockManagedField] == false
+		if tenantCreated && protocolVersion != "IPv4" {
 			continue
 		}
 		id := strings.TrimSpace(b.ID)
@@ -3349,7 +3385,11 @@ func buildIPBlockSelectItems(blocks []NamedItem, tenantID string) []SelectItem {
 		if label == "" {
 			label = id
 		}
-		protocolVersion := strings.TrimSpace(b.Extra["protocolVersion"])
+		extra := map[string]string{"protocolVersion": protocolVersion}
+		if tenantCreated {
+			label += "  " + Dim("tenant-created")
+			extra[ipBlockManagedField] = "false"
+		}
 		if protocolVersion != "" {
 			label += "  " + Dim(protocolVersion)
 		}
@@ -3359,7 +3399,7 @@ func buildIPBlockSelectItems(blocks []NamedItem, tenantID string) []SelectItem {
 		items = append(items, SelectItem{
 			Label: label,
 			ID:    id,
-			Extra: map[string]string{"protocolVersion": protocolVersion},
+			Extra: extra,
 		})
 	}
 	items = append(items, SelectItem{Label: "Enter IP block ID manually...", ID: ipBlockManualEntrySentinel})
@@ -3410,7 +3450,7 @@ func cmdVPCPrefixDelete(s *Session, args []string) error {
 	}
 	s.Cache.Invalidate("vpc-prefix")
 	s.Cache.InvalidateFiltered()
-	fmt.Printf("%s VPC prefix deleted: %s\n", Green("OK"), item.Name)
+	fmt.Printf("%s VPC prefix deletion requested: %s. Use vpc-prefix list to check its status.\n", Green("OK"), item.Name)
 	return nil
 }
 

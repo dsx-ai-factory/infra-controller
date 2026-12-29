@@ -137,6 +137,84 @@ fn convert_partition_to_nice_format(
     for (key, value) in data {
         writeln!(&mut lines, "{key:<width$}: {value}")?;
     }
+    let rack_limits = partition.rack_multicast_groups_limits.iter().map(|entry| {
+        let rack = entry
+            .rack_id
+            .as_ref()
+            .map_or_else(String::new, ToString::to_string);
+        (format!("  ON RACK {rack}"), entry.multicast_groups_limit)
+    });
+    let chassis_limits = partition
+        .chassis_multicast_groups_limits
+        .iter()
+        .map(|entry| {
+            (
+                format!("  ON CHASSIS {}", entry.chassis_serial),
+                entry.multicast_groups_limit,
+            )
+        });
+    // Admin-set overrides, one line per rack or chassis. The limit a physical
+    // partition was created with is in `nvl-partition show <ID>`.
+    let mut overrides = rack_limits.chain(chassis_limits).peekable();
+    if overrides.peek().is_none() {
+        writeln!(&mut lines, "CONFIGURED MULTICAST GROUPS LIMITS: none")?;
+    } else {
+        writeln!(&mut lines, "CONFIGURED MULTICAST GROUPS LIMITS:")?;
+    }
+    for (key, limit) in overrides {
+        writeln!(&mut lines, "{key:<width$}: {limit}")?;
+    }
 
     Ok(lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn details_show_the_admin_multicast_groups_limits() {
+        let rack_limit =
+            |rack: &str, limit| forgerpc::nv_link_logical_partition::RackMulticastGroupsLimit {
+                rack_id: Some(rack.parse().unwrap()),
+                multicast_groups_limit: limit,
+            };
+        let chassis_limit = |serial: &str, limit| {
+            forgerpc::nv_link_logical_partition::ChassisMulticastGroupsLimit {
+                chassis_serial: serial.to_string(),
+                multicast_groups_limit: limit,
+            }
+        };
+        for (scenario, rack_limits, chassis_limits, expect) in [
+            (
+                "no admin limit",
+                vec![],
+                vec![],
+                vec!["CONFIGURED MULTICAST GROUPS LIMITS: none"],
+            ),
+            (
+                "rack and chassis limits",
+                vec![rack_limit("rack-01", 1020), rack_limit("rack-02", 512)],
+                vec![chassis_limit("1821220000001", 256)],
+                vec![
+                    "CONFIGURED MULTICAST GROUPS LIMITS:",
+                    "  ON RACK rack-01        : 1020",
+                    "  ON RACK rack-02        : 512",
+                    "  ON CHASSIS 1821220000001: 256",
+                ],
+            ),
+        ] {
+            let details = convert_partition_to_nice_format(forgerpc::NvLinkLogicalPartition {
+                rack_multicast_groups_limits: rack_limits,
+                chassis_multicast_groups_limits: chassis_limits,
+                ..Default::default()
+            })
+            .unwrap();
+            let limit_lines: Vec<&str> = details
+                .lines()
+                .skip_while(|line| !line.starts_with("CONFIGURED MULTICAST GROUPS LIMITS"))
+                .collect();
+            assert_eq!(limit_lines, expect, "{scenario}: {details}");
+        }
+    }
 }

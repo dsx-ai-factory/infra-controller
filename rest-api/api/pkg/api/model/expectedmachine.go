@@ -4,6 +4,7 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"regexp"
@@ -421,6 +422,9 @@ type APIExpectedMachineCreateRequest struct {
 	RackID *string `json:"rackId"`
 	// BmcIpAddress is the optional BMC IP address of the expected machine
 	BmcIpAddress *string `json:"bmcIpAddress"`
+	// BmcIpAllocation optionally sets the Host BMC policy without declaring a HostBmc interface.
+	// Only Auto or Fixed can accompany a nonempty BmcIpAddress.
+	BmcIpAllocation *cdbm.ExpectedMachineBmcIPAllocation `json:"bmcIpAllocation"`
 	// Name is the optional name of the expected machine
 	Name *string `json:"name"`
 	// Manufacturer is the optional manufacturer of the expected machine
@@ -457,8 +461,13 @@ func (emcr *APIExpectedMachineCreateRequest) InterfacesToDBModel() []cdbm.Expect
 	return expectedMachineInterfacesToDB(emcr.Interfaces)
 }
 
-// Validate ensure the values passed in request are acceptable
+// Validate checks a new machine, which has no previous Host BMC policy or address.
 func (emcr *APIExpectedMachineCreateRequest) Validate() error {
+	return emcr.validate(false)
+}
+
+func (emcr *APIExpectedMachineCreateRequest) validate(isReplaceAll bool) error {
+	hasBmcIPAddress := emcr.BmcIpAddress != nil && *emcr.BmcIpAddress != ""
 	err := validation.ValidateStruct(emcr,
 		validation.Field(&emcr.Interfaces,
 			validation.When(emcr.ReplaceDpuLoopbacks != nil && *emcr.ReplaceDpuLoopbacks,
@@ -482,8 +491,16 @@ func (emcr *APIExpectedMachineCreateRequest) Validate() error {
 			validation.NilOrNotEmpty.Error("RackID cannot be empty")),
 		validation.Field(&emcr.BmcIpAddress,
 			validation.NilOrNotEmpty.Error("BmcIpAddress cannot be empty"),
-			validation.When(emcr.BmcIpAddress != nil && *emcr.BmcIpAddress != "",
+			validation.When(hasBmcIPAddress,
 				validation.By(util.ValidateExpectedBmcIPAddress))),
+		validation.Field(&emcr.BmcIpAllocation,
+			validation.NilOrNotEmpty,
+			validation.In(cdbm.ExpectedMachineBmcIPAllocationAuto, cdbm.ExpectedMachineBmcIPAllocationDynamic,
+				cdbm.ExpectedMachineBmcIPAllocationFixed, cdbm.ExpectedMachineBmcIPAllocationRetained,
+				cdbm.ExpectedMachineBmcIPAllocationPreserved),
+			validation.When(hasBmcIPAddress, validation.In(cdbm.ExpectedMachineBmcIPAllocationAuto,
+				cdbm.ExpectedMachineBmcIPAllocationFixed).Error("must be Auto or Fixed when bmcIpAddress is set")),
+			validation.When(!isReplaceAll && !hasBmcIPAddress, validation.By(emcr.validateFixedBmcAddress))),
 		validation.Field(&emcr.Name,
 			validation.NilOrNotEmpty.Error("Name cannot be empty")),
 		validation.Field(&emcr.Manufacturer,
@@ -510,7 +527,20 @@ func (emcr *APIExpectedMachineCreateRequest) Validate() error {
 	return nil
 }
 
-// APIExpectedMachineUpdateRequest is the data structure to capture user request to update an ExpectedMachine
+func (emcr *APIExpectedMachineCreateRequest) validateFixedBmcAddress(value interface{}) error {
+	policy, ok := value.(*cdbm.ExpectedMachineBmcIPAllocation)
+	if !ok || policy == nil || *policy != cdbm.ExpectedMachineBmcIPAllocationFixed {
+		return nil
+	}
+	for _, iface := range emcr.Interfaces {
+		if iface.Role != nil && *iface.Role == cdbm.ExpectedInterfaceRoleHostBmc && iface.FixedIP != nil {
+			return nil
+		}
+	}
+	return errors.New("requires bmcIpAddress or fixedIp on a HostBmc interface for Fixed allocation")
+}
+
+// APIExpectedMachineUpdateRequest captures a PATCH. HostBmc policies are set through Interfaces.
 type APIExpectedMachineUpdateRequest struct {
 	// ID is required and non-null for batch updates. For a single PATCH, it
 	// can be omitted or null; a supplied string must match the path UUID in
@@ -540,9 +570,12 @@ type APIExpectedMachineUpdateRequest struct {
 	SkuID *string `json:"skuId"`
 	// RackID is the optional rack identifier
 	RackID *string `json:"rackId"`
-	// BmcIpAddress is the optional BMC IP address of the expected machine.
-	// An empty string is the PATCH clear sentinel; nil preserves the stored value.
+	// BmcIpAddress selects Auto when nonempty. An empty string requests an
+	// address clear without resetting the policy; Core rejects the clear if
+	// the resulting policy still requires an address. Nil leaves this field unselected.
 	BmcIpAddress *string `json:"bmcIpAddress"`
+	// Keep the raw value so Validate can reject a supplied policy, including JSON null.
+	UnsupportedBmcIpAllocation json.RawMessage `json:"bmcIpAllocation,omitempty"`
 	// Name is the optional name of the expected machine
 	Name *string `json:"name"`
 	// Manufacturer is the optional manufacturer of the expected machine
@@ -624,6 +657,8 @@ func (emur *APIExpectedMachineUpdateRequest) Validate() error {
 		validation.Field(&emur.BmcIpAddress,
 			validation.When(emur.BmcIpAddress != nil && *emur.BmcIpAddress != "",
 				validation.By(util.ValidateExpectedBmcIPAddress))),
+		validation.Field(&emur.UnsupportedBmcIpAllocation,
+			validation.Empty.Error("not supported in PATCH; set ipAllocation on the HostBmc entry in interfaces")),
 		validation.Field(&emur.Name,
 			validation.NilOrNotEmpty.Error("Name cannot be empty")),
 		validation.Field(&emur.Manufacturer,
@@ -679,6 +714,9 @@ func (emur *APIExpectedMachineUpdateRequest) ToProto(entity *cdbm.ExpectedMachin
 		}
 	}
 	setBmcIP := emur.BmcIpAddress != nil && *emur.BmcIpAddress != ""
+	// PATCH selects the BMC policy only when a supplied address requests Auto.
+	// The cached policy is inventory, not an independent PATCH input.
+	resource.BmcIpAllocation = nil
 	if setBmcIP {
 		resource.BmcIpAllocation = corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_AUTO.Enum()
 	}
@@ -735,6 +773,9 @@ type APIExpectedMachine struct {
 	RackID *string `json:"rackId"`
 	// BmcIpAddress is the optional BMC IP address of the expected machine
 	BmcIpAddress *string `json:"bmcIpAddress"`
+	// BmcIpAllocation is the Host BMC policy recorded by REST, or nil when none is
+	// recorded. Inventory sync updates it from Core after writes.
+	BmcIpAllocation *cdbm.ExpectedMachineBmcIPAllocation `json:"bmcIpAllocation"`
 	// Name is the optional name of the expected machine
 	Name *string `json:"name"`
 	// Manufacturer is the optional manufacturer of the expected machine
@@ -787,6 +828,7 @@ func NewAPIExpectedMachine(dibp *cdbm.ExpectedMachine) *APIExpectedMachine {
 		MachineID:                dibp.MachineID,
 		RackID:                   dibp.RackID,
 		BmcIpAddress:             dibp.BmcIpAddress,
+		BmcIpAllocation:          dibp.BmcIpAllocation,
 		Name:                     dibp.Name,
 		Manufacturer:             dibp.Manufacturer,
 		Model:                    dibp.Model,

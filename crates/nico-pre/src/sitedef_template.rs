@@ -195,19 +195,6 @@ const TEMPLATE: &[Entry] = &[
         body: "url: REQUIRED\n# caSource: file:./certs/registry-ca.pem",
         sample: "url: registry.site1.dc1.example.net\ncaSource: file:./certs/registry-ca.pem",
     },
-    Leaf {
-        path: &["hosts", "bmcProbeHost"],
-        comment: "a host in the BMC segment that can run the probe container",
-        required: false,
-        sample: "10.10.250.20",
-    },
-    Block {
-        path: &["hosts", "probeHosts"],
-        comment: "vantage points for the fabric checks before the controllers are up",
-        required: false,
-        body: "# admin: REQUIRED   # optional: a host on the admin segment\n# hostInband:   # optional: one per hostInband segment, by its name\n#   - { name: REQUIRED, address: REQUIRED }",
-        sample: "admin: 10.10.60.250\nhostInband:\n  - { name: rack1, address: 10.10.72.250 }",
-    },
     Block {
         path: &["hosts", "siteControllers"],
         comment: "one entry per site controller; `model` selects the HCL firmware pins",
@@ -2674,30 +2661,23 @@ mod tests {
         assert!(!asked(&text), "{text}");
     }
 
-    /// Optional members of an optional block (`probeHosts`, `fleet.dpu`) are carried as
-    /// comments: a refresh of a file without them adds no live `REQUIRED`.
+    /// Optional members of an optional block (`fleet.dpu`) are carried as comments: a refresh of
+    /// a file without them adds no live `REQUIRED`.
     #[test]
     fn optional_block_members_are_not_added_live() {
         let mut existing: Value = serde_yaml::from_str(SAMPLE).expect("sample is yaml");
-        existing["hosts"]["probeHosts"] = serde_yaml::from_str("admin: 10.10.60.250").unwrap();
         existing["fleet"] =
             serde_yaml::from_str("hosts: [{ model: X, gpu: H100, count: 4 }]").unwrap();
         let sd = parse(SAMPLE).expect("sample parses");
         let text = site_def(Some(&existing), &sd.decisions, Register::builtin());
         let found = unfilled(&text);
         assert!(
-            !found
-                .iter()
-                .any(|(_, k)| k.starts_with("hosts.probeHosts") || k.starts_with("fleet.")),
+            !found.iter().any(|(_, k)| k.starts_with("fleet.")),
             "{found:?}\n{text}"
         );
-        assert!(text.contains("# hostInband:   # optional"), "{text}");
         assert!(text.contains("# dpu: { model: REQUIRED"), "{text}");
         let reread: Value = serde_yaml::from_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-        assert_eq!(
-            reread["hosts"]["probeHosts"]["admin"],
-            existing["hosts"]["probeHosts"]["admin"]
-        );
+        assert_eq!(reread["fleet"]["hosts"], existing["fleet"]["hosts"]);
     }
 
     /// A list written at its key's own indentation (`siteControllers:` then `- hostName:`)

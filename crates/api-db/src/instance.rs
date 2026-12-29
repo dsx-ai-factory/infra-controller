@@ -44,7 +44,7 @@ use sqlx::PgConnection;
 use sqlx::postgres::PgBindIterExt;
 use sqlx::types::Json;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::operating_system::{self, OperatingSystem as OsRow};
 use crate::{
     BIND_LIMIT, ColumnInfo, ConditionalWrite, DatabaseError, DatabaseResult,
@@ -612,17 +612,47 @@ pub async fn find_id_by_machine_id(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
-pub async fn find_by_machine_id<DB>(
+/// Finds the assigned instance, including one marked for deletion. Returns `None`
+/// if there is no assignment or the instance disappears before its snapshot is read.
+/// For a write that requires a live assignment, use [`find_live_by_machine_id_for_update`].
+///
+/// # Examples
+///
+/// A caller can reuse one reader for lookups by host, by a group of hosts, or by
+/// extension service. Borrowing the reader does not start a transaction or give
+/// separate queries a shared snapshot.
+///
+/// ```rust,no_run
+/// use carbide_uuid::extension_service::ExtensionServiceId;
+/// use carbide_uuid::instance::InstanceId;
+/// use carbide_uuid::machine::HostMachineId;
+/// use db::db_read::AsDbReader;
+/// use db::{DatabaseResult, instance};
+///
+/// async fn assignment_summary(
+///     db: &mut impl AsDbReader,
+///     host: &HostMachineId,
+///     hosts: &[HostMachineId],
+///     service: ExtensionServiceId,
+/// ) -> DatabaseResult<(Option<InstanceId>, usize, usize)> {
+///     let assigned = instance::find_by_machine_id(db, host.as_machine_id()).await?;
+///     let on_hosts = instance::find_by_machine_ids(db, hosts).await?;
+///     let using_service = instance::find_by_extension_service(db, service, None).await?;
+///     Ok((
+///         assigned.map(|instance| instance.id),
+///         on_hosts.len(),
+///         using_service.len(),
+///     ))
+/// }
+/// ```
+pub async fn find_by_machine_id<DB: AsDbReader>(
     conn: &mut DB,
     machine_id: &MachineId,
-) -> Result<Option<InstanceSnapshot>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let Some(instance_id) = find_id_by_machine_id(&mut *conn, machine_id).await? else {
+) -> Result<Option<InstanceSnapshot>, DatabaseError> {
+    let Some(instance_id) = find_id_by_machine_id(conn.as_db_reader(), machine_id).await? else {
         return Ok(None);
     };
-    find_by_id(conn, instance_id).await
+    find_by_id(conn.as_db_reader(), instance_id).await
 }
 
 /// Locks and returns the live `Instance` assigned to one `Machine`.
@@ -664,13 +694,11 @@ pub async fn find_live_by_machine_id_for_update(
 /// is unspecified. Input ends at the first `None`; empty input returns without querying.
 /// Exact-size inputs exceeding PostgreSQL's `i32::MAX` array length are rejected before
 /// iteration; database acquisition errors retain precedence over the encoding error.
-pub async fn find_by_machine_ids<'a, DB>(
+/// See [`find_by_machine_id`] for how the caller's reader is reused across queries.
+pub async fn find_by_machine_ids<'a, DB: AsDbReader>(
     conn: &mut DB,
     machine_ids: impl IntoIterator<Item = &'a HostMachineId, IntoIter: ExactSizeIterator>,
-) -> Result<Vec<InstanceSnapshot>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<Vec<InstanceSnapshot>, DatabaseError> {
     let query = "SELECT row_to_json(i.*) from instances i WHERE machine_id = ANY($1)";
     let machine_ids = machine_ids.into_iter().fuse();
     let len = machine_ids.len();
@@ -692,10 +720,10 @@ where
     };
     let rows: Vec<(Json<InstanceSnapshotPgJson>,)> = query_with_args
         .try_map(|row| sqlx::FromRow::from_row(&row))
-        .fetch_all(&mut *conn)
+        .fetch_all(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
-    resolve_snapshots_from_json_rows(&mut *conn, rows).await
+    resolve_snapshots_from_json_rows(conn.as_db_reader(), rows).await
 }
 
 /// Returns the current DPU/VPC memberships owned by service-interface records.
@@ -797,14 +825,12 @@ pub async fn highest_retained_service_vpc_slot(
 ///
 /// Soft-deleted instances remain results because their attachment cleanup is
 /// still outstanding until physical instance deletion completes.
-pub async fn find_by_extension_service<DB>(
+/// See [`find_by_machine_id`] for how the caller's reader is reused across queries.
+pub async fn find_by_extension_service<DB: AsDbReader>(
     conn: &mut DB,
     service_id: ExtensionServiceId,
     version: Option<ConfigVersion>,
-) -> Result<Vec<InstanceSnapshot>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<Vec<InstanceSnapshot>, DatabaseError> {
     let mut builder = sqlx::QueryBuilder::new(
         r#"SELECT row_to_json(i.*) FROM instances i
             WHERE EXISTS (
@@ -823,10 +849,10 @@ where
 
     let rows: Vec<(Json<InstanceSnapshotPgJson>,)> = builder
         .build_query_as()
-        .fetch_all(&mut *conn)
+        .fetch_all(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(builder.sql().as_str(), e))?;
-    resolve_snapshots_from_json_rows(conn, rows).await
+    resolve_snapshots_from_json_rows(conn.as_db_reader(), rows).await
 }
 
 /// Returns true if any non-deleted instance has this logical partition ID in
@@ -2498,6 +2524,7 @@ mod tests {
     use crate::test_support::postgres::wait_for_blocked_query;
 
     const INSTANCE_IPXE_SCRIPT: &str = "#!ipxe boot-from-instance-columns";
+    const OS_IPXE_SCRIPT: &str = "#!ipxe boot-from-os-row";
 
     /// Creates the common pools required to prove service reclamation updates loopback rows and
     /// pool allocation state atomically rather than validating only the membership predicate.
@@ -2747,6 +2774,31 @@ mod tests {
         }
     }
 
+    async fn seed_ipxe_os(conn: &mut PgConnection, name: &str) -> OsRow {
+        operating_system::create(
+            conn,
+            &operating_system::CreateOperatingSystem {
+                id: None,
+                name: name.to_string(),
+                description: None,
+                org: Some("test-org".to_string()),
+                type_: model::operating_system_definition::OS_TYPE_IPXE.to_string(),
+                status: operating_system::OS_STATUS_READY.to_string(),
+                is_active: true,
+                allow_override: true,
+                phone_home_enabled: false,
+                user_data: None,
+                ipxe_script: Some(OS_IPXE_SCRIPT.to_string()),
+                ipxe_template_id: None,
+                ipxe_parameters: None,
+                ipxe_artifacts: None,
+                ipxe_definition_hash: None,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
     /// Seeds a machine plus an instance on it with the given OS reference and
     /// an inline iPXE script in the instance columns, returning the instance id.
     async fn seed_instance(
@@ -2851,16 +2903,32 @@ mod tests {
         }
     }
 
+    // Both batch lookups must resolve the OS definition through the caller's transaction.
     #[crate::sqlx_test]
     async fn find_by_machine_ids_returns_each_matching_instance_once(pool: sqlx::PgPool) {
         let mut txn = pool.txn_begin().await.unwrap();
         let machine_ids = seed_machines(&mut txn, 3).await;
-        let config = minimal_instance_config();
+        let os = seed_ipxe_os(&mut txn, "assigned-os").await;
+        let mut config = minimal_instance_config();
+        config.os.variant = OperatingSystemVariant::OperatingSystemId(os.id);
+        let service_id = ExtensionServiceId::new();
+        let mut with_service = config.clone();
+        with_service
+            .extension_services
+            .service_configs
+            .push(InstanceExtensionServiceConfig {
+                id: Some(uuid::Uuid::new_v4()),
+                service_id,
+                version: ConfigVersion::initial(),
+                dpu_target: Some(DpuTarget::All),
+                removed: None,
+            });
         let instances = batch_persist(
-            machine_ids
-                .iter()
-                .map(|&id| new_instance(id, &config))
-                .collect(),
+            vec![
+                new_instance(machine_ids[0], &with_service),
+                new_instance(machine_ids[1], &config),
+                new_instance(machine_ids[2], &config),
+            ],
             &mut txn,
         )
         .await
@@ -2873,6 +2941,18 @@ mod tests {
         )
         .await
         .unwrap();
+
+        let using_service = find_by_extension_service(&mut txn, service_id, None)
+            .await
+            .unwrap();
+        assert_eq!(using_service.len(), 1);
+        assert_eq!(using_service[0].machine_id, machine_ids[0]);
+        let expected_os = OperatingSystemVariant::Ipxe(InlineIpxe {
+            ipxe_script: OS_IPXE_SCRIPT.to_string(),
+        });
+        for instance in found.iter().chain(&using_service) {
+            assert_eq!(instance.config.os.variant, expected_os);
+        }
 
         let mut expected_ids = instances
             .into_iter()
@@ -3012,28 +3092,7 @@ mod tests {
 
         let no_os_ref = seed_instance(&mut txn, 0x42, None).await;
 
-        let os = operating_system::create(
-            &mut txn,
-            &operating_system::CreateOperatingSystem {
-                id: None,
-                name: "soft-deleted-os".to_string(),
-                description: None,
-                org: Some("test-org".to_string()),
-                type_: model::operating_system_definition::OS_TYPE_IPXE.to_string(),
-                status: operating_system::OS_STATUS_READY.to_string(),
-                is_active: true,
-                allow_override: true,
-                phone_home_enabled: false,
-                user_data: None,
-                ipxe_script: Some("#!ipxe boot-from-os-row".to_string()),
-                ipxe_template_id: None,
-                ipxe_parameters: None,
-                ipxe_artifacts: None,
-                ipxe_definition_hash: None,
-            },
-        )
-        .await
-        .unwrap();
+        let os = seed_ipxe_os(&mut txn, "soft-deleted-os").await;
         operating_system::delete(&mut txn, os.id).await.unwrap();
         let deleted_os_ref = seed_instance(&mut txn, 0x43, Some(os.id)).await;
 

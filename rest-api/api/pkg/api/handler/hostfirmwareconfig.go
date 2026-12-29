@@ -22,6 +22,11 @@ const (
 	deleteHostFirmwareConfigMethod = "/forge.Forge/DeleteHostFirmwareConfig"
 )
 
+// hostFirmwareConfigSecretFields is the top-level protojson field of the upsert
+// request and response that holds artifact and upgrade script URLs, which can
+// carry credentials or signed query parameters.
+var hostFirmwareConfigSecretFields = []string{"components"}
+
 // CreateOrUpdateHostFirmwareConfigHandler handles PUT /firmware-config/host.
 type CreateOrUpdateHostFirmwareConfigHandler struct {
 	dbSession *cdb.Session
@@ -87,7 +92,7 @@ func (uhfch CreateOrUpdateHostFirmwareConfigHandler) Handle(c echo.Context) erro
 		Msg("upserting Host Firmware Config via Core proxy")
 
 	var protoResponse corev1.HostFirmwareConfigResponse
-	apiErr = common.ExecuteCoreGRPC(ctx, temporalClient, upsertHostFirmwareConfigMethod, protoRequest, &protoResponse, siteID)
+	apiErr = common.ExecuteCoreGRPCWithResponseSecrets(ctx, temporalClient, upsertHostFirmwareConfigMethod, protoRequest, &protoResponse, siteID, hostFirmwareConfigSecretFields, hostFirmwareConfigSecretFields)
 	if apiErr != nil {
 		logAPIError(logger, apiErr, "failed to upsert Host Firmware Config via Core proxy")
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)

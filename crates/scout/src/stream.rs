@@ -20,7 +20,9 @@ use std::time::Duration;
 use carbide_instrument::{Instrumentation, Outcome};
 use carbide_uuid::machine::MachineId;
 use libmlx::profile::error::MlxProfileError;
+use rpc::carbide_tls_client::{ApiConfig, CarbideClientConfig};
 use rpc::forge::ScoutStreamApiBoundMessage;
+use rpc::protos::carbide_api_client::CarbideApiClient;
 use rpc::protos::forge::{scout_stream_api_bound_message, scout_stream_scout_bound_message};
 use rpc::protos::mlx_device as mlx_device_pb;
 use tokio::sync::mpsc;
@@ -51,10 +53,12 @@ enum ScoutStreamError {
     ClientError(String),
 }
 
-/// Runs ScoutStream until its Scout service is cancelled.
+/// Maintains one connection for the lifetime of the owning Scout boot.
 pub(super) async fn run(
     machine_id: MachineId,
     options: Options,
+    stream_config: Option<CarbideClientConfig>,
+    mlx_unavailable: Option<&str>,
     reconnect_interval: Duration,
     instrumentation: Instrumentation,
     cancellation: CancellationToken,
@@ -65,12 +69,19 @@ pub(super) async fn run(
             %machine_id,
             "scout stream starting",
         );
-
-        let result =
-            run_scout_stream_loop(machine_id, &options, &instrumentation, &cancellation).await;
+        let result = run_scout_stream_loop(
+            machine_id,
+            &options,
+            stream_config.as_ref(),
+            mlx_unavailable,
+            &instrumentation,
+            &cancellation,
+        )
+        .await;
         if cancellation.is_cancelled() {
             return;
         }
+
         match result {
             Ok(_) => {
                 tracing::info!(
@@ -78,6 +89,12 @@ pub(super) async fn run(
                     %machine_id,
                     "scout stream closed",
                 );
+            }
+            Err(ScoutStreamError::Grpc(status))
+                if stream_config.is_some() && status.code() == tonic::Code::PermissionDenied =>
+            {
+                tracing::warn!(%machine_id, error = %status, "ScoutStream denied");
+                return;
             }
             Err(e) => {
                 tracing::error!(
@@ -104,20 +121,38 @@ pub(super) async fn run(
 async fn run_scout_stream_loop(
     machine_id: MachineId,
     options: &Options,
+    stream_config: Option<&CarbideClientConfig>,
+    mlx_unavailable: Option<&str>,
     instrumentation: &Instrumentation,
     cancellation: &CancellationToken,
 ) -> Result<(), ScoutStreamError> {
-    let Some(client) = cancellation
-        .run_until_cancelled(client::create_forge_client(options))
-        .await
-    else {
-        return Ok(());
+    let connection = match stream_config {
+        Some(config) => {
+            let api = ApiConfig::new(&options.api, config);
+            let Some(client) = cancellation
+                .run_until_cancelled(
+                    CarbideApiClient::new(&api, instrumentation.clone()).connection(),
+                )
+                .await
+            else {
+                return Ok(());
+            };
+            client.map_err(ScoutStreamError::from)
+        }
+        None => {
+            let Some(client) = cancellation
+                .run_until_cancelled(client::create_forge_client(options))
+                .await
+            else {
+                return Ok(());
+            };
+            client.map_err(|error| ScoutStreamError::ClientError(error.to_string()))
+        }
     };
-    let mut client = client.map_err(|e| {
+    let mut client = connection.inspect_err(|_| {
         instrumentation.emit(ScoutStreamConnection {
             outcome: Outcome::Error,
         });
-        ScoutStreamError::ClientError(e.to_string())
     })?;
 
     // Create channels for bidirectional streaming.
@@ -194,6 +229,7 @@ async fn run_scout_stream_loop(
                 flow_uuid,
                 machine_id,
                 request,
+                mlx_unavailable,
                 instrumentation,
             );
 
@@ -219,6 +255,7 @@ fn handle_scout_stream_api_bound_message(
     flow_uuid: uuid::Uuid,
     machine_id: MachineId,
     request: scout_stream_scout_bound_message::Payload,
+    mlx_unavailable: Option<&str>,
     instrumentation: &Instrumentation,
 ) -> ScoutStreamApiBoundMessage {
     tracing::info!(
@@ -235,7 +272,7 @@ fn handle_scout_stream_api_bound_message(
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceProfileSyncRequest(req) => {
             let device = req.device_id.clone();
-            let response = with_direct_mlx_access(&device, |access| {
+            let response = with_direct_mlx_access(mlx_unavailable, &device, |access| {
                 mlx_device::handle_profile_sync(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceProfileSyncResponse {
@@ -248,7 +285,7 @@ fn handle_scout_stream_api_bound_message(
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceProfileCompareRequest(req) => {
             let device = req.device_id.clone();
-            let response = with_direct_mlx_access(&device, |access| {
+            let response = with_direct_mlx_access(mlx_unavailable, &device, |access| {
                 mlx_device::handle_profile_compare(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceProfileCompareResponse {
@@ -263,7 +300,7 @@ fn handle_scout_stream_api_bound_message(
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceLockdownLockRequest(req) => {
             let device = req.device_id.clone();
-            let response = with_direct_mlx_access(&device, |access| {
+            let response = with_direct_mlx_access(mlx_unavailable, &device, |access| {
                 mlx_device::handle_lockdown_lock(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceLockdownResponse {
@@ -278,7 +315,7 @@ fn handle_scout_stream_api_bound_message(
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceLockdownUnlockRequest(req) => {
             let device = req.device_id.clone();
-            let response = with_direct_mlx_access(&device, |access| {
+            let response = with_direct_mlx_access(mlx_unavailable, &device, |access| {
                 mlx_device::handle_lockdown_unlock(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceLockdownResponse {
@@ -293,7 +330,7 @@ fn handle_scout_stream_api_bound_message(
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceLockdownStatusRequest(req) => {
             let device = req.device_id.clone();
-            let response = with_direct_mlx_access(&device, |access| {
+            let response = with_direct_mlx_access(mlx_unavailable, &device, |access| {
                 mlx_device::handle_lockdown_status(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceLockdownResponse {
@@ -308,7 +345,7 @@ fn handle_scout_stream_api_bound_message(
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceInfoDeviceRequest(req) => {
             let device = req.device_id.clone();
-            let response = with_direct_mlx_access(&device, |access| {
+            let response = with_direct_mlx_access(mlx_unavailable, &device, |access| {
                 mlx_device::handle_info_device(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceInfoDeviceResponse {
@@ -320,7 +357,7 @@ fn handle_scout_stream_api_bound_message(
             )
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceInfoReportRequest(req) => {
-            let response = with_direct_mlx_access("inventory", |access| {
+            let response = with_direct_mlx_access(mlx_unavailable, "inventory", |access| {
                 mlx_device::handle_info_report(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceInfoReportResponse {
@@ -332,14 +369,32 @@ fn handle_scout_stream_api_bound_message(
             )
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceRegistryListRequest(req) => {
-            let response = mlx_device::handle_registry_list(req);
+            let response = match mlx_unavailable {
+                Some(reason) => mlx_device_pb::MlxDeviceRegistryListResponse {
+                    reply: Some(
+                        mlx_device_pb::mlx_device_registry_list_response::Reply::Error(
+                            unsupported_mlx(reason),
+                        ),
+                    ),
+                },
+                None => mlx_device::handle_registry_list(req),
+            };
             ScoutStreamApiBoundMessage::from_flow(
                 flow_uuid,
                 scout_stream_api_bound_message::Payload::MlxDeviceRegistryListResponse(response),
             )
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceRegistryShowRequest(req) => {
-            let response = mlx_device::handle_registry_show(req, instrumentation);
+            let response = match mlx_unavailable {
+                Some(reason) => mlx_device_pb::MlxDeviceRegistryShowResponse {
+                    reply: Some(
+                        mlx_device_pb::mlx_device_registry_show_response::Reply::Error(
+                            unsupported_mlx(reason),
+                        ),
+                    ),
+                },
+                None => mlx_device::handle_registry_show(req, instrumentation),
+            };
             ScoutStreamApiBoundMessage::from_flow(
                 flow_uuid,
                 scout_stream_api_bound_message::Payload::MlxDeviceRegistryShowResponse(response),
@@ -347,7 +402,7 @@ fn handle_scout_stream_api_bound_message(
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceConfigQueryRequest(req) => {
             let device = req.device_id.clone();
-            let response = with_direct_mlx_access(&device, |access| {
+            let response = with_direct_mlx_access(mlx_unavailable, &device, |access| {
                 mlx_device::handle_config_query(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceConfigQueryResponse {
@@ -360,7 +415,7 @@ fn handle_scout_stream_api_bound_message(
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceConfigSetRequest(req) => {
             let device = req.device_id.clone();
-            let response = with_direct_mlx_access(&device, |access| {
+            let response = with_direct_mlx_access(mlx_unavailable, &device, |access| {
                 mlx_device::handle_config_set(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceConfigSetResponse {
@@ -375,7 +430,7 @@ fn handle_scout_stream_api_bound_message(
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceConfigSyncRequest(req) => {
             let device = req.device_id.clone();
-            let response = with_direct_mlx_access(&device, |access| {
+            let response = with_direct_mlx_access(mlx_unavailable, &device, |access| {
                 mlx_device::handle_config_sync(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceConfigSyncResponse {
@@ -388,7 +443,7 @@ fn handle_scout_stream_api_bound_message(
         }
         scout_stream_scout_bound_message::Payload::MlxDeviceConfigCompareRequest(req) => {
             let device = req.device_id.clone();
-            let response = with_direct_mlx_access(&device, |access| {
+            let response = with_direct_mlx_access(mlx_unavailable, &device, |access| {
                 mlx_device::handle_config_compare(req, access, instrumentation)
             })
             .unwrap_or_else(|error| mlx_device_pb::MlxDeviceConfigCompareResponse {
@@ -402,12 +457,24 @@ fn handle_scout_stream_api_bound_message(
     }
 }
 
+fn unsupported_mlx(reason: &str) -> mlx_device_pb::MlxDeviceStreamError {
+    mlx_device_pb::MlxDeviceStreamError {
+        status: 0,
+        message: reason.to_string(),
+    }
+}
+
 // These handlers are synchronous: cancellation cannot drop their claim midway
 // through a command. Finish only after the handler has inspected typed errors.
 fn with_direct_mlx_access<T>(
+    unavailable: Option<&str>,
     device: &str,
     handle: impl FnOnce(&mut DirectMlxAccess) -> T,
 ) -> Result<T, mlx_device_pb::MlxDeviceStreamError> {
+    if let Some(reason) = unavailable {
+        return Err(unsupported_mlx(reason));
+    }
+
     let run = || {
         let config = libmlx::firmware::operation::SupervisorConfig::from_env()
             .map_err(|error| error.to_string())?;
@@ -585,6 +652,8 @@ mod tests {
                 "--client-key",
                 key_path.to_str().unwrap(),
             ]),
+            None,
+            None,
             Duration::from_secs(30),
             Instrumentation::noop(),
             cancellation.clone(),
@@ -706,6 +775,7 @@ exit 1
             flow_uuid,
             machine_id,
             request.clone(),
+            None,
             &carbide_instrument::Instrumentation::noop(),
         );
 
@@ -738,6 +808,7 @@ exit 1
             flow_uuid,
             machine_id,
             request,
+            None,
             &carbide_instrument::Instrumentation::noop(),
         );
         assert_eq!(response.flow_uuid, Some(flow_uuid.into()));
@@ -792,7 +863,7 @@ exit 1
         };
 
         let logs = capture_logs(|| {
-            let response = with_direct_mlx_access("ffff:fe:1f.0", |_| {
+            let response = with_direct_mlx_access(None, "ffff:fe:1f.0", |_| {
                 assert!(config.state_directory.join("mutation.json").is_file());
                 // Moving the directory preserves the claim but makes unlink at
                 // its original path fail, even when the test runs as root.

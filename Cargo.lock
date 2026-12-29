@@ -1337,6 +1337,7 @@ dependencies = [
  "carbide-redfish",
  "carbide-resource-pool",
  "carbide-resource-pool-api",
+ "carbide-resource-pool-postgres",
  "carbide-rms-mock",
  "carbide-rpc",
  "carbide-rpc-utils",
@@ -1375,6 +1376,7 @@ dependencies = [
  "itertools 0.14.0",
  "jsonwebtoken",
  "lazy_static",
+ "libc",
  "libnmxc",
  "libredfish",
  "librms",
@@ -1426,6 +1428,8 @@ dependencies = [
  "tonic-reflection",
  "tower",
  "tower-http 0.7.0",
+ "tpm",
+ "tpm-mock",
  "trace-propagation",
  "tracing",
  "tracing-opentelemetry",
@@ -1454,6 +1458,7 @@ dependencies = [
  "carbide-instrument",
  "carbide-ipmi",
  "carbide-machine-controller",
+ "carbide-measured-boot",
  "carbide-nvlink-manager",
  "carbide-rack",
  "carbide-redfish",
@@ -1475,18 +1480,23 @@ dependencies = [
  "ipnetwork",
  "itertools 0.14.0",
  "mac_address",
+ "rcgen",
  "serde_json",
  "sha2 0.11.0",
  "sqlx",
  "state-controller",
  "tempfile",
+ "time",
  "tokio",
  "tokio-util",
  "toml 1.1.2+spec-1.1.0",
  "tonic",
  "tracing",
  "tracing-subscriber",
+ "tss-esapi",
  "uuid",
+ "x509-parser",
+ "yasna",
 ]
 
 [[package]]
@@ -1590,6 +1600,7 @@ dependencies = [
  "tokio-util",
  "toml 1.1.2+spec-1.1.0",
  "tonic",
+ "tpm-mock",
  "tracing",
 ]
 
@@ -2216,7 +2227,6 @@ dependencies = [
  "tonic",
  "tracing",
  "tracing-subscriber",
- "typed-builder",
 ]
 
 [[package]]
@@ -2829,6 +2839,7 @@ dependencies = [
  "eyre",
  "figment",
  "futures",
+ "hex",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2852,9 +2863,11 @@ dependencies = [
  "tonic",
  "tonic-client-wrapper 0.1.0",
  "tower",
+ "tpm-mock",
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -3133,6 +3146,7 @@ dependencies = [
  "async-trait",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-health-report",
  "carbide-instrument",
  "carbide-macros",
  "carbide-rack",
@@ -3526,6 +3540,22 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "carbide-resource-pool-postgres"
+version = "0.0.0"
+dependencies = [
+ "carbide-resource-pool-api",
+ "carbide-test-support",
+ "prost",
+ "sha2 0.11.0",
+ "sqlx",
+ "thiserror 2.0.18",
+ "tokio",
+ "tonic",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -7413,7 +7443,7 @@ dependencies = [
 [[package]]
 name = "librms"
 version = "0.11.0"
-source = "git+https://github.com/dsx-ai-factory/nv-rms-client.git?tag=v0.11.0#85c77bc3159014d061b48cee77fdc0011970ef64"
+source = "git+https://github.com/dsx-ai-factory/nv-rms.git?rev=328bab16ac75423548765ebcc4d56d539d209af8#328bab16ac75423548765ebcc4d56d539d209af8"
 dependencies = [
  "async-trait",
  "chrono",
@@ -8115,6 +8145,9 @@ version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -12311,7 +12344,7 @@ dependencies = [
 [[package]]
 name = "tonic-client-wrapper"
 version = "1.1.0"
-source = "git+https://github.com/dsx-ai-factory/nv-rms-client.git?tag=v0.11.0#85c77bc3159014d061b48cee77fdc0011970ef64"
+source = "git+https://github.com/dsx-ai-factory/nv-rms.git?rev=328bab16ac75423548765ebcc4d56d539d209af8#328bab16ac75423548765ebcc4d56d539d209af8"
 dependencies = [
  "async-trait",
  "heck",
@@ -12471,6 +12504,35 @@ dependencies = [
  "tokio-test",
  "tower-layer",
  "tower-service",
+]
+
+[[package]]
+name = "tpm"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "hex",
+ "sha2 0.11.0",
+ "thiserror 2.0.18",
+ "zeroize",
+]
+
+[[package]]
+name = "tpm-mock"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "hex",
+ "rcgen",
+ "rustls-pki-types",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.18",
+ "time",
+ "tpm",
+ "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

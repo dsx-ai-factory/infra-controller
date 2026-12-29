@@ -491,22 +491,25 @@ jobs:
       # security signal.
       #
       # image-scan.yml does the scanning once this workflow has finished, so it
-      # no longer holds a build job open. Requires push: a later scan can only
-      # fetch an image that reached the registry.
+      # no longer holds a build job open. Later manifest-merge jobs or
+      # overlapping main publishes can move the tag before the scan starts, so
+      # record the pushed digest rather than the tag. Requires push: a later
+      # scan can only fetch an image that reached the registry.
       - name: Record the pushed image as a scan target
         id: scantarget
         if: ${{ inputs.scan && inputs.push && github.ref == 'refs/heads/main' && steps.build.outcome == 'success' }}
         env:
           IMAGE_NAME: ${{ inputs.image_name }}
-          IMAGE: ${{ steps.tag_list.outputs.primary }}
+          DIGEST: ${{ steps.push.outputs.digest || steps.build.outputs.digest }}
           RUNNER_LABEL: ${{ inputs.runner }}
         run: |
           set -euo pipefail
           key="$(basename -- "${IMAGE_NAME}")"
+          image="${IMAGE_NAME}@${DIGEST:?the build step reported no digest to scan}"
           printf 'key=%s\n' "${key}" >> "$GITHUB_OUTPUT"
           # The runner label travels with the target: a single-platform manifest
           # can only be pulled by the architecture that built it.
-          jq -n --arg key "${key}" --arg image "${IMAGE}" --arg runner "${RUNNER_LABEL}" \
+          jq -n --arg key "${key}" --arg image "${image}" --arg runner "${RUNNER_LABEL}" \
             '{key: $key, image: $image, runner: $runner}' | tee scan-target.json
 
       - name: Upload the scan target

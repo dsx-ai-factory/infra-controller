@@ -29,7 +29,7 @@ numbering.
 | --- | --- |
 | Inventory | `BatchGetNodeDeviceInfo` |
 | Power | `BatchGetPowerState`, `BatchSetPowerState` |
-| Firmware and NVOS | `ListFirmwareObjects`, `ApplyFirmwareObject`, `GetJobStatus`, legacy `GetFirmwareJobStatus`, `ApplySwitchSystemImage`, `GetSwitchSystemImageJobStatus` |
+| Firmware and NVOS | `ListFirmwareObjects`, `ApplyFirmwareObject`, `GetJobStatus`, `ApplySwitchSystemImage`, `GetSwitchSystemImageJobStatus` |
 | Scale-up fabric | V2 `ConfigureScaleUpFabricManager`, `GetJobStatus`, `GetScaleUpFabricStatus`, `BatchGetScaleUpFabricServiceStatus` |
 | Switch lifecycle | `ConfigureSwitchCertificate`, `GetConfigureSwitchCertificateJobStatus`, `UpdateSwitchSystemPassword`, `BatchResetSwitchFactoryDefault` |
 
@@ -89,9 +89,9 @@ to the mock. Use it only on simulation-only sites.
 ## Limitations
 
 - Job state is in memory and lost on restart. `GetJobStatus` returns
-  `NOT_FOUND` for an unknown job. `GetConfigureSwitchCertificateJobStatus`,
-  `GetFirmwareJobStatus`, and `GetSwitchSystemImageJobStatus` answer
-  `RETURN_CODE_FAILURE` without a completion state. A restart during a reset
+  `NOT_FOUND` for an unknown job. `GetConfigureSwitchCertificateJobStatus` and
+  `GetSwitchSystemImageJobStatus` answer `RETURN_CODE_FAILURE` without a
+  completion state. A restart during a reset
   therefore leaves NICo unable to infer whether that operation completed.
 - Terminal job records keep their actual outcomes and child lists. The
   `[rms_mock]` setting `max_terminal_jobs` defaults to 100,000 in MAT

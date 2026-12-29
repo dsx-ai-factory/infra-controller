@@ -1558,8 +1558,16 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			}
 
 			// Select unallocated Machine for the requested instance type
-			machine, err = common.GetUnallocatedMachineForInstanceType(ctx, logger, tx, cih.dbSession, instanceType, &apiRequest)
+			var placementVpc *cdbm.Vpc
+			if apiRequest.AutoNetwork {
+				placementVpc = vpc
+			}
+			machine, err = common.GetUnallocatedMachineForInstanceType(ctx, logger, tx, cih.dbSession, instanceType, &apiRequest, placementVpc)
 			if err != nil {
+				var apiErr *cutil.APIError
+				if errors.As(err, &apiErr) {
+					return apiErr
+				}
 				var ibSelErr *common.InfiniBandMachineSelectionError
 				if errors.As(err, &ibSelErr) {
 					return cutil.NewAPIError(http.StatusBadRequest, ibSelErr.Error(), ibSelErr.ValidationError())
@@ -1601,7 +1609,10 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			var ibCaps []cdbm.MachineCapability
 
 			if instanceTypeID != nil {
-				ibCaps, ibCapCount, err = mcDAO.GetAll(ctx, nil, nil, []uuid.UUID{*instanceTypeID}, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+				ibCaps, ibCapCount, err = mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+					InstanceTypeIDs: []uuid.UUID{*instanceTypeID},
+					CapabilityType:  cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand),
+				}, cdbp.PageInput{}, nil)
 				if err != nil {
 					logger.Error().Err(err).Msg("error retrieving Machine Capabilities from DB for Instance Type")
 					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve InfiniBand Capabilities for Instance Type, DB error", nil)
@@ -1610,7 +1621,10 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 
 			// If Instance Type does not have InfiniBand Capability, get capabilities from Machine
 			if ibCapCount == 0 {
-				ibCaps, ibCapCount, err = mcDAO.GetAll(ctx, nil, []string{machine.ID}, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+				ibCaps, ibCapCount, err = mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+					MachineIDs:     []string{machine.ID},
+					CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand),
+				}, cdbp.PageInput{}, nil)
 				if err != nil {
 					logger.Error().Err(err).Msg("error retrieving Machine Capabilities from DB for Machine")
 					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve InfiniBand Capabilities for Machine, DB error", nil)
@@ -1687,7 +1701,11 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			var dpuNetworkCaps []cdbm.MachineCapability
 
 			if instanceTypeID != nil {
-				dpuNetworkCaps, dpuNetworkCapCount, err = mcDAO.GetAll(ctx, nil, nil, []uuid.UUID{*instanceTypeID}, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeNetwork), nil, nil, nil, nil, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeDPU), nil, nil, nil, nil, nil)
+				dpuNetworkCaps, dpuNetworkCapCount, err = mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+					InstanceTypeIDs: []uuid.UUID{*instanceTypeID},
+					CapabilityType:  cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeNetwork),
+					DeviceType:      cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeDPU),
+				}, cdbp.PageInput{}, nil)
 				if err != nil {
 					logger.Error().Err(err).Msg("error retrieving Machine Capabilities from DB for Instance Type")
 					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve DPU aware Network Capabilities for Instance Type, DB error", nil)
@@ -1695,7 +1713,11 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			}
 
 			if dpuNetworkCapCount == 0 {
-				dpuNetworkCaps, dpuNetworkCapCount, err = mcDAO.GetAll(ctx, nil, []string{machine.ID}, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeNetwork), nil, nil, nil, nil, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeDPU), nil, nil, nil, nil, nil)
+				dpuNetworkCaps, dpuNetworkCapCount, err = mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+					MachineIDs:     []string{machine.ID},
+					CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeNetwork),
+					DeviceType:     cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeDPU),
+				}, cdbp.PageInput{}, nil)
 				if err != nil {
 					logger.Error().Err(err).Msg("error retrieving Machine Capabilities from DB for Machine")
 					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve DPU aware Network Capabilities for Machine, DB error", nil)
@@ -1741,34 +1763,35 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			}
 		}
 
-		var nvlCaps []cdbm.MachineCapability
-		var nvlCapCount int
-
-		// Fetch GPU Capabilities from Instance Type or Machine
-		if instanceTypeID != nil {
-			nvlCaps, nvlCapCount, err = mcDAO.GetAll(ctx, nil, nil, []uuid.UUID{*instanceTypeID}, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU), nil, nil, nil, nil, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink), nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
-			if err != nil {
-				logger.Error().Err(err).Msg("error retrieving GPU Machine Capabilities from DB for Instance Type")
-				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Instance Type, DB error", nil)
-			}
-		}
-
-		if nvlCapCount == 0 {
-			nvlCaps, nvlCapCount, err = mcDAO.GetAll(ctx, nil, []string{machine.ID}, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU), nil, nil, nil, nil, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink), nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
-			if err != nil {
-				logger.Error().Err(err).Msg("error retrieving GPU Machine Capabilities from DB for Machine")
-				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Machine, DB error", nil)
-			}
+		nvlCapFilter := cdbm.MachineCapabilityFilterInput{
+			CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU),
+			DeviceType:     cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink),
 		}
 
 		var dbnvlic []cdbm.NVLinkInterface
 
 		if len(apiRequest.NVLinkInterfaces) > 0 {
-			if nvlCapCount == 0 {
-				return cutil.NewAPIError(http.StatusBadRequest, "NVLink Interfaces cannot be specified if Instance Type doesn't have NVLink GPU Capability", nil)
+			// Explicit Interfaces are only permitted if the Instance Type specified in the request guarantees a non-zero
+			// count of NVLink GPUs, or the request targets a specific Machine that has a non-zero count of NVLink GPUs
+			if apiRequest.InstanceTypeID != nil {
+				nvlCapFilter.InstanceTypeIDs = []uuid.UUID{*instanceTypeID}
+			} else {
+				nvlCapFilter.MachineIDs = []string{machine.ID}
 			}
 
-			// Validate NVLink interfaces if Instance Type has GPU Capability
+			var nvlCaps []cdbm.MachineCapability
+			nvlCaps, _, err = mcDAO.GetAll(ctx, tx, nvlCapFilter, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+			if err != nil {
+				logger.Error().Err(err).Msg("error retrieving GPU Machine Capabilities from DB for Instance Type or targeted Machine")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Instance Type or Machine, DB error", nil)
+			}
+
+			if !hasNVLinkGPUCount(nvlCaps) {
+				logger.Warn().Msg("NVLink interfaces specified but neither Instance Type nor targeted Machine guarantees NVLink GPUs")
+				return cutil.NewAPIError(http.StatusBadRequest, "NVLink Interfaces can only be specified if Instance Type or targeted Machine has a non-zero count of NVLink GPUs", nil)
+			}
+
+			// Validate NVLink interfaces against the NVLink GPU capabilities guaranteed by the Instance Type or targeted Machine
 			err = apiRequest.ValidateNVLinkInterfaces(nvlCaps)
 			if err != nil {
 				logger.Error().Err(err).Msg("Failed to validate NVLink interfaces specified in request data")
@@ -1808,15 +1831,19 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 				dbnvlic = append(dbnvlic, cdbm.NVLinkInterface{NVLinkLogicalPartitionID: nvllp.ID, DeviceInstance: nvlifc.DeviceInstance})
 			}
 		} else if defaultNvllpID != nil {
-			// Generate Interfaces for the default NVLink Logical Partition
-			// For a given Machine, all the GPUs should be connected to the same NVLink Logical Partition
-			for _, nvlCap := range nvlCaps {
-				if nvlCap.Count != nil {
-					for deviceInstance := range *nvlCap.Count {
-						dbnvlic = append(dbnvlic, cdbm.NVLinkInterface{NVLinkLogicalPartitionID: *defaultNvllpID, Device: cutil.GetPtr(nvlCap.Name), DeviceInstance: deviceInstance})
-					}
-				}
+			// Generate Interfaces for the default NVLink Logical Partition from the selected Machine's capabilities.
+			// Instance Type capabilities don't always cover every NVLink GPU on the Machine, and for a given
+			// Machine, all the GPUs should be connected to the same NVLink Logical Partition
+			nvlCapFilter.MachineIDs = []string{machine.ID}
+
+			var machineNvlCaps []cdbm.MachineCapability
+			machineNvlCaps, _, err = mcDAO.GetAll(ctx, tx, nvlCapFilter, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+			if err != nil {
+				logger.Error().Err(err).Msg("error retrieving GPU Machine Capabilities from DB for Machine")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Machine, DB error", nil)
 			}
+
+			dbnvlic = defaultNVLinkInterfaces(machineNvlCaps, *defaultNvllpID)
 		}
 
 		if cih.cfg.GetDPSEnabled() && vpc.PowerResourceGroup != nil {
@@ -2821,7 +2848,9 @@ func (uih UpdateInstanceHandler) buildInstanceUpdateRequestOsConfig(c echo.Conte
 			}, osID, nil
 		case cdbm.OperatingSystemTypeImage:
 			return &corev1.InstanceOperatingSystemConfig{
-				PhoneHomeEnabled: phoneHomeEnabled,
+				// Only a flag set directly on the Site can be true for an Image Operating System.
+				RunProvisioningInstructionsOnEveryBoot: alwaysBootWithCustomIpxe,
+				PhoneHomeEnabled:                       phoneHomeEnabled,
 				Variant: &corev1.InstanceOperatingSystemConfig_OsImageId{
 					OsImageId: &corev1.UUID{
 						Value: os.ID.String(),
@@ -2842,6 +2871,31 @@ func (uih UpdateInstanceHandler) buildInstanceUpdateRequestOsConfig(c echo.Conte
 		},
 		UserData: userData,
 	}, osID, nil
+}
+
+// hasNVLinkGPUCount reports whether the capabilities say how many NVLink GPUs to configure.
+// An Instance Type capability without a count matches Machines with any number of GPUs.
+func hasNVLinkGPUCount(nvlCaps []cdbm.MachineCapability) bool {
+	for _, nvlCap := range nvlCaps {
+		if nvlCap.Count != nil && *nvlCap.Count > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultNVLinkInterfaces(nvlCaps []cdbm.MachineCapability, defaultNvllpID uuid.UUID) []cdbm.NVLinkInterface {
+	var nvlifcs []cdbm.NVLinkInterface
+	for _, nvlCap := range nvlCaps {
+		if nvlCap.Count == nil {
+			continue
+		}
+		// Core identifies a GPU by its index across the whole Machine, so numbering continues across capabilities
+		for range *nvlCap.Count {
+			nvlifcs = append(nvlifcs, cdbm.NVLinkInterface{NVLinkLogicalPartitionID: defaultNvllpID, Device: cutil.GetPtr(nvlCap.Name), DeviceInstance: len(nvlifcs)})
+		}
+	}
+	return nvlifcs
 }
 
 func hasCurrentNVLinkBindings(rows []cdbm.NVLinkInterface) bool {
@@ -3538,7 +3592,11 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		var dpuNetworkCaps []cdbm.MachineCapability
 		var dpuNetworkCapCount int
 		if instance.InstanceTypeID != nil {
-			dpuNetworkCaps, dpuNetworkCapCount, err = mcDAO.GetAll(ctx, nil, nil, []uuid.UUID{*instance.InstanceTypeID}, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeNetwork), nil, nil, nil, nil, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeDPU), nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+			dpuNetworkCaps, dpuNetworkCapCount, err = mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+				InstanceTypeIDs: []uuid.UUID{*instance.InstanceTypeID},
+				CapabilityType:  cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeNetwork),
+				DeviceType:      cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeDPU),
+			}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 			if err != nil {
 				logger.Error().Err(err).Msg("error retrieving Machine Capabilities from DB for Instance Type")
 				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve DPU aware Network Capabilities for Instance Type", nil)
@@ -3546,7 +3604,11 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		}
 
 		if dpuNetworkCapCount == 0 {
-			dpuNetworkCaps, dpuNetworkCapCount, err = mcDAO.GetAll(ctx, nil, []string{machine.ID}, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeNetwork), nil, nil, nil, nil, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeDPU), nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+			dpuNetworkCaps, dpuNetworkCapCount, err = mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+				MachineIDs:     []string{machine.ID},
+				CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeNetwork),
+				DeviceType:     cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeDPU),
+			}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 			if err != nil {
 				logger.Error().Err(err).Msg("error retrieving DPU aware Network Capabilities from DB for Machine")
 				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve DPU aware Network Capabilities for Machine", nil)
@@ -3621,7 +3683,10 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		var ibCaps []cdbm.MachineCapability
 
 		if instance.InstanceTypeID != nil {
-			ibCaps, ibCapCount, err = mcDAO.GetAll(ctx, nil, nil, []uuid.UUID{*instance.InstanceTypeID}, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand), nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+			ibCaps, ibCapCount, err = mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+				InstanceTypeIDs: []uuid.UUID{*instance.InstanceTypeID},
+				CapabilityType:  cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand),
+			}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 			if err != nil {
 				logger.Error().Err(err).Msg("error retrieving InfiniBand Capabilities from DB for Instance Type")
 				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve InfiniBand Capabilities for Instance Type", nil)
@@ -3629,7 +3694,10 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		}
 
 		if ibCapCount == 0 {
-			ibCaps, ibCapCount, err = mcDAO.GetAll(ctx, nil, []string{machine.ID}, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand), nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+			ibCaps, ibCapCount, err = mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+				MachineIDs:     []string{machine.ID},
+				CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand),
+			}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 			if err != nil {
 				logger.Error().Err(err).Msg("error retrieving InfiniBand Capabilities from DB for Machine")
 				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve InfiniBand Capabilities for Machine", nil)
@@ -3778,34 +3846,23 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 		}
 	}
 
-	// Validate NVLink interfaces if Instance Type has NVLink (GPU) Capability
+	// Validate NVLink interfaces based on the NVLink GPU capabilities of the machine
 	if len(apiRequest.NVLinkInterfaces) > 0 {
-		var nvlCapCount int
-		var nvlCaps []cdbm.MachineCapability
-
-		if instance.InstanceTypeID != nil {
-			// Try to get GPU capabilities from Instance Type first
-			nvlCaps, nvlCapCount, err = mcDAO.GetAll(ctx, nil, nil, []uuid.UUID{*instance.InstanceTypeID}, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU), nil, nil, nil, nil, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink), nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
-			if err != nil {
-				logger.Error().Err(err).Msg("error retrieving GPU Machine Capabilities from DB for Instance Type")
-				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Instance Type", nil)
-			}
+		nvlCaps, _, err := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+			MachineIDs:     []string{machine.ID},
+			CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU),
+			DeviceType:     cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink),
+		}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+		if err != nil {
+			logger.Error().Err(err).Msg("error retrieving GPU Machine Capabilities from DB for Instance's Machine")
+			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Instance's Machine", nil)
 		}
 
-		// If Instance was not created using Instance Type, or Instance Type does not have NVLink  Capability, get capabilities from Machine
-		if nvlCapCount == 0 {
-			nvlCaps, nvlCapCount, err = mcDAO.GetAll(ctx, nil, []string{machine.ID}, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU), nil, nil, nil, nil, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink), nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
-			if err != nil {
-				logger.Error().Err(err).Msg("error retrieving GPU Machine Capabilities from DB for Instance's Machine")
-				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for Instance's Machine", nil)
-			}
+		if !hasNVLinkGPUCount(nvlCaps) {
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "NVLink interfaces cannot be specified if Instance's Machine doesn't have NVLink GPU Capability", nil)
 		}
 
-		if nvlCapCount == 0 {
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "NVLink interfaces cannot be specified if Instance Type or Machine doesn't have NVLink GPU Capability", nil)
-		}
-
-		// Validate NVLink interfaces if Instance Type has GPU Capability
+		// Validate NVLink interfaces based on the NVLink GPU capabilities of the machine
 		err = apiRequest.ValidateNVLinkInterfaces(nvlCaps)
 		if err != nil {
 			logger.Error().Msgf("NVLink interfaces validation failed: %s", err)

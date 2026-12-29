@@ -26,7 +26,7 @@ use carbide_host_support::bootstrap_ca::BootstrapCaSource;
 use carbide_ib_fabric::config::IbFabricDefinition;
 use carbide_machine_controller::config::{
     BomValidationConfig, FirmwareGlobal, MachineStateControllerConfig, MachineValidationConfig,
-    PowerManagerOptions,
+    PlatformProfileType, PlatformProfiles, PowerManagerOptions,
 };
 use carbide_nvlink_manager::config::NvLinkConfig;
 use carbide_rack_controller::config::RmsConfig;
@@ -223,6 +223,7 @@ pub fn get() -> CarbideConfig {
         allow_insecure_discovery: true,
         scout_boot_interface_correction_enabled: false,
         maintenance_end_boot_config_recheck_enabled: false,
+        disable_host_nic_option_rom: false,
         initial_domain_name: Some("test.com".to_string()),
         sitename: Some("testsite".to_string()),
         initial_dpu_agent_upgrade_policy: None,
@@ -255,6 +256,7 @@ pub fn get() -> CarbideConfig {
                 backend: None,
                 remote_pool: None,
                 auth: None,
+                request_timeout: IbFabricDefinition::default_request_timeout(),
                 pkeys: vec![resource_pool::Range {
                     start: "1".to_string(),
                     end: "100".to_string(),
@@ -335,9 +337,9 @@ pub fn get() -> CarbideConfig {
         },
         bypass_rbac: false,
         fnn: None,
-        bios_profiles: HashMap::default(),
-        selected_profile: libredfish::BiosProfileType::Performance,
-        oem_manager_profiles: HashMap::default(),
+        bios_profiles: PlatformProfiles::default(),
+        selected_profile: PlatformProfileType::Performance,
+        oem_manager_profiles: PlatformProfiles::default(),
         bom_validation: BomValidationConfig::default(),
         listen_mode: ListenMode::Tls,
         listen_only: false,

@@ -82,7 +82,7 @@ pub(crate) struct Args {
 
 impl Run for Args {
     async fn run(self, ctx: &mut RuntimeContext) -> CarbideCliResult<()> {
-        let read_timeout = ctx.config.page_read_timeout();
+        let read_timeout = ctx.config.rpc_timeout();
         let mut ids = if self.machine_ids.is_empty() {
             timeout(
                 read_timeout,

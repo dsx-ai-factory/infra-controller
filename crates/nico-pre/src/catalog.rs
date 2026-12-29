@@ -108,13 +108,37 @@ mod tests {
         );
     }
 
+    /// How many times `id` appears in `text` as a whole id: one that continues (`fabric.dhcp.relay`
+    /// inside `fabric.dhcp.relay-path` or `fabric.dhcp.relay.x`) is another id.
+    fn mentions(text: &str, id: &str) -> usize {
+        text.match_indices(id)
+            .filter(|(at, _)| {
+                let mut rest = text[at + id.len()..].chars();
+                match rest.next() {
+                    Some(c) if c.is_alphanumeric() || c == '-' || c == '_' => false,
+                    Some('.') => !rest.next().is_some_and(char::is_alphanumeric),
+                    _ => true,
+                }
+            })
+            .count()
+    }
+
     #[test]
     fn text_lists_every_check_once() {
         let t = text();
         for cl in Checklist::ALL {
             for c in cl.checks() {
-                assert_eq!(t.matches(c.id).count(), 1, "{} in the text catalogue", c.id);
+                assert_eq!(mentions(&t, c.id), 1, "{} in the text catalogue", c.id);
             }
         }
+    }
+
+    /// An id that another id starts with is counted by itself: `fabric.dhcp.relay` is not also
+    /// found in `fabric.dhcp.relay-path`.
+    #[test]
+    fn a_longer_id_is_not_a_mention_of_a_shorter_one() {
+        let t = "fabric.dhcp.relay-path\nfabric.dhcp.relay\nfabric.dhcp.relay.\nsee fabric.dhcp.relay.x";
+        assert_eq!(mentions(t, "fabric.dhcp.relay"), 2);
+        assert_eq!(mentions(t, "fabric.dhcp.relay-path"), 1);
     }
 }

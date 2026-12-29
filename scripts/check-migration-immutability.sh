@@ -36,12 +36,13 @@ git diff --no-renames --diff-filter=MDTUXB --name-only -z \
 	"${base_revision}...HEAD" \
 	-- \
 	':(top,glob)crates/api-db/migrations/**' \
-	':(top,glob)crates/api-db/migrations.*/**' >"${changed_migrations}"
+	':(top,glob)crates/api-db/migrations.*/**' \
+	':(top,glob)crates/resource-pool-postgres/migrations/**' >"${changed_migrations}"
 
 failed=0
 
 while IFS= read -r -d '' migration_file; do
-	message="Core database migration ${migration_file} already exists in ${base_revision}; add a new migration instead."
+	message="Database migration ${migration_file} already exists in ${base_revision}; add a new migration instead."
 	printf '::error title=Existing migration changed::%s\n' \
 		"$(escape_workflow_data "${message}")"
 	failed=1

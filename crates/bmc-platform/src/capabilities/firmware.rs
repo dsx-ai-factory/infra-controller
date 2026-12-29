@@ -23,6 +23,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use nv_redfish::core::{Bmc, DataStream, UploadReader};
 use nv_redfish::schema::software_inventory::SoftwareInventory;
+use serde_json::Value;
 use tokio::fs::File;
 use tokio_util::compat::TokioAsyncReadCompatExt as _;
 
@@ -117,11 +118,31 @@ pub trait Firmware<B: Bmc>: Send + Sync {
     /// operation and returns `self`.
     fn standard(&self) -> &dyn Firmware<B>;
 
+    /// Every firmware inventory entry, with versions as the BMC reports them;
+    /// only [`Self::inventory_member`] normalizes them.
     async fn inventory(
         &self,
         cx: &OpCx<'_, B>,
     ) -> Result<Vec<Arc<SoftwareInventory>>, PlatformError> {
         self.standard().inventory(cx).await
+    }
+
+    /// The update service's firmware inventory collection as the BMC sent
+    /// it, including its count and continuation annotations, so a caller can
+    /// check it is complete before reading members with
+    /// [`Self::inventory_member`].
+    async fn inventory_collection(&self, cx: &OpCx<'_, B>) -> Result<Value, PlatformError> {
+        self.standard().inventory_collection(cx).await
+    }
+
+    /// The firmware inventory entry at `member`, a link its collection lists,
+    /// with the version normalized as the platform requires.
+    async fn inventory_member(
+        &self,
+        cx: &OpCx<'_, B>,
+        member: &str,
+    ) -> Result<Arc<SoftwareInventory>, PlatformError> {
+        self.standard().inventory_member(cx, member).await
     }
 
     async fn multipart_update(

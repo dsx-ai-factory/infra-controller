@@ -1084,13 +1084,16 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 				// NICo will report memory even when it can't determine the capacity.
 				// This is slightly different from Cloud originally, which would track UNKNOWN name but skip unknown capacity.
 				mcDAO := cdbm.NewMachineCapabilityDAO(mm.dbSession)
-				mc1s, mc1Total, serr := mcDAO.GetAll(tt.args.ctx, nil, []string{um1.ID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+				mc1s, mc1Total, serr := mcDAO.GetAll(tt.args.ctx, nil, cdbm.MachineCapabilityFilterInput{MachineIDs: []string{um1.ID}}, cdbp.PageInput{}, nil)
 				assert.Nil(t, serr)
 				assert.Equal(t, 14, mc1Total)
 
 				// Verify reported DPU count is correct
 				if tt.args.isDPUCountReported != nil && *tt.args.isDPUCountReported {
-					mctd1s, mctd1Total, mtdserr := mcDAO.GetAll(tt.args.ctx, nil, []string{um1.ID}, nil, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeDPU), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+					mctd1s, mctd1Total, mtdserr := mcDAO.GetAll(tt.args.ctx, nil, cdbm.MachineCapabilityFilterInput{
+						MachineIDs:     []string{um1.ID},
+						CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeDPU),
+					}, cdbp.PageInput{}, nil)
 					assert.Nil(t, mtdserr)
 					if mctd1Total > 0 {
 						assert.Equal(t, *mctd1s[0].Count, 2)
@@ -1314,7 +1317,7 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 			}
 
 			if tt.args.updatedCapabilitiesMachineID != nil {
-				mcs, _, serr := mcDAO.GetAll(tt.args.ctx, nil, []string{*tt.args.updatedCapabilitiesMachineID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+				mcs, _, serr := mcDAO.GetAll(tt.args.ctx, nil, cdbm.MachineCapabilityFilterInput{MachineIDs: []string{*tt.args.updatedCapabilitiesMachineID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 				assert.Nil(t, serr)
 
 				for _, mc := range mcs {
@@ -1791,7 +1794,7 @@ func TestManageMachine_UpdateMachinesInDB(t *testing.T) {
 				manager := NewManageMachine(dbSession, nil)
 				require.NoError(t, manager.UpdateMachinesInDB(ctx, capabilitySite.ID.String(), inventory))
 
-				capabilities, _, readErr := mcDAO.GetAll(ctx, nil, []string{machine.ID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+				capabilities, _, readErr := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{MachineIDs: []string{machine.ID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 				require.NoError(t, readErr)
 				require.Len(t, capabilities, len(tc.wantCounts))
 				for _, capability := range capabilities {

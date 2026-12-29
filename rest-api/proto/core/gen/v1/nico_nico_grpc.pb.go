@@ -440,6 +440,8 @@ const (
 	Forge_GetTenantNicFirmwareConfig_FullMethodName                         = "/forge.Forge/GetTenantNicFirmwareConfig"
 	Forge_SetTenantNicFirmwareConfig_FullMethodName                         = "/forge.Forge/SetTenantNicFirmwareConfig"
 	Forge_GetDesiredNicFirmware_FullMethodName                              = "/forge.Forge/GetDesiredNicFirmware"
+	Forge_RequestNicFirmwareUpdate_FullMethodName                           = "/forge.Forge/RequestNicFirmwareUpdate"
+	Forge_GetNicFirmwareUpdateStatus_FullMethodName                         = "/forge.Forge/GetNicFirmwareUpdateStatus"
 	Forge_CreateSku_FullMethodName                                          = "/forge.Forge/CreateSku"
 	Forge_GenerateSkuFromMachine_FullMethodName                             = "/forge.Forge/GenerateSkuFromMachine"
 	Forge_VerifySkuForMachine_FullMethodName                                = "/forge.Forge/VerifySkuForMachine"
@@ -560,6 +562,8 @@ const (
 	Forge_UpdateNVLinkLogicalPartition_FullMethodName                       = "/forge.Forge/UpdateNVLinkLogicalPartition"
 	Forge_DeleteNVLinkLogicalPartition_FullMethodName                       = "/forge.Forge/DeleteNVLinkLogicalPartition"
 	Forge_NVLinkLogicalPartitionsForTenant_FullMethodName                   = "/forge.Forge/NVLinkLogicalPartitionsForTenant"
+	Forge_SetNVLinkLogicalPartitionMulticastGroupsLimit_FullMethodName      = "/forge.Forge/SetNVLinkLogicalPartitionMulticastGroupsLimit"
+	Forge_RecreateNVLinkPartition_FullMethodName                            = "/forge.Forge/RecreateNVLinkPartition"
 	Forge_GetMachinePositionInfo_FullMethodName                             = "/forge.Forge/GetMachinePositionInfo"
 	Forge_NmxcBrowse_FullMethodName                                         = "/forge.Forge/NmxcBrowse"
 	Forge_ModifyDPFState_FullMethodName                                     = "/forge.Forge/ModifyDPFState"
@@ -1031,12 +1035,17 @@ type ForgeClient interface {
 	// step. A new request from Failed starts again at SuppressingSiteExplorer.
 	DecommissionManagedHost(ctx context.Context, in *DecommissionManagedHostRequest, opts ...grpc.CallOption) (*DecommissionManagedHostResponse, error)
 	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
-	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;
+	// Any saved provider binding makes the whole call fail with FailedPrecondition;
 	// use AdminInspectResourcePools to inspect every backend.
 	AdminListResourcePools(ctx context.Context, in *ListResourcePoolsRequest, opts ...grpc.CallOption) (*ResourcePools, error)
 	// Inspects local and remote pools without treating unknown capacity as zero.
 	AdminInspectResourcePools(ctx context.Context, in *InspectResourcePoolsRequest, opts ...grpc.CallOption) (*InspectResourcePoolsResponse, error)
-	// Add capacity to a resource pool.
+	// Integrated growth adds inventory. Provider growth extends eligibility without
+	// adding provider inventory; only eligible values present there can be allocated.
+	// PostgreSQL provider inventory is immutable after installation, so provision
+	// the full intended inventory up front. A request containing any provider pool
+	// must contain exactly one pool; otherwise it returns FailedPrecondition.
+	//
 	// Adding IPv6 loopback capacity commits the pool before DPU backfill.
 	// Backfill makes up to three fresh attempts per DPU. If the reported failure
 	// is lock contention, the call returns Unavailable. Exhausted capacity returns
@@ -1474,7 +1483,8 @@ type ForgeClient interface {
 	OnDemandMachineValidation(ctx context.Context, in *MachineValidationOnDemandRequest, opts ...grpc.CallOption) (*MachineValidationOnDemandResponse, error)
 	// On-demand rack maintenance (full rack or partial)
 	OnDemandRackMaintenance(ctx context.Context, in *RackMaintenanceOnDemandRequest, opts ...grpc.CallOption) (*RackMaintenanceOnDemandResponse, error)
-	// Terminate active rack maintenance and transition the rack to Error.
+	// Terminate active maintenance of the rack's NVLink Domain and transition the
+	// Domain to Error.
 	TerminateRackMaintenance(ctx context.Context, in *RackMaintenanceTerminateRequest, opts ...grpc.CallOption) (*RackMaintenanceTerminateResponse, error)
 	// TPM CA certs Management
 	//rpc TpmDeleteCaCert(TpmCaCertDetails) returns (google.protobuf.Empty);
@@ -1519,6 +1529,10 @@ type ForgeClient interface {
 	SetTenantNicFirmwareConfig(ctx context.Context, in *SetTenantNicFirmwareConfigRequest, opts ...grpc.CallOption) (*SetTenantNicFirmwareConfigResponse, error)
 	// Get desired firmware for each device using stored host observations.
 	GetDesiredNicFirmware(ctx context.Context, in *GetDesiredNicFirmwareRequest, opts ...grpc.CallOption) (*GetDesiredNicFirmwareResponse, error)
+	// Queue the configured NIC firmware for one idle host. Operator access is required.
+	RequestNicFirmwareUpdate(ctx context.Context, in *RequestNicFirmwareUpdateRequest, opts ...grpc.CallOption) (*NicFirmwareUpdateStatus, error)
+	// Read the saved request and host progress without contacting Scout. Operator access is required.
+	GetNicFirmwareUpdateStatus(ctx context.Context, in *GetNicFirmwareUpdateStatusRequest, opts ...grpc.CallOption) (*NicFirmwareUpdateStatus, error)
 	// Create A SKU to be assigned to a machine so the machine hardware can be validated.
 	CreateSku(ctx context.Context, in *SkuList, opts ...grpc.CallOption) (*SkuIdList, error)
 	// Generate a SKU from the hardware inventory of a machine.
@@ -1806,6 +1820,15 @@ type ForgeClient interface {
 	DeleteNVLinkLogicalPartition(ctx context.Context, in *NVLinkLogicalPartitionDeletionRequest, opts ...grpc.CallOption) (*NVLinkLogicalPartitionDeletionResult, error)
 	// Find all Logical partitions under a specified tenant
 	NVLinkLogicalPartitionsForTenant(ctx context.Context, in *TenantSearchQuery, opts ...grpc.CallOption) (*NVLinkLogicalPartitionList, error)
+	// Set or clear a logical partition's multicast groups limit override on one
+	// rack, or for hosts without a rack, one GPU chassis. Admin only. Applies when
+	// each physical partition is next created; running NMX-C partitions keep their
+	// limit, including when hosts from another rack or chassis join them later.
+	SetNVLinkLogicalPartitionMulticastGroupsLimit(ctx context.Context, in *SetNVLinkLogicalPartitionMulticastGroupsLimitRequest, opts ...grpc.CallOption) (*NVLinkLogicalPartition, error)
+	// Delete a physical partition's record so the partition monitor recreates its
+	// NMX-C partition with the logical partition's current settings. Admin only.
+	// NVLink traffic for the partition's GPUs stops until it is recreated.
+	RecreateNVLinkPartition(ctx context.Context, in *RecreateNVLinkPartitionRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Get position related information for machines
 	GetMachinePositionInfo(ctx context.Context, in *MachinePositionQuery, opts ...grpc.CallOption) (*MachinePositionInfoList, error)
 	NmxcBrowse(ctx context.Context, in *NmxcBrowseRequest, opts ...grpc.CallOption) (*NmxcBrowseResponse, error)
@@ -6129,6 +6152,26 @@ func (c *forgeClient) GetDesiredNicFirmware(ctx context.Context, in *GetDesiredN
 	return out, nil
 }
 
+func (c *forgeClient) RequestNicFirmwareUpdate(ctx context.Context, in *RequestNicFirmwareUpdateRequest, opts ...grpc.CallOption) (*NicFirmwareUpdateStatus, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NicFirmwareUpdateStatus)
+	err := c.cc.Invoke(ctx, Forge_RequestNicFirmwareUpdate_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetNicFirmwareUpdateStatus(ctx context.Context, in *GetNicFirmwareUpdateStatusRequest, opts ...grpc.CallOption) (*NicFirmwareUpdateStatus, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NicFirmwareUpdateStatus)
+	err := c.cc.Invoke(ctx, Forge_GetNicFirmwareUpdateStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) CreateSku(ctx context.Context, in *SkuList, opts ...grpc.CallOption) (*SkuIdList, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SkuIdList)
@@ -7332,6 +7375,26 @@ func (c *forgeClient) NVLinkLogicalPartitionsForTenant(ctx context.Context, in *
 	return out, nil
 }
 
+func (c *forgeClient) SetNVLinkLogicalPartitionMulticastGroupsLimit(ctx context.Context, in *SetNVLinkLogicalPartitionMulticastGroupsLimitRequest, opts ...grpc.CallOption) (*NVLinkLogicalPartition, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NVLinkLogicalPartition)
+	err := c.cc.Invoke(ctx, Forge_SetNVLinkLogicalPartitionMulticastGroupsLimit_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) RecreateNVLinkPartition(ctx context.Context, in *RecreateNVLinkPartitionRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Forge_RecreateNVLinkPartition_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) GetMachinePositionInfo(ctx context.Context, in *MachinePositionQuery, opts ...grpc.CallOption) (*MachinePositionInfoList, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(MachinePositionInfoList)
@@ -8134,12 +8197,17 @@ type ForgeServer interface {
 	// step. A new request from Failed starts again at SuppressingSiteExplorer.
 	DecommissionManagedHost(context.Context, *DecommissionManagedHostRequest) (*DecommissionManagedHostResponse, error)
 	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
-	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;
+	// Any saved provider binding makes the whole call fail with FailedPrecondition;
 	// use AdminInspectResourcePools to inspect every backend.
 	AdminListResourcePools(context.Context, *ListResourcePoolsRequest) (*ResourcePools, error)
 	// Inspects local and remote pools without treating unknown capacity as zero.
 	AdminInspectResourcePools(context.Context, *InspectResourcePoolsRequest) (*InspectResourcePoolsResponse, error)
-	// Add capacity to a resource pool.
+	// Integrated growth adds inventory. Provider growth extends eligibility without
+	// adding provider inventory; only eligible values present there can be allocated.
+	// PostgreSQL provider inventory is immutable after installation, so provision
+	// the full intended inventory up front. A request containing any provider pool
+	// must contain exactly one pool; otherwise it returns FailedPrecondition.
+	//
 	// Adding IPv6 loopback capacity commits the pool before DPU backfill.
 	// Backfill makes up to three fresh attempts per DPU. If the reported failure
 	// is lock contention, the call returns Unavailable. Exhausted capacity returns
@@ -8577,7 +8645,8 @@ type ForgeServer interface {
 	OnDemandMachineValidation(context.Context, *MachineValidationOnDemandRequest) (*MachineValidationOnDemandResponse, error)
 	// On-demand rack maintenance (full rack or partial)
 	OnDemandRackMaintenance(context.Context, *RackMaintenanceOnDemandRequest) (*RackMaintenanceOnDemandResponse, error)
-	// Terminate active rack maintenance and transition the rack to Error.
+	// Terminate active maintenance of the rack's NVLink Domain and transition the
+	// Domain to Error.
 	TerminateRackMaintenance(context.Context, *RackMaintenanceTerminateRequest) (*RackMaintenanceTerminateResponse, error)
 	// TPM CA certs Management
 	//rpc TpmDeleteCaCert(TpmCaCertDetails) returns (google.protobuf.Empty);
@@ -8622,6 +8691,10 @@ type ForgeServer interface {
 	SetTenantNicFirmwareConfig(context.Context, *SetTenantNicFirmwareConfigRequest) (*SetTenantNicFirmwareConfigResponse, error)
 	// Get desired firmware for each device using stored host observations.
 	GetDesiredNicFirmware(context.Context, *GetDesiredNicFirmwareRequest) (*GetDesiredNicFirmwareResponse, error)
+	// Queue the configured NIC firmware for one idle host. Operator access is required.
+	RequestNicFirmwareUpdate(context.Context, *RequestNicFirmwareUpdateRequest) (*NicFirmwareUpdateStatus, error)
+	// Read the saved request and host progress without contacting Scout. Operator access is required.
+	GetNicFirmwareUpdateStatus(context.Context, *GetNicFirmwareUpdateStatusRequest) (*NicFirmwareUpdateStatus, error)
 	// Create A SKU to be assigned to a machine so the machine hardware can be validated.
 	CreateSku(context.Context, *SkuList) (*SkuIdList, error)
 	// Generate a SKU from the hardware inventory of a machine.
@@ -8909,6 +8982,15 @@ type ForgeServer interface {
 	DeleteNVLinkLogicalPartition(context.Context, *NVLinkLogicalPartitionDeletionRequest) (*NVLinkLogicalPartitionDeletionResult, error)
 	// Find all Logical partitions under a specified tenant
 	NVLinkLogicalPartitionsForTenant(context.Context, *TenantSearchQuery) (*NVLinkLogicalPartitionList, error)
+	// Set or clear a logical partition's multicast groups limit override on one
+	// rack, or for hosts without a rack, one GPU chassis. Admin only. Applies when
+	// each physical partition is next created; running NMX-C partitions keep their
+	// limit, including when hosts from another rack or chassis join them later.
+	SetNVLinkLogicalPartitionMulticastGroupsLimit(context.Context, *SetNVLinkLogicalPartitionMulticastGroupsLimitRequest) (*NVLinkLogicalPartition, error)
+	// Delete a physical partition's record so the partition monitor recreates its
+	// NMX-C partition with the logical partition's current settings. Admin only.
+	// NVLink traffic for the partition's GPUs stops until it is recreated.
+	RecreateNVLinkPartition(context.Context, *RecreateNVLinkPartitionRequest) (*emptypb.Empty, error)
 	// Get position related information for machines
 	GetMachinePositionInfo(context.Context, *MachinePositionQuery) (*MachinePositionInfoList, error)
 	NmxcBrowse(context.Context, *NmxcBrowseRequest) (*NmxcBrowseResponse, error)
@@ -10295,6 +10377,12 @@ func (UnimplementedForgeServer) SetTenantNicFirmwareConfig(context.Context, *Set
 func (UnimplementedForgeServer) GetDesiredNicFirmware(context.Context, *GetDesiredNicFirmwareRequest) (*GetDesiredNicFirmwareResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetDesiredNicFirmware not implemented")
 }
+func (UnimplementedForgeServer) RequestNicFirmwareUpdate(context.Context, *RequestNicFirmwareUpdateRequest) (*NicFirmwareUpdateStatus, error) {
+	return nil, status.Error(codes.Unimplemented, "method RequestNicFirmwareUpdate not implemented")
+}
+func (UnimplementedForgeServer) GetNicFirmwareUpdateStatus(context.Context, *GetNicFirmwareUpdateStatusRequest) (*NicFirmwareUpdateStatus, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetNicFirmwareUpdateStatus not implemented")
+}
 func (UnimplementedForgeServer) CreateSku(context.Context, *SkuList) (*SkuIdList, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateSku not implemented")
 }
@@ -10654,6 +10742,12 @@ func (UnimplementedForgeServer) DeleteNVLinkLogicalPartition(context.Context, *N
 }
 func (UnimplementedForgeServer) NVLinkLogicalPartitionsForTenant(context.Context, *TenantSearchQuery) (*NVLinkLogicalPartitionList, error) {
 	return nil, status.Error(codes.Unimplemented, "method NVLinkLogicalPartitionsForTenant not implemented")
+}
+func (UnimplementedForgeServer) SetNVLinkLogicalPartitionMulticastGroupsLimit(context.Context, *SetNVLinkLogicalPartitionMulticastGroupsLimitRequest) (*NVLinkLogicalPartition, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetNVLinkLogicalPartitionMulticastGroupsLimit not implemented")
+}
+func (UnimplementedForgeServer) RecreateNVLinkPartition(context.Context, *RecreateNVLinkPartitionRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method RecreateNVLinkPartition not implemented")
 }
 func (UnimplementedForgeServer) GetMachinePositionInfo(context.Context, *MachinePositionQuery) (*MachinePositionInfoList, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetMachinePositionInfo not implemented")
@@ -18285,6 +18379,42 @@ func _Forge_GetDesiredNicFirmware_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_RequestNicFirmwareUpdate_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RequestNicFirmwareUpdateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).RequestNicFirmwareUpdate(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_RequestNicFirmwareUpdate_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).RequestNicFirmwareUpdate(ctx, req.(*RequestNicFirmwareUpdateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetNicFirmwareUpdateStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetNicFirmwareUpdateStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetNicFirmwareUpdateStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetNicFirmwareUpdateStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetNicFirmwareUpdateStatus(ctx, req.(*GetNicFirmwareUpdateStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_CreateSku_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SkuList)
 	if err := dec(in); err != nil {
@@ -20430,6 +20560,42 @@ func _Forge_NVLinkLogicalPartitionsForTenant_Handler(srv interface{}, ctx contex
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).NVLinkLogicalPartitionsForTenant(ctx, req.(*TenantSearchQuery))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_SetNVLinkLogicalPartitionMulticastGroupsLimit_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetNVLinkLogicalPartitionMulticastGroupsLimitRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).SetNVLinkLogicalPartitionMulticastGroupsLimit(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_SetNVLinkLogicalPartitionMulticastGroupsLimit_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).SetNVLinkLogicalPartitionMulticastGroupsLimit(ctx, req.(*SetNVLinkLogicalPartitionMulticastGroupsLimitRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_RecreateNVLinkPartition_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RecreateNVLinkPartitionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).RecreateNVLinkPartition(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_RecreateNVLinkPartition_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).RecreateNVLinkPartition(ctx, req.(*RecreateNVLinkPartitionRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -22772,6 +22938,14 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Forge_GetDesiredNicFirmware_Handler,
 		},
 		{
+			MethodName: "RequestNicFirmwareUpdate",
+			Handler:    _Forge_RequestNicFirmwareUpdate_Handler,
+		},
+		{
+			MethodName: "GetNicFirmwareUpdateStatus",
+			Handler:    _Forge_GetNicFirmwareUpdateStatus_Handler,
+		},
+		{
 			MethodName: "CreateSku",
 			Handler:    _Forge_CreateSku_Handler,
 		},
@@ -23246,6 +23420,14 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "NVLinkLogicalPartitionsForTenant",
 			Handler:    _Forge_NVLinkLogicalPartitionsForTenant_Handler,
+		},
+		{
+			MethodName: "SetNVLinkLogicalPartitionMulticastGroupsLimit",
+			Handler:    _Forge_SetNVLinkLogicalPartitionMulticastGroupsLimit_Handler,
+		},
+		{
+			MethodName: "RecreateNVLinkPartition",
+			Handler:    _Forge_RecreateNVLinkPartition_Handler,
 		},
 		{
 			MethodName: "GetMachinePositionInfo",

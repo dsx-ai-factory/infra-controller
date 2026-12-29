@@ -579,6 +579,51 @@ install_vault
 
 
 class PurgeTests(unittest.TestCase):
+    def test_reset_deletes_named_cluster_and_preserves_kubeconfig_files(self):
+        script = (SCRIPT_DIR / "reset-devspace-on-host.sh").read_text()
+        runner = script[script.index("run_as_user() {"):
+                        script.index("\nresolve_docker_root() {")]
+        delete = script[script.index("delete_kind_cluster() {"):
+                        script.index("\nclear_docker_data() {")]
+        cleanup = script[script.index("remove_user_state() {"):
+                         script.index("\nremove_checkout() {")]
+        other_config = "apiVersion: v1\nkind: Config\ncontexts:\n- name: other\n  context: {}\n"
+        empty_config = "apiVersion: v1\nkind: Config\n"
+        for contents in ("", empty_config, empty_config + "preferences: {}\n", other_config):
+            with self.subTest(contents=contents), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                home = root / "user home"
+                config = home / ".kube/config"
+                config.parent.mkdir(parents=True)
+                config.write_text(contents)
+                tilt = config.with_name("kind-nico-tilt.yaml")
+                tilt.write_text(other_config)
+                calls = root / "kind calls"
+                kind = home / ".local/bin/kind"
+                kind.parent.mkdir(parents=True)
+                kind.write_text('#!/bin/sh\n[ "$1" = delete ] || exit 0\n'
+                                'printf "%s\\n" "$KUBECONFIG" "$@" > "$CALL_LOG"\n')
+                kind.chmod(0o755)
+                result = subprocess.run(
+                    ["bash", "-c", """set -euo pipefail
+log() { :; }
+remove_shell_block() { :; }
+runuser() { shift 3; "$@"; }
+id() { printf fixture; }
+""" + runner + delete + cleanup + "\ndelete_kind_cluster\nremove_user_state\n"],
+                    env={**os.environ, "USER_HOME": str(home), "DEV_USER": "fixture",
+                         "KUBECONFIG": str(tilt), "CLUSTER_NAME": "fixture", "CALL_LOG": str(calls)},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(tilt.read_text(), other_config)
+                if contents == other_config:
+                    self.assertEqual(config.read_text(), contents)
+                else:
+                    self.assertFalse(config.exists())
+                self.assertEqual(calls.read_text().splitlines(),
+                                 [str(config), "delete", "cluster", "--name", "fixture"])
+
     def test_reset_stops_before_any_action_when_docker_root_is_unknown(self):
         script = (SCRIPT_DIR / "reset-devspace-on-host.sh").read_text()
         resolve = script[script.index("resolve_docker_root() {"):

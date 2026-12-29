@@ -8,6 +8,7 @@ mod machine;
 mod profile;
 mod site;
 mod tenant;
+mod update;
 
 use clap::Parser;
 
@@ -54,4 +55,7 @@ pub(crate) enum Cmd {
     Machine(machine::Cmd),
     #[command(about = "Show desired NIC firmware and selection diagnostics")]
     Desired(desired::Args),
+    #[dispatch]
+    #[clap(subcommand, about = "Request or inspect an idle NIC firmware update")]
+    Update(update::Cmd),
 }

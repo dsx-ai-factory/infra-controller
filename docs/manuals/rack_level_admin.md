@@ -20,7 +20,9 @@ Rack-level administration does not require one fixed backend stack. NICo Core
 must be configured with a component-manager backend for each role being managed:
 
 - [RMS](../configuration/rms.md) can provide compute, switch,
-  and power-shelf management.
+  and power-shelf management. NVSwitch ingestion and NMX-C configuration need
+  the `rms` switch backend; refer to
+  [NVSwitch and NVLink Requirements](../architecture/backends/rms.md#nvswitch-and-nvlink-requirements).
 - An externally managed NSM is required only when the switch backend is set to
   `nsm`.
 - An externally managed PSM is required only when the power-shelf backend is
@@ -56,7 +58,7 @@ The end-to-end service path for NICo rack-level administration goes in the follo
 - **Backend**: Previously, NICo Core accessed machines directly via BMC. With rack-scale systems, we now have more types of component HW (compute, switch, and powershelf), as well as more ways to access these components (BMC and NVUE). The complexity of these HW access and management operations are now moved out of NICo Core into the backend for NICo. NICo backend is an extensible interface for different types of hardware to be plugged into and managed by NICo.
 
 NICo Core supports NVSwitch Manager (NSM) and PowerShelf Manager (PSM)
-backends for switch and power-shelf access. NVIDIA Rack Manager Service (RMS)
+backends for switch and power-shelf access. NVIDIA Rack Management Service (RMS)
 can serve compute, switch, and power-shelf roles and provides rack-level power
 and firmware operations. Refer to
 [RMS Configuration](../configuration/rms.md)
@@ -105,10 +107,10 @@ The expected inventory often contains the following information:
 After NICo imports the expected inventory, it goes through the following workflow to discover and ingest the trays and bring up the rack and NVLink domain.
 
 1. NICo discovers compute, switch, and powershelf trays via DHCP requests.
-2. NICo explores these trays and ingest them for management.
-3. The site administrator tells NICo to start the rack bringup.
-4. NICo starts rack ingestion when the discovered and ready switch counts meet the rack profile minimum. Missing compute or powershelf trays remain visible in rack health without blocking ingestion. NICo then updates firmware and performs the configured bringup operations. See the [rack state machine](../architecture/state_machines/rackstatemachine.md#discovering-r_discovering) for the transition contract.
-5. After maintenance and rack validation complete, the rack is considered *ready*. Missing trays continue to raise rack health alerts.
+1. NICo explores these trays and ingest them for management.
+1. The site administrator tells NICo to start the rack bringup.
+1. The rack becomes *ready* when its discovered and ready switch counts meet the rack profile minimum. Missing compute or powershelf trays remain visible in rack health without blocking this. See the [rack state machine](../architecture/state_machines/rackstatemachine.md#discovering-r_discovering) for the transition contract.
+1. The rack's NVLink Domain starts ingestion when every declared Domain tray is discovered and every declared switch is ready. It then updates firmware and performs the configured bringup operations, and becomes *ready*. See the [NVLink Domain state machine](../architecture/state_machines/nvlink_domain.md#discovering). Missing trays continue to raise rack health alerts.
 
 </Step>
 
@@ -135,16 +137,16 @@ for supported states, AC power-cycle limitations, and task monitoring.
 **Sample Rack Power On Sequence:**
 
 1. Power on power shelves.
-2. Wait for all compute and switch trays to show up in NICo (via DHCP and BMC exploration).
-3. [Future, **Configurable**] Perform leakage detections on all trays in the rack which are liquid cooled. If any leakage is detected, pause (or cancel) the operation.
-4. Power on the switch tray hosts.
-5. Power on the compute tray hosts.
+1. Wait for all compute and switch trays to show up in NICo (via DHCP and BMC exploration).
+1. [Future, **Configurable**] Perform leakage detections on all trays in the rack which are liquid cooled. If any leakage is detected, pause (or cancel) the operation.
+1. Power on the switch tray hosts.
+1. Power on the compute tray hosts.
 
 **Sample Rack Power Off Sequence**
 
 1. Power off the compute tray hosts and wait for all to be off.
-2. Power off the switch tray hosts and wait for all to be off.
-3. Power off the power shelves and wait for all to be off.
+1. Power off the switch tray hosts and wait for all to be off.
+1. Power off the power shelves and wait for all to be off.
 
 </Step>
 
@@ -183,6 +185,106 @@ not prove inventory freshness or expected-inventory completeness; use
 validation to investigate missing hardware. Details do not require
 `includeComponents=true`.
 
+### Read Installed and Expected Firmware
+
+Use the tray read to check a compute tray, NVLink switch, or power shelf.
+Use the rack read to see which members reported firmware and which trays an
+outstanding firmware task selected. Both reads are passive.
+
+Configure `nicocli` with the owning Infrastructure Provider organization in
+`api.org` and use Provider Admin credentials for that organization. The site
+must have Flow enabled. See [CLI configuration](nicocli-reference.md#configuration)
+and [authentication](nicocli-reference.md#authentication).
+
+Set the following variables from inventory before running the commands.
+
+- `SITE_ID` is the site's UUID, the `id` in the [site list](api:GET/v2/org/:org/nico/site).
+- `TRAY_ID` is the component's `id` or its BMC or PMC MAC address from
+  `bmcs[].macAddress` in the [tray list](api:GET/v2/org/:org/nico/tray).
+  The selector must identify one tray. You can use its MAC before it has a managed ID.
+- `RACK_ID` is the external `id` in the [rack list](api:GET/v2/org/:org/nico/rack).
+  Preserve its exact spelling and capitalization.
+
+```bash
+nicocli tray firmware-state get --site-id "$SITE_ID" -- "$TRAY_ID"
+nicocli rack firmware-state get --site-id "$SITE_ID" -- "$RACK_ID"
+```
+
+#### Read a Tray's Firmware and Update Status
+
+Look in `actual.entries` for the live inventory. Each entry contains the
+installed `component.version` when the reader supplies one. The Core compute
+backend reads through Redfish, including for standalone compute. RMS can
+read compute trays, NVLink switches, and power shelves.
+
+On a successful expectation read, `desired.host.entries` gives the effective
+defaults for the host model, including overrides, or `desired.comparisons`
+gives the results for selectors in the rack profile's firmware object.
+A comparison can describe several devices. It cannot identify one physical
+inventory entry or confirm which image is active.
+
+Core reports current work, saved requests, and observed backend jobs in
+`operations.actions`. Flow lists outstanding tasks that selected the tray in
+its current rack in `operations.tasks`. A task's `requestedTargets` records
+the firmware the caller requested. For example, `ConfiguredDefault` means
+the caller selected the configured default without supplying a version.
+
+NICo reads actions and tasks independently. A `Running` task can still be
+waiting for a prerequisite, and a job listed beside it can belong to other
+work. Look up the task ID in the same site for its report and final status,
+including after a `Succeeded`, `Failed`, or `Terminated` task leaves this list.
+See [Monitor and Cancel Tasks](../operations/firmware-updates/rack-component-firmware.md#monitor-and-cancel-tasks).
+
+#### Read Rack Coverage and Task Selections
+
+At rack level, `actual` and `desired` each count collection availability.
+`reporting` counts returned collections, including empty inventories and
+inventories with failed entries. `unsupported` counts unsupported component
+types or backend reads. Other missing collections count as `unavailable`.
+These three counts add up to `total`. In a rack containing only two switches,
+both can report installed inventory while just one reports expectations.
+
+Each current member in `components` has the same `actual`, `desired`, and
+`operations.actions` fields as a tray, even when its managed ID is missing.
+Its `operations.tasks` entries contain just the task IDs. The rack lists
+each task once in `operations.tasks`.
+A task's `targets` can include a member that has since moved or been removed.
+Check `targetsError` when NICo cannot resolve the selection to external IDs.
+
+A compute tray can restart after an NVOS update even when the firmware task
+selected only a switch. Check the task report for restart steps.
+See [Compute Restart After NVOS Updates](../operations/firmware-updates/rack-component-firmware.md#compute-restart-after-nvos-updates).
+
+#### Interpret Missing Results
+
+Check the error next to the data you need, even on HTTP 200.
+
+- A tray read by MAC before Core linkage can return `id: null` and
+  `NotLinked` in `actual.error`, `desired.error`, and
+  `operations.actionsError.read`. Tasks can still appear if the tray belongs
+  to a rack. A tray without a rack reports
+  `operations.tasksError: NotLinked`.
+- `ManifestUnavailable` in `desired.error` can leave installed versions
+  readable. An error on an individual `actual.entries` item leaves healthy
+  entries available. An empty inventory with `actual.error: null` is a
+  successful read. A missing reader or Core result can report `Unsupported`
+  for one section. HTTP 501 means Flow or the site proxy explicitly reports
+  that the method is unavailable.
+- More than 256 outstanding firmware tasks across the rack gives
+  `operations.tasksError: LimitExceeded`, even for one tray. For a task
+  waiting for admission, more than 256 nonterminal tasks of any type can
+  give `waitingContext.error: LimitExceeded`. The firmware task is still listed.
+- An oversized reply can also lose waiting context. A tray reply can then lose
+  target IDs or its task list, with `LimitExceeded` on the affected field.
+  HTTP 429 can mean throttling or that the reply is still too large. Back off
+  for throttling. For an oversized rack, read the supported trays individually.
+- A section can report `DeadlineExceeded` while others succeed. HTTP 504
+  means the request itself timed out. If a tray lookup returns HTTP 412,
+  check that Flow is enabled and that the ID or MAC identifies just one tray.
+
+See the rack and tray endpoint references below for backend availability,
+field definitions, and the full set of HTTP responses.
+
 ### Rack Endpoints
 
 - [GET /v2/org/{org}/nico/rack](api:GET/v2/org/:org/nico/rack): Retrieve all racks in the specified site.
@@ -191,6 +293,7 @@ validation to investigate missing hardware. Details do not require
 - [GET /v2/org/{org}/nico/rack/{id}/validation](api:GET/v2/org/:org/nico/rack/:id/validation): Validate components of the specified rack by comparing the expected inventory data to the actual inventory data.
 - [PATCH /v2/org/{org}/nico/rack/power](api:PATCH/v2/org/:org/nico/rack/power): Control power of explicitly named racks in the site.
 - [PATCH /v2/org/{org}/nico/rack/{id}/power](api:PATCH/v2/org/:org/nico/rack/:id/power): Control power of the specified rack.
+- [GET /v2/org/{org}/nico/rack/{id}/firmware](api:GET/v2/org/:org/nico/rack/:id/firmware): Retrieve firmware details for current rack members and outstanding firmware tasks for the rack.
 - [PATCH /v2/org/{org}/nico/rack/firmware](api:PATCH/v2/org/:org/nico/rack/firmware): Update firmware on explicitly named racks in the site.
 - [PATCH /v2/org/{org}/nico/rack/{id}/firmware](api:PATCH/v2/org/:org/nico/rack/:id/firmware): Update firmware on the specified rack.
 - [POST /v2/org/{org}/nico/rack/bringup](api:POST/v2/org/:org/nico/rack/bringup): Bring up explicitly named racks in the site.
@@ -205,7 +308,7 @@ To operate on every rack in a Site, list every intended rack name.
 
 For task status, interruption, and retry guidance, see
 [task completion and recovery](../operations/flow/overview.md#task-completion-and-recovery).
-Core rack maintenance has a separate [persisted compute reboot barrier](../architecture/state_machines/rackstatemachine.md#maintenance-r_maintenance);
+Core rack maintenance has a separate [persisted compute reboot barrier](../architecture/state_machines/nvlink_domain.md#powersequence);
 an on-demand Core NVOS activity alone does not select that barrier.
 
 ### Tray (Rack Component) Endpoints
@@ -217,6 +320,7 @@ an on-demand Core NVOS activity alone does not select that barrier.
 - [GET /v2/org/{org}/nico/tray/{id}/power](api:GET/v2/org/:org/nico/tray/:id/power): Retrieve the actual power state, stored desired power policy, tracked power actions, and outstanding power tasks for the specified tray.
 - [PATCH /v2/org/{org}/nico/tray/power](api:PATCH/v2/org/:org/nico/tray/power): Control the power of all or selected trays in the site.
 - [PATCH /v2/org/{org}/nico/tray/{id}/power](api:PATCH/v2/org/:org/nico/tray/:id/power): Control the power of the specified tray.
+- [GET /v2/org/{org}/nico/tray/{id}/firmware](api:GET/v2/org/:org/nico/tray/:id/firmware): Retrieve installed and expected firmware, actions, and outstanding firmware tasks for the specified tray.
 - [PATCH /v2/org/{org}/nico/tray/firmware](api:PATCH/v2/org/:org/nico/tray/firmware): Update the firmware on all or selected trays in the site.
 - [PATCH /v2/org/{org}/nico/tray/{id}/firmware](api:PATCH/v2/org/:org/nico/tray/:id/firmware): Update the firmware on the specified tray.
 
@@ -224,10 +328,37 @@ an on-demand Core NVOS activity alone does not select that barrier.
 
 - [GET /v2/org/{org}/nico/domain/nvlink](api:GET/v2/org/:org/nico/domain/nvlink): Retrieve NVLink Domains in the specified Site.
 - [GET /v2/org/{org}/nico/domain/nvlink/{id}](api:GET/v2/org/:org/nico/domain/nvlink/:id): Retrieve an NVLink Domain by its ID.
+- [DELETE /v2/org/{org}/nico/domain/nvlink/{id}](api:DELETE/v2/org/:org/nico/domain/nvlink/:id): Ask NICo Core to delete an NVLink Domain.
 - [PATCH /v2/org/{org}/nico/domain/nvlink/power](api:PATCH/v2/org/:org/nico/domain/nvlink/power): Control power for explicitly selected NVLink Domains.
 - [PATCH /v2/org/{org}/nico/domain/nvlink/{id}/power](api:PATCH/v2/org/:org/nico/domain/nvlink/:id/power): Control power for one NVLink Domain.
 - [PATCH /v2/org/{org}/nico/domain/nvlink/firmware](api:PATCH/v2/org/:org/nico/domain/nvlink/firmware): Update firmware for explicitly selected NVLink Domains.
 - [PATCH /v2/org/{org}/nico/domain/nvlink/{id}/firmware](api:PATCH/v2/org/:org/nico/domain/nvlink/:id/firmware): Update firmware for one NVLink Domain.
+
+Deleting a Domain releases its member trays. A Domain in maintenance first
+withdraws the device requests that have not started. Core does not cancel
+submitted backend jobs or wait for them to finish, and a replacement Domain can
+submit new jobs to the same racks while they run. Before any replacement
+Domain, default or declared, can start on those racks, let the running backend
+jobs finish. Disabling `managed_domain` only stops Core from creating the
+default Domain. When `managed_domain` is enabled, which the
+`nico-api` Helm chart sets by default, Core then creates a new default Domain
+for an eligible rack group: every Compute and Switch member has a `position`,
+every rack with a Switch also has a Compute member, and no rack belongs to
+another group. See
+[Managed Domain creation](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#managed-domain-creation)
+for the full conditions.
+
+Core rejects removing a rack group while any Domain references it, including
+its default Domain. To remove a rack group:
+
+1. Set the effective `managed_domain` value to `false` and restart Core.
+   If you use `managedDomain: false` in the `nico-api` chart, also update or
+   remove any site configuration or `CARBIDE_API_MANAGED_DOMAIN` environment
+   override that enables it. Existing Domains remain until you delete them.
+1. Delete the rack group's Domains and wait until their deletion completes.
+1. Remove the rack group.
+1. Restore the previous `managed_domain` value and restart Core, so other
+   eligible rack groups keep receiving default Domains.
 
 ### Switch Factory Reset
 
@@ -235,10 +366,10 @@ Provider Admins can submit a switch reset through
 [POST /tray/{id}/factory-reset](api:POST/v2/org/:org/nico/tray/:id/factory-reset)
 or reset an NVLink Domain's switches through
 [POST /domain/nvlink/{id}/factory-reset](api:POST/v2/org/:org/nico/domain/nvlink/:id/factory-reset).
-For a Domain reset, get the `id` from the
-[REST Domain inventory](api:GET/v2/org/:org/nico/domain/nvlink). Set
-`includeComponents=true` to verify the switch membership. The UUID returned by
-the Core `nvlink-domain` CLI identifies a separate declaration record.
+For a Domain reset, use the Domain ID that the Core `nvlink-domain` CLI or the
+[REST Domain inventory](api:GET/v2/org/:org/nico/domain/nvlink) returns. To
+verify the switch membership, check the `componentId` of each `Switch` entry in
+the Domain's `members`.
 
 Both endpoints require `siteId`, a Registered Site that belongs to the provider,
 and ingested switches. The case-sensitive `target` is required and has no default.

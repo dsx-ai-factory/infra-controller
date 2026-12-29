@@ -57,7 +57,6 @@ func NewGetNVLinkDomainHandler(dbSession *cdb.Session, tc tClient.Client, scp *s
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "ID of NVLink Domain"
 // @Param siteId query string true "ID of the Site"
-// @Param includeComponents query boolean false "Include domain components in response"
 // @Success 200 {object} model.APINVLinkDomain
 // @Router /v2/org/{org}/nico/domain/nvlink/{id} [get]
 func (gndh GetNVLinkDomainHandler) Handle(c echo.Context) error {
@@ -143,23 +142,20 @@ func (gndh GetNVLinkDomainHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
 	}
 
-	flowRequest := &flowv1.GetNVLinkDomainRequest{
-		Id:             domainID,
-		WithComponents: apiRequest.IncludeComponents,
-	}
+	flowRequest := &flowv1.GetNVLinkDomainRequest{Id: domainID}
 
 	var flowResponse flowv1.GetNVLinkDomainResponse
 	proxyErr := common.ProxyFlowGRPC(
 		ctx, logger, stc,
 		flowv1.Flow_GetNVLinkDomain_FullMethodName,
 		flowRequest, &flowResponse,
-		fmt.Sprintf("nvlink-domain-get-%s-%s-%t", site.ID, common.RequestHash(domainID), apiRequest.IncludeComponents), temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+		fmt.Sprintf("nvlink-domain-get-%s-%s", site.ID, common.RequestHash(domainID)), temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
 	)
 	if proxyErr != nil {
 		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
 	}
 
-	apiDomain := model.NewAPINVLinkDomain(flowResponse.GetDomain(), apiRequest.IncludeComponents)
+	apiDomain := model.NewAPINVLinkDomain(flowResponse.GetDomain())
 	if apiDomain == nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusNotFound, "NVLink Domain not found", nil)
 	}
@@ -167,6 +163,79 @@ func (gndh GetNVLinkDomainHandler) Handle(c echo.Context) error {
 	logger.Info().Msg("finishing API handler")
 
 	return c.JSON(http.StatusOK, apiDomain)
+}
+
+// DeleteNVLinkDomainHandler is the API Handler for deleting an NVLink Domain
+type DeleteNVLinkDomainHandler struct {
+	dbSession *cdb.Session
+	scp       *sc.ClientPool
+}
+
+// NewDeleteNVLinkDomainHandler initializes and returns a new handler for deleting an NVLink Domain
+func NewDeleteNVLinkDomainHandler(dbSession *cdb.Session, scp *sc.ClientPool) DeleteNVLinkDomainHandler {
+	return DeleteNVLinkDomainHandler{
+		dbSession: dbSession,
+		scp:       scp,
+	}
+}
+
+// Handle godoc
+// @Summary Delete an NVLink Domain
+// @Description Ask NICo Core to delete an NVLink Domain. The Domain is still returned, with deletionRequestedAt set, until deletion completes.
+// @Tags Domain
+// @Accept json
+// @Produce json
+// @Security ApiKeyAuth
+// @Param org path string true "Name of NGC organization"
+// @Param id path string true "ID of NVLink Domain"
+// @Param siteId query string true "ID of the Site"
+// @Success 202 {object} model.APIMessageResponse
+// @Router /v2/org/{org}/nico/domain/nvlink/{id} [delete]
+func (dndh DeleteNVLinkDomainHandler) Handle(c echo.Context) error {
+	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("NVLinkDomain", "Delete", c)
+	if handlerSpan != nil {
+		defer handlerSpan.End()
+	}
+
+	domainID := c.Param("id")
+	cotel.SetAttribute(handlerSpan, attribute.String("domain_id", domainID))
+	err := model.ValidateNVLinkDomainID(domainID)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
+	}
+
+	var apiRequest model.APINVLinkDomainDeleteRequest
+	err = common.ValidateKnownQueryParams(c.QueryParams(), apiRequest)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
+	}
+	err = c.Bind(&apiRequest)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data", nil)
+	}
+	err = apiRequest.Validate()
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
+	}
+
+	site, stc, apiErr := prepareTaskRuleHandler(c, dndh.dbSession, dndh.scp, dbUser, org, apiRequest.SiteID, logger, ctx)
+	if apiErr != nil {
+		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
+	}
+
+	proxyErr := common.ProxyFlowGRPC(
+		ctx, logger, stc,
+		flowv1.Flow_DeleteNVLinkDomain_FullMethodName,
+		&flowv1.DeleteNVLinkDomainRequest{Id: domainID}, nil,
+		fmt.Sprintf("nvlink-domain-delete-%s-%s", site.ID, common.RequestHash(domainID)), temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+	)
+	if proxyErr != nil {
+		return cutil.NewAPIErrorResponse(c, proxyErr.Code, proxyErr.Message, nil)
+	}
+
+	logger.Info().Msg("finishing API handler")
+
+	return c.JSON(http.StatusAccepted, model.NewAPIDeletionAcceptedResponse())
 }
 
 // GetAllNVLinkDomainHandler is the API Handler for getting all NVLink Domains
@@ -196,7 +265,6 @@ func NewGetAllNVLinkDomainHandler(dbSession *cdb.Session, tc tClient.Client, scp
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param siteId query string true "ID of the Site"
-// @Param includeComponents query boolean false "Include domain components in response"
 // @Param name query string false "Filter by domain name"
 // @Param pageNumber query integer false "Page number of results returned"
 // @Param pageSize query integer false "Number of results per page"
@@ -308,10 +376,9 @@ func (gandh GetAllNVLinkDomainHandler) Handle(c echo.Context) error {
 	}
 
 	flowRequest := &flowv1.GetListOfNVLinkDomainsRequest{
-		Info:           apiRequest.ToQueryInfo(),
-		WithComponents: apiRequest.IncludeComponents,
-		Pagination:     paginationProto,
-		OrderBy:        *pageRequest.OrderByStr,
+		Info:       apiRequest.ToQueryInfo(),
+		Pagination: paginationProto,
+		OrderBy:    *pageRequest.OrderByStr,
 	}
 
 	workflowID := fmt.Sprintf("nvlink-domain-get-all-%s", common.QueryParamHash(apiRequest.QueryValues()))
@@ -329,7 +396,7 @@ func (gandh GetAllNVLinkDomainHandler) Handle(c echo.Context) error {
 
 	apiDomains := make([]*model.APINVLinkDomain, 0, len(flowResponse.GetDomains()))
 	for _, domain := range flowResponse.GetDomains() {
-		apiDomains = append(apiDomains, model.NewAPINVLinkDomain(domain, apiRequest.IncludeComponents))
+		apiDomains = append(apiDomains, model.NewAPINVLinkDomain(domain))
 	}
 
 	total := int(flowResponse.GetTotal())
@@ -441,7 +508,7 @@ func NewUpdateNVLinkDomainPowerStateHandler(
 // @Produce json
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
-// @Param id path string true "UUID of the NVLink Domain"
+// @Param id path string true "ID of the NVLink Domain"
 // @Param body body model.APIUpdatePowerStateRequest true "NVLink Domain power control request"
 // @Success 200 {object} model.APIUpdatePowerStateResponse
 // @Router /v2/org/{org}/nico/domain/nvlink/{id}/power [patch]
@@ -661,7 +728,7 @@ func (h BatchUpdateNVLinkDomainPowerStateHandler) Handle(c echo.Context) error {
 }
 
 // UpdateNVLinkDomainFirmwareHandler updates firmware on one NVLink Domain identified by
-// UUID.
+// ID.
 type UpdateNVLinkDomainFirmwareHandler struct {
 	dbSession *cdb.Session
 	scp       *sc.ClientPool
@@ -686,7 +753,7 @@ func NewUpdateNVLinkDomainFirmwareHandler(
 // @Produce json
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
-// @Param id path string true "UUID of the NVLink Domain"
+// @Param id path string true "ID of the NVLink Domain"
 // @Param body body model.APINVLinkDomainFirmwareUpdateRequest true "NVLink Domain firmware update request"
 // @Success 200 {object} model.APIUpdateFirmwareResponse
 // @Router /v2/org/{org}/nico/domain/nvlink/{id}/firmware [patch]

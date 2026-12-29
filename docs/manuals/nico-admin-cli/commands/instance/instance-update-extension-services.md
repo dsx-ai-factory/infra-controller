@@ -79,19 +79,25 @@ Print help (see a summary with '-h')
 Replace the active list with one Helm extension service without a service VPC requirement:
 
 ```sh
-nico-admin-cli --cloud-unsafe-op admin instance update-extension-services --instance 23072a44-0eb6-4867-9c2d-c65130b7134c --extension-service '{"service_id":"12345678-1234-5678-90ab-cdef01234567","version":"V1-T1720000000000000"}'
+nico-admin-cli --cloud-unsafe-op admin instance update-extension-services \
+               --instance 23072a44-0eb6-4867-9c2d-c65130b7134c \
+               --extension-service '{"service_id":"12345678-1234-5678-90ab-cdef01234567","version":"V1-T1720000000000000"}'
 ```
 
 Replace the active list with one existing service VPC attachment:
 
 ```sh
-nico-admin-cli --cloud-unsafe-op admin instance update-extension-services --instance 23072a44-0eb6-4867-9c2d-c65130b7134c --extension-service '{"service_id":"12345678-1234-5678-90ab-cdef01234567","version":"V1-T1720000000000000","service_vpc_ids":["abcdef01-2345-6789-abcd-ef0123456789"]}'
+nico-admin-cli --cloud-unsafe-op admin instance update-extension-services \
+               --instance 23072a44-0eb6-4867-9c2d-c65130b7134c \
+               --extension-service '{"service_id":"12345678-1234-5678-90ab-cdef01234567","version":"V1-T1720000000000000","service_vpc_ids":["abcdef01-2345-6789-abcd-ef0123456789"]}'
 ```
 
 Detach all extension services and start their asynchronous cleanup:
 
 ```sh
-nico-admin-cli --cloud-unsafe-op admin instance update-extension-services --instance 23072a44-0eb6-4867-9c2d-c65130b7134c --detach-all
+nico-admin-cli --cloud-unsafe-op admin instance update-extension-services \
+               --instance 23072a44-0eb6-4867-9c2d-c65130b7134c \
+               --detach-all
 ```
 
 ---

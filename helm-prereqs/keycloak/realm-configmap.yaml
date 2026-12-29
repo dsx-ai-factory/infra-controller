@@ -70,10 +70,12 @@ data:
             "pkce.code.challenge.method": "S256"
           },
           "defaultClientScopes": [
-            "web-origins", "acr", "profile", "roles", "email"
+            "web-origins", "acr", "profile", "roles", "email",
+            "basic", "service_account"
           ],
           "optionalClientScopes": [
-            "address", "phone", "offline_access", "microprofile-jwt"
+            "address", "phone", "offline_access", "microprofile-jwt",
+            "kc-admin-api"
           ],
           "protocolMappers": [
             {
@@ -116,7 +118,7 @@ data:
           "standardFlowEnabled": false,
           "implicitFlowEnabled": false,
           "fullScopeAllowed": true,
-          "defaultClientScopes": ["email", "profile", "roles"],
+          "defaultClientScopes": ["email", "profile", "roles", "basic", "service_account"],
           "attributes": {
             "access.token.lifespan": "1800",
             "client.session.idle.timeout": "1800",
@@ -155,7 +157,7 @@ data:
         }
       ],
       "defaultDefaultClientScopes": [
-        "role_list", "profile", "email", "roles", "web-origins", "acr"
+        "role_list", "profile", "email", "roles", "web-origins", "acr", "basic"
       ],
       "defaultOptionalClientScopes": [
         "offline_access", "address", "phone", "microprofile-jwt"

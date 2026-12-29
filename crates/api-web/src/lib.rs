@@ -73,6 +73,14 @@ trait Base {
         carbide_api_core::configured_site_name().unwrap_or("local")
     }
 
+    /// Build version of the API server, shown in the sidebar footer and on the Configuration page.
+    fn nico_version() -> &'static str {
+        match carbide_version::v!(build_version) {
+            "" => "dev",
+            version => version,
+        }
+    }
+
     /// URL template for the "Logs" link on machine and endpoint detail pages.
     /// The placeholder `{search}` is replaced with the machine ID or BMC IP
     /// by JavaScript. Empty when not configured.
@@ -1267,7 +1275,6 @@ mod web_auth_tests {
 #[derive(Template)]
 #[template(path = "index.html")]
 struct Index {
-    version: &'static str,
     config: configuration::ConfigPageView,
     missing_default_credentials: Vec<DefaultCredential>,
 }
@@ -1340,10 +1347,6 @@ async fn root(state: AxumState<Arc<Api>>) -> impl IntoResponse {
     );
 
     let index = Index {
-        version: match carbide_version::v!(build_version) {
-            "" => "dev",
-            version => version,
-        },
         config,
         missing_default_credentials: state.missing_default_credentials().await,
     };
@@ -1423,7 +1426,6 @@ mod index_template_tests {
         );
 
         let index = Index {
-            version: "test-version",
             config,
             missing_default_credentials: Vec::new(),
         };
@@ -1440,5 +1442,10 @@ mod index_template_tests {
         // Catalog rendering is present.
         assert!(html.contains("attestation_enabled"));
         assert!(html.contains("site_explorer"));
+        // The sidebar footer shows the build version.
+        assert!(html.contains(&format!(
+            r#"<code id="nico-version" title="{0}">{0}</code>"#,
+            Index::nico_version()
+        )));
     }
 }

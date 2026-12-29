@@ -289,11 +289,46 @@ async fn admin_power_rechecks_firmware_ownership_on_an_attached_dpus_host(
 async fn admin_power_rejects_a_reparented_dpu_without_redirecting_its_restart(
     pool: sqlx::PgPool,
 ) -> eyre::Result<()> {
+    use std::net::IpAddr;
+
+    use db::db_read::AsDbReader;
+
+    use crate::tests::common::api_fixtures::TestManagedHost;
+
+    const BMC_PORT: u16 = 8443;
+
+    async fn assert_moved_bmc(
+        host: &TestManagedHost,
+        db: &mut impl AsDbReader,
+        moved_ip: IpAddr,
+        original: &BmcAccessInfo,
+    ) {
+        let snapshot = host.snapshot(db).await;
+        let address = snapshot.dpu_snapshots[0]
+            .bmc_addr()
+            .expect("DPU BMC address");
+        assert_eq!(address, std::net::SocketAddr::new(moved_ip, BMC_PORT));
+
+        let access = host.dpu().bmc_access(db).await;
+        assert_eq!(access.host, moved_ip.to_string());
+        assert_eq!(access.port, Some(BMC_PORT));
+        assert_eq!(access.mac_address, original.mac_address);
+    }
+
     let env = create_test_env(pool).await;
     let first = create_managed_host(&env).await;
     let second = create_managed_host(&env).await;
     let dpu = first.dpu();
     let mut txn = env.db_txn().await;
+    sqlx::query(
+        "UPDATE machine_topologies
+         SET topology = jsonb_set(topology, '{bmc_info,port}', to_jsonb($2::integer))
+         WHERE machine_id = $1",
+    )
+    .bind(dpu.id)
+    .bind(i32::from(BMC_PORT))
+    .execute(txn.as_mut())
+    .await?;
     let bmc = dpu.bmc_access(&mut txn).await;
     txn.commit().await?;
     let api = power_api(&env, &bmc).await?;
@@ -305,18 +340,21 @@ async fn admin_power_rejects_a_reparented_dpu_without_redirecting_its_restart(
     let before = env.redfish_sim.timepoint();
     // The machine selector can lose its BMC address while the DPU still has
     // the same owner, or the owner alone can change on an otherwise stable BMC.
+    let moved_ip: IpAddr = "192.0.2.249".parse()?;
     for (scenario, change_address) in [("BMC address moved", true), ("DPU reparented", false)] {
         let error = refused_after_preparation(&env, &api, request.clone(), async {
             let mut txn = env.db_txn().await;
             if change_address {
                 let result = sqlx::query(
-                    "UPDATE machine_interface_addresses SET address = '192.0.2.249'
+                    "UPDATE machine_interface_addresses SET address = $2
                                       WHERE address = $1",
                 )
-                .bind(bmc.host.parse::<std::net::IpAddr>()?)
+                .bind(bmc.host.parse::<IpAddr>()?)
+                .bind(moved_ip)
                 .execute(txn.as_mut())
                 .await?;
                 assert_eq!(result.rows_affected(), 1);
+                assert_moved_bmc(&first, &mut txn, moved_ip, &bmc).await;
             } else {
                 sqlx::query(
                     "UPDATE machine_interfaces SET attached_dpu_machine_id = NULL
@@ -365,12 +403,11 @@ async fn admin_power_rejects_a_reparented_dpu_without_redirecting_its_restart(
         );
 
         if change_address {
-            sqlx::query(
-                "UPDATE machine_interface_addresses SET address = $1 WHERE address = '192.0.2.249'",
-            )
-            .bind(bmc.host.parse::<std::net::IpAddr>()?)
-            .execute(&env.pool)
-            .await?;
+            sqlx::query("UPDATE machine_interface_addresses SET address = $1 WHERE address = $2")
+                .bind(bmc.host.parse::<IpAddr>()?)
+                .bind(moved_ip)
+                .execute(&env.pool)
+                .await?;
         }
     }
 

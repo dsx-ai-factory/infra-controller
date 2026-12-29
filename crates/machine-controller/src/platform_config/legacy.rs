@@ -17,19 +17,15 @@
 
 //! Adapt platform configuration to the site's selected libredfish client.
 
-use std::collections::BTreeMap;
-
 use bmc_backend::{idrac_outcome, platform_error};
-use bmc_platform::{
-    BiosSettings, DriverOutcome, IpAddressFamily, ManagerSettings, PlatformError, PlatformIdentity,
-};
+use bmc_platform::{DriverOutcome, IpAddressFamily, PlatformError};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::libredfish::dpu_bios::is_dpu_bios_attributes_not_ready;
+use libredfish::model::service_root::RedfishVendor;
 use libredfish::{BiosProfileVendor, HttpBootFamily, Redfish, RedfishError};
-use serde_json::Value;
 
 use super::DpuSettings;
-use crate::config::MachineStateHandlerSiteConfig;
+use crate::config::{MachineStateHandlerSiteConfig, PlatformProfileType, PlatformProfiles};
 
 /// Translate at the adapter boundary; the selected libredfish backend owns
 /// its firmware support and returns `NotSupported` for an unimplemented family.
@@ -48,12 +44,15 @@ pub(super) async fn apply(
     expected_dpu_count: usize,
     family: IpAddressFamily,
 ) -> Result<DriverOutcome, PlatformError> {
+    let bios_profiles = libredfish_profiles(&site_config.bios_profiles);
+    let manager_profiles = libredfish_profiles(&site_config.oem_manager_profiles);
+    let selected_profile = libredfish_profile_type(site_config.selected_profile);
     let setup = |target| {
         client.machine_setup_for_http_boot(
             target,
-            &site_config.bios_profiles,
-            site_config.selected_profile,
-            &site_config.oem_manager_profiles,
+            &bios_profiles,
+            selected_profile,
+            &manager_profiles,
             http_boot_family(family),
         )
     };
@@ -153,47 +152,48 @@ pub(super) async fn dpu_settings(client: &dyn Redfish) -> Result<DpuSettings, Pl
     }
 }
 
-/// The BIOS and BMC manager profiles the site selected for the BMC with
-/// `identity`: the ones configured for its service root vendor and system
-/// model.
-pub(super) fn profiles(
-    site_config: &MachineStateHandlerSiteConfig,
-    identity: &PlatformIdentity,
-) -> (BiosSettings, ManagerSettings) {
-    let selected = |profiles: &BiosProfileVendor| -> BTreeMap<String, Value> {
-        let Some(vendor) = identity.service_root.vendor.as_deref() else {
-            return BTreeMap::new();
-        };
-        let model = libredfish::model_coerce(
-            identity
-                .system
-                .as_ref()
-                .and_then(|system| system.model.as_deref())
-                .unwrap_or_default(),
-        );
-        profiles
-            .iter()
-            .filter(|(key, _)| key.to_string().eq_ignore_ascii_case(vendor))
-            .find_map(|(_, models)| models.get(&model))
-            .and_then(|profiles| profiles.get(&site_config.selected_profile))
-            .map(|attributes| attributes.clone().into_iter().collect())
-            .unwrap_or_default()
-    };
-    (
-        BiosSettings {
-            attributes: selected(&site_config.bios_profiles),
-        },
-        ManagerSettings {
-            attributes: selected(&site_config.oem_manager_profiles),
-        },
-    )
+/// The only vendors whose profiles libredfish reads: its Dell and Lenovo
+/// clients each look up their own vendor's entry.
+const LIBREDFISH_PROFILE_VENDORS: [RedfishVendor; 2] = [RedfishVendor::Dell, RedfishVendor::Lenovo];
+
+/// The `profiles` libredfish reads, keyed by its vendors. Vendor keys are
+/// stored lowercase, so each matches libredfish's name in any case.
+fn libredfish_profiles(profiles: &PlatformProfiles) -> BiosProfileVendor {
+    LIBREDFISH_PROFILE_VENDORS
+        .into_iter()
+        .filter_map(|vendor| {
+            let models = profiles.0.get(&vendor.to_string().to_ascii_lowercase())?;
+            let models = models
+                .iter()
+                .map(|(model, by_type)| {
+                    let by_type = by_type
+                        .iter()
+                        .map(|(profile_type, attributes)| {
+                            (
+                                libredfish_profile_type(*profile_type),
+                                attributes.clone().into_iter().collect(),
+                            )
+                        })
+                        .collect();
+                    (model.clone(), by_type)
+                })
+                .collect();
+            Some((vendor, models))
+        })
+        .collect()
+}
+
+fn libredfish_profile_type(profile_type: PlatformProfileType) -> libredfish::BiosProfileType {
+    match profile_type {
+        PlatformProfileType::Performance => libredfish::BiosProfileType::Performance,
+        PlatformProfileType::PowerEfficiency => libredfish::BiosProfileType::PowerEfficiency,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
-    use bmc_platform::{ServiceRootIdentity, SystemIdentity};
     use carbide_instrument::testing::MetricsCapture;
     use carbide_redfish::libredfish::test_support::{
         RedfishSim, RedfishSimAction, instrument_client,
@@ -423,58 +423,6 @@ mod tests {
         assert!(sim.platform_actions().is_empty());
     }
 
-    /// A profile applies to the BMCs whose service root vendor names its
-    /// vendor key and whose system model, with spaces made underscores, names
-    /// its model key.
-    #[test]
-    fn profiles_follow_the_configured_vendor_and_model() {
-        let configured: BiosProfileVendor = HashMap::from([(
-            RedfishVendor::Hpe,
-            HashMap::from([(
-                "Model_X".to_string(),
-                HashMap::from([(
-                    BiosProfileType::Performance,
-                    HashMap::from([("Attribute".to_string(), json!("Value"))]),
-                )]),
-            )]),
-        )]);
-        let site_config = MachineStateHandlerSiteConfig {
-            bios_profiles: configured.clone(),
-            oem_manager_profiles: configured,
-            ..MachineStateHandlerSiteConfig::test_default()
-        };
-        let identity = |vendor: &str, model: &str| PlatformIdentity {
-            service_root: ServiceRootIdentity {
-                vendor: Some(vendor.to_string()),
-                ..Default::default()
-            },
-            system: Some(SystemIdentity {
-                model: Some(model.to_string()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let profile = BTreeMap::from([("Attribute".to_string(), json!("Value"))]);
-
-        for (scenario, identity, expected) in [
-            (
-                "the configured vendor and model",
-                identity("HPE", "Model X"),
-                profile,
-            ),
-            ("another model", identity("HPE", "Model Y"), BTreeMap::new()),
-            (
-                "another vendor",
-                identity("Dell", "Model X"),
-                BTreeMap::new(),
-            ),
-        ] {
-            let (bios, manager) = profiles(&site_config, &identity);
-            assert_eq!(bios.attributes, expected, "{scenario}");
-            assert_eq!(manager.attributes, expected, "{scenario}");
-        }
-    }
-
     #[test]
     fn handle_no_dpu_error_treats_as_ok_on_zero_dpu_host() {
         let result = handle_no_dpu_error(Err(RedfishError::NoDpu), 0, "machine_setup");
@@ -506,7 +454,9 @@ mod tests {
         assert!(matches!(result, Err(RedfishError::Lockdown)));
     }
 
-    /// Verify that `oem_manager_profiles` from the site config is forwarded to `machine_setup`.
+    /// Verify that `oem_manager_profiles` from the site config is forwarded to `machine_setup`,
+    /// keyed by the libredfish vendor a site key names in any case; profiles for vendors
+    /// libredfish does not read are left out.
     ///
     /// This test catches regressions where the argument gets dropped or replaced with an empty map.
     #[tokio::test]
@@ -515,7 +465,10 @@ mod tests {
 
         // Build an oem_manager_profiles map with a Dell R760 PSU Hot Spare setting.
         // This mirrors the fix for the Dell R760 PSU fan issue (nvbugs-5834644).
-        config.oem_manager_profiles = HashMap::from([(
+        let r760 = json!({"r760": {"performance": {"ServerPwr.1.PSRapidOn": "Disabled"}}});
+        config.oem_manager_profiles =
+            serde_json::from_value(json!({"DELL": r760, "Acme": r760})).unwrap();
+        let expected: BiosProfileVendor = HashMap::from([(
             RedfishVendor::Dell,
             HashMap::from([(
                 "r760".to_string(),
@@ -542,7 +495,7 @@ mod tests {
         assert_eq!(
             actions[0],
             RedfishSimAction::MachineSetup {
-                oem_manager_profiles: config.oem_manager_profiles,
+                oem_manager_profiles: expected,
                 boot_interface_mac: None,
             }
         );

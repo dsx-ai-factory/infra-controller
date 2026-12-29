@@ -27,8 +27,7 @@ type actualSyncResult struct {
 
 // runActualSync runs every per-type actual-vs-expected drift detector and
 // returns each type's result independently. A type's result is authoritative
-// only when syncOK is true. The observed-domain projection remains best effort
-// because it does not contribute component drifts.
+// only when syncOK is true.
 func runActualSync(
 	ctx context.Context,
 	pool *cdb.Session,
@@ -49,10 +48,6 @@ func runActualSync(
 		drifts:        nvSwitchDrifts,
 		syncOK:        switchOK,
 	})
-
-	// Domain membership is observed topology rather than expected inventory.
-	// Project it after switch sync so this cycle's switch links are available.
-	syncObservedNVLinkDomainTopology(ctx, pool, nicoClient)
 
 	powershelvesReceived, powershelfDrifts, powershelfOK := syncPowershelvesNICo(ctx, pool, nicoClient)
 	results = append(results, actualSyncResult{

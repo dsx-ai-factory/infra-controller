@@ -57,26 +57,17 @@ pub(crate) async fn remove_by_source(
     machine_id: MachineId,
     source: String,
 ) -> Result<(), CarbideError> {
-    let machine = db::machine::find_one(
-        &mut *txn,
-        &machine_id,
-        MachineSearchConfig {
-            // Technically,  an update is going to happen,
-            // but we don't seem to need coordination/locking.
-            for_update: false,
-            ..Default::default()
-        },
-    )
-    .await?
-    .ok_or_else(|| CarbideError::NotFoundError {
-        kind: "machine",
-        id: machine_id.to_string(),
-    })?;
+    let health_reports = db::machine::find_health_reports(&mut *txn, &machine_id)
+        .await?
+        .ok_or_else(|| CarbideError::NotFoundError {
+            kind: "machine",
+            id: machine_id.to_string(),
+        })?;
 
     // Ensure this source already exists in override list
-    let mode = if machine.health_reports.replace.as_ref().map(|o| &o.source) == Some(&source) {
+    let mode = if health_reports.replace.as_ref().map(|o| &o.source) == Some(&source) {
         HealthReportApplyMode::Replace
-    } else if machine.health_reports.merges.contains_key(&source) {
+    } else if health_reports.merges.contains_key(&source) {
         HealthReportApplyMode::Merge
     } else {
         return Err(CarbideError::NotFoundError {
@@ -116,7 +107,7 @@ pub(crate) async fn insert_machine_health_report(
     };
     let mode: HealthReportApplyMode = mode.into();
     let mut txn = api.txn_begin().await?;
-    let machine = db::machine::find_one(&mut txn, &machine_id, MachineSearchConfig::default())
+    let health_reports = db::machine::find_health_reports(&mut txn, &machine_id)
         .await?
         .ok_or_else(|| CarbideError::NotFoundError {
             kind: "machine",
@@ -129,10 +120,10 @@ pub(crate) async fn insert_machine_health_report(
         report.observed_at = Some(chrono::Utc::now());
     }
     report.triggered_by = triggered_by;
-    report.update_in_alert_since(machine.health_reports.by_source(&report.source));
+    report.update_in_alert_since(health_reports.by_source(&report.source));
 
-    // In case a report with the same source exists, either as merge or replace,
-    // remove it. If such a report does not exist, ignore error.
+    // Read the source again for removal. Its mode may have changed since we
+    // looked up the previous alert timestamps.
     match remove_by_source(&mut txn, machine_id, report.source.clone()).await {
         Ok(_) | Err(CarbideError::NotFoundError { .. }) => {}
         Err(e) => return Err(e.into()),

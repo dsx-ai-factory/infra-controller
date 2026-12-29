@@ -17,6 +17,7 @@
 
 mod args;
 mod cmd;
+mod view;
 
 pub(super) use args::Args;
 
@@ -26,6 +27,13 @@ use crate::errors::CarbideCliResult;
 
 impl Run for Args {
     async fn run(self, ctx: &mut RuntimeContext) -> CarbideCliResult<()> {
-        cmd::snapshot(&self.inner, &ctx.api_client).await
+        cmd::snapshot(
+            &self.inner,
+            &ctx.api_client,
+            ctx.config.format,
+            ctx.color_output,
+            &mut ctx.output_file,
+        )
+        .await
     }
 }

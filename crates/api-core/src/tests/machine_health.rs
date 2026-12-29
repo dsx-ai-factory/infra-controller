@@ -716,6 +716,17 @@ async fn test_double_insert(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error
         health_report::HealthReport::empty("".to_string()),
     );
 
+    // Both reads for the next report must work even when the full snapshot cannot decode.
+    let controller_state: serde_json::Value =
+        sqlx::query_scalar("SELECT controller_state FROM machines WHERE id = $1")
+            .bind(host_machine_id)
+            .fetch_one(&env.pool)
+            .await?;
+    sqlx::query("UPDATE machines SET controller_state = '{}' WHERE id = $1")
+        .bind(host_machine_id)
+        .execute(&env.pool)
+        .await?;
+
     let merge_hr = hr("over", vec![], vec![("Fan2", None, "")]);
     let _ = env
         .api
@@ -728,6 +739,13 @@ async fn test_double_insert(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error
         }))
         .await
         .unwrap();
+
+    // Restore the state so FindMachinesByIds can verify the committed reports.
+    sqlx::query("UPDATE machines SET controller_state = $1 WHERE id = $2")
+        .bind(controller_state)
+        .bind(host_machine_id)
+        .execute(&env.pool)
+        .await?;
     let m = find_machine(&env, &host_machine_id).await;
     assert_eq!(
         m.status.as_ref().unwrap().health_sources,
@@ -779,16 +797,43 @@ async fn test_insert_machine_health_report_retains_in_alert_since(
 
     // Alert fires for the first time.
     let report = hr("bmc-sensors", vec![], vec![("Sensor", Some("Fan1"), "hot")]);
+    let before_first_alert = chrono::Utc::now();
     insert(report.clone()).await;
+    let after_first_alert = chrono::Utc::now();
 
     let first = load_health_via_find_machines_by_ids(&env, &host_machine_id)
         .await
         .unwrap();
     let first_seen = first.alerts[0].in_alert_since.expect("in_alert_since set");
+    assert!(
+        (before_first_alert..=after_first_alert).contains(&first_seen),
+        "first alert timestamp must be from its insertion"
+    );
 
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // The handler overwrites incoming timestamps. Seed the stored source to
+    // distinguish retaining an old alert time from stamping a new one.
+    let retained_since = first_seen - chrono::Duration::hours(1);
+    let machine = db::machine::find_one(&env.pool, &host_machine_id, Default::default())
+        .await?
+        .expect("host exists");
+    let mut stored_report = machine
+        .health_reports
+        .by_source("bmc-sensors")
+        .cloned()
+        .expect("bmc-sensors health report exists");
+    stored_report.alerts[0].in_alert_since = Some(retained_since);
+    let mut txn = env.pool.txn_begin().await?;
+    db::machine::insert_health_report(
+        &mut txn,
+        &host_machine_id,
+        HealthReportApplyMode::Merge,
+        &stored_report,
+        false,
+    )
+    .await?;
+    txn.commit().await?;
 
-    // Same alert still firing on the next poll: the original timestamp is kept.
+    // Re-reporting the same alert retains its original timestamp.
     insert(report.clone()).await;
 
     let second = load_health_via_find_machines_by_ids(&env, &host_machine_id)
@@ -797,11 +842,9 @@ async fn test_insert_machine_health_report_retains_in_alert_since(
     assert_eq!(second.alerts.len(), 1);
     assert_eq!(
         second.alerts[0].in_alert_since,
-        Some(first_seen),
+        Some(retained_since),
         "re-reported alert must retain its original in_alert_since"
     );
-
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     // A second alert appears alongside the first: the pre-existing alert keeps
     // its timestamp, the new one is stamped now.
@@ -813,7 +856,9 @@ async fn test_insert_machine_health_report_retains_in_alert_since(
             ("Sensor", Some("Fan2"), "hot"),
         ],
     );
+    let before_new_alert = chrono::Utc::now();
     insert(grown).await;
+    let after_new_alert = chrono::Utc::now();
 
     let third = load_health_via_find_machines_by_ids(&env, &host_machine_id)
         .await
@@ -827,10 +872,14 @@ async fn test_insert_machine_health_report_retains_in_alert_since(
             .in_alert_since
             .expect("in_alert_since set")
     };
-    assert_eq!(find("Fan1"), first_seen, "existing alert keeps timestamp");
+    assert_eq!(
+        find("Fan1"),
+        retained_since,
+        "existing alert keeps timestamp"
+    );
     assert!(
-        find("Fan2") > first_seen,
-        "newly appearing alert is stamped with the current time"
+        (before_new_alert..=after_new_alert).contains(&find("Fan2")),
+        "new alert timestamp must be from its insertion"
     );
 
     Ok(())
@@ -1399,10 +1448,29 @@ async fn test_find_health_alerts_by_time_range(
     // SETUP: Create test environment and machine
     let env = create_env(pool).await;
     let (host_machine_id, _) = create_managed_host(&env).await.into();
+    let initial_history_count = load_host_health_history(&env, &host_machine_id).await.len();
 
-    // Record start time
-    let time_before = chrono::Utc::now();
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    // Distinct reports avoid history deduplication. Fixed fractional times
+    // make range filtering independent of write timing.
+    let time_before: chrono::DateTime<chrono::Utc> = "2026-01-01T00:00:00Z".parse()?;
+    let set_latest_history_time = async |time: chrono::DateTime<chrono::Utc>| {
+        let updated = sqlx::query(
+            "UPDATE machine_health_history SET time = $1
+             WHERE object_id = $2 AND id = (
+                 SELECT MAX(id) FROM machine_health_history WHERE object_id = $2
+             )",
+        )
+        .bind(time)
+        .bind(host_machine_id.to_string())
+        .execute(&env.pool)
+        .await?;
+        assert_eq!(
+            updated.rows_affected(),
+            1,
+            "update this host's latest history"
+        );
+        Ok::<(), sqlx::Error>(())
+    };
 
     // INSERT 1: First health report with 2 alerts + 1 success
     let health1 = hr(
@@ -1414,9 +1482,10 @@ async fn test_find_health_alerts_by_time_range(
         ],
     );
     insert_health_and_process(&env, &host_machine_id, health1).await;
+    let first_record_time = time_before + chrono::Duration::milliseconds(100);
+    set_latest_history_time(first_record_time).await?;
 
-    let time_after_first = chrono::Utc::now();
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    let time_after_first = time_before + chrono::Duration::milliseconds(200);
 
     // INSERT 2: Second health report with 1 alert + 1 success
     let health2 = hr(
@@ -1425,9 +1494,10 @@ async fn test_find_health_alerts_by_time_range(
         vec![("Fan", Some("TestFan"), "Fan failure detected")],
     );
     insert_health_and_process(&env, &host_machine_id, health2).await;
+    let second_record_time = time_before + chrono::Duration::milliseconds(300);
+    set_latest_history_time(second_record_time).await?;
 
-    let time_after_second = chrono::Utc::now();
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    let time_after_second = time_before + chrono::Duration::milliseconds(400);
 
     // INSERT 3: Third health report with 1 alert, no successes
     let health3 = hr(
@@ -1436,8 +1506,15 @@ async fn test_find_health_alerts_by_time_range(
         vec![("Failure3", Some("TestComponent3"), "Third test failure")],
     );
     insert_health_and_process(&env, &host_machine_id, health3).await;
+    let third_record_time = time_before + chrono::Duration::milliseconds(500);
+    set_latest_history_time(third_record_time).await?;
 
-    let time_after_third = chrono::Utc::now();
+    let time_after_third = time_before + chrono::Duration::milliseconds(600);
+    assert_eq!(
+        load_host_health_history(&env, &host_machine_id).await.len(),
+        initial_history_count + 3,
+        "each report must add exactly one history record"
+    );
 
     // TEST 1: Query for ALL alerts (full time range)
     let all_alerts =
@@ -1453,7 +1530,7 @@ async fn test_find_health_alerts_by_time_range(
     assert_eq!(health2.alerts[0].target.as_deref(), Some("TestComponent3"));
     assert_eq!(health2.source, "aggregate-host-health");
 
-    // Verify second record has 1 alert (success filtered out!)
+    // Verify second record has 1 alert
     let health1 = all_alerts[1].health.as_ref().unwrap();
     assert_eq!(health1.alerts.len(), 1);
     assert_eq!(health1.alerts[0].id, "Fan");
@@ -1461,7 +1538,7 @@ async fn test_find_health_alerts_by_time_range(
     assert_eq!(health1.alerts[0].message, "Fan failure detected");
     assert_eq!(health1.source, "aggregate-host-health");
 
-    // Verify third record has 2 alerts (no successes!)
+    // Verify third record has 2 alerts
     let health0 = all_alerts[2].health.as_ref().unwrap();
     assert_eq!(health0.alerts.len(), 2);
     assert_eq!(health0.alerts[0].id, "Failure1");
@@ -1489,27 +1566,32 @@ async fn test_find_health_alerts_by_time_range(
         "Fan"
     );
 
-    // TEST 3: Query FUTURE time range (should be empty)
-    let future_time = chrono::Utc::now() + chrono::Duration::hours(1);
+    // TEST 3: A window after the seeded records is empty
     let no_alerts = load_health_alerts_by_time_range(
         &env,
         &host_machine_id,
-        future_time,
-        future_time + chrono::Duration::hours(1),
+        time_after_third,
+        time_after_third + chrono::Duration::milliseconds(100),
     )
     .await;
 
     assert_eq!(
         no_alerts.len(),
         0,
-        "Should have no records in future time range"
+        "Should have no records after the seeded records"
     );
 
-    // TEST 4: Verify timestamps are present and reasonable
-    for record in &all_alerts {
-        assert!(record.time.is_some(), "Each record should have a timestamp");
-        let timestamp = record.time.as_ref().unwrap();
-        assert!(timestamp.seconds > 0, "Timestamp should be valid");
+    // TEST 4: Returned timestamps match the seeded records in descending ID order
+    for (record, expected_time) in
+        all_alerts
+            .iter()
+            .zip([third_record_time, second_record_time, first_record_time])
+    {
+        assert_eq!(
+            record.time,
+            Some(expected_time.into()),
+            "each record must retain its seeded timestamp"
+        );
     }
 
     Ok(())

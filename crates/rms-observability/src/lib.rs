@@ -481,8 +481,8 @@ mod tests {
             Check {
                 scenario: "opaque status text and embedded JSON beside an identifier",
                 input: payload(
-                    "rack_manager.GetFirmwareJobStatusResponse",
-                    &rms::GetFirmwareJobStatusResponse {
+                    "rack_manager.JobStatus",
+                    &rms::JobStatus {
                         job_id: "job-42".to_string(),
                         error_message: "failed with password test-new-password".to_string(),
                         result_json: r#"{"password":"test-new-password"}"#.to_string(),
@@ -578,6 +578,10 @@ mod tests {
             &["domain"],
         ),
         (
+            "rack_manager.BatchGetScaleUpFabricLinkConfigRequest",
+            &["domain"],
+        ),
+        (
             "rack_manager.BatchGetScaleUpFabricServiceStatusResponse",
             &["service_statuses{key}"],
         ),
@@ -587,6 +591,10 @@ mod tests {
         ),
         (
             "rack_manager.BatchResetSwitchSdnFactoryDefaultRequest",
+            &["domain"],
+        ),
+        (
+            "rack_manager.BatchSetScaleUpFabricLinkConfigRequest",
             &["domain"],
         ),
         (
@@ -622,11 +630,6 @@ mod tests {
         ),
         (
             "rack_manager.GetConfigureSwitchCertificateJobStatusResponse",
-            &["job_id", "rack_id", "node_id"],
-        ),
-        ("rack_manager.GetFirmwareJobStatusRequest", &["job_id"]),
-        (
-            "rack_manager.GetFirmwareJobStatusResponse",
             &["job_id", "rack_id", "node_id"],
         ),
         (
@@ -670,6 +673,11 @@ mod tests {
             ],
         ),
         (
+            "rack_manager.JobSummary",
+            &["job_id", "parent_job_id", "rack_id", "node_id"],
+        ),
+        ("rack_manager.ListJobsRequest", &["rack_id", "node_id"]),
+        (
             "rack_manager.ListNodeDeviceInfoByNodeTypeRequest",
             &["rack_id"],
         ),
@@ -704,6 +712,7 @@ mod tests {
             ],
         ),
         ("rack_manager.NodeOperationResult", &["node_id"]),
+        ("rack_manager.NodePLDMComparison", &["node_id"]),
         ("rack_manager.NodePowerState", &["node_id"]),
         (
             "rack_manager.PushSwitchFirmwareRequest",
@@ -714,6 +723,8 @@ mod tests {
             "rack_manager.ScaleUpFabricInspectionObservation",
             &["primary_switch_node_id"],
         ),
+        ("rack_manager.ScaleUpFabricNodeObservation", &["node_id"]),
+        ("rack_manager.ScaleUpFabricSwitchLinkStatus", &["node_id"]),
         ("rack_manager.ScaleUpFabricSwitchStatus", &["node_id"]),
         ("rack_manager.SetPowerStateRequest", &["node_id", "rack_id"]),
         (

@@ -18,8 +18,9 @@ use std::borrow::Cow;
 
 use axum::Router;
 use axum::extract::{Json, Path, State};
+use axum::http::header::LOCATION;
 use axum::http::{HeaderValue, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use lazy_static::lazy_static;
 use nv_redfish_server_core::Enum;
@@ -28,36 +29,53 @@ use serde_json::json;
 use crate::bmc_state::BmcState;
 use crate::json::JsonExt;
 use crate::redfish::ModelExt;
+use crate::redfish::schema::dell_job_service::DellJobService;
 use crate::state::idrac::jobs::JobState;
 use crate::state::oem::OemState;
 use crate::{Callbacks, http, redfish};
+
+const JOBS: &str = "/redfish/v1/Managers/iDRAC.Embedded.1/Jobs";
+const OEM_JOBS: &str = "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs";
+const JOB_SERVICE: &str = "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService";
+const DELETE_JOB_QUEUE: &str = "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService/Actions/DellJobService.DeleteJobQueue";
+const IMPORT_SYSTEM_CONFIGURATION: &str =
+    "/redfish/v1/Managers/iDRAC.Embedded.1/Actions/Oem/EID_674_Manager.ImportSystemConfiguration";
 
 pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcState<C>> {
     r.route(
         "/redfish/v1/Managers/iDRAC.Embedded.1/Attributes",
         get(get_managers_oem_dell_attributes::<C>).patch(patch_managers_oem_dell_attributes::<C>),
-    ).route(
-        "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellAttributes/iDRAC.Embedded.1",
-        get(get_managers_oem_dell_attributes::<C>).patch(patch_managers_oem_dell_attributes::<C>),
-    ).route(
-        "/redfish/v1/Managers/iDRAC.Embedded.1/Jobs",
-        post(post_dell_create_bios_job::<C>),
-    ).route(
-        "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs",
-        post(post_dell_create_bios_job::<C>),
-    ).route(
-        "/redfish/v1/Managers/iDRAC.Embedded.1/Jobs/{job_id}",
-        get(get_dell_job::<C>),
-    ).route(
-        "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/{job_id}",
-        get(get_dell_job::<C>),
-    ).route(
-        "/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/DellJobService/Actions/DellJobService.DeleteJobQueue",
-        post(post_delete_job_queue)
-    ).route(
-        "/redfish/v1/Managers/iDRAC.Embedded.1/Actions/Oem/EID_674_Manager.ImportSystemConfiguration",
-        post(post_import_sys_configuration::<C>)
     )
+    .route(
+        &attributes_resource().odata_id,
+        get(get_managers_oem_dell_attributes::<C>).patch(patch_managers_oem_dell_attributes::<C>),
+    )
+    .route(JOBS, post(post_job::<C>))
+    .route(OEM_JOBS, post(post_oem_job::<C>))
+    .route(&format!("{JOBS}/{{job_id}}"), get(get_dell_job::<C>))
+    .route(&format!("{OEM_JOBS}/{{job_id}}"), get(get_dell_job::<C>))
+    .route(JOB_SERVICE, get(get_job_service::<C>))
+    .route(DELETE_JOB_QUEUE, post(post_delete_job_queue))
+    .route(
+        IMPORT_SYSTEM_CONFIGURATION,
+        post(post_import_sys_configuration::<C>),
+    )
+}
+
+/// The iDRAC manager's Dell links and actions, which clients use to find the
+/// attributes, the job service and the configuration jobs.
+pub(in crate::redfish) fn manager_patch() -> serde_json::Value {
+    json!({
+        "Links": {"Oem": {"Dell": {
+            "DellAttributes": [{"@odata.id": attributes_resource().odata_id}],
+            "DellJobService": {"@odata.id": JOB_SERVICE},
+            "Jobs": {"@odata.id": OEM_JOBS},
+        }}},
+        // Bound actions are not emitted by the server schema generator yet.
+        "Actions": {"Oem": {"#OemManager.ImportSystemConfiguration": {
+            "target": IMPORT_SYSTEM_CONFIGURATION,
+        }}},
+    })
 }
 
 fn attributes_resource() -> redfish::Resource<'static> {
@@ -112,7 +130,7 @@ async fn patch_managers_oem_dell_attributes<C: Callbacks>(
         return http::not_found();
     };
     state.patch_attributes(attrs);
-    json!({}).into_ok_response()
+    http::ok_success()
 }
 
 const DELL_JOB_TYPE: &str = "DellConfiguration";
@@ -164,26 +182,65 @@ async fn get_dell_job<C: Callbacks>(
     .into_ok_response()
 }
 
-pub(in crate::redfish) fn create_job_with_location<C: Callbacks>(state: BmcState<C>) -> Response {
+/// Schedules a configuration job and names it under `collection`.
+fn schedule_job<C: Callbacks>(state: BmcState<C>, collection: &str) -> Option<HeaderValue> {
     let OemState::DellIdrac(state) = state.oem_state else {
-        return http::not_found();
+        return None;
     };
     let id = state.jobs.schedule();
-    let location = HeaderValue::try_from(format!(
-        "/redfish/v1/Managers/iDRAC.Embedded.1/Jobs/JID_{id}"
-    ))
-    .expect("numeric job ID forms a valid Location header");
-    json!({}).into_ok_response_with_location(location)
+    Some(
+        HeaderValue::try_from(format!("{collection}/JID_{id}"))
+            .expect("numeric job ID forms a valid Location header"),
+    )
 }
 
-async fn post_dell_create_bios_job<C: Callbacks>(State(state): State<BmcState<C>>) -> Response {
-    create_job_with_location(state)
+/// Answers a write that iDRAC applies through a configuration job, such as
+/// staged BIOS settings: `202 Accepted` naming the job.
+pub(in crate::redfish) fn accepted_job<C: Callbacks>(state: BmcState<C>) -> Response {
+    let Some(location) = schedule_job(state, JOBS) else {
+        return http::not_found();
+    };
+    let mut response = StatusCode::ACCEPTED.into_response();
+    response.headers_mut().insert(LOCATION, location);
+    response
+}
+
+/// Answers a job created in `collection` as iDRAC does: a success message
+/// naming the new job.
+fn created_job<C: Callbacks>(state: BmcState<C>, collection: &str) -> Response {
+    let Some(location) = schedule_job(state, collection) else {
+        return http::not_found();
+    };
+    let mut response = http::ok_success();
+    response.headers_mut().insert(LOCATION, location);
+    response
+}
+
+async fn post_job<C: Callbacks>(State(state): State<BmcState<C>>) -> Response {
+    created_job(state, JOBS)
+}
+
+async fn post_oem_job<C: Callbacks>(State(state): State<BmcState<C>>) -> Response {
+    created_job(state, OEM_JOBS)
+}
+
+async fn get_job_service<C: Callbacks>(State(state): State<BmcState<C>>) -> Response {
+    let OemState::DellIdrac(_) = state.oem_state else {
+        return http::not_found();
+    };
+    DellJobService::new(JOB_SERVICE, "Job Service", "DellJobService")
+        .into_json()
+        // Bound actions are not emitted by the server schema generator yet.
+        .patch(json!({"Actions": {"#DellJobService.DeleteJobQueue": {
+            "target": DELETE_JOB_QUEUE,
+        }}}))
+        .into_ok_response()
 }
 
 async fn post_delete_job_queue() -> Response {
-    json!({}).into_ok_response()
+    http::ok_success()
 }
 
 async fn post_import_sys_configuration<C: Callbacks>(State(state): State<BmcState<C>>) -> Response {
-    create_job_with_location(state)
+    accepted_job(state)
 }

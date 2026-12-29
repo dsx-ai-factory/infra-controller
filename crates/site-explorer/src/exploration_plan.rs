@@ -659,7 +659,7 @@ mod tests {
                 version_at(micros),
             )
         };
-        let explored = [
+        let explored = vec![
             complete("10.0.0.1", 20),
             complete("10.0.0.2", 21),
             complete("10.0.0.3", 22),
@@ -672,7 +672,8 @@ mod tests {
             failed("10.0.0.10", 10, 30),
             failed("10.0.0.11", 11, 31),
             failed("10.0.0.12", 12, 32),
-        ];
+        ]
+        .into_boxed_slice();
         let expected = HashSet::from([MacAddress::new([2, 0, 0, 0, 0, 9])]);
         let unexplored_ifaces: Vec<(IpAddr, MachineInterfaceSnapshot)> = (1..=7)
             .map(|octet| {

@@ -7,7 +7,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::initial::NicFirmwarePreparation;
-use crate::machine::ManagedHostStateSnapshot;
+use crate::machine::{ManagedHostState, ManagedHostStateSnapshot};
 use crate::power_manager::PowerState;
 
 /// A pending request does not reserve capacity or change the approved firmware.
@@ -82,6 +82,23 @@ pub fn idle_update_wait_reason(
     if host.on_demand_machine_validation_request.unwrap_or(false) {
         return Some("waiting for on-demand machine validation");
     }
+    hardware_wait_reason(snapshot, power_management_enabled, dpf_enabled)
+}
+
+/// Credential and power work that takes precedence over a new idle NIC reservation,
+/// including one that starts with an already queued DPU reprovision. Only Ready
+/// refreshes the cached power observation and its recovery timer.
+///
+/// # Arguments
+/// * `snapshot` - Host and attached DPU requests used by the Ready controller.
+/// * `power_management_enabled` - Whether Ready applies the host's power policy.
+/// * `dpf_enabled` - Whether Ready can rotate BMC credentials on DPF-ingested hosts.
+pub fn hardware_wait_reason(
+    snapshot: &ManagedHostStateSnapshot,
+    power_management_enabled: bool,
+    dpf_enabled: bool,
+) -> Option<&'static str> {
+    let host = &snapshot.host_snapshot;
     if host.uefi_credential_rotation_requested
         || host.lockdown_ikm_credential_rotation_requested
         || snapshot
@@ -93,17 +110,30 @@ pub fn idle_update_wait_reason(
     {
         return Some("waiting for requested credential rotation");
     }
-    if power_management_enabled && let Some(power) = &host.status.power_options {
+    power_wait_reason(snapshot, power_management_enabled)
+}
+
+/// Power policy also applies after a NIC reservation retains a card through boot configuration.
+///
+/// # Arguments
+/// * `snapshot` - Host power settings and controller state.
+/// * `power_management_enabled` - Whether Ready applies the host's power policy.
+pub fn power_wait_reason(
+    snapshot: &ManagedHostStateSnapshot,
+    power_management_enabled: bool,
+) -> Option<&'static str> {
+    if power_management_enabled && let Some(power) = &snapshot.host_snapshot.status.power_options {
         match power.desired_power_state {
             PowerState::Off => {
                 return Some("waiting for desired power state to permit maintenance");
             }
-            // Ready powers an observed-off host back on, then waits for its
-            // DPUs before restarting it. Keep that handler active until it finishes.
+            // Only Ready refreshes the power observation and runs its recovery
+            // timer. Post-DPU preparation checks fresh post-reboot NIC evidence.
             PowerState::On
-                if power.last_fetched_power_state == PowerState::Off
-                    || chrono::Utc::now()
-                        < power.wait_until_time_before_performing_next_power_action =>
+                if matches!(snapshot.managed_state, ManagedHostState::Ready)
+                    && (power.last_fetched_power_state == PowerState::Off
+                        || chrono::Utc::now()
+                            < power.wait_until_time_before_performing_next_power_action) =>
             {
                 return Some("waiting for host power-on recovery");
             }

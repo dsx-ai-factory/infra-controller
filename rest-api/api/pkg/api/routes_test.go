@@ -66,7 +66,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"expected-rack-group":       8,
 		"expected-switch":           7,
 		"instance-type":             5,
-		"machine":                   23,
+		"machine":                   25,
 		"allocation":                6,
 		"subnet":                    5,
 		"machine-instance-type":     3,
@@ -84,7 +84,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"task":                      3,
 		"rule":                      5,
 		"run":                       8,
-		"domain":                    12,
+		"domain":                    13,
 		"rack":                      20,
 		"tray":                      16,
 		"stats":                     4,
@@ -328,6 +328,8 @@ func TestNewAPIRoutes(t *testing.T) {
 			dpuPath := "/org/:orgName/" + cfg.GetAPIName() + "/dpu"
 			assertRouteExists(t, got, http.MethodGet, dpuPath)
 			assertRouteExists(t, got, http.MethodGet, dpuPath+"/:id")
+			assertRouteExists(t, got, http.MethodGet, dpuPath+"/:id/health-report")
+			assertRouteExists(t, got, http.MethodPatch, dpuPath+"/:id/power")
 			assertRouteExists(t, got, http.MethodPatch, machineAdminPath+"/bmc/reset")
 			assertRouteExists(t, got, http.MethodPatch, machineAdminPath+"/chassis/:chassisId/reset")
 			assertRouteExists(t, got, http.MethodPatch, machineAdminPath+"/dpu/reprovision")
@@ -371,6 +373,7 @@ func TestNewAPIRoutes(t *testing.T) {
 			domainPath := "/org/:orgName/" + cfg.GetAPIName() + "/domain/nvlink"
 			assertRouteExists(t, got, http.MethodGet, domainPath)
 			assertRouteExists(t, got, http.MethodGet, domainPath+"/:id")
+			assertRouteExists(t, got, http.MethodDelete, domainPath+"/:id")
 			assertRouteBefore(t, got, http.MethodPatch, domainPath+"/power", http.MethodGet, domainPath+"/:id")
 			assertRouteBefore(t, got, http.MethodPatch, domainPath+"/firmware", http.MethodGet, domainPath+"/:id")
 			assertRouteExists(t, got, http.MethodPatch, domainPath+"/power")

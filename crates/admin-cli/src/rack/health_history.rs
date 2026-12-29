@@ -43,7 +43,7 @@ impl Run for Args {
             .get_rack_health_history(
                 &self.rack_id,
                 ctx.config.page_size,
-                ctx.config.page_read_timeout(),
+                ctx.config.rpc_timeout(),
             )
             .await?;
         display_health_history(&self.rack_id, history, ctx.config.format)

@@ -42,10 +42,6 @@ hosts:
   registryHost:
     url: registry.site1.dc1.example.net
     caSource: file:./certs/registry-ca.pem              # the CA, not a secret
-  bmcProbeHost: 10.10.250.20                            # in the BMC segment; runs the probe container
-  probeHosts:                                           # optional; fabric vantage points before the controllers are up
-    admin: 10.10.60.250                                 # a host on the admin segment
-    hostInband: [{ name: rack1, address: 10.10.72.250 }]  # one per hostInband segment, by its name
   siteControllers:                                      # model selects the HCL firmware pins in step 3
     - { hostName: sc1, hostSerial: ABC1231, model: Dell R760, nodeId: 1, bmc: 10.10.248.49, dpuBmc: 10.10.248.52, p0Mac: "aa:bb:cc:dd:ee:01",
         dpuSsh: { address: 10.10.248.55, user: ubuntu },  # optional; the DPU's OS over its OOB address, for the fabric checks
