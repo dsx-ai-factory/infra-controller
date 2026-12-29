@@ -15,9 +15,6 @@
  * limitations under the License.
  */
 
-#[cfg(any(test, feature = "test-support"))]
-use std::collections::HashMap;
-
 use model::machine::HostHealthConfig;
 use serde::{Deserialize, Serialize};
 
@@ -25,12 +22,14 @@ pub mod bom_validation;
 pub mod controller;
 pub mod firmware_global;
 pub mod machine_validation;
+pub mod platform_profiles;
 pub mod power_manager;
 
 pub use bom_validation::BomValidationConfig;
 pub use controller::MachineStateControllerConfig;
 pub use firmware_global::FirmwareGlobal;
 pub use machine_validation::MachineValidationConfig;
+pub use platform_profiles::{PlatformProfileType, PlatformProfiles};
 pub use power_manager::PowerManagerOptions;
 
 pub struct MachineStateHandlerSiteConfig {
@@ -43,9 +42,9 @@ pub struct MachineStateHandlerSiteConfig {
     /// Rack profiles used to refine DPF deployment selection from the host's rack identity.
     pub rack_profiles: model::rack_type::RackProfileConfig,
 
-    pub selected_profile: libredfish::BiosProfileType,
-    pub bios_profiles: libredfish::BiosProfileVendor,
-    pub oem_manager_profiles: libredfish::BiosProfileVendor,
+    pub selected_profile: PlatformProfileType,
+    pub bios_profiles: PlatformProfiles,
+    pub oem_manager_profiles: PlatformProfiles,
 
     pub ewethers_enabled: bool,
     /// Site-wide enable for the Astra (East-West CX NIC) path. When `false`,
@@ -99,9 +98,9 @@ impl MachineStateHandlerSiteConfig {
             machine_state_controller: MachineStateControllerConfig::test_default(),
             host_health: HostHealthConfig::default(),
             rack_profiles: model::rack_type::RackProfileConfig::default(),
-            selected_profile: libredfish::BiosProfileType::Performance,
-            bios_profiles: HashMap::new(),
-            oem_manager_profiles: HashMap::new(),
+            selected_profile: PlatformProfileType::Performance,
+            bios_profiles: PlatformProfiles::default(),
+            oem_manager_profiles: PlatformProfiles::default(),
             ewethers_enabled: true,
             astra_enabled: false,
             dpf_enabled: false,
