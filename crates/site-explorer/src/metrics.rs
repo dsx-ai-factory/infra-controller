@@ -32,6 +32,7 @@ use opentelemetry::metrics::{Histogram, Meter};
 use opentelemetry_sdk::metrics::{Aggregation, InstrumentKind};
 
 use super::config::SiteExplorerConfig;
+use crate::exploration_result_store::WriteStats;
 use crate::rack_order::RackHostFill;
 use crate::{expected_inventory, explored_endpoint_index};
 
@@ -245,6 +246,25 @@ impl SiteExplorationMetrics {
         );
         self.endpoint_explorations_expected_machines_missing_overall_count =
             load.missing_expected_machine_count;
+    }
+
+    pub(super) fn record_exploration_write_stats(&mut self, stats: WriteStats) {
+        self.record_update_explored_endpoints_count(
+            "insert_endpoint_attempts",
+            stats.insert_attempts,
+        );
+        self.record_update_explored_endpoints_count(
+            "endpoint_report_update_attempts",
+            stats.report_update_attempts,
+        );
+        self.record_update_explored_endpoints_count(
+            "endpoint_error_update_attempts",
+            stats.error_update_attempts,
+        );
+        self.record_update_explored_endpoints_count(
+            "firmware_version_update_attempts",
+            stats.firmware_update_attempts,
+        );
     }
 
     pub fn new() -> Self {

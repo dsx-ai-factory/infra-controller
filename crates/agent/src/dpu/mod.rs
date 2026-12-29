@@ -52,23 +52,30 @@ fn use_networking_fixture(override_env: &str) -> bool {
 /// and stderr so callers can distinguish observation failures from empty state.
 async fn run_ip_command(mut command: tokio::process::Command) -> eyre::Result<String> {
     command.kill_on_drop(true);
-    let command_text = pretty_cmd(command.as_std());
-    tracing::trace!(command = %command_text, "Running network command");
+    tracing::trace!(command = %pretty_cmd(command.as_std()), "Running network command");
     let output = tokio::time::timeout(COMMAND_TIMEOUT, command.output())
         .await
         .wrap_err_with(|| {
-            format!("timeout after {COMMAND_TIMEOUT:?} while running command: {command_text}")
+            format!(
+                "timeout after {COMMAND_TIMEOUT:?} while running command: {}",
+                pretty_cmd(command.as_std())
+            )
         })?
-        .wrap_err_with(|| format!("could not run command: {command_text}"))?;
+        .wrap_err_with(|| format!("could not run command: {}", pretty_cmd(command.as_std())))?;
     if !output.status.success() {
         eyre::bail!(
-            "command {command_text} failed with {}: {}",
+            "command {} failed with {}: {}",
+            pretty_cmd(command.as_std()),
             output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    String::from_utf8(output.stdout)
-        .wrap_err_with(|| format!("invalid UTF-8 output from command: {command_text}"))
+    String::from_utf8(output.stdout).wrap_err_with(|| {
+        format!(
+            "invalid UTF-8 output from command: {}",
+            pretty_cmd(command.as_std())
+        )
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -101,18 +108,48 @@ impl DpuNetworkInterfaces {
 
 #[cfg(test)]
 mod tests {
-    /// A failed network command must retain its status and stderr so its caller
-    /// can report the kernel diagnostic instead of treating failure as no data.
     #[tokio::test]
-    async fn ip_command_failure_preserves_status_and_stderr() {
-        // Exercise subprocess failure without changing the test host's network.
+    async fn ip_command_reports_command_status_and_stderr_before_decoding_stdout() {
         let mut command = tokio::process::Command::new("/bin/sh");
-        command.args(["-c", "printf 'route rejected\\n' >&2; exit 17"]);
+        command.args([
+            "-c",
+            r"printf '\377'; printf ' route rejected\n' >&2; exit 17",
+        ]);
         let error = super::run_ip_command(command)
             .await
             .expect_err("failed network command must propagate");
-        let message = error.to_string();
-        assert!(message.contains("exit status: 17"), "{message}");
-        assert!(message.contains("route rejected"), "{message}");
+        assert_eq!(
+            error.to_string(),
+            r"command /bin/sh -c printf '\377'; printf ' route rejected\n' >&2; exit 17 failed with exit status: 17: route rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn ip_command_spawn_failure_reports_the_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("missing-ip");
+        let error = super::run_ip_command(tokio::process::Command::new(&program))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("could not run command: {} ", program.display())
+        );
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn ip_command_reports_invalid_utf8_after_a_successful_exit() {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", r"printf '\377'"]);
+        let error = super::run_ip_command(command).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            r"invalid UTF-8 output from command: /bin/sh -c printf '\377'"
+        );
+        assert!(error.downcast_ref::<std::string::FromUtf8Error>().is_some());
     }
 }

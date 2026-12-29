@@ -173,11 +173,23 @@ func TestFlowServerImpl_GetEventRule(t *testing.T) {
 }
 
 func TestFlowServerImpl_GetEffectiveEventRule(t *testing.T) {
+	const externalUUID = "22222222-2222-4222-8222-222222222222"
+	externalRequest := func(id string) *pb.GetEffectiveEventRuleRequest {
+		return &pb.GetEffectiveEventRuleRequest{
+			EventType: "hardware.leak.detected",
+			Target:    &pb.GetEffectiveEventRuleRequest_RackExternalId{RackExternalId: id},
+		}
+	}
 	tests := []struct {
-		name     string
-		request  func(uuid.UUID) *pb.GetEffectiveEventRuleRequest
-		wantKind eventrule.ResourceKind
-		wantCode codes.Code
+		name           string
+		request        func(uuid.UUID) *pb.GetEffectiveEventRuleRequest
+		wantKind       eventrule.ResourceKind
+		wantCode       codes.Code
+		wantMessage    string
+		wantLookups    int
+		rackExternalID string
+		lookupErr      error
+		noInventory    bool
 	}{
 		{
 			name: "rack target",
@@ -189,7 +201,7 @@ func TestFlowServerImpl_GetEffectiveEventRule(t *testing.T) {
 					},
 				}
 			},
-			wantKind: eventrule.ResourceKindRack,
+			wantKind: eventrule.ResourceKindRack, noInventory: true,
 		},
 		{
 			name: "component target",
@@ -201,7 +213,52 @@ func TestFlowServerImpl_GetEffectiveEventRule(t *testing.T) {
 					},
 				}
 			},
-			wantKind: eventrule.ResourceKindComponent,
+			wantKind: eventrule.ResourceKindComponent, noInventory: true,
+		},
+		{
+			name: "external rack target",
+			request: func(uuid.UUID) *pb.GetEffectiveEventRuleRequest {
+				return externalRequest("rack-external-1")
+			},
+			wantKind: eventrule.ResourceKindRack, wantLookups: 1,
+		},
+		{
+			name: "UUID-shaped external ID does not select the internal UUID",
+			request: func(uuid.UUID) *pb.GetEffectiveEventRuleRequest {
+				return externalRequest(externalUUID)
+			},
+			rackExternalID: externalUUID, wantKind: eventrule.ResourceKindRack, wantLookups: 1,
+		},
+		{
+			name: "empty external target rejected before lookup",
+			request: func(uuid.UUID) *pb.GetEffectiveEventRuleRequest {
+				return externalRequest("")
+			},
+			wantCode: codes.InvalidArgument, wantMessage: "rack external ID is required", noInventory: true,
+		},
+		{
+			name: "missing external rack preserves NotFound",
+			request: func(uuid.UUID) *pb.GetEffectiveEventRuleRequest {
+				return externalRequest("missing-rack")
+			},
+			wantCode: codes.NotFound, wantMessage: "rack not found", wantLookups: 1,
+		},
+		{
+			name: "inventory failure stays private",
+			request: func(uuid.UUID) *pb.GetEffectiveEventRuleRequest {
+				return externalRequest("rack-external-1")
+			},
+			lookupErr: errors.New("private inventory query failure"), wantCode: codes.Internal,
+			wantMessage: "Failed to process event rule request", wantLookups: 1,
+		},
+		{
+			name: "invalid event type rejected before external lookup",
+			request: func(uuid.UUID) *pb.GetEffectiveEventRuleRequest {
+				request := externalRequest("rack-external-1")
+				request.EventType = ""
+				return request
+			},
+			wantCode: codes.InvalidArgument,
 		},
 		{
 			name: "missing target",
@@ -214,20 +271,44 @@ func TestFlowServerImpl_GetEffectiveEventRule(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			targetID := uuid.New()
+			targetID := uuid.MustParse("11111111-1111-4111-8111-111111111111")
 			manager := &mockEventRuleManager{
 				effectiveRule: validAPIEventRule(eventrule.RuleOriginBuiltIn),
 			}
+			inventory := newMockManager()
+			publicID := "rack-external-1"
+			if test.rackExternalID != "" {
+				publicID = test.rackExternalID
+			}
+			inventory.racks[targetID] = &rack.Rack{Info: deviceinfo.DeviceInfo{ID: targetID}, ExternalID: publicID}
+			otherID := uuid.MustParse(externalUUID)
+			inventory.racks[otherID] = &rack.Rack{Info: deviceinfo.DeviceInfo{ID: otherID}, ExternalID: "other-rack"}
+			inventory.rackIDLookupErr = test.lookupErr
+			inventory.rackLookupErr = errors.New("full Rack reads must not be used")
 			server := &FlowServerImpl{eventRuleManager: manager}
+			if !test.noInventory {
+				server.inventoryManager = inventory
+			}
 
-			response, err := server.GetEffectiveEventRule(
-				context.Background(),
-				test.request(targetID),
-			)
+			// Exercise protobuf target selection, including an explicitly empty external ID.
+			wire, err := proto.Marshal(test.request(targetID))
+			require.NoError(t, err)
+			var request pb.GetEffectiveEventRuleRequest
+			require.NoError(t, proto.Unmarshal(wire, &request))
+			response, err := server.GetEffectiveEventRule(t.Context(), &request)
 
 			require.Equal(t, test.wantCode, status.Code(err))
+			require.Equal(t, test.wantLookups, inventory.rackIDLookupCalls)
+			require.Zero(t, inventory.rackLookupCalls)
+			if test.wantLookups != 0 {
+				require.Equal(t, externalRackIdentifier(request.GetRackExternalId()), inventory.rackIDLookupArgs[0])
+			}
 			if test.wantCode != codes.OK {
 				require.Nil(t, response)
+				require.Empty(t, manager.effectiveTarget)
+				if test.wantMessage != "" {
+					require.Equal(t, test.wantMessage, status.Convert(err).Message())
+				}
 				return
 			}
 			require.True(t, response.GetReadOnly())

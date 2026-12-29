@@ -17,7 +17,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use librms::protos::{rack_manager as rms, rack_manager_v2 as rms_v2};
@@ -36,9 +35,6 @@ pub struct RmsSim {
     blocked_power_state_call: Arc<Mutex<Option<BlockedPowerStateCall>>>,
     blocked_power_state_read: Arc<Mutex<Option<BlockedPowerStateCall>>>,
     batch_get_node_device_info_delay: Arc<Mutex<Duration>>,
-    fail_create_nodes: Arc<AtomicBool>,
-    fail_inventory_get: Arc<AtomicBool>,
-    registered_nodes: Arc<Mutex<Vec<rms::NodeInventoryInfo>>>,
     firmware_objects: Arc<Mutex<HashMap<String, rms::FirmwareObject>>>,
     submitted_firmware_requests: Arc<Mutex<Vec<rms::BatchUpdateFirmwareRequest>>>,
     queued_firmware_responses: Arc<Mutex<VecDeque<rms::BatchUpdateFirmwareResponse>>>,
@@ -109,9 +105,6 @@ impl Default for RmsSim {
             blocked_power_state_call: Arc::new(Mutex::new(None)),
             blocked_power_state_read: Arc::new(Mutex::new(None)),
             batch_get_node_device_info_delay: Arc::new(Mutex::new(Duration::ZERO)),
-            fail_create_nodes: Arc::new(AtomicBool::new(false)),
-            fail_inventory_get: Arc::new(AtomicBool::new(false)),
-            registered_nodes: Arc::new(Mutex::new(Vec::new())),
             firmware_objects: Arc::new(Mutex::new(HashMap::new())),
             submitted_firmware_requests: Arc::new(Mutex::new(Vec::new())),
             queued_firmware_responses: Arc::new(Mutex::new(VecDeque::new())),
@@ -180,9 +173,6 @@ impl RmsSim {
             blocked_power_state_call: self.blocked_power_state_call.clone(),
             blocked_power_state_read: self.blocked_power_state_read.clone(),
             batch_get_node_device_info_delay: self.batch_get_node_device_info_delay.clone(),
-            fail_create_nodes: self.fail_create_nodes.clone(),
-            fail_inventory_get: self.fail_inventory_get.clone(),
-            registered_nodes: self.registered_nodes.clone(),
             firmware_objects: self.firmware_objects.clone(),
             submitted_firmware_requests: self.submitted_firmware_requests.clone(),
             queued_firmware_responses: self.queued_firmware_responses.clone(),
@@ -268,20 +258,6 @@ impl RmsSim {
                 .queued_batch_set_power_state_responses
                 .clone(),
         }
-    }
-
-    /// Set whether `create_nodes` should return an error for testing
-    /// if registration attempts are failing (and should retry).
-    pub fn set_fail_create_nodes(&self, fail: bool) {
-        self.fail_create_nodes.store(fail, Ordering::Relaxed);
-    }
-
-    /// Set whether `inventory_get` should return an error for
-    /// testing things like whether RMS membership verification
-    /// should retry, or going back to re-registration (or moving
-    /// forward thanks to successful registration verification).
-    pub fn set_fail_inventory_get(&self, fail: bool) {
-        self.fail_inventory_get.store(fail, Ordering::Relaxed);
     }
 
     pub async fn queue_update_firmware_response(&self, response: rms::BatchUpdateFirmwareResponse) {
@@ -659,9 +635,6 @@ pub struct MockRmsClient {
     blocked_power_state_call: Arc<Mutex<Option<BlockedPowerStateCall>>>,
     blocked_power_state_read: Arc<Mutex<Option<BlockedPowerStateCall>>>,
     batch_get_node_device_info_delay: Arc<Mutex<Duration>>,
-    fail_create_nodes: Arc<AtomicBool>,
-    fail_inventory_get: Arc<AtomicBool>,
-    registered_nodes: Arc<Mutex<Vec<rms::NodeInventoryInfo>>>,
     firmware_objects: Arc<Mutex<HashMap<String, rms::FirmwareObject>>>,
     submitted_firmware_requests: Arc<Mutex<Vec<rms::BatchUpdateFirmwareRequest>>>,
     queued_firmware_responses: Arc<Mutex<VecDeque<rms::BatchUpdateFirmwareResponse>>>,
@@ -747,20 +720,6 @@ impl RmsApi for MockRmsClient {
             .await
             .pop_front()
             .unwrap_or(Ok(rms::BatchGetNodeDeviceInfoResponse::default()))
-    }
-
-    async fn get_node_device_info(
-        &self,
-        _cmd: rms::GetNodeDeviceInfoRequest,
-    ) -> Result<rms::GetNodeDeviceInfoResponse, RackManagerError> {
-        Ok(rms::GetNodeDeviceInfoResponse::default())
-    }
-
-    async fn list_node_device_info_by_node_type(
-        &self,
-        _cmd: rms::ListNodeDeviceInfoByNodeTypeRequest,
-    ) -> Result<rms::ListNodeDeviceInfoByNodeTypeResponse, RackManagerError> {
-        Ok(rms::ListNodeDeviceInfoByNodeTypeResponse::default())
     }
 
     async fn batch_update_firmware(
@@ -855,13 +814,6 @@ impl RmsApi for MockRmsClient {
             .unwrap_or(Ok(rms::GetScaleUpFabricStatusResponse::default()))
     }
 
-    async fn set_power_state(
-        &self,
-        _cmd: rms::SetPowerStateRequest,
-    ) -> Result<rms::SetPowerStateResponse, RackManagerError> {
-        Ok(rms::SetPowerStateResponse::default())
-    }
-
     async fn batch_set_power_state(
         &self,
         cmd: rms::BatchSetPowerStateRequest,
@@ -882,13 +834,6 @@ impl RmsApi for MockRmsClient {
             .await
             .pop_front()
             .unwrap_or(Ok(rms::BatchSetPowerStateResponse::default()))
-    }
-
-    async fn get_power_state(
-        &self,
-        _cmd: rms::GetPowerStateRequest,
-    ) -> Result<rms::GetPowerStateResponse, RackManagerError> {
-        Ok(rms::GetPowerStateResponse::default())
     }
 
     async fn batch_get_power_state(
@@ -919,73 +864,6 @@ impl RmsApi for MockRmsClient {
         response
     }
 
-    async fn list_node_inventory(
-        &self,
-    ) -> Result<rms::ListNodeInventoryResponse, RackManagerError> {
-        if self.fail_inventory_get.load(Ordering::Relaxed) {
-            return Err(RackManagerError::ApiInvocationError(
-                tonic::Status::unavailable("mock RMS inventory_get failure"),
-            ));
-        }
-
-        let nodes = self.registered_nodes.lock().await.clone();
-        Ok(rms::ListNodeInventoryResponse { nodes })
-    }
-
-    async fn create_nodes(
-        &self,
-        cmd: rms::CreateNodesRequest,
-    ) -> Result<rms::CreateNodesResponse, RackManagerError> {
-        if self.fail_create_nodes.load(Ordering::Relaxed) {
-            return Err(RackManagerError::ApiInvocationError(
-                tonic::Status::unavailable("mock RMS create_nodes failure"),
-            ));
-        }
-
-        // Track registered nodes so inventory_get can find them,
-        // just like a real RMS would.
-        let mut registered = self.registered_nodes.lock().await;
-
-        if let Some(nodes) = cmd.nodes {
-            for node in nodes.nodes {
-                registered.push(librms::protos::rack_manager::NodeInventoryInfo {
-                    node_id: node.node_id.clone(),
-                    rack_id: node.rack_id.clone(),
-                    r#type: node.r#type.unwrap_or(0),
-                    node_descriptor: node.node_descriptor,
-                    ..Default::default()
-                });
-            }
-        }
-
-        Ok(rms::CreateNodesResponse::default())
-    }
-
-    async fn update_node(
-        &self,
-        _cmd: rms::UpdateNodeRequest,
-    ) -> Result<rms::UpdateNodeResponse, RackManagerError> {
-        Ok(rms::UpdateNodeResponse::default())
-    }
-
-    async fn delete_node(
-        &self,
-        _cmd: rms::DeleteNodeRequest,
-    ) -> Result<rms::DeleteNodeResponse, RackManagerError> {
-        Ok(rms::DeleteNodeResponse::default())
-    }
-
-    async fn list_racks(&self) -> Result<rms::ListRacksResponse, RackManagerError> {
-        Ok(rms::ListRacksResponse::default())
-    }
-
-    async fn get_node_firmware_inventory(
-        &self,
-        _cmd: rms::GetNodeFirmwareInventoryRequest,
-    ) -> Result<rms::GetNodeFirmwareInventoryResponse, RackManagerError> {
-        Ok(rms::GetNodeFirmwareInventoryResponse::default())
-    }
-
     async fn batch_get_firmware_inventory(
         &self,
         _cmd: rms::BatchGetFirmwareInventoryRequest,
@@ -1000,11 +878,14 @@ impl RmsApi for MockRmsClient {
         Err(tonic::Status::unimplemented("compare_firmware_object is not implemented").into())
     }
 
-    async fn get_rack_firmware_inventory(
+    async fn compare_firmware_object_by_pldm(
         &self,
-        _cmd: rms::GetRackFirmwareInventoryRequest,
-    ) -> Result<rms::GetRackFirmwareInventoryResponse, RackManagerError> {
-        Ok(rms::GetRackFirmwareInventoryResponse::default())
+        _cmd: rms::CompareFirmwareObjectByPldmRequest,
+    ) -> Result<rms::CompareFirmwareObjectByPldmResponse, RackManagerError> {
+        Err(
+            tonic::Status::unimplemented("compare_firmware_object_by_pldm is not implemented")
+                .into(),
+        )
     }
 
     async fn add_firmware_object(
@@ -1381,31 +1262,6 @@ impl RmsApi for MockRmsClient {
 
     async fn get_version(&self) -> Result<rms::GetVersionResponse, RackManagerError> {
         Ok(rms::GetVersionResponse::default())
-    }
-
-    async fn update_firmware(
-        &self,
-        _cmd: rms::UpdateFirmwareRequest,
-    ) -> Result<rms::UpdateFirmwareResponse, RackManagerError> {
-        Ok(rms::UpdateFirmwareResponse::default())
-    }
-
-    async fn batch_update_firmware_by_node_type(
-        &self,
-        _cmd: rms::BatchUpdateFirmwareByNodeTypeRequest,
-    ) -> Result<rms::BatchUpdateFirmwareByNodeTypeResponse, RackManagerError> {
-        Ok(rms::BatchUpdateFirmwareByNodeTypeResponse::default())
-    }
-
-    async fn get_firmware_job_status(
-        &self,
-        cmd: rms::GetFirmwareJobStatusRequest,
-    ) -> Result<rms::GetFirmwareJobStatusResponse, RackManagerError> {
-        Err(tonic::Status::unimplemented(format!(
-            "legacy firmware status polling is unsupported: {}",
-            cmd.job_id
-        ))
-        .into())
     }
 }
 

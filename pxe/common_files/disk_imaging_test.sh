@@ -266,6 +266,12 @@ assert_parsed_argument 'bootfs_uuid=boot=value' bootfs_uuid 'boot=value'
 assert_parsed_argument 'efifs_uuid=efi=value' efifs_uuid 'efi=value'
 assert_parsed_argument 'update_grub_template=yes' update_grub_template 'yes'
 assert_parsed_argument 'update_grub_cfg=yes' update_grub_cfg 'yes'
+assert_eq "default root expansion" yes "$expand_rootfs"
+assert_eq "default EFI registration" yes "$create_efi_entry"
+assert_parsed_argument 'expand_rootfs=no' expand_rootfs no
+assert_parsed_argument 'create_efi_entry=no' create_efi_entry no
+assert_parsed_argument 'expand_rootfs=yes' expand_rootfs yes
+assert_parsed_argument 'create_efi_entry=yes' create_efi_entry yes
 assert_parsed_argument \
 	'ds=nocloud;s=https://cloud.example/data?token=a=b' \
 	cloud_init_url \
@@ -707,6 +713,10 @@ test_disk="$temp_dir/test-disk"
 # subshell can drive main's control flow. Callers define read() to supply the
 # kernel arguments.
 stub_main_host_operations() {
+	# Start each fixture without identifiers or users left by parser tests.
+	rootfs_uuid= rootfs_label= bootfs_uuid= efifs_uuid= forge_test_user= cloud_init_url=
+	efibootmgr() { fail "unexpected firmware operation: $*"; }
+	systemctl() { fail "unexpected systemctl call: $*"; }
 	function [() {
 		if [[ "$1" == -b ]]; then return 0; fi
 		if [[ "$1" == '!' && "${2-}" == -b ]]; then return 1; fi
@@ -766,7 +776,7 @@ run_disk_cleanup_tests() (
 	tee() { command tee -a "$@"; }
 	read() {
 		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/disk/by-id/test
-			update_grub_template=no update_grub_cfg=no)
+			update_grub_template=no update_grub_cfg=no create_efi_entry=no)
 	}
 	image_sha=
 	image_auth_token=
@@ -1084,7 +1094,7 @@ run_partition_table_tests() (
 	release_existing_disk_state() { :; }
 	read() {
 		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/disk/by-id/test
-			update_grub_template=no update_grub_cfg=no)
+			update_grub_template=no update_grub_cfg=no create_efi_entry=no)
 	}
 	flock() { [[ $scenario != lock-error ]] && command flock "$@"; }
 	write_image_to_disk() {
@@ -1148,7 +1158,8 @@ run_root_mount_tests() (
 	modify_grub_template() { echo grub-template >>"$calls"; }
 	add_testing_user() { echo test-user >>"$calls"; }
 	umount() { echo "umount $*" >>"$calls"; return "$umount_status"; }
-	expand_root_fs() { echo expand >>"$calls"; }
+	expand_root_fs() { echo expand >>"$calls"; [[ "$scenario" != expansion-failure ]]; }
+	configure_efi_boot() { echo firmware >>"$calls"; }
 	image_sha=
 	image_auth_token=
 	distro_name=
@@ -1156,7 +1167,8 @@ run_root_mount_tests() (
 	for row in \
 		"mount failure|32|0|1|$mount_call|Failed to mount root filesystem /dev/test1 on /mnt (mount exited 32)" \
 		"unmount failure|0|32|1|$through_umount|Failed to unmount root filesystem /dev/test1 from /mnt (umount exited 32)" \
-		"success|0|0|0|$through_umount,expand|"; do
+		"expansion-failure|0|0|1|$through_umount,expand|" \
+		"success|0|0|0|$through_umount,expand,firmware|"; do
 		IFS='|' builtin read -r scenario mount_status umount_status expected_status expected_calls diagnostic <<<"$row"
 		: >"$log_output"
 		: >"$calls"
@@ -1170,6 +1182,303 @@ run_root_mount_tests() (
 	done
 )
 run_root_mount_tests || exit $?
+
+# Use a fresh main subshell per command line. Only intercept the kernel read,
+# since EFI discovery and BootOrder parsing use the read builtin too.
+stub_profile_operations() {
+	stub_main_host_operations
+	image_sha= image_auth_token= distro_name=
+	# Preserve earlier serial messages when cleanup also logs through tee.
+	tee() { command tee -a "$@"; }
+	read() {
+		if [[ "$*" == '-r -a kernel_arguments' ]]; then
+			kernel_arguments=("${boot_args[@]}")
+		else
+			builtin read "$@"
+		fi
+	}
+	record() { printf '%s\n' "$*" >>"$calls"; }
+	precheck_image_identifiers() { record "check-${rootfs_label:-none}"; }
+	validate_image() { record validate; }
+	release_existing_disk_state() { record clean; }
+	write_image_and_update_gpt() { record write; }
+	partprobe() { record probe; }
+	udevadm() { record "$1"; }
+	activate_image_volume_groups() { record activate; }
+	get_root_dev() { record root; root_dev=/dev/test1; }
+	mount() { record "mount $*"; }
+	umount() { record "umount $*"; }
+	modify_grub_template() { record template; }
+	add_cloud_init() { record seed; }
+	add_testing_user() { if [[ -n "$forge_test_user" ]]; then record user; fi; }
+	expand_root_fs() { record expand; }
+}
+
+check_profile() {
+	local description=$1 expected_status=$2 expected_calls=$3 result
+	shift 3
+	local -a boot_args=(image_url=https://images.example/image.qcow2 image_disk=/dev/test "$@")
+	: >"$calls"
+	: >"$log_output"
+	(main) >"$temp_dir/profile-output" 2>&1
+	result=$?
+	if [[ "$result" != "$expected_status" ]]; then
+		cat "$temp_dir/profile-output" >&2
+		fail "$description: expected status $expected_status, got $result"
+	fi
+	assert_eq "$description operations" "$expected_calls" "$(paste -sd, "$calls")"
+}
+
+echo "imaging options: guest edits and expansion require a root mount, EFI does not"
+run_imaging_option_tests() (
+	local calls="$temp_dir/profile-calls" arg
+	local with_root=check-cloudimg-rootfs,validate,clean,write,probe,activate
+	local mounted='root,mount /dev/test1 /mnt'
+	local -a quiet=(expand_rootfs=no create_efi_entry=no)
+	stub_profile_operations
+	modify_grub_cfg() { record grub; }
+	get_efi_dev() { record esp; }
+	configure_efi_boot() { record firmware; }
+	# run_efi_registration_tests covers the profile with no root access.
+	check_profile defaults 0 "$with_root,esp,$mounted,template,grub,umount /mnt,expand,settle,firmware"
+	check_profile "expansion alone mounts root" 0 "$with_root,$mounted,umount /mnt,expand" \
+		update_grub_template=no update_grub_cfg=no create_efi_entry=no
+	check_profile "expansion settles before EFI registration" 0 "$with_root,esp,$mounted,umount /mnt,expand,settle,firmware" \
+		update_grub_template=no update_grub_cfg=no
+	check_profile "GRUB template needs root, not the ESP" 0 "$with_root,$mounted,template,umount /mnt" \
+		update_grub_cfg=no "${quiet[@]}"
+	check_profile "GRUB menu resolves the ESP without registering it" 0 "$with_root,esp,$mounted,grub,umount /mnt" \
+		update_grub_template=no "${quiet[@]}"
+	check_profile "NoCloud seed alone mounts root" 0 "$with_root,$mounted,seed,umount /mnt" \
+		update_grub_template=no update_grub_cfg=no "${quiet[@]}" 'ds=nocloud-net;s=https://cloud.example/seed/'
+	check_profile "test user alone mounts root" 0 "$with_root,$mounted,user,umount /mnt" \
+		update_grub_template=no update_grub_cfg=no "${quiet[@]}" create_forge_test_user=tester:password
+
+	(
+		function [() {
+			if [[ "$1" == '!' && "${2-}" == -b ]]; then [[ "$3" == /dev/test1 ]]; return; fi
+			builtin [ "$@"
+		}
+		check_profile "root is not a block device" 1 "$with_root,esp,root"
+		assert_log_contains "Root device /dev/test1 is not a block device"
+	) || exit $?
+	(
+		# Only the settle after expansion fails. The image is already written.
+		expand_root_fs() { record expand; udevadm() { record "$1"; return 1; }; }
+		check_profile "slow udev after expansion does not fail imaging" 0 \
+			"$with_root,esp,$mounted,umount /mnt,expand,settle,firmware" update_grub_template=no update_grub_cfg=no
+		assert_log_contains "WARNING: udevadm settle failed after expanding /dev/test1"
+	) || exit $?
+
+	for arg in expand_rootfs=invalid create_efi_entry=; do
+		check_profile "$arg" 1 '' "$arg"
+		assert_log_contains "expand_rootfs and create_efi_entry must be yes or no"
+	done
+)
+run_imaging_option_tests || exit $?
+
+echo "EFI registration without root access and boot ordering after guest ESP fallback"
+run_efi_registration_tests() (
+	local calls="$temp_dir/efi-calls" test_disk="$temp_dir/nvme0n1" scenario=normal
+	local -a flags=(update_grub_template=no update_grub_cfg=no expand_rootfs=no)
+	local prepared=check-none,validate,clean,write,probe
+	local ready="$prepared,settle" esp_tree="$temp_dir/efi-tree"
+	local loader='\EFI\rocky\shimx64.efi'
+	local create="--create --disk $test_disk --part 2 --label rocky --loader $loader"
+	local registered="mount-esp,-B -L rocky,$create,-o 0003,0007,0002,detach-esp"
+	local TMPDIR="$temp_dir/efi-tmp"
+	export TMPDIR
+	mkdir -p "$TMPDIR" "$esp_tree/rocky" || fail "create mock ESP"
+	touch "$esp_tree/rocky/shimx64.efi"
+	stub_profile_operations
+	uname() { if [[ "$scenario" == arm ]]; then echo aarch64; else echo x86_64; fi; }
+	lsblk() {
+		case "$*" in
+			"-dnro TYPE $test_disk") echo disk ;;
+			"-dnro TYPE ${test_disk}p2") echo part ;;
+			"-dnro MAJ:MIN $test_disk") echo 259:0 ;;
+			"-snro MAJ:MIN,TYPE ${test_disk}p2")
+				echo '259:2 part'
+				if [[ "$scenario" == other-disk ]]; then echo '259:9 disk'; else echo '259:0 disk'; fi ;;
+			*) return 1 ;;
+		esac
+	}
+	sgdisk() {
+		record gpt
+		[[ "$*" == "-p $test_disk" ]] || return 1
+		case "$scenario" in
+			no-esp*) return 0 ;;
+			read-error) return 2 ;;
+		esac
+		echo '2  2048  526335  256.0 MiB  EF00  EFI System Partition'
+		[[ "$scenario" != two-esps ]] || echo '4  526336  1050623  256.0 MiB  EF00  Second ESP'
+	}
+	blkid() {
+		record "$4"
+		[[ "$4" == UUID=EFI-ID || "$4" == LABEL=UEFI ]] || return 2
+		echo "${test_disk}p2"
+	}
+	# Model a read-only ESP attachment by moving a fixture into the private
+	# mountpoint. A failed mount can leave the attachment in place.
+	mount() {
+		record mount-esp
+		[[ "$#" == 6 && "$1 $2 $3 $4 $5" == "-t vfat -o ro,nosuid,nodev,noexec ${test_disk}p2" &&
+		   "$6" == "$TMPDIR"/* && -d "$6" ]] || return 1
+		[[ "$scenario" != mount-error ]] || return 32
+		mv "$esp_tree" "$6/EFI" || return 1
+		[[ "$scenario" != partial-mount ]]
+	}
+	mountpoint() { [[ -d "${!#}/EFI" ]]; }
+	umount() {
+		record detach-esp
+		[[ "$1" == "$TMPDIR"/* ]] || return 1
+		mv "$1/EFI" "$esp_tree" || return 1
+		[[ "$scenario" != detach-error ]]
+	}
+	efibootmgr() {
+		case "$1" in
+			-B) record "$*"; return 1 ;; # No stale entries on a fresh install.
+			--create) record "$*"; [[ "$scenario" != create-error ]] ;;
+			-v)
+				[[ "$scenario" != list-error ]] || return 1
+				# Only a newly registered OS should move ahead of the shell.
+				printf 'BootOrder: 0002,0007,0003\nBoot0007* rocky\tHD(2,GPT,...)\n'
+				printf 'Boot0002* Shell\tVenHw(...)\nBoot0003* PXEv4\tMAC(...)\n' ;;
+			-o) record "$*"; [[ "$scenario" != *order-error ]] ;;
+			*) record unexpected; return 1 ;;
+		esac
+	}
+
+	check_profile "EFI boot without root discovery" 0 "$ready,gpt,$registered" "${flags[@]}"
+	check_profile "no firmware changes" 0 "$ready" "${flags[@]}" create_efi_entry=no
+	check_profile "explicit ESP" 0 "$ready,UUID=EFI-ID,$registered" "${flags[@]}" efifs_uuid=EFI-ID
+	efi_label=UEFI
+	check_profile "distro ESP label" 0 "$ready,LABEL=UEFI,$registered" "${flags[@]}"
+	efi_label=absent
+	check_profile "missing ESP label falls back to GPT" 0 "$ready,LABEL=absent,gpt,$registered" "${flags[@]}"
+	efi_label=
+	check_profile "unknown ESP never falls back" 1 "$ready,UUID=missing" "${flags[@]}" efifs_uuid=missing
+	scenario=no-esp
+	check_profile "$scenario" 0 "$ready,gpt" "${flags[@]}"
+	assert_log_contains "EFI device not resolved"
+	(
+		# The guest can mount its ESP through fstab even when the imager
+		# cannot identify a partition to use for a new firmware entry.
+		local guest="$temp_dir/efi-guest" functions
+		mkdir -p "$guest/boot/grub" "$guest/etc" || fail "create EFI guest"
+		cd "$guest" || fail "enter EFI guest"
+		echo 'LABEL=EFI /boot/efi vfat defaults 0 1' >etc/fstab
+		functions=$(declare -f modify_grub_cfg select_update_grub_boot guest_realpath guest_boot_target mount_efi)
+		eval "${functions//\/mnt/.}"
+		mount() { :; }
+		umount() { [[ "$1" != ./boot/efi ]] || record detach-esp; }
+		chroot() {
+			case "$4" in
+				'command -v update-grub') return 0 ;;
+				'mount /boot/efi'|update-grub) record "$4" ;;
+				*) return 1 ;;
+			esac
+		}
+		check_profile "guest ESP mount preserves network-first boot" 0 \
+			"check-cloudimg-rootfs,validate,clean,write,probe,activate,gpt,root,mount /boot/efi,update-grub,detach-esp,-o 0003,0002,0007" \
+			update_grub_template=no expand_rootfs=no
+		scenario=no-esp-order-error
+		check_profile "guest ESP reorder failure stops imaging" 1 \
+			"check-cloudimg-rootfs,validate,clean,write,probe,activate,gpt,root,mount /boot/efi,update-grub,detach-esp,-o 0003,0002,0007" \
+			update_grub_template=no expand_rootfs=no
+	) || exit $?
+	(
+		# Hide the tool without falling through to a real efibootmgr on PATH.
+		scenario=normal
+		command() {
+			[[ "$*" != '-v efibootmgr' ]] || return 1
+			builtin command "$@"
+		}
+		check_profile "missing efibootmgr" 0 "$ready,gpt" "${flags[@]}"
+		assert_log_contains "efibootmgr not available"
+	) || exit $?
+	scenario=two-esps
+	check_profile "$scenario" 0 "$ready,gpt,$registered" "${flags[@]}"
+	assert_log_contains "Multiple EFI system partitions on $test_disk (2, 4); using partition 2"
+	for scenario in other-disk read-error; do
+		check_profile "$scenario" 1 "$ready,gpt" "${flags[@]}"
+	done
+	scenario=mount-error
+	check_profile "$scenario" 1 "$ready,gpt,mount-esp" "${flags[@]}"
+	scenario=partial-mount
+	check_profile "$scenario" 1 "$ready,gpt,mount-esp,detach-esp" "${flags[@]}"
+	for scenario in create-error list-error; do
+		check_profile "$scenario" 1 "$ready,gpt,mount-esp,-B -L rocky,$create,detach-esp" "${flags[@]}"
+	done
+	scenario=order-error
+	check_profile "$scenario" 1 "$ready,gpt,$registered" "${flags[@]}"
+	scenario=arm
+	mv "$esp_tree/rocky/shimx64.efi" "$esp_tree/rocky/shimaa64.efi" || fail "stage ARM shim"
+	check_profile "$scenario" 0 "$ready,gpt,${registered/shimx64/shimaa64}" "${flags[@]}"
+	scenario=no-shim
+	check_profile "$scenario" 0 "$ready,gpt,mount-esp,-o 0003,0002,0007,detach-esp" "${flags[@]}"
+	assert_log_contains "No shimx64.efi found"
+	[[ -z $(ls -A "$TMPDIR") ]] || fail "temporary EFI mountpoint leaked"
+	mv "$esp_tree/rocky/shimaa64.efi" "$esp_tree/rocky/shimx64.efi" || fail "restore x86 shim"
+	scenario=detach-error
+	check_profile "$scenario" 1 "$ready,gpt,$registered" "${flags[@]}"
+
+	udevadm() { record "$1"; return 1; }
+	check_profile "settle error" 1 "$ready" "${flags[@]}"
+	write_image_and_update_gpt() { record write; return 1; }
+	check_profile "write error" 1 "${prepared%,probe}" "${flags[@]}"
+)
+run_efi_registration_tests || exit $?
+
+echo "GRUB2 generation releases the ESP without changing firmware"
+run_grub2_cleanup_tests() (
+	local actions="$temp_dir/grub2-actions" root="$temp_dir/grub2-root"
+	local generator_status detach_status expected_status row
+	local grub_function
+	mkdir -p "$root/usr/sbin" "$root/boot/grub2"
+	cd "$root" || fail "enter GRUB2 fixture"
+	touch usr/sbin/grub2-mkconfig boot/grub2/grub.cfg
+	grub_function=$(declare -f modify_grub_cfg)
+	eval "${grub_function//\/mnt/.}"
+	resolve_boot_partition() { boot_part=; }
+	mount() { :; }
+	mount_efi() { echo esp >>"$actions"; }
+	umount() {
+		if [[ "$1" == "$efi_mountpoint" ]]; then
+			echo detach >>"$actions"
+			return "$detach_status"
+		fi
+	}
+	chroot() {
+		case "$4" in
+			'grub2-mkconfig --help') return 0 ;;
+			'grub2-mkconfig '*'/boot/grub2/grub.cfg') echo generate >>"$actions"; return "$generator_status" ;;
+			*) return 1 ;;
+		esac
+	}
+	configure_efi_boot() { fail "GRUB2 attempted firmware configuration"; }
+	create_efi_boot_entry() { fail "GRUB2 attempted EFI registration"; }
+	set_boot_order() { fail "GRUB2 attempted to change BootOrder"; }
+	for row in 0:0:0 23:0:23 0:32:32; do
+		IFS=: builtin read -r generator_status detach_status expected_status <<<"$row"
+		: >"$actions"
+		modify_grub_cfg >/dev/null 2>&1
+		assert_eq "GRUB2 status ($row)" "$expected_status" "$?"
+		assert_eq "GRUB2 actions" $'esp\ngenerate\ndetach' "$(<"$actions")"
+	done
+	# Without a menu, release the ESP and leave BootOrder alone.
+	rm boot/grub2/grub.cfg
+	for row in 0:0 32:32; do
+		IFS=: builtin read -r detach_status expected_status <<<"$row"
+		grub_updated=no
+		: >"$actions"
+		modify_grub_cfg >/dev/null 2>&1
+		assert_eq "missing menu status ($row)" "$expected_status" "$?"
+		assert_eq "missing menu actions" $'esp\ndetach' "$(<"$actions")"
+		assert_eq "missing menu leaves BootOrder alone" no "$grub_updated"
+	done
+)
+run_grub2_cleanup_tests || exit $?
 
 fstab="$temp_dir/fstab"
 stderr_file="$temp_dir/stderr"
@@ -1327,7 +1636,7 @@ echo "update-grub: mount the selected boot filesystem over a stale root director
 		[[ ! -s "$actions" ]] || fail "mounted an ESP that would hide the menu"
 		ln -sfn grub/esp boot/efi
 		mount_efi >/dev/null || fail "rejected an ESP that leaves the menu visible"
-		assert_eq "resolved ESP used for shim lookup and cleanup" '/mnt/boot/grub/esp' "$efi_mountpoint"
+		assert_eq "resolved ESP used for GRUB and cleanup" '/mnt/boot/grub/esp' "$efi_mountpoint"
 		assert_eq "mount a nested ESP" '/mnt /bin/sh -c mount /boot/efi' "$(<"$actions")"
 		# The mount command can fail after attaching another layer at
 		# the same path. Only the new layer belongs to this attempt.
@@ -1365,8 +1674,9 @@ echo "update-grub: mount the selected boot filesystem over a stale root director
 		fi
 	}
 	mount_efi() { echo esp >>"$actions"; return "$esp_status"; }
-	create_efi_boot_entry() { echo firmware >>"$actions"; }
-	set_boot_order() { echo order >>"$actions"; }
+	configure_efi_boot() { fail "GRUB attempted firmware configuration"; }
+	create_efi_boot_entry() { fail "GRUB attempted EFI registration"; }
+	set_boot_order() { fail "GRUB attempted to change BootOrder"; }
 	chroot() {
 		[[ "$1" == . ]] || return 1
 		shift
@@ -1473,7 +1783,7 @@ echo "update-grub: mount the selected boot filesystem over a stale root director
 		: >"$actions"
 		modify_grub_cfg >/dev/null || fail "could not regenerate via $scenario"
 		assert_eq "actions via $scenario" \
-			"$expected_mount"$'\nesp\nupdate-grub\nfirmware\norder\ndetach-esp\numount /boot' "$(<"$actions")"
+			"$expected_mount"$'\nesp\nupdate-grub\ndetach-esp\numount /boot' "$(<"$actions")"
 		assert_eq "selected /boot via $scenario" generated "$(<"$boot/grub/grub.cfg")"
 		if [[ "$scenario" == duplicate ]]; then
 			[[ ! -e boot/grub ]] || fail "created a menu on the covered root filesystem"
@@ -1565,7 +1875,7 @@ echo "update-grub: mount the selected boot filesystem over a stale root director
 		'LABEL=OLD /boot/retired/../grub ext4 nofail' >etc/guest-fstab
 	: >"$actions"
 	modify_grub_cfg >/dev/null || fail "root-backed update-grub failed"
-	assert_eq "root-backed actions" $'esp\nupdate-grub\nfirmware\norder\ndetach-esp' "$(<"$actions")"
+	assert_eq "root-backed actions" $'esp\nupdate-grub\ndetach-esp' "$(<"$actions")"
 	assert_eq "active root-backed menu" generated "$(<boot/grub/grub.cfg)"
 
 	bootfs_uuid=separate-boot
@@ -1622,7 +1932,7 @@ echo "update-grub: mount the selected boot filesystem over a stale root director
 		modify_grub_cfg >/dev/null 2>&1
 		assert_eq "busy ESP stops imaging" 32 "$?"
 		assert_eq "busy ESP still releases the verified boot mount" \
-			"$expected_mount"$'\nesp\nupdate-grub\nfirmware\norder\ndetach-esp\numount /boot' "$(<"$actions")"
+			"$expected_mount"$'\nesp\nupdate-grub\ndetach-esp\numount /boot' "$(<"$actions")"
 		[[ ! -d "$covered" ]] || fail "left the boot filesystem mounted"
 	) || exit $?
 	injected_umount_status=32

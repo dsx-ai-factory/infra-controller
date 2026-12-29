@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use carbide_instrument::testing::MetricsCapture;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
+use carbide_secrets::SecretsError;
 use carbide_secrets::credentials::Credentials;
 use carbide_site_explorer::MachineCreator;
 use carbide_site_explorer::config::SiteExplorerConfig;
@@ -1322,6 +1323,8 @@ async fn test_manual_exploration_respects_site_explorer_suppression(
             "a rejected re-exploration must not remain queued"
         );
 
+        env.bmc_root_reader
+            .set_loader(|_| panic!("a suppressed refresh must not start a credential lookup"));
         let calls_before_refresh = endpoint_explore_call_count(&env, bmc_ip);
         let mut before_refresh = explored_endpoint(&env, bmc_ip).await?;
         let concurrent_update = if paused_for_dpf && sources.len() == 1 {
@@ -1463,6 +1466,8 @@ async fn test_manual_exploration_respects_site_explorer_suppression(
             .await?;
         }
         txn.commit().await?;
+        env.bmc_root_reader
+            .set_loader(|_| Box::pin(async { Ok(Some(Credentials::new("root", "test-root"))) }));
         env.api
             .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
                 ip_address: bmc_ip.to_string(),
@@ -1623,14 +1628,14 @@ async fn test_refresh_endpoint_report_rejects_duplicate_refresh(
     let bmc_ip = host_bmc_ip(&env, &mh).await?;
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    env.endpoint_explorer.set_bmc_root_credential_loader({
+    env.bmc_root_reader.set_loader({
         let (started, release) = (started.clone(), release.clone());
         move |_| {
             let (started, release) = (started.clone(), release.clone());
             Box::pin(async move {
                 started.notify_one();
                 release.notified().await;
-                Ok(Credentials::new("root", "test-root"))
+                Ok(Some(Credentials::new("root", "test-root")))
             })
         }
     });
@@ -1643,9 +1648,8 @@ async fn test_refresh_endpoint_report_rejects_duplicate_refresh(
         .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(10), started.notified()).await?;
-    env.endpoint_explorer.set_bmc_root_credential_loader(|_| {
-        panic!("a duplicate refresh must not start another credential lookup")
-    });
+    env.bmc_root_reader
+        .set_loader(|_| panic!("a duplicate refresh must not start another credential lookup"));
     let duplicate = || {
         env.api
             .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
@@ -1700,9 +1704,7 @@ async fn test_refresh_preserves_authentication_lockout_when_credentials_are_miss
         (unauthorized, Ok(Credentials::new("root", "test-root"))),
         (
             EndpointExplorationError::AvoidLockout,
-            Err(EndpointExplorationError::SecretsEngineError {
-                cause: "test backend failure".to_string(),
-            }),
+            Err("test backend failure"),
         ),
     ] {
         let mut txn = env.pool.txn_begin().await?;
@@ -1711,25 +1713,21 @@ async fn test_refresh_preserves_authentication_lockout_when_credentials_are_miss
         let before = explored_endpoint(&env, bmc_ip).await?;
         assert_eq!(before.report.last_exploration_error, Some(previous));
         assert!(before.exploration_requested);
-        env.endpoint_explorer.set_bmc_root_credential_loader(|_| {
-            Box::pin(async {
-                Err(EndpointExplorationError::MissingCredentials {
-                    key: "per-bmc".to_string(),
-                    cause: "missing credential".to_string(),
-                })
-            })
-        });
+        env.bmc_root_reader
+            .set_loader(|_| Box::pin(async { Ok(None) }));
         let error = refresh().await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
         assert!(error.message().contains("credential add-bmc"));
         assert_eq!(explored_endpoint(&env, bmc_ip).await?, before);
         assert_eq!(endpoint_explore_call_count(&env, bmc_ip), calls);
 
-        env.endpoint_explorer
-            .set_bmc_root_credential_loader(move |_| {
-                let lookup = lookup.clone();
-                Box::pin(async move { lookup })
-            });
+        env.bmc_root_reader.set_loader(move |_| {
+            let lookup = lookup
+                .clone()
+                .map(Some)
+                .map_err(|error| SecretsError::GenericError(eyre::eyre!(error)));
+            Box::pin(async move { lookup })
+        });
         refresh().await?;
         let after = explored_endpoint(&env, bmc_ip).await?;
         assert_eq!(
@@ -1886,16 +1884,9 @@ async fn test_refresh_endpoint_report_failure_persists_error_and_bumps_version(
     txn.commit().await?;
     let baseline = explored_endpoint(&env, bmc_ip).await?;
     assert!(baseline.exploration_requested && baseline.waiting_for_explorer_refresh);
-    let backend_failure = EndpointExplorationError::SecretsEngineError {
-        cause: "test backend failure".to_string(),
-    };
-    env.endpoint_explorer.set_bmc_root_credential_loader({
-        let backend_failure = backend_failure.clone();
-        move |_| {
-            let backend_failure = backend_failure.clone();
-            Box::pin(async move { Err(backend_failure) })
-        }
-    });
+    let backend_failure = || SecretsError::GenericError(eyre::eyre!("test backend failure"));
+    env.bmc_root_reader
+        .set_loader(move |_| Box::pin(async move { Err(backend_failure()) }));
     let failure = env
         .api
         .explore(Request::new(rpc::forge::BmcEndpointRequest {
@@ -1914,7 +1905,9 @@ async fn test_refresh_endpoint_report_failure_persists_error_and_bumps_version(
     let after_lookup_failure = explored_endpoint(&env, bmc_ip).await?;
     assert_eq!(
         after_lookup_failure.report.last_exploration_error.as_ref(),
-        Some(&backend_failure)
+        Some(&EndpointExplorationError::SecretsEngineError {
+            cause: backend_failure().to_string(),
+        })
     );
     assert_eq!(
         after_lookup_failure.report_version.version_nr(),
@@ -1923,9 +1916,8 @@ async fn test_refresh_endpoint_report_failure_persists_error_and_bumps_version(
     assert!(!after_lookup_failure.exploration_requested);
     assert!(!after_lookup_failure.waiting_for_explorer_refresh);
 
-    env.endpoint_explorer.set_bmc_root_credential_loader(|_| {
-        Box::pin(async { Ok(Credentials::new("root", "test-root")) })
-    });
+    env.bmc_root_reader
+        .set_loader(|_| Box::pin(async { Ok(Some(Credentials::new("root", "test-root"))) }));
     let probe_failure = EndpointExplorationError::Unreachable {
         details: Some("refresh failure".to_string()),
     };

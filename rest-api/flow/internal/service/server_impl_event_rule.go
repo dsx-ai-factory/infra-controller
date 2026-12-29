@@ -104,13 +104,14 @@ func (rs *FlowServerImpl) GetEffectiveEventRule(
 	}
 
 	eventType := eventrule.Type(req.GetEventType())
-	if err := eventType.Validate(); err != nil {
+	err = eventType.Validate()
+	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	target, err := eventRuleTargetFrom(req)
+	target, err := rs.resolveEventRuleTarget(ctx, req)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, err
 	}
 
 	rule, err := manager.GetEffective(ctx, eventType, target)
@@ -461,13 +462,11 @@ func requiredEventRuleUUID(value *pb.UUID, name string) (uuid.UUID, error) {
 	return id, nil
 }
 
-func eventRuleTargetFrom(
+// resolveEventRuleTarget accepts canonical identities or resolves an external Rack ID.
+func (rs *FlowServerImpl) resolveEventRuleTarget(
+	ctx context.Context,
 	req *pb.GetEffectiveEventRuleRequest,
 ) (eventrule.ResourceIdentity, error) {
-	if req == nil {
-		return eventrule.ResourceIdentity{}, fmt.Errorf("event rule target is required")
-	}
-
 	var kind eventrule.ResourceKind
 	var value *pb.UUID
 	var name string
@@ -480,13 +479,22 @@ func eventRuleTargetFrom(
 		kind = eventrule.ResourceKindComponent
 		value = target.ComponentId
 		name = "component ID"
+	case *pb.GetEffectiveEventRuleRequest_RackExternalId:
+		scope, err := rs.resolveEventRuleScope(ctx, &pb.EventRuleScope{
+			Type:           pb.EventRuleScopeType_EVENT_RULE_SCOPE_TYPE_RACK,
+			RackExternalId: proto.String(target.RackExternalId),
+		})
+		if err != nil {
+			return eventrule.ResourceIdentity{}, err
+		}
+		return eventrule.ResourceIdentity{Kind: eventrule.ResourceKindRack, ID: scope.ID}, nil
 	default:
-		return eventrule.ResourceIdentity{}, fmt.Errorf("event rule target is required")
+		return eventrule.ResourceIdentity{}, status.Error(codes.InvalidArgument, "event rule target is required")
 	}
 
 	id, err := requiredEventRuleUUID(value, name)
 	if err != nil {
-		return eventrule.ResourceIdentity{}, err
+		return eventrule.ResourceIdentity{}, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	return eventrule.ResourceIdentity{Kind: kind, ID: id}, nil

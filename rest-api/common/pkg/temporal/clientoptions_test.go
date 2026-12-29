@@ -6,10 +6,16 @@ package temporal
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/baggage"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/interceptor"
@@ -170,4 +176,120 @@ func TestTracingInterceptorToleratesUnreadableParent(t *testing.T) {
 	var result string
 	require.NoError(t, env.GetWorkflowResult(&result))
 	assert.Equal(t, "body executed", result)
+}
+
+// TestTracingInterceptorCronRuns proves that each run of a cron workflow gets
+// its own trace despite the start header Temporal copies across runs, while a
+// one-shot workflow still joins the trace of the span that started it. Without
+// a recording tracer provider, a cron run must not forward the stored trace.
+func TestTracingInterceptorCronRuns(t *testing.T) {
+	const headerTraceID = "0123456789abcdef0123456789abcdef"
+	for _, tc := range []struct {
+		name      string
+		schedule  string
+		runs      int
+		recording bool
+	}{
+		{"consecutive cron runs", "* * * * *", 2, true},
+		{"one-shot workflow", "", 1, true},
+		{"cron runs without a recording provider", "* * * * *", 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previousProvider, previousPropagator := otel.GetTracerProvider(), otel.GetTextMapPropagator()
+			t.Cleanup(func() {
+				otel.SetTracerProvider(previousProvider)
+				otel.SetTextMapPropagator(previousPropagator)
+			})
+			t.Setenv("OTEL_PROPAGATORS", "tracecontext,baggage")
+			shutdown, err := cotel.Bootstrap(t.Context(), false, "site-agent-test")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, shutdown(context.Background())) })
+
+			recorder := tracetest.NewSpanRecorder()
+			var provider trace.TracerProvider = noop.NewTracerProvider()
+			if tc.recording {
+				provider = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder), sdktrace.WithSampler(sdktrace.AlwaysSample()))
+			}
+			otel.SetTracerProvider(provider)
+			tracing, err := TracingInterceptor()
+			require.NoError(t, err)
+			require.NotNil(t, tracing)
+
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestWorkflowEnvironment()
+			env.SetWorkerOptions(worker.Options{Interceptors: []interceptor.WorkerInterceptor{tracing}})
+			env.SetStartTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			env.SetDetachedChildWait(false)
+			payload, err := converter.GetDefaultDataConverter().ToPayload(map[string]string{
+				"traceparent": "00-" + headerTraceID + "-0123456789abcdef-01",
+				"baggage":     "site=test",
+			})
+			require.NoError(t, err)
+			env.SetHeader(&commonpb.Header{Fields: map[string]*commonpb.Payload{"_tracer-data": payload}})
+
+			var forwarded []trace.TraceID
+			activity := func(ctx context.Context) error {
+				forwarded = append(forwarded, trace.SpanContextFromContext(ctx).TraceID())
+				_, span := provider.Tracer("test").Start(ctx, "inventory RPC")
+				defer span.End()
+				if tc.recording {
+					assert.Equal(t, "test", baggage.FromContext(ctx).Member("site").Value())
+				}
+				return nil
+			}
+			env.RegisterActivity(activity)
+			env.RegisterWorkflowWithOptions(func(ctx workflow.Context) error {
+				ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{StartToCloseTimeout: time.Minute})
+				return workflow.ExecuteActivity(ctx, activity).Get(ctx, nil)
+			}, workflow.RegisterOptions{Name: "inventory"})
+
+			// The SDK test environment carries one child-start header across cron
+			// runs. Its virtual clock advances through the second run instantly.
+			env.ExecuteWorkflow(func(ctx workflow.Context) error {
+				ctx = workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{CronSchedule: tc.schedule})
+				run := workflow.ExecuteChildWorkflow(ctx, "inventory")
+				if tc.schedule == "" {
+					return run.Get(ctx, nil)
+				}
+				return workflow.Sleep(ctx, 90*time.Second)
+			})
+			require.NoError(t, env.GetWorkflowError())
+			require.Len(t, forwarded, tc.runs)
+			if !tc.recording {
+				for _, id := range forwarded {
+					require.NotEqual(t, headerTraceID, id.String(), "cron run forwarded its registration trace")
+				}
+				return
+			}
+
+			var starts, runs, calls []sdktrace.ReadOnlySpan
+			for _, span := range recorder.Ended() {
+				switch span.Name() {
+				case "StartChildWorkflow:inventory":
+					starts = append(starts, span)
+				case "RunWorkflow:inventory":
+					runs = append(runs, span)
+				case "inventory RPC":
+					calls = append(calls, span)
+				}
+			}
+			require.Len(t, starts, 1)
+			require.Len(t, runs, tc.runs)
+			require.Len(t, calls, tc.runs)
+			seen := make(map[trace.TraceID]bool)
+			for i, run := range runs {
+				id := run.SpanContext().TraceID()
+				require.True(t, id.IsValid())
+				require.False(t, seen[id], "cron runs shared trace %s", id)
+				seen[id] = true
+				require.Equal(t, id, calls[i].SpanContext().TraceID())
+				if tc.schedule == "" {
+					require.Equal(t, starts[0].SpanContext().SpanID(), run.Parent().SpanID())
+					require.Equal(t, starts[0].SpanContext().TraceID(), id)
+				} else {
+					require.False(t, run.Parent().IsValid(), "cron run inherited its registration span")
+				}
+			}
+		})
+	}
 }

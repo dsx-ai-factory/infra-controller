@@ -70,7 +70,8 @@ use model::machine::{
     DpuInfoStatusObservation, DpuMachine, DpuOsOperationalState, DpuRepresentorStatus,
     FailureDetails, HostMachine, HostProfile, InstanceState, Machine, MachineInterfaceSnapshot,
     MachineLastRebootRequested, MachineLastRebootRequestedMode, MachineMaintenanceOperation,
-    MachineValidationContext, ManagedHostState, ReprovisionRequest, ResetRequest, UpgradeDecision,
+    MachineValidationContext, ManagedHostState, ReprovisionRequest, ReprovisionState, ResetRequest,
+    UpgradeDecision,
 };
 use model::machine_interface_address::MachineInterfaceAssociation;
 use model::metadata::Metadata;
@@ -798,6 +799,28 @@ where
         .into_iter()
         .map(AnyMachine::try_into_subtype)
         .collect::<Result<Vec<Machine<_>>, _>>()?)
+}
+
+/// Returns stable hosts assigned through `machines.rack_id` and the BMC IP from each machine snapshot.
+/// A host stays in the result with `None` when its selected BMC interface has no live address.
+pub async fn find_host_bmc_ips_by_rack(
+    conn: impl DbReader<'_>,
+    rack_id: &RackId,
+) -> DatabaseResult<Vec<(StableHostMachineId, Option<IpAddr>)>> {
+    lazy_static! {
+        static ref QUERY: String = format!(
+            "SELECT m.id, (m.bmc_info->>'ip')::inet FROM ({}) m
+             WHERE m.rack_id = $1 AND NOT starts_with(m.id, $2) AND NOT starts_with(m.id, $3)",
+            queries::MACHINE_SNAPSHOTS_NO_HISTORY.as_str()
+        );
+    }
+    sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
+        .bind(rack_id)
+        .bind(MachineType::Dpu.id_prefix())
+        .bind(MachineType::PredictedHost.id_prefix())
+        .fetch_all(conn)
+        .await
+        .map_err(|e| DatabaseError::new("find_host_bmc_ips_by_rack", e))
 }
 
 pub async fn find_by_ip(
@@ -3216,6 +3239,7 @@ pub async fn trigger_dpu_reprovisioning_request(
         initiator: initiator.to_string(),
         update_firmware,
         started_at: None,
+        combined_route: None,
         user_approval_received: false,
         restart_reprovision_requested_at: reprovision_time,
     };
@@ -3245,14 +3269,31 @@ pub async fn update_dpu_reprovision_explicit_start_time(
     time: DateTime<Utc>,
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
-    let query = r#"UPDATE machines
-                        SET reprovisioning_requested=
-                                    jsonb_set(reprovisioning_requested,
-                                                '{started_at}', $2, true)
-                       WHERE id=$1 RETURNING id"#;
-    let _id = sqlx::query_as::<_, MachineId>(query)
+    start_dpu_reprovision_on_route(txn, machine_id, time, None).await
+}
+
+/// Start a reprovision request and optionally freeze its route before the first DPU reset.
+/// An ordinary start updates only the timestamp, including on a retry of a reserved request.
+///
+/// # Arguments
+/// * `txn` - Transaction holding the DPU row and committing a combined host reservation, if any.
+/// * `machine_id` - DPU whose request the caller has checked under that lock.
+/// * `started_at` - Start time shared by the participants.
+/// * `combined_route` - Initial reprovision state selected for this reserved window.
+pub async fn start_dpu_reprovision_on_route(
+    txn: &mut PgConnection,
+    machine_id: &DpuMachineId,
+    started_at: DateTime<Utc>,
+    combined_route: Option<&ReprovisionState>,
+) -> Result<(), DatabaseError> {
+    let query = "UPDATE machines SET reprovisioning_requested =
+                     jsonb_set_lax(jsonb_set(reprovisioning_requested, '{started_at}', $2),
+                                   '{combined_route}', $3, true, 'return_target')
+                 WHERE id = $1 RETURNING id";
+    sqlx::query(query)
         .bind(machine_id)
-        .bind(sqlx::types::Json(time))
+        .bind(sqlx::types::Json(started_at))
+        .bind(combined_route.map(sqlx::types::Json))
         .fetch_one(txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
@@ -4077,18 +4118,36 @@ pub async fn try_lock_nic_firmware_dependencies(
     txn: &mut PgConnection,
     host_id: &HostMachineId,
 ) -> Result<bool, DatabaseError> {
-    if try_lock_host_interfaces(txn, host_id).await? != InterfaceAdmission::Acquired {
+    if try_lock_attached_dpu_states(txn, host_id).await?.is_none() {
         return Ok(false);
     }
-    for dpu_id in attached_dpu_ids(txn, host_id).await? {
+    Ok(!has_recorded_managed_host_failure(txn, host_id).await?)
+}
+
+/// Try the interface, history, and machine locks the host's next state transition will need.
+/// Returns the attached data DPUs, or `None` if a dependency changed or is busy. On either
+/// outcome, locks remain in the transaction.
+///
+/// # Arguments
+/// * `txn` - Transaction already holding the host's history and row locks.
+/// * `host_id` - Host whose state and history are mirrored to its attached DPUs.
+pub(crate) async fn try_lock_attached_dpu_states(
+    txn: &mut PgConnection,
+    host_id: &HostMachineId,
+) -> DatabaseResult<Option<Vec<DpuMachineId>>> {
+    if try_lock_host_interfaces(txn, host_id).await? != InterfaceAdmission::Acquired {
+        return Ok(None);
+    }
+    let dpus = attached_dpu_ids(txn, host_id).await?;
+    for &dpu_id in &dpus {
         // DPU network writers take their row before the host. Try both locks
         // without waiting; the later CAS still takes history before the row.
         let history_locked = try_lock_machine_state_history(&mut *txn, &dpu_id.into()).await?;
         if !history_locked || !try_lock_by_id_for_update(&mut *txn, &dpu_id.into()).await? {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(!has_recorded_managed_host_failure(txn, host_id).await?)
+    Ok(Some(dpus))
 }
 
 /// `prepare_nic_firmware_owner_release` checks that the original allocation is
@@ -5377,8 +5436,10 @@ mod test {
         MachineInterfaceId, MachineType, StableHostMachineId,
     };
     use carbide_uuid::network::NetworkSegmentId;
+    use carbide_uuid::rack::RackId;
     use model::allocation_type::AllocationType;
     use model::bmc_info::BmcInfo;
+    use model::expected_machine::ExpectedMachineData;
     use model::hardware_info::HardwareInfo;
     use model::machine::machine_search_config::MachineSearchConfig;
     use model::machine::topology::{DiscoveryData, TopologyData};
@@ -7541,7 +7602,7 @@ mod test {
     async fn spx_multiplane_initializes_on_host_creation_only(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use model::expected_machine::{ExpectedInterface, ExpectedMachineData};
+        use model::expected_machine::ExpectedInterface;
         let data = ExpectedMachineData {
             interfaces: vec![ExpectedInterface {
                 logical_ifname: Some("eth_r2_p6".to_string()),
@@ -10290,6 +10351,44 @@ mod test {
         panic!("expected {expected_count} queries blocked on {relation}");
     }
 
+    #[crate::sqlx_test]
+    async fn find_host_bmc_ips_by_rack_returns_only_stable_members(
+        pool: sqlx::PgPool,
+    ) -> eyre::Result<()> {
+        let mut conn = pool.acquire().await?;
+        let rack = RackId::new("rack-a");
+        let other_rack = RackId::new("rack-b");
+        for id in [&rack, &other_rack] {
+            crate::rack::create(&mut conn, id, None, &Default::default(), None).await?;
+        }
+
+        let member = machine_id(1, MachineType::Host);
+        for (id, rack_id) in [
+            (member, Some(&rack)),
+            (machine_id(2, MachineType::Host), None),
+            (machine_id(3, MachineType::PredictedHost), Some(&rack)),
+            (machine_id(4, MachineType::Dpu), Some(&rack)),
+            (machine_id(5, MachineType::Host), Some(&other_rack)),
+        ] {
+            super::create(
+                &mut conn,
+                None,
+                &id,
+                ManagedHostState::Created,
+                Some(&ExpectedMachineData {
+                    rack_id: rack_id.cloned(),
+                    ..Default::default()
+                }),
+                super::CURRENT_STATE_MODEL_VERSION,
+            )
+            .await?;
+        }
+
+        let hosts = super::find_host_bmc_ips_by_rack(conn.as_mut(), &rack).await?;
+        assert_eq!(hosts, [(StableHostMachineId::try_from(member)?, None)]);
+        Ok(())
+    }
+
     /// The machine snapshot reports the BMC IP from the *live* `machine_interface_addresses`
     /// row, and reports `None` once that address is gone -- it must never fall back to the
     /// stale copy cached in `machine_topologies.topology.bmc_info.ip`.
@@ -10302,7 +10401,9 @@ mod test {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut txn = pool.txn_begin().await?;
 
-        let live_bmc_ip: IpAddr = "10.1.2.3".parse()?;
+        let rack_id = RackId::new("live-bmc-rack");
+        crate::rack::create(&mut txn, &rack_id, None, &Default::default(), None).await?;
+        let live_bmc_ip: IpAddr = "2001:db8::3".parse()?;
         // A different value in the topology copy makes a fallback observable: if the
         // snapshot ever read the stale copy we'd see this instead of the live address.
         let stale_topology_ip: IpAddr = "10.9.9.9".parse()?;
@@ -10314,7 +10415,10 @@ mod test {
             None,
             &machine_id,
             ManagedHostState::Ready,
-            None,
+            Some(&ExpectedMachineData {
+                rack_id: Some(rack_id.clone()),
+                ..Default::default()
+            }),
             2,
         )
         .await?;
@@ -10367,6 +10471,13 @@ mod test {
             .await?
             .expect("machine snapshot should load");
         assert_eq!(machine.status.bmc_info.ip, Some(live_bmc_ip));
+        assert_eq!(
+            super::find_host_bmc_ips_by_rack(txn.as_mut(), &rack_id).await?,
+            [(
+                StableHostMachineId::try_from(machine_id)?,
+                Some(live_bmc_ip)
+            )]
+        );
 
         // Release the lease: drop the live address but keep the interface and the topology
         // row (with its stale bmc_info.ip) intact.

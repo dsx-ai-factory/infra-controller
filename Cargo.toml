@@ -28,7 +28,7 @@ repository = "https://github.com/dsx-ai-factory/infra-controller"
 aws-lc-rs = "1.19"
 clap = { version = "4", features = ["derive", "env"] }
 libredfish = { git = "https://github.com/NVIDIA/libredfish.git", tag = "v0.48.7" }
-librms = { git = "https://github.com/dsx-ai-factory/nv-rms-client.git", tag = "v0.11.0", features = [
+librms = { git = "https://github.com/dsx-ai-factory/nv-rms.git", rev = "328bab16ac75423548765ebcc4d56d539d209af8", features = [
   "server",
 ] }
 ansi-to-html = "0.2.2"
