@@ -260,14 +260,7 @@ impl MachineUpdateManager {
                 }
                 let requested_at = db::machine::database_now(txn.as_mut()).await?;
                 (
-                    NicFirmwarePreparation {
-                        requested_at,
-                        retry_inventory_after: None,
-                        preflight_inventory_received_at: None,
-                        diagnostic: None,
-                        targets: Vec::new(),
-                        observed_dispatch: None,
-                    },
+                    NicFirmwarePreparation::awaiting_inventory(requested_at),
                     None,
                 )
             }

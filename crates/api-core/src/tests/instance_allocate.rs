@@ -58,7 +58,7 @@ pub(super) const TENANT_FIRMWARE_DPA_MAC: &str = "02:11:22:33:44:55";
 
 /// Build a valid ordinary request so tests can vary SPX intent without changing
 /// the tenant, network, or OS prerequisites for allocation.
-fn tenant_firmware_allocation_request(
+pub(super) fn tenant_firmware_allocation_request(
     host: &TestManagedHost,
     segment_id: NetworkSegmentId,
     tenant_organization_id: &str,
@@ -146,7 +146,7 @@ pub(super) async fn create_spx_allocation_request_for_tenant(
     request
 }
 
-/// Change only the guard's tenant selection, creating its catalog prerequisites
+/// Change the fixture tenant's selection, creating its catalog prerequisites
 /// as needed so allocation tests do not depend on operator API validation.
 pub(super) async fn set_tenant_nic_firmware_profile(env: &TestEnv, profile_id: Option<&str>) {
     let tenant_id: TenantOrganizationId = FIXTURE_TENANT_ORG_ID.parse().unwrap();
@@ -309,8 +309,8 @@ async fn tenant_nic_firmware_guarded_retry_captures_selected_spx_target(pool: sq
     assert_eq!(target.dpa_interface_id, selected.id);
 }
 
-/// Applicability follows requested attachments, not merely the tenant selection
-/// or the presence of DPA inventory on the allocated host.
+/// With generic updates disabled, selecting a tenant profile still permits
+/// ordinary allocations, including hosts with an unattached DPA.
 #[crate::sqlx_test]
 async fn tenant_nic_firmware_selection_allows_allocations_without_spx(pool: sqlx::PgPool) {
     let env = api_fixtures::create_test_env(pool).await;
@@ -324,7 +324,7 @@ async fn tenant_nic_firmware_selection_allows_allocations_without_spx(pool: sqlx
     for (scenario, has_dpa) in [
         // A selected tenant can still allocate ordinary hosts.
         ("ordinary host", false),
-        // Discovering a DPA alone does not request tenant firmware preparation.
+        // The feature-off allocation also permits a discovered, unattached DPA.
         ("DPA without attachments", true),
     ] {
         let host = api_fixtures::create_managed_host(&env).await;
@@ -349,6 +349,7 @@ async fn tenant_nic_firmware_selection_allows_allocations_without_spx(pool: sqlx
             "{scenario}"
         );
         let snapshot = persisted.nic_firmware_snapshot.unwrap();
+        assert!(!snapshot.check_before_handoff, "{scenario}");
         assert_eq!(snapshot.profiles, profiles, "{scenario}");
         assert_eq!(
             snapshot.tenant.as_ref().unwrap().profile_id,
@@ -1015,7 +1016,19 @@ async fn test_zero_dpu_instance_allocation_auto(
         .execute(&pool)
         .await?;
 
-    let instance = crate::handlers::instance::allocate(env.api.as_ref(), allocation_request())
+    // Enroll this otherwise immediately Ready allocation before the controller picks it up.
+    let mut config = (*env.config).clone();
+    config.firmware_global.nic_firmware_updates_enabled = true;
+    let firmware_api = crate::test_support::builder::TestApiBuilder::new(
+        env.pool.clone(),
+        env.common_pools.clone(),
+        env.api.work_lock_manager_handle.clone(),
+    )
+    .with_runtime_config(std::sync::Arc::new(config))
+    .build();
+    set_tenant_nic_firmware_profile(&env, Some("host-inband-tenant")).await;
+    let instance = firmware_api
+        .allocate_instance(allocation_request())
         .await
         .expect("zero-DPU instance allocation with auto: true should succeed")
         .into_inner();
@@ -1049,8 +1062,12 @@ async fn test_zero_dpu_instance_allocation_auto(
     );
     assert!(instance_network_restrictions.bound_vpc_ids.is_empty());
 
-    // Flat VPCs are operator-managed; tenant status should not wait for a NICo
-    // data-plane readiness signal after allocation.
+    // The operator manages the network, so only the enrolled firmware check keeps
+    // the tenant in Provisioning while the host is still Ready.
+    let host = db::machine::find_one(&pool, &zero_dpu_host.host_snapshot.id, Default::default())
+        .await?
+        .unwrap();
+    assert_eq!(host.state.value, ManagedHostState::Ready);
     let tenant_status = instance
         .status
         .as_ref()
@@ -1058,7 +1075,7 @@ async fn test_zero_dpu_instance_allocation_auto(
         .expect("allocated instance should include tenant status");
     assert_eq!(
         forge::TenantState::try_from(tenant_status.state).unwrap(),
-        forge::TenantState::Ready
+        forge::TenantState::Provisioning
     );
 
     // On the wire: `auto: true` with empty interfaces. The resolved
@@ -1190,6 +1207,12 @@ async fn test_zero_dpu_network_update_releases_vpc_bound_host_interface(
     .await?
     .into_inner();
     let instance_id = instance.id.expect("allocated instance has an ID");
+    // Without firmware enrollment, this same operator-managed network is Ready at allocation.
+    let status = instance.status.as_ref().unwrap();
+    assert_eq!(
+        status.tenant.as_ref().unwrap().state(),
+        forge::TenantState::Ready
+    );
 
     // Bind the selected HostInband segment after allocation so cleanup resolves
     // VPC ownership without requiring a primary DPU.

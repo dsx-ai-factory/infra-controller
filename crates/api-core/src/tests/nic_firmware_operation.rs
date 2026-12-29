@@ -45,7 +45,8 @@ use model::machine::nic_firmware::{
     NicFirmwareTarget,
 };
 use model::machine::{
-    CleanupContext, CleanupState, HostMachine, InstanceState, MachineLastRebootRequested,
+    CleanupContext, CleanupState, FactoryResetBmcState, HostMachine,
+    HostPlatformConfigurationState, InstanceState, MachineLastRebootRequested,
     MachineLastRebootRequestedMode, MachineState, ManagedHostState, ManagedHostStateSnapshot,
     ResetRequest,
 };
@@ -90,9 +91,12 @@ mod idle_preparation;
 mod idle_requests;
 mod initial_preparation;
 mod release;
+mod tenant_preparation;
 
 pub(super) use idle_dpu_maintenance::select_outdated_nics;
-pub(super) use idle_preflight::idle_config;
+pub(super) use idle_preflight::{
+    create_ready_host as create_ready_host_for_nic_firmware, idle_config,
+};
 
 fn authenticated<T>(message: T, machine_id: MachineId) -> Request<T> {
     let mut request = Request::new(message);
@@ -3037,6 +3041,7 @@ async fn attached_dpu_failure_recovery(pool: sqlx::PgPool) {
     let mut admitted = fixtures::operation();
     admitted.purpose = NicFirmwarePurpose::Allocation {
         instance_id: owner.id(),
+        current_cards: None,
     };
     admitted.phase = NicFirmwarePhase::Unlocking { target_index: 0 };
     admitted.lockdown.step = NicFirmwareLockdownStep::Change;
@@ -3307,6 +3312,170 @@ async fn scout_submission_rechecks_failure_before_recording_delivery(pool: sqlx:
     assert_eq!(machine(&env, host_id).await.status.failure_details, failure);
 }
 
+/// Release after the unlock readback may restore the card immediately until
+/// the first firmware handout commits. A lost handout still needs a receipt.
+#[crate::sqlx_test]
+async fn tenant_release_after_unlock_observes_only_a_possible_handout(pool: sqlx::PgPool) {
+    let env = environment(pool).await;
+    let segment = env.create_vpc_and_tenant_segment().await;
+    env.test_credential_manager
+        .set_credentials(
+            &CredentialKey::NicLockdownIkm {
+                credential_type: NicLockdownIkm::SiteWide { version: 7 },
+            },
+            &Credentials::UsernamePassword {
+                username: String::new(),
+                password: "test-ikm".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    for handout_committed in [false, true] {
+        let host = Box::pin(create_managed_host(&env)).await;
+        let id = *host.id;
+        let owner = allocate_owner(&env, &host, segment).await;
+        let mut admitted = fixtures::operation();
+        admitted.purpose = NicFirmwarePurpose::Allocation {
+            instance_id: owner.id(),
+            current_cards: Some(Vec::new()),
+        };
+        admitted.phase = NicFirmwarePhase::Unlocking { target_index: 0 };
+        let target = &mut admitted.targets[0];
+        let NicFirmwareCardSelector::Mac(mac_address) = target.selector else {
+            unreachable!()
+        };
+        target.original_lockdown = NicFirmwareLockdownPolicy::Locked {
+            ikm_version: 7,
+            mac_address,
+        };
+        target.resolution.scope = model::nic_firmware::NicFirmwareSelectionScope::Allocation;
+        target.supervisor_instance_id = Some("helper".into());
+        let card = device(target);
+        // Both cases have a prior write on the same physical card. Release must
+        // distinguish the current handout even when baseline attribution is shared.
+        let guid = NicFirmwareCardSelector::Guid(card.base_guid.clone().unwrap());
+        let mut txn = env.db_txn().await;
+        db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+            baseline.record_submission("prior", &guid, &target.resolution.entry.firmware, &[]);
+        })
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        seed(&env, id, admitted.clone()).await;
+        let report = initial_preparation::inventory_with_attached_dpu(&env, id, card).await;
+        inventory(&env, id, report).await;
+        let target = &admitted.targets[0];
+        report_lockdown(&env, id, target, status(target, false)).await;
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+        let before = machine(&env, id).await.state;
+        let ManagedHostState::NicFirmwareUpdating {
+            operation: ready_to_send,
+        } = before.value
+        else {
+            panic!("expected the unlocked card to await its firmware handout");
+        };
+        assert_eq!(
+            ready_to_send.phase,
+            NicFirmwarePhase::UpdatingFirmware { target_index: 0 }
+        );
+        assert!(ready_to_send.targets[0].first_handout_pending);
+        if handout_committed {
+            // Drop the command without supplying any supervisor result.
+            assert!(matches!(command(action(&env, id).await),
+                fac::mlx_device_action::Command::UpdateFirmware(update)
+                    if update.operation_id == admitted.operation_id));
+            let handed_out = machine(&env, id).await.state;
+            assert!(handed_out.version.version_nr() > before.version.version_nr());
+            // A controller that read the pending marker before the handout cannot
+            // commit its decision to restore lockdown while the command may still run.
+            let mut stale = ready_to_send.clone();
+            stale.phase = NicFirmwarePhase::RestoringLockdown {
+                target_index: 0,
+                failure: Some("lifecycle owner changed".into()),
+            };
+            let mut txn = env.db_txn().await;
+            let result = db::machine::try_update_controller_state(
+                txn.as_mut(),
+                &id,
+                before.version,
+                before.version.increment(),
+                &ManagedHostState::NicFirmwareUpdating { operation: stale },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                result,
+                db::ConditionalWrite::NotApplied(db::ControllerStateNotCurrent)
+            );
+            txn.commit().await.unwrap();
+            let retained = machine(&env, id).await.state;
+            assert_eq!(retained.version, handed_out.version);
+            let mut expected = ready_to_send.clone();
+            expected.targets[0].first_handout_pending = false;
+            assert_eq!(
+                retained.value,
+                ManagedHostState::NicFirmwareUpdating {
+                    operation: expected
+                }
+            );
+        }
+        env.api
+            .release_instance(Request::new(rpc::forge::InstanceReleaseRequest {
+                id: Some(owner.id()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        env.api
+            .machine_state_handler_enqueuer
+            .enqueue_object(&id)
+            .await
+            .unwrap();
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+        let released = operation(&env, id).await;
+        assert!(released.targets[0].receipt.is_none());
+        if handout_committed {
+            assert_eq!(released.phase, ready_to_send.phase);
+            assert!(matches!(command(action(&env, id).await),
+                fac::mlx_device_action::Command::ObserveFirmwareUpdate(observe)
+                    if observe.operation_id == admitted.operation_id));
+            assert!(matches!(machine(&env, id).await.controller_state_outcome,
+                Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+                    if reason.contains("already authorized NIC firmware effects")));
+            continue;
+        }
+        assert!(
+            matches!(released.phase, NicFirmwarePhase::RestoringLockdown {
+            target_index: 0, failure: Some(ref reason),
+        } if reason.contains("lifecycle owner changed"))
+        );
+        report_lockdown(&env, id, target, status(target, false)).await;
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+        let lock = report_lockdown(
+            &env,
+            id,
+            target,
+            LockdownResult::Changed(Default::default()),
+        )
+        .await;
+        assert!(matches!(lock.request, Some(LockdownRequest::Lock(_))));
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+        let readback = report_lockdown(&env, id, target, status(target, true)).await;
+        assert!(matches!(readback.request, Some(LockdownRequest::Status(_))));
+        env.run_machine_state_controller_iteration_without_requeue()
+            .await;
+        assert!(matches!(
+            operation(&env, id).await.phase,
+            NicFirmwarePhase::Failed { .. }
+        ));
+    }
+}
+
 // Allocation deletion stops submission, but release must wait for execution
 // evidence and independent lockdown restoration before resuming its normal path.
 #[crate::sqlx_test]
@@ -3325,6 +3494,7 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
     let mut admitted = fixtures::operation();
     admitted.purpose = NicFirmwarePurpose::Allocation {
         instance_id: owner.id(),
+        current_cards: None,
     };
     admitted.phase = NicFirmwarePhase::UpdatingFirmware { target_index: 0 };
     admitted.targets[0].supervisor_instance_id = Some("helper".into());
@@ -3544,7 +3714,11 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
     assert_eq!(
         released.state.value,
         ManagedHostState::Assigned {
-            instance_state: InstanceState::WaitingForRebootToReady
+            instance_state: InstanceState::HostPlatformConfiguration {
+                platform_config_state: HostPlatformConfigurationState::FactoryResetBmc {
+                    reset_state: FactoryResetBmcState::CheckPreconditions,
+                },
+            },
         }
     );
     assert!(released.history.iter().any(|record| {
@@ -3552,8 +3726,11 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
             matches!(state, ManagedHostState::NicFirmwareUpdating { operation } if operation == safe_failure)
         })
     }));
-    // The handoff must be consumable by ordinary deletion processing. Its next
-    // reboot step retains the deleted owner instead of reopening provisioning.
+    // The site's factory reset is disabled. Ordinary deletion reads host power
+    // to choose the first power-cycle step while retaining the deleted owner.
+    let host_bmc = host.host().bmc_ip(&env.pool).await.unwrap().to_string();
+    env.redfish_sim
+        .set_power_state(&host_bmc, libredfish::PowerState::On);
     let handoff_power = env.redfish_sim.timepoint();
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
@@ -3561,16 +3738,23 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
     assert_eq!(
         next.state.value,
         ManagedHostState::Assigned {
-            instance_state: InstanceState::Ready
+            instance_state: InstanceState::HostPlatformConfiguration {
+                platform_config_state: HostPlatformConfigurationState::PowerCycle {
+                    power_on: false,
+                    power_on_retry_count: 0,
+                },
+            },
         }
     );
     assert_eq!(
-        next.status.last_reboot_requested.unwrap().mode,
-        MachineLastRebootRequestedMode::Reboot
+        next.status.last_reboot_requested,
+        released.status.last_reboot_requested
     );
-    assert_eq!(
-        env.redfish_sim.actions_since(&handoff_power).all_hosts(),
-        vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)]
+    assert!(
+        env.redfish_sim
+            .actions_since(&handoff_power)
+            .all_hosts()
+            .is_empty()
     );
     let retained_owner = db::instance::find_by_id(&env.pool, owner.id())
         .await
@@ -3910,6 +4094,7 @@ async fn safe_completion_resumes_the_frozen_lifecycle_owner(pool: sqlx::PgPool) 
                     (
                         NicFirmwarePurpose::Allocation {
                             instance_id: owner.id(),
+                            current_cards: None,
                         },
                         ManagedHostState::Assigned {
                             instance_state: InstanceState::DpaProvisioning,
@@ -3949,7 +4134,7 @@ async fn safe_completion_resumes_the_frozen_lifecycle_owner(pool: sqlx::PgPool) 
         seed(&env, host_id, admitted.clone()).await;
         let target = &admitted.targets[0];
         let mut tenant_free = NicFirmwareBaseline::default();
-        if let NicFirmwarePurpose::Allocation { instance_id } = purpose {
+        if let NicFirmwarePurpose::Allocation { instance_id, .. } = purpose {
             let owner = env.one_instance(instance_id).await;
             let previous_version = owner.config_version();
             let mut config = owner.config().inner().clone();
@@ -4064,7 +4249,7 @@ async fn safe_completion_resumes_the_frozen_lifecycle_owner(pool: sqlx::PgPool) 
         } else {
             assert_eq!(saved, tenant_free);
         }
-        if let NicFirmwarePurpose::Allocation { instance_id }
+        if let NicFirmwarePurpose::Allocation { instance_id, .. }
         | NicFirmwarePurpose::RestoreBaseline { instance_id, .. } = purpose
         {
             let owner = db::instance::find_by_id(&env.pool, instance_id)
@@ -4471,6 +4656,7 @@ async fn instance_power_preserves_firmware_ownership_and_boot_fields(pool: sqlx:
     let mut admitted = fixtures::operation();
     admitted.purpose = NicFirmwarePurpose::Allocation {
         instance_id: owner.id(),
+        current_cards: None,
     };
     admitted.phase = NicFirmwarePhase::UpdatingFirmware { target_index: 0 };
     let mut running = complete(&admitted, &admitted.targets[0]);

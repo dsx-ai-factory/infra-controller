@@ -367,13 +367,15 @@ exit ||
         let mut qcow_imager_url = "chain ${base-url}/internal/x86_64/qcow-imager.efi loglevel=7 console=tty0 pci=realloc=off ";
         let interface = db::machine_interface::find_one(&mut *txn, target.interface_id).await?;
 
-        // This custom pxe is different from a customer instance of pxe. It is more for testing one off
-        // changes until a real dev env is established and we can just override our existing code to test
-        // It is possible for the pxe to be null if we are only trying to test the user data, and this will
-        // follow the same code path and retrieve the non customer pxe
-        if let Some(machine_boot_override) =
-            db::machine_boot_override::find_optional(&mut *txn, target.interface_id).await?
-            && let Some(custom_pxe) = machine_boot_override.custom_pxe
+        // Undiscovered interfaces and DPUs can use the override immediately.
+        // A known host first checks whether its allocation must stay in Scout.
+        let custom_pxe = db::machine_boot_override::find_optional(&mut *txn, target.interface_id)
+            .await?
+            .and_then(|boot_override| boot_override.custom_pxe);
+        if interface
+            .machine_id
+            .is_none_or(|id| !id.machine_type().is_host())
+            && let Some(custom_pxe) = custom_pxe
         {
             return Ok(custom_pxe);
         }
@@ -517,7 +519,41 @@ exit ||
             console = "ttyS1";
         }
 
-        let pxe_script = match &machine.current_state() {
+        let state = machine.current_state();
+        let scout_boot = || {
+            Self::get_pxe_instruction_for_arch(
+                target.arch,
+                target.interface_id,
+                interface.mac_address,
+                console,
+                machine.id.machine_type(),
+            )
+        };
+        // Preserve the interface override and any one-time instance script for
+        // after tenant preparation. Ready already boots Scout without an override.
+        let preparing_tenant_firmware = match state {
+            ManagedHostState::Ready if custom_pxe.is_none() => false,
+            state if state.precedes_tenant_nic_firmware_check() => {
+                db::instance::find_by_machine_id(txn, &machine_id)
+                    .await?
+                    .is_some_and(|instance| state.awaiting_tenant_nic_firmware(&instance))
+            }
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::CheckingNicFirmware { .. },
+            } => true,
+            ManagedHostState::NicFirmwareUpdating { operation } => {
+                operation.purpose.is_enrolled_allocation()
+            }
+            _ => false,
+        };
+        if preparing_tenant_firmware {
+            return Ok(scout_boot());
+        }
+        if let Some(custom_pxe) = custom_pxe {
+            return Ok(custom_pxe);
+        }
+
+        let pxe_script = match state {
             ManagedHostState::Ready
             | ManagedHostState::HostInit { .. }
             | ManagedHostState::Decommissioning { .. }
@@ -555,21 +591,23 @@ exit ||
                 validation_state: ValidationState::MachineValidation { .. },
             }
             | ManagedHostState::WaitingForCleanup { .. }
-            | ManagedHostState::HostReprovision { .. } => Self::get_pxe_instruction_for_arch(
-                target.arch,
-                target.interface_id,
-                interface.mac_address,
-                console,
-                machine.id.machine_type(),
-            ),
+            | ManagedHostState::HostReprovision { .. } => scout_boot(),
             ManagedHostState::Assigned { instance_state } => match instance_state {
                 InstanceState::Ready => {
-                    let instance = db::instance::find_by_machine_id(txn, &machine_id)
-                        .await?
-                        .ok_or_else(|| CarbideError::NotFoundError {
-                            kind: "machine",
-                            id: machine_id.to_string(),
-                        })?;
+                    // Release locks this same row. Decide who owns this boot and
+                    // consume any one-time script together, before releasing it.
+                    let instance =
+                        match db::instance::find_live_by_machine_id_for_update(txn, &machine_id)
+                            .await
+                        {
+                            Err(db::DatabaseError::FailedPrecondition(_)) => {
+                                return Ok(scout_boot());
+                            }
+                            result => result?.ok_or_else(|| CarbideError::NotFoundError {
+                                kind: "machine",
+                                id: machine_id.to_string(),
+                            })?,
+                        };
 
                     if instance
                         .config
@@ -677,15 +715,7 @@ exit ||
                     }
                 }
                 InstanceState::BootingWithDiscoveryImage { .. }
-                | InstanceState::HostReprovision { .. } => {
-                    PxeInstructions::get_pxe_instruction_for_arch(
-                        target.arch,
-                        target.interface_id,
-                        interface.mac_address,
-                        console,
-                        machine.id.machine_type(),
-                    )
-                }
+                | InstanceState::HostReprovision { .. } => scout_boot(),
 
                 _ => error_instructions(machine_id, target.interface_id, machine.current_state()),
             },

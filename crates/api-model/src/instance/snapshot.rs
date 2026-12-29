@@ -610,6 +610,7 @@ mod tests {
         let profile_id: NicFirmwareProfileId = "frozen-profile".parse().expect("valid profile ID");
         let mac_address = MacAddress::new([2, 0, 0, 0, 0, 1]);
         let mut captured = InstanceNicFirmwareSnapshot {
+            check_before_handoff: false,
             tenant_organization_id: "TenantA".parse().expect("valid tenant ID"),
             tenant: None,
             machine_config_version: version,
@@ -670,6 +671,7 @@ mod tests {
             version,
         });
         let unselected_tenant = captured.clone();
+        captured.check_before_handoff = true;
         captured
             .tenant
             .as_mut()

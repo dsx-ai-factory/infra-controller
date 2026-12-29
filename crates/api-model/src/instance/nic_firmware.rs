@@ -51,14 +51,18 @@ pub struct InstanceNicFirmwareSnapshot {
     /// Complete definitions and revisions referenced by these captured selections.
     /// Retaining all entries preserves requirements even when hardware is unresolved.
     pub profiles: Vec<NicFirmwareProfile>,
+    /// The allocator enrolled this instance in firmware preparation before tenant
+    /// handoff. Older snapshots retain their original handoff behavior.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_before_handoff: bool,
     /// Evidence for every selected DPA attachment, in the mapper's output order.
     /// An empty list means no selected attachments, not successful firmware preparation.
     pub targets: Vec<NicFirmwareAllocationTarget>,
 }
 
 /// `NicFirmwareAllocationTarget` records the DPA row selected for an attachment.
-/// Its observation does not establish physical card identity, freshness, flash/reset
-/// scope or permission to mutate hardware. Generic NIC mutation remains blocked.
+/// Core uses fresh physical Scout inventory to qualify a card for a firmware write.
+/// The saved binding records the networking attachment as it was allocated.
 /// Its JSON representation must remain readable for the lifetime of the allocation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NicFirmwareAllocationTarget {
@@ -77,8 +81,8 @@ pub struct NicFirmwareAllocationTarget {
     pub observed_device: Option<MlxDeviceInfo>,
     /// DPA row's report receipt time.
     pub observed_at: Option<DateTime<Utc>>,
-    /// Diagnostic explaining why generic firmware mutation is blocked.
-    /// This text is not a machine-readable status code.
+    /// Allocation-time diagnostic about the evidence available from the DPA row.
+    /// Later physical firmware checks have their own status.
     pub blocked_reason: String,
 }
 
@@ -181,6 +185,7 @@ mod tests {
             tenant_organization_id: "tenant-a".parse().expect("valid tenant"),
             tenant: None,
             machine_config_version: ConfigVersion::initial(),
+            check_before_handoff: false,
             machine_profile_id: None,
             card_selections: vec![],
             profiles: vec![],

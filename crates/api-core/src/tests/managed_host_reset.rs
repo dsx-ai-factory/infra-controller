@@ -1152,9 +1152,13 @@ async fn reset_holds_in_deleting_crs_while_the_dpf_crs_remain(pool: sqlx::PgPool
 }
 
 /// CR deletion hands off to credential cleanup. Pending finalizers and a transient
-/// cleanup failure must retain the reset request until discovery can safely restart.
+/// cleanup failure must retain the reset request. Re-ingestion must carry any
+/// earlier tenant write into the host's firmware check.
 #[crate::sqlx_test]
 async fn reset_waits_for_bmc_credential_secrets_before_reingestion(pool: sqlx::PgPool) {
+    use model::machine::MachineState;
+    use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
+
     let mut mock = provisioning_mock();
     mock.expect_force_delete_host().returning(|_, _| Ok(()));
     mock.expect_snapshot_host()
@@ -1183,6 +1187,23 @@ async fn reset_waits_for_bmc_credential_secrets_before_reingestion(pool: sqlx::P
         reset_state: ResetState::DeletingBmcCredentialSecrets,
     };
     assert_eq!(host_state(&env, &managed_host).await, deleting_secrets);
+    // A reset can already have removed the tenant when the controller restarts.
+    // The provider image and the tenant's write survive without a saved readiness check.
+    assert!(!env.config.firmware_global.nic_firmware_updates_enabled);
+    let id = *managed_host.id;
+    let provider =
+        model::test_support::nic_firmware::verified_card("reset-card-guid", "ConnectX-7");
+    let mut txn = env.db_txn().await;
+    let mut expected = db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+        assert!(baseline.initial_preparation.is_none());
+        baseline.remember_current([provider.clone()]);
+        baseline.record_submission("tenant-write", &provider.identity, &provider.firmware, &[]);
+        baseline.clone()
+    })
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
     env.run_machine_state_controller_iteration().await;
     {
         let mut txn = env.db_txn().await;
@@ -1194,6 +1215,13 @@ async fn reset_waits_for_bmc_credential_secrets_before_reingestion(pool: sqlx::P
     }
     env.run_machine_state_controller_iteration().await;
     assert_eq!(host_state(&env, &managed_host).await, deleting_secrets);
+    assert_eq!(
+        db::nic_firmware::baseline::find(&env.pool, id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&expected)
+    );
     env.run_machine_state_controller_iteration().await;
     match host_state(&env, &managed_host).await {
         ManagedHostState::DpuDiscoveringState { dpu_states } => {
@@ -1217,6 +1245,39 @@ async fn reset_waits_for_bmc_credential_secrets_before_reingestion(pool: sqlx::P
             .reset_requested
             .is_none()
     );
+    expected.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+        cards: vec![provider.identity],
+        submitted: Vec::new(),
+    });
+    assert_eq!(
+        db::nic_firmware::baseline::find(&env.pool, id)
+            .await
+            .unwrap(),
+        Some(expected)
+    );
+
+    // Resume after hardware discovery with no newer NIC evidence. The ordinary
+    // Ready transition must wait for verification of the retained provider card.
+    let mut txn = env.db_txn().await;
+    db::machine::update_state(
+        &mut txn,
+        &id,
+        &ManagedHostState::HostInit {
+            machine_state: MachineState::Discovered {
+                skip_reboot_wait: true,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    env.run_machine_state_controller_iteration_until_state_condition(&id, 5, |machine| {
+        matches!(machine.current_state(), ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { preparation },
+        } if preparation.diagnostic.as_deref() == Some("waiting for verification of previously updated NICs")
+            && preparation.targets.is_empty())
+    })
+    .await;
 }
 
 /// Reset releases a combined maintenance slot before the first NIC admission so

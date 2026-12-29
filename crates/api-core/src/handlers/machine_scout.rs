@@ -258,6 +258,9 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
             } => (host_machine.current_version(), false),
             ManagedHostState::HostInit {
                 machine_state: MachineState::CheckingNicFirmware { .. },
+            }
+            | ManagedHostState::Assigned {
+                instance_state: InstanceState::CheckingNicFirmware { .. },
             } => db::nic_firmware::initial::record_checking_scout_contact(
                 &mut txn,
                 host_machine.id,
@@ -317,7 +320,7 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
                             && let Some(host) =
                                 initial::idle_preflight_host(api, &mut txn, host_machine.id).await?
                         {
-                            idle_preparation_action(api, initial::action(&host, &preparation))
+                            firmware_inventory_action(api, initial::action(&host, &preparation))
                         } else {
                             Action::noop()
                         }
@@ -330,8 +333,13 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
                 (action, Some(txn))
             }
             ManagedHostState::HostInit {
-                machine_state: MachineState::CheckingNicFirmware { preparation },
+                machine_state: MachineState::CheckingNicFirmware { .. },
+            }
+            | ManagedHostState::Assigned {
+                instance_state: InstanceState::CheckingNicFirmware { .. },
             } => {
+                use super::nic_firmware_operation::initial;
+
                 if crate::auth::authenticated_machine_id(&request)? != Some(machine_id) {
                     return Err(CarbideError::PermissionDeniedError(
                         "NIC firmware preparation requires the authenticated host identity".into(),
@@ -355,9 +363,15 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
                             host_machine.current_version().to_string(),
                         )
                     })?;
-                let action = super::nic_firmware_operation::initial::action(&host, preparation);
-                let action = if awaiting_first_post_dpu_write {
-                    idle_preparation_action(api, action)
+                let action = initial::preparation(&mut txn, host.id, host.current_state())
+                    .await?
+                    .map_or_else(Action::noop, |preparation| {
+                        initial::action(&host, &preparation)
+                    });
+                let action = if awaiting_first_post_dpu_write
+                    || matches!(state, ManagedHostState::Assigned { .. })
+                {
+                    firmware_inventory_action(api, action)
                 } else {
                     action
                 };
@@ -401,7 +415,7 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
                     if command_pending {
                         Action::noop()
                     } else {
-                        super::nic_firmware_operation::control_action(
+                        let action = super::nic_firmware_operation::control_action(
                             api,
                             host_machine.id,
                             machine.current_version(),
@@ -410,7 +424,12 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
                             request.get_ref().nic_firmware_site_cache_supported,
                             host_machine.status.last_scout_contact_time,
                         )
-                        .await?
+                        .await?;
+                        if operation.purpose.is_enrolled_allocation() {
+                            firmware_inventory_action(api, action)
+                        } else {
+                            action
+                        }
                     },
                     None,
                 )
@@ -834,13 +853,14 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
     ))
 }
 
-/// When S-VPC registration is enabled, idle firmware inventory omits the machine ID
-/// so collecting firmware evidence does not register the host’s SuperNICs.
+/// Omit the embedded machine ID from requested firmware inventory at S-VPC sites
+/// so only ordinary reports can register SuperNIC interfaces.
+/// Sites without registration keep the inventory action supported by older Scouts.
 ///
 /// # Arguments
 /// * `api` - Site settings that enable S-VPC registration on ordinary inventory.
-/// * `action` - Handout selected for an idle request or its reserved check.
-fn idle_preparation_action(api: &Api, action: fac::Action) -> fac::Action {
+/// * `action` - Scout handout selected for preparation or recovery.
+fn firmware_inventory_action(api: &Api, action: fac::Action) -> fac::Action {
     match action {
         fac::Action::MlxDeviceInfoReport(inventory)
             if api.runtime_config.is_ewethers_enabled() && api.runtime_config.is_svpc_enabled() =>

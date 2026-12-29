@@ -233,9 +233,9 @@ pub async fn trigger_host_reprovisioning_request(
     Ok(())
 }
 
-/// Queues automatic host reprovisioning when the host request is absent and
-/// idle NIC work has yet to reserve the host. The UPDATE rechecks both fields
-/// on the locked row after a concurrent DPU/NIC claim commits.
+/// Queues automatic host reprovisioning when the host has no request, saved NIC
+/// operation or started idle NIC window. A settled tenant failure releases its
+/// site slot while its own host remains blocked until release.
 ///
 /// Returns `false` for a missing or occupied host. Only an applied request
 /// clears the completion flag, and the caller must commit it.
@@ -259,6 +259,7 @@ pub async fn try_trigger_host_reprovisioning_request(
     let query = r#"UPDATE machines
         SET host_reprovisioning_requested = $2, update_complete = false
         WHERE id = $1 AND host_reprovisioning_requested IS NULL
+          AND controller_state->>'state' IS DISTINCT FROM 'nicfirmwareupdating'
           AND nic_firmware_baseline->'idle_update'->>'state' IS DISTINCT FROM 'started'
         RETURNING id"#;
     let updated = sqlx::query_as::<_, HostMachineId>(query)

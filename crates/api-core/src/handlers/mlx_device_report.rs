@@ -19,7 +19,7 @@ use carbide_uuid::machine::{HostMachineId, MachineId};
 use db::{ConditionalWrite, TransactionVending as _};
 use libmlx::device::report::MlxDeviceReport;
 use model::machine::status::MlxDeviceObservation;
-use model::machine::{MachineState, ManagedHostState};
+use model::machine::{InstanceState, MachineState, ManagedHostState};
 use rpc::protos::mlx_device::MlxDeviceReport as MlxDeviceReportPb;
 use sqlx::PgPool;
 
@@ -133,9 +133,13 @@ pub(super) async fn retain_admin_snapshot(
         }
         if matches!(
             db::machine::lookup_managed_host_state(txn.as_mut(), machine_id).await?,
-            Some(ManagedHostState::NicFirmwareUpdating { .. } | ManagedHostState::HostInit {
-                machine_state: MachineState::CheckingNicFirmware { .. }
-            })
+            Some(ManagedHostState::NicFirmwareUpdating { .. }
+                | ManagedHostState::HostInit {
+                    machine_state: MachineState::CheckingNicFirmware { .. }
+                }
+                | ManagedHostState::Assigned {
+                    instance_state: InstanceState::CheckingNicFirmware { .. }
+                })
         ) || db::nic_firmware::baseline::find(&mut txn, host)
             .await?
             .is_some_and(|baseline| {

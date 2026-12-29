@@ -235,16 +235,19 @@ pub struct NicFirmwareHardware {
 }
 
 impl NicFirmwareHardware {
+    /// Whether a part number or PSID can identify hardware in an indexed firmware selection.
+    pub fn is_valid_identifier(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 256
+            && value.trim() == value
+            && !value.chars().any(char::is_control)
+    }
+
     /// `validate` accepts identifiers up to 256 UTF-8 bytes each, without
     /// surrounding whitespace or controls. The bound keeps hardware selectors
     /// usable as an indexed assignment key rather than failing during a write.
     pub fn validate(self) -> Result<Self, ConfigValidationError> {
-        if [&self.part_number, &self.psid].iter().any(|value| {
-            value.is_empty()
-                || value.len() > 256
-                || value.trim() != value.as_str()
-                || value.chars().any(char::is_control)
-        }) {
+        if !Self::is_valid_identifier(&self.part_number) || !Self::is_valid_identifier(&self.psid) {
             return Err(ConfigValidationError::InvalidValue(
                 "part number and PSID must each contain 1-256 UTF-8 bytes without surrounding whitespace or control characters".into(),
             ));

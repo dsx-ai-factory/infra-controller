@@ -3,10 +3,14 @@
 
 //! Resolve firmware profiles against a discovered host before reserving an update.
 
+mod allocation_handoff;
+#[cfg(test)]
+mod allocation_tests;
 mod assessment;
+pub use allocation_handoff::{HandoffBlocker, check_allocation_handoff};
 pub use assessment::{
-    Check, assess, current_inventory, needs_post_dpu_check, recheck_qualified_cards,
-    target_still_owned,
+    Check, assess, assess_allocation, current_inventory, needs_post_dpu_check,
+    recheck_qualified_cards, target_still_owned,
 };
 use carbide_libmlx_model::device::identity::normalize_pci_address;
 use carbide_libmlx_model::device::info::MlxDeviceInfo;
@@ -14,6 +18,7 @@ use carbide_uuid::machine::HostMachineId;
 use chrono::{DateTime, TimeDelta, Utc};
 use config_version::ConfigVersion;
 use const_format::concatcp;
+use model::instance::nic_firmware::InstanceNicFirmwareSnapshot;
 use model::machine::nic_firmware::baseline::NicFirmwareBaseline;
 use model::machine::nic_firmware::idle::{
     IdleFirmwareScout, NicFirmwareIdleUpdate, hardware_wait_reason, power_wait_reason,
@@ -24,8 +29,8 @@ use model::machine::{HardwareInfoScope, HostMachine, LoadSnapshotOptions};
 use model::machine_interface::InterfaceType;
 use model::machine_pending_action::MachinePendingActionKind;
 use model::nic_firmware::{
-    NicFirmwareCardSelector, NicFirmwareProfile, NicFirmwareProfileId, NicFirmwareResolution,
-    NicFirmwareSelections, resolve_nic_firmware,
+    NicFirmwareCardSelection, NicFirmwareCardSelector, NicFirmwareHardware, NicFirmwareProfile,
+    NicFirmwareProfileId, NicFirmwareResolution, NicFirmwareSelections, resolve_nic_firmware,
 };
 use sqlx::types::Json;
 
@@ -256,9 +261,8 @@ pub async fn finish_combined_admission(
     Ok(())
 }
 
-/// Record physical Scout contact while checking firmware after DPU maintenance.
-/// Save the transport capability until the first combined NIC admission, including after
-/// boot configuration retains cards that have only been observed.
+/// Record physical Scout contact while checking firmware. Retain the transport
+/// capability for tenant preparation and the first NIC admission after DPU maintenance.
 /// Returns the locked controller revision and whether this reservation still owns its first write.
 ///
 /// # Arguments
@@ -273,10 +277,15 @@ pub async fn record_checking_scout_contact(
     // NOW() dates the start of the poll. For the active window, retain the newest
     // advertisement and prefer lack of support when two samples have the same time.
     // Other checks record ordinary contact.
+    const RECORD_CAPABILITY: &str = concatcp!(
+        "(",
+        FIRST_WRITE_PENDING,
+        r#" OR controller_state @> '{"state":"assigned","instance_state":{"state":"checkingnicfirmware"}}')"#
+    );
     let query = concatcp!(
-        "UPDATE machines SET last_scout_contact_time = CASE WHEN ", FIRST_WRITE_PENDING, "
+        "UPDATE machines SET last_scout_contact_time = CASE WHEN ", RECORD_CAPABILITY, "
              THEN GREATEST(last_scout_contact_time, NOW()) ELSE NOW() END,
-         nic_firmware_scout = CASE WHEN ", FIRST_WRITE_PENDING, "
+         nic_firmware_scout = CASE WHEN ", RECORD_CAPABILITY, "
              AND GREATEST(last_scout_contact_time, (nic_firmware_scout->>'last_seen')::timestamptz, NOW()) = NOW()
              THEN jsonb_build_object('last_seen', NOW(), 'site_cache_supported',
                   $2::boolean AND ((nic_firmware_scout->>'last_seen')::timestamptz IS DISTINCT FROM NOW()
@@ -292,12 +301,12 @@ pub async fn record_checking_scout_contact(
         .map_err(|error| DatabaseError::query(query, error))
 }
 
-/// Read the physical Scout's SiteCache advertisement for this maintenance window.
-/// A sample from this boot is required to admit its first NIC write.
+/// Read the physical Scout's SiteCache advertisement for the current NIC preparation.
+/// Both tenant preparation and the first NIC write after DPU maintenance require a sample from this boot.
 ///
 /// # Arguments
 /// * `db` - Reader under the admission or controller transaction's host lock.
-/// * `host` - Unassigned host with a reserved idle NIC update.
+/// * `host` - Host whose latest physical Scout contact must match the advertisement.
 /// * `after` - Latest preparation, reboot, or hardware-command cutoff.
 /// * `timeout` - Site's physical Scout reporting timeout.
 async fn checking_site_cache_support(
@@ -419,7 +428,12 @@ async fn plan(
         .devices
         .iter()
         .filter(|d| managed_dpu_machine_ids(d.base_mac, &host.status.interfaces).is_empty())
-        .map(|d| (reported(&d.part_number), reported(&d.psid)))
+        .map(|d| {
+            (
+                reported_hardware_id(&d.part_number),
+                reported_hardware_id(&d.psid),
+            )
+        })
         .unzip();
     // An incomplete card can require another collection even without an exact
     // pair. Only fetch profile bodies for explicit pins and exact site matches.
@@ -458,14 +472,104 @@ fn reported(value: &Option<String>) -> Option<&str> {
     })
 }
 
+/// A partial report can rule out an entry only with a usable hardware identifier.
+fn reported_hardware_id(value: &Option<String>) -> Option<&str> {
+    reported(value).filter(|id| NicFirmwareHardware::is_valid_identifier(id))
+}
+
 fn select_cards(host: &HostMachine, devices: &[MlxDeviceInfo], catalog: &Catalog) -> Plan {
-    let pins = &host.config.nic_firmware_card_selections;
+    let policy = Selection {
+        pins: &host.config.nic_firmware_card_selections,
+        machine: host.config.nic_firmware_profile_id.as_ref(),
+        sites: &catalog.sites,
+        profiles: &catalog.profiles,
+        tenant: None,
+    };
+    match select_physical_cards(host, devices, policy) {
+        Plan::Selected(_) if catalog.possible_site_match => Plan::NeedInventory(
+            "a NIC that could match a site selection lacks a part number or PSID".into(),
+        ),
+        result => result,
+    }
+}
+
+/// Use only the operator choices captured on the instance. The tenant profile's
+/// exact hardware pairs identify applicable host cards; SPX attachments and live
+/// site defaults do not select hardware for this check.
+fn allocation_plan(
+    host: &HostMachine,
+    report: Option<&MlxDeviceObservation>,
+    snapshot: &InstanceNicFirmwareSnapshot,
+) -> Plan {
+    let Some(id) = snapshot
+        .tenant
+        .as_ref()
+        .and_then(|tenant| tenant.profile_id.as_ref())
+    else {
+        return Plan::InvalidSelection(
+            "enrolled allocation has no frozen tenant firmware profile".into(),
+        );
+    };
+    let Some(tenant) = snapshot.profiles.iter().find(|profile| &profile.id == id) else {
+        return Plan::InvalidSelection(format!(
+            "frozen tenant NIC firmware profile {id} is missing"
+        ));
+    };
+    // An invalid requirement cannot establish that no host hardware matches.
+    match tenant.config.clone().validate_and_normalize() {
+        Ok(valid) if valid == tenant.config => {}
+        Ok(_) => {
+            return Plan::InvalidSelection(format!(
+                "frozen tenant NIC firmware profile {id} is not normalized"
+            ));
+        }
+        Err(error) => {
+            return Plan::InvalidSelection(format!(
+                "invalid frozen tenant NIC firmware profile {id}: {error}"
+            ));
+        }
+    }
+    let Some(report) = report.filter(|report| report.received_at.is_some()) else {
+        return Plan::NeedInventory(
+            "waiting for NIC inventory for tenant firmware preparation".into(),
+        );
+    };
+    let policy = Selection {
+        pins: &snapshot.card_selections,
+        machine: snapshot.machine_profile_id.as_ref(),
+        sites: &[],
+        profiles: &snapshot.profiles,
+        tenant: Some(tenant),
+    };
+    select_physical_cards(host, &report.devices, policy)
+}
+
+/// Sources are either the live baseline catalog or a single instance's frozen selections.
+struct Selection<'a> {
+    pins: &'a [NicFirmwareCardSelection],
+    machine: Option<&'a NicFirmwareProfileId>,
+    sites: &'a [SiteSelection],
+    profiles: &'a [NicFirmwareProfile],
+    tenant: Option<&'a NicFirmwareProfile>,
+}
+
+fn select_physical_cards(
+    host: &HostMachine,
+    devices: &[MlxDeviceInfo],
+    policy: Selection<'_>,
+) -> Plan {
+    let Selection {
+        pins,
+        machine,
+        sites,
+        profiles,
+        tenant,
+    } = policy;
     for pin in pins {
         if let Err(error) = pin.selector.device_index(devices) {
             return Plan::NeedInventory(error.to_string());
         }
     }
-    let machine = host.config.nic_firmware_profile_id.as_ref();
     let mut cards = Vec::new();
     for (index, device) in devices.iter().enumerate() {
         let mut matching = pins.iter().filter(|pin| pin.selector.matches(device));
@@ -479,17 +583,30 @@ fn select_cards(host: &HostMachine, devices: &[MlxDeviceInfo], catalog: &Catalog
             }
             continue;
         }
-        let hardware = super::observed_hardware(device).filter(|_| {
-            reported(&device.part_number).is_some() && reported(&device.psid).is_some()
-        });
-        let Some(hardware) = hardware else {
-            if pin.is_some() || machine.is_some() {
+        let part_number = reported_hardware_id(&device.part_number);
+        let psid = reported_hardware_id(&device.psid);
+        let (Some(part_number), Some(psid)) = (part_number, psid) else {
+            // A frozen tenant entry must agree with every identifier Scout supplied.
+            // A card pin still needs the complete pair to check its operator selection.
+            let needs_identity = tenant.map_or(machine.is_some(), |profile| {
+                profile.config.entries.iter().any(|entry| {
+                    part_number.is_none_or(|pn| pn == entry.firmware.part_number)
+                        && psid.is_none_or(|psid| psid == entry.firmware.psid)
+                })
+            });
+            if pin.is_some() || needs_identity {
                 return Plan::NeedInventory("selected NIC lacks a part number or PSID".into());
             }
             continue;
         };
-        let site = catalog
-            .sites
+        let hardware = NicFirmwareHardware {
+            part_number: part_number.to_owned(),
+            psid: psid.to_owned(),
+        };
+        if tenant.is_some_and(|profile| profile.config.entry_for(&hardware).is_none()) {
+            continue;
+        }
+        let site = sites
             .iter()
             .find(|(pn, psid, _)| pn == &hardware.part_number && psid == &hardware.psid)
             .map(|(_, _, id)| id);
@@ -498,15 +615,19 @@ fn select_cards(host: &HostMachine, devices: &[MlxDeviceInfo], catalog: &Catalog
             machine,
             site,
         };
-        let resolution = match resolve_nic_firmware(&hardware, &catalog.profiles, selections, None)
-        {
+        let resolution = match resolve_nic_firmware(
+            &hardware,
+            profiles,
+            selections,
+            tenant.map(|profile| &profile.id),
+        ) {
             Ok(Some(resolution)) => resolution,
             Ok(None) => continue,
             Err(error) => return Plan::InvalidSelection(error.to_string()),
         };
         if resolution.entry.device_config.is_some() {
             return Plan::InvalidSelection(format!(
-                "profile {} requests mlxconfig parameters for {}/{}; initial preparation supports firmware-only entries",
+                "profile {} requests mlxconfig parameters for {}/{} but NIC preparation supports firmware-only entries",
                 resolution.profile_id, hardware.part_number, hardware.psid
             ));
         }
@@ -529,11 +650,6 @@ fn select_cards(host: &HostMachine, devices: &[MlxDeviceInfo], catalog: &Catalog
             versions_match: installed == resolution.entry.firmware.version && running == installed,
             resolution,
         });
-    }
-    if catalog.possible_site_match {
-        return Plan::NeedInventory(
-            "a NIC that could match a site selection lacks a part number or PSID".into(),
-        );
     }
     cards.sort_by(|a, b| a.pci_name.cmp(&b.pci_name));
     Plan::Selected(cards)
@@ -568,7 +684,9 @@ fn physical_card(
     let pci = normalize_pci_address(&device.pci_name).ok_or("selected NIC lacks a PCI BDF")?;
     let slot = &pci[..10];
     let compatible = |a: &Option<String>, b: &Option<String>| {
-        reported(a).zip(reported(b)).is_none_or(|(a, b)| a == b)
+        reported_hardware_id(a)
+            .zip(reported_hardware_id(b))
+            .is_none_or(|(a, b)| a == b)
     };
     for (i, other) in devices.iter().enumerate() {
         if i == index {
@@ -631,7 +749,7 @@ mod tests {
     use super::*;
 
     /// Two similarly configured cards can share a profile, but never a reset.
-    fn card(slot: u8) -> MlxDeviceInfo {
+    pub(super) fn card(slot: u8) -> MlxDeviceInfo {
         let fw = fixtures::target().resolution.entry.firmware;
         serde_json::from_value(serde_json::json!({
             "pci_name": format!("{slot:02x}:00.0"),
@@ -647,7 +765,7 @@ mod tests {
     }
 
     /// A known firmware-only site choice for every test card of this model.
-    fn site_catalog() -> Catalog {
+    pub(super) fn site_catalog() -> Catalog {
         let target = fixtures::target().resolution;
         let fw = &target.entry.firmware;
         Catalog {
@@ -1251,6 +1369,13 @@ mod tests {
             panic!("expected an exact hardware match")
         };
         assert_eq!(cards[0].resolution.profile_id, profile.id);
+        // With a matching PSID, an unusable part number still leaves the site default possible.
+        report.devices[0].part_number = Some("x".repeat(257));
+        assert!(matches!(
+            plan(&mut txn, &host, Some(&report)).await?,
+            Plan::NeedInventory(reason) if reason.contains("site selection")
+        ));
+        report.devices[0].part_number = Some(hardware.part_number);
         report.devices[0].psid = None;
         assert!(matches!(
             plan(&mut txn, &host, Some(&report)).await?,
@@ -1530,6 +1655,31 @@ mod tests {
         // A receipt from Core cannot make pre-reboot hardware current.
         host.status.last_reboot_time = Some(now);
         assert!(!target_still_owned(&host, &target));
+    }
+
+    /// Before a mutation, a peer with an unknown PCI address must be excluded by usable hardware evidence.
+    #[test]
+    fn mutation_recheck_requires_a_valid_identifier_to_exclude_a_peer() {
+        carbide_test_support::value_scenarios!(
+            run = |part_number: String| {
+                let mut host: HostMachine = machine_snapshot::host_machine().into();
+                host.status.interfaces.clear();
+                let mut peer = card(2);
+                peer.pci_name.clear();
+                peer.part_number = Some(part_number);
+                let now = chrono::Utc::now();
+                host.status.mlx_device_observation = Some(MlxDeviceObservation {
+                    observed_at: now,
+                    received_at: Some(now),
+                    devices: vec![card(1), peer],
+                });
+                target_still_owned(&host, &fixtures::target())
+            };
+            "the peer shares the target's PSID and has no reported PCI address" {
+                "different-part".to_string() => true,
+                "x".repeat(257) => false,
+            }
+        );
     }
 
     /// A management MAC can differ from the reported PF. Accept the host card

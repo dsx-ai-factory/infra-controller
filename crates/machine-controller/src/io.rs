@@ -202,6 +202,7 @@ impl StateControllerIO for MachineStateControllerIO {
         fn instance_state_name(instance_state: &InstanceState) -> &'static str {
             match instance_state {
                 InstanceState::Init => "init",
+                InstanceState::CheckingNicFirmware { .. } => "checkingnicfirmware",
                 InstanceState::WaitingForNetworkSegmentToBeReady => {
                     "waitingfornetworksegmenttobeready"
                 }

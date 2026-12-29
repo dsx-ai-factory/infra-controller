@@ -1026,16 +1026,35 @@ fn populated_operation_round_trips_through_json() {
     assert_eq!(decoded, operation);
 }
 
-/// Operations saved without a delivery mode retain Direct semantics.
+/// Legacy and enrolled all-write allocations resume differently after serialization.
 #[test]
-fn omitted_delivery_mode_preserves_direct_operations() {
-    let operation = operation();
-    let encoded = serde_json::to_value(&operation).expect("encode legacy-compatible operation");
-    assert!(encoded.get("delivery_mode").is_none());
-    let decoded: NicFirmwareOperation =
-        serde_json::from_value(encoded).expect("decode saved operation");
-    assert_eq!(decoded.delivery_mode, FirmwareDeliveryMode::Direct);
-    assert_eq!(decoded, operation);
+fn direct_allocation_preserves_handoff_enrollment() {
+    let instance_id = InstanceId::nil();
+    let direct = serde_json::to_value(operation()).expect("encode Direct operation");
+    assert!(direct.get("delivery_mode").is_none());
+    check_values(
+        [
+            Check {
+                scenario: "owner-only operations retain legacy completion",
+                input: serde_json::json!({"instance_id": instance_id}),
+                expect: false,
+            },
+            Check {
+                scenario: "all selected cards needed a write and still require handoff verification",
+                input: serde_json::json!({"instance_id": instance_id, "current_cards": []}),
+                expect: true,
+            },
+        ],
+        |owner| {
+            let mut saved = direct.clone();
+            saved["purpose"] = serde_json::json!({"Allocation": owner});
+            let decoded: NicFirmwareOperation =
+                serde_json::from_value(saved.clone()).expect("decode saved allocation");
+            assert_eq!(decoded.delivery_mode, FirmwareDeliveryMode::Direct);
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), saved);
+            decoded.purpose.is_enrolled_allocation()
+        },
+    );
 }
 
 /// A future effect or ownership field must not disappear while reopening work.
@@ -1094,7 +1113,13 @@ fn lifecycle_purpose_rejects_an_incompatible_owner() {
         [
             Check {
                 scenario: "allocation requires its attached live instance",
-                input: (NicFirmwarePurpose::Allocation { instance_id }, None),
+                input: (
+                    NicFirmwarePurpose::Allocation {
+                        instance_id,
+                        current_cards: None,
+                    },
+                    None,
+                ),
                 expect: false,
             },
             Check {

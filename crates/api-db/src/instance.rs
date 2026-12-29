@@ -585,9 +585,9 @@ async fn try_lock_service_vpc_dpus(
     Ok(None)
 }
 
-/// Tries the Instance lock needed by graceful force deletion before its Machine lock.
+/// Try to lock an instance before acquiring its machine lock.
 /// False means missing or busy; release the entire attempt before waiting or reselecting.
-pub async fn try_lock_force_delete_instance(
+pub async fn try_lock_by_id_for_update(
     txn: &mut PgConnection,
     instance_id: InstanceId,
 ) -> Result<bool, DatabaseError> {

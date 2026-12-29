@@ -80,6 +80,8 @@ use model::instance::status::SyncState;
 use model::instance::status::extension_service::{self, ExtensionServicesReadiness};
 use model::machine::LockdownMode::{self, Enable};
 use model::machine::infiniband::{IbConfigNotSyncedReason, ib_config_synced};
+use model::machine::nic_firmware::NicFirmwarePurpose;
+use model::machine::nic_firmware::initial::NicFirmwarePreparation;
 use model::machine::nvlink::nvlink_config_synced;
 use model::machine::{
     AttestationMode, BomValidating, BomValidatingContext, CleanupContext, CleanupState,
@@ -1326,6 +1328,25 @@ impl MachineStateHandler {
                 | ManagedHostState::ForceDeletion
         ) && let Some((machine_id, details)) = get_failed_state(mh_snapshot)
         {
+            // A generic failure state would forget the pending tenant handoff and
+            // allow its iPXE override or custom reboot. Resume the same preparation
+            // when the recorded host or DPU failure is cleared.
+            if matches!(
+                mh_state,
+                ManagedHostState::Assigned {
+                    instance_state: InstanceState::CheckingNicFirmware { .. },
+                }
+            ) || mh_snapshot
+                .instance
+                .as_ref()
+                .is_some_and(|owner| mh_state.awaiting_tenant_nic_firmware(owner))
+            {
+                return Err(StateHandlerError::ManualInterventionRequired(format!(
+                    "tenant NIC firmware handoff is blocked by machine {machine_id}: {}/{}",
+                    details.source,
+                    details.cause.metric_label()
+                )));
+            }
             let already_relocking_machine_failure = matches!(
                 &mh_state,
                 ManagedHostState::BootConfiguring {
@@ -2922,7 +2943,6 @@ impl MachineStateHandler {
                 }
             }
             ManagedHostState::StartAssignmentCycle => {
-                // Instance is requested by user. Let's configure it.
                 let mut txn = ctx
                     .services
                     .db_pool
@@ -2930,20 +2950,44 @@ impl MachineStateHandler {
                     .await
                     .map_err(StateHandlerError::from_transaction)?;
 
-                // Clear if any reprovision (dpu or host) is set due to race scenario.
-                Self::clear_host_update_alert_and_reprov(mh_snapshot, &mut txn).await?;
-
-                let mut next_state = ManagedHostState::Assigned {
-                    instance_state: InstanceState::DpaProvisioning,
+                let next_state = match &mh_snapshot.instance {
+                    // Release clears the firmware snapshot. Check deletion before
+                    // choosing either firmware preparation or tenant networking.
+                    Some(instance) if instance.deleted.is_some() => {
+                        return nic_firmware::allocation::release(
+                            &mh_snapshot.host_snapshot,
+                            instance.id,
+                            txn,
+                        )
+                        .await;
+                    }
+                    Some(instance) if mh_state.awaiting_tenant_nic_firmware(instance) => {
+                    // Release takes Instance before Machine. Hold the enrolled owner before
+                    // clearing requests or committing its first physical inventory cutoff.
+                    db::machine::prepare_nic_firmware_completion(
+                        &mut txn,
+                        host_machine_id,
+                        mh_snapshot.host_snapshot.state.version,
+                        &NicFirmwarePurpose::Allocation {
+                            instance_id: instance.id,
+                            current_cards: None,
+                        },
+                    )
+                    .await?
+                    .check_applied()?;
+                    ManagedHostState::Assigned {
+                        instance_state: InstanceState::CheckingNicFirmware {
+                            instance_id: instance.id,
+                            preparation: NicFirmwarePreparation::awaiting_inventory(
+                                db::machine::database_now(txn.as_mut()).await?,
+                            ),
+                        },
+                    }
+                    }
+                    _ => nic_firmware::allocation::continuation(ctx.services.site_config.ewethers_enabled),
                 };
-
-                if !ctx.services.site_config.ewethers_enabled {
-                    // If DPA is not enabled, we don't need to do any DPA provisioning.
-                    // Go directly to WaitingForDpaToBeReady.
-                    next_state = ManagedHostState::Assigned {
-                        instance_state: InstanceState::WaitingForDpaToBeReady,
-                    };
-                }
+                // A reprovision request can arrive between allocation and controller pickup.
+                Self::clear_host_update_alert_and_reprov(mh_snapshot, &mut txn).await?;
                 Ok(StateHandlerOutcome::transition(next_state).with_txn(txn))
             }
             ManagedHostState::BomValidating {
@@ -3547,6 +3591,14 @@ async fn handle_restart_verification(
 ) -> Result<Option<StateHandlerOutcome<ManagedHostState>>, StateHandlerError> {
     const MAX_VERIFICATION_ATTEMPTS: i32 = 2;
 
+    let allocation_after_retry = |retry_possible| {
+        nic_firmware::allocation::after_restart_verification(
+            mh_snapshot,
+            &ctx.services.db_pool,
+            retry_possible,
+        )
+    };
+
     // Only a live allocation's Ready handler can execute the queued reboot below.
     // Retained evidence after release must not suppress a later lifecycle reboot.
     let queued_reboot_is_active = matches!(
@@ -3603,6 +3655,7 @@ async fn handle_restart_verification(
         && !(queued_reboot_is_active || sender_may_still_run)
     {
         let verification_attempts = last_reboot.verification_attempts.unwrap_or(0);
+        let retry_possible = verification_attempts >= MAX_VERIFICATION_ATTEMPTS;
 
         let host_bmc = match ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await {
             Ok(bmc) => bmc,
@@ -3619,7 +3672,7 @@ async fn handle_restart_verification(
                         verified: None,
                         attempts: 0,
                     });
-                return Ok(None); // Skip verification, continue with state transition
+                return allocation_after_retry(retry_possible).await;
             }
         };
 
@@ -3638,7 +3691,7 @@ async fn handle_restart_verification(
                         verified: None,
                         attempts: 0,
                     });
-                return Ok(None); // Skip verification, continue with state transition
+                return allocation_after_retry(retry_possible).await;
             }
         };
 
@@ -3651,10 +3704,10 @@ async fn handle_restart_verification(
                     attempts: 0,
                 });
             tracing::info!("Restart verified for host {}", mh_snapshot.host_snapshot.id);
-            return Ok(None);
+            return allocation_after_retry(retry_possible).await;
         }
 
-        if verification_attempts >= MAX_VERIFICATION_ATTEMPTS {
+        if retry_possible {
             // Discovered already checks the Scout boot callback before using its
             // platform-specific reachability retry. A second reset here could
             // invalidate a callback from the boot that completed DPU maintenance.
@@ -3726,7 +3779,7 @@ async fn handle_restart_verification(
                     .with_txn(txn),
                 ));
             }
-            return Ok(None);
+            return allocation_after_retry(true).await;
         }
 
         ctx.pending_db_writes
@@ -3748,6 +3801,7 @@ async fn handle_restart_verification(
     // Check DPUs
     let mut pending_message = Vec::new();
     let mut dpu_verification_updated = false;
+    let mut dpu_retry_possible = false;
 
     let mut verifying_dpus = HashSet::new();
     for dpu in &mh_snapshot.dpu_snapshots {
@@ -3756,6 +3810,7 @@ async fn handle_restart_verification(
             && verifying_dpus.insert(dpu.id)
         {
             let verification_attempts = last_reboot.verification_attempts.unwrap_or(0);
+            dpu_retry_possible |= verification_attempts >= MAX_VERIFICATION_ATTEMPTS;
 
             let dpu_bmc = match ctx.services.connect_bmc(dpu).await {
                 Ok(bmc) => bmc,
@@ -3877,7 +3932,11 @@ async fn handle_restart_verification(
         }
     }
 
-    if !pending_message.is_empty() {
+    if let Some(outcome) =
+        allocation_after_retry(dpu_verification_updated && dpu_retry_possible).await?
+    {
+        Ok(Some(outcome))
+    } else if !pending_message.is_empty() {
         Ok(Some(StateHandlerOutcome::wait(pending_message.join(", "))))
     } else if dpu_verification_updated && queued_reboot_is_active {
         // Commit DPU verification (including any completed reset) before fallible
@@ -10268,6 +10327,19 @@ impl StateHandler for InstanceStateHandler {
 
         if let ManagedHostState::Assigned { instance_state } = &mh_snapshot.managed_state {
             match instance_state {
+                InstanceState::CheckingNicFirmware {
+                    instance_id,
+                    preparation,
+                } => {
+                    nic_firmware::allocation::check(
+                        &mh_snapshot.host_snapshot,
+                        instance,
+                        *instance_id,
+                        preparation,
+                        ctx,
+                    )
+                    .await
+                }
                 InstanceState::Init => {
                     // we should not be here. This state to be used if state machine has not
                     // picked instance creation and user asked for status.

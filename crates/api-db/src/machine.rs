@@ -3329,14 +3329,15 @@ pub async fn update_host_reprovision_explicit_start_time(
     Ok(())
 }
 
+/// Return hosts whose reprovision requests reserve site update capacity.
 pub async fn get_host_reprovisioning_machines(
     conn: impl DbReader<'_>,
 ) -> Result<Vec<HostMachine>, DatabaseError> {
     lazy_static! {
         static ref query: String = format!(
-            "{}
-                WHERE m.host_reprovisioning_requested IS NOT NULL",
-            JSON_MACHINE_SNAPSHOT_QUERY.deref()
+            "{} WHERE {}",
+            JSON_MACHINE_SNAPSHOT_QUERY.deref(),
+            crate::nic_firmware::initial_capacity::HOST_REPROVISION_RESERVES_SLOT,
         );
     }
     sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
@@ -6630,7 +6631,10 @@ mod test {
         let config_version = ConfigVersion::initial();
         let edited_config_version = config_version.increment();
         let mut operation = operation();
-        operation.purpose = NicFirmwarePurpose::Allocation { instance_id };
+        operation.purpose = NicFirmwarePurpose::Allocation {
+            instance_id,
+            current_cards: None,
+        };
         let initial_state = ManagedHostState::NicFirmwareUpdating {
             operation: operation.clone(),
         };
@@ -6731,7 +6735,10 @@ mod test {
         let (host_id, dpu_id, _) = nic_firmware_failure_fixture(&pool, 65).await?;
         let instance_id = InstanceId::new();
         let mut operation = operation();
-        operation.purpose = NicFirmwarePurpose::Allocation { instance_id };
+        operation.purpose = NicFirmwarePurpose::Allocation {
+            instance_id,
+            current_cards: None,
+        };
         operation.phase = NicFirmwarePhase::Failed {
             reason: "lockdown safely restored".into(),
         };
@@ -6956,6 +6963,7 @@ mod test {
                 scenario: "the named owner belongs to another host",
                 purpose: NicFirmwarePurpose::Allocation {
                     instance_id: foreign_instance_id,
+                    current_cards: None,
                 },
                 attached_instance: Some((foreign_instance_id, false)),
                 attachment_host: Some(foreign_host_id),
@@ -6966,6 +6974,7 @@ mod test {
                 scenario: "a deleted allocation must not resume provisioning",
                 purpose: NicFirmwarePurpose::Allocation {
                     instance_id: allocation_id,
+                    current_cards: None,
                 },
                 attached_instance: Some((allocation_id, true)),
                 applies: false,

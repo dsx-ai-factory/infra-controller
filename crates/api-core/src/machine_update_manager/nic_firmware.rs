@@ -11,12 +11,17 @@ use carbide_uuid::machine::HostMachineId;
 use db::db_read::AsDbReader;
 use db::nic_firmware::initial;
 use db::work_lock_manager::WorkLock;
+use model::machine::nic_firmware::baseline::VerifiedNicFirmware;
 use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
 use model::machine::nic_firmware::initial::{
     InitialNicFirmwareStage, merge_verified_card_selectors,
 };
-use model::machine::nic_firmware::{NicFirmwareBaselineContinuation, NicFirmwarePurpose};
-use model::machine::{HostMachine, MachineState, ManagedHostState, ManagedHostStateSnapshot};
+use model::machine::nic_firmware::{
+    NicFirmwareBaselineContinuation, NicFirmwareOperation, NicFirmwarePhase, NicFirmwarePurpose,
+};
+use model::machine::{
+    HostMachine, InstanceState, MachineState, ManagedHostState, ManagedHostStateSnapshot,
+};
 use model::machine_update_module::AutomaticFirmwareUpdateReference;
 use state_controller::controller::db::try_lock_idle_object;
 
@@ -30,9 +35,9 @@ mod idle;
 #[cfg(test)]
 mod tests;
 
-/// Return hosts with a current NIC firmware operation or a started idle update.
-/// This includes failed operations and idle updates still in discovery or boot
-/// configuration. A host reported by both reads occupies one slot.
+/// Return hosts reserving a slot for NIC firmware, including started idle updates.
+/// A failed tenant handoff keeps the owner blocked after hardware work has settled.
+/// All other saved operations keep their reservation until they leave the NIC state.
 ///
 /// # Arguments
 /// * `db` - Reader shared across operation and idle-window queries.
@@ -42,6 +47,10 @@ pub(super) async fn in_progress<DB: AsDbReader>(
     let mut hosts: HashSet<_> = db::machine::find_host_nic_firmware_operations(db.as_db_reader())
         .await?
         .into_iter()
+        .filter(|(_, operation)| {
+            !(operation.purpose.is_enrolled_allocation()
+                && matches!(operation.phase, NicFirmwarePhase::Failed { .. }))
+        })
         .map(|(id, _)| id)
         .collect();
     hosts.extend(db::nic_firmware::idle::in_progress(db.as_db_reader()).await?);
@@ -62,7 +71,7 @@ impl MachineUpdateManager {
     /// * `work_lock` - Manager lease retained by every admission transaction.
     /// * `limit` - Effective site-wide maximum number of updating hosts.
     /// * `updating` - Occupied hosts, extended only after a committed admission.
-    /// * `snapshots` - Initial-preparation candidates from this manager iteration.
+    /// * `snapshots` - Initial and tenant preparation candidates from this manager iteration.
     /// * `idle_candidates` - Prepared Ready hosts to recheck before admission.
     pub(super) async fn start_nic_updates(
         &self,
@@ -74,10 +83,16 @@ impl MachineUpdateManager {
     ) -> CarbideResult<usize> {
         let mut candidates = Vec::new();
         for (id, snapshot) in snapshots {
-            if let ManagedHostState::HostInit {
-                machine_state: MachineState::CheckingNicFirmware { preparation },
-            } = &snapshot.managed_state
-                && !preparation.targets.is_empty()
+            let preparation = match &snapshot.managed_state {
+                ManagedHostState::HostInit {
+                    machine_state: MachineState::CheckingNicFirmware { preparation },
+                }
+                | ManagedHostState::Assigned {
+                    instance_state: InstanceState::CheckingNicFirmware { preparation, .. },
+                } => preparation,
+                _ => continue,
+            };
+            if !preparation.targets.is_empty()
                 && preparation
                     .targets
                     .iter()
@@ -212,7 +227,8 @@ fn retry_candidate(error: &db::DatabaseError) -> bool {
 
 /// Recheck and start a candidate in the caller's update-manager transaction.
 /// The caller holds the manager lease and exclusive artifact-retention lock;
-/// this helper locks and reloads the host before reserving its operation.
+/// this helper locks an allocation's Instance first, then host history and the
+/// host row, and reloads its dependencies before reserving the operation.
 ///
 /// # Arguments
 /// * `txn` - Admission transaction holding the manager and artifact-retention locks.
@@ -231,6 +247,26 @@ async fn try_start(
 ) -> db::DatabaseResult<bool> {
     let id = observed.id;
     let firmware = &config.firmware_global;
+    // Release and configuration changes lock Instance before Machine. Keep that
+    // order while deferring busy owners under the shared site retention lock.
+    let purpose = match observed.state.value {
+        ManagedHostState::Assigned {
+            instance_state: InstanceState::CheckingNicFirmware { instance_id, .. },
+        } => {
+            if !db::instance::try_lock_by_id_for_update(txn.as_mut(), instance_id).await? {
+                return Ok(false);
+            }
+            NicFirmwarePurpose::Allocation {
+                instance_id,
+                current_cards: None,
+            }
+        }
+        _ => NicFirmwarePurpose::Baseline {
+            continuation: NicFirmwareBaselineContinuation::InitialPreparation {
+                skip_reboot_wait: true,
+            },
+        },
+    };
     // Artifact readers share the site lock. Defer busy hosts instead of keeping
     // those readers waiting for this candidate's history or machine row.
     if !db::machine::try_lock_machine_state_history(txn.as_mut(), &id.into()).await?
@@ -238,11 +274,6 @@ async fn try_start(
     {
         return Ok(false);
     }
-    let purpose = NicFirmwarePurpose::Baseline {
-        continuation: NicFirmwareBaselineContinuation::InitialPreparation {
-            skip_reboot_wait: true,
-        },
-    };
     if let db::ConditionalWrite::NotApplied(_) =
         db::machine::prepare_nic_firmware_completion(txn, &id, observed.state.version, &purpose)
             .await?
@@ -252,7 +283,7 @@ async fn try_start(
     let Some(host) = db::machine::find_one(&mut *txn, &id, Default::default()).await? else {
         return Ok(false);
     };
-    let (mut preparation, first_write_pending) = match &host.state.value {
+    let (mut preparation, first_write_pending, owner) = match &host.state.value {
         ManagedHostState::HostInit {
             machine_state: MachineState::CheckingNicFirmware { preparation },
         } => {
@@ -276,7 +307,33 @@ async fn try_start(
             {
                 return Ok(false);
             }
-            (preparation.clone(), first_write)
+            (preparation.clone(), first_write, None)
+        }
+        ManagedHostState::Assigned {
+            instance_state:
+                InstanceState::CheckingNicFirmware {
+                    instance_id,
+                    preparation,
+                },
+        } => {
+            // Desired Off can be committed after lockdown preflight, before the
+            // component backend changes physical power. Hold the policy through
+            // admission, including when that power request is still committing.
+            if config.power_manager_options.enabled
+                && (!db::power_options::try_lock_for_read(&id, txn).await?
+                    || db::power_options::get_by_ids(&[id], &mut *txn)
+                        .await?
+                        .iter()
+                        .any(|options| {
+                            options.desired_power_state == model::power_manager::PowerState::Off
+                        }))
+            {
+                return Ok(false);
+            }
+            let Some(owner) = db::instance::find_by_id(&mut *txn, *instance_id).await? else {
+                return Ok(false);
+            };
+            (preparation.clone(), false, Some(owner))
         }
         ManagedHostState::Ready => {
             // Power policy has its own row. Retain its current value through
@@ -336,7 +393,7 @@ async fn try_start(
             if !try_lock_idle_object::<MachineStateControllerIO>(txn, &id).await? {
                 return Ok(false);
             }
-            (preparation, false)
+            (preparation, false, None)
         }
         _ => return Ok(false),
     };
@@ -344,23 +401,41 @@ async fn try_start(
         return Ok(false);
     }
 
-    let initial::Check::Update { current, operation } = initial::assess(
-        txn,
-        &host,
-        &mut preparation,
-        firmware.nic_firmware_delivery_mode,
-        config.machine_state_controller.scout_reporting_timeout,
-        |selected, targets| {
-            firmware.initial_nic_firmware_options(
+    let qualify = |selected: &[initial::SelectedCard], targets: &[_]| {
+        firmware.initial_nic_firmware_options(
+            &host,
+            selected.iter().map(|card| &card.resolution.entry.firmware),
+            targets,
+            legacy_pairs,
+        )
+    };
+    let delivery = firmware.nic_firmware_delivery_mode;
+    let check = match owner {
+        Some(ref instance) => {
+            initial::assess_allocation(
+                txn,
                 &host,
-                selected.iter().map(|card| &card.resolution.entry.firmware),
-                targets,
-                legacy_pairs,
+                &mut preparation,
+                instance,
+                delivery,
+                config.machine_state_controller.scout_reporting_timeout,
+                qualify,
             )
-        },
-    )
-    .await?
-    else {
+            .await?
+        }
+        None => {
+            initial::assess(
+                txn,
+                &host,
+                &mut preparation,
+                delivery,
+                config.machine_state_controller.scout_reporting_timeout,
+                qualify,
+            )
+            .await?
+        }
+    };
+    let initial::Check::Update { current, operation } = check else {
         return Ok(false);
     };
     if !db::nic_firmware::initial_capacity::has_slot(
@@ -376,7 +451,32 @@ async fn try_start(
     {
         return Ok(false);
     }
-    let expected_stage = db::nic_firmware::baseline::update(txn, id, |baseline| {
+    // Tenant images never replace the provider approvals used on release.
+    if owner.is_none() && !reserve_baseline(txn, &host, &operation, current).await? {
+        return Ok(false);
+    }
+    if first_write_pending {
+        initial::finish_combined_admission(txn, id).await?;
+    }
+    db::machine::update_state(
+        txn,
+        &id,
+        &ManagedHostState::NicFirmwareUpdating {
+            operation: *operation,
+        },
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Retain the provider's readiness obligations when admission starts an initial or idle update.
+async fn reserve_baseline(
+    txn: &mut db::Transaction<'_>,
+    host: &HostMachine,
+    operation: &NicFirmwareOperation,
+    current: Vec<VerifiedNicFirmware>,
+) -> db::DatabaseResult<bool> {
+    db::nic_firmware::baseline::update(txn, host.id, |baseline| {
         let mut cards = match &baseline.initial_preparation {
             Some(InitialNicFirmwareStage::Discovery) => Vec::new(),
             Some(InitialNicFirmwareStage::Requalifying {
@@ -425,20 +525,5 @@ async fn try_start(
         }
         true
     })
-    .await?;
-    if !expected_stage {
-        return Ok(false);
-    }
-    if first_write_pending {
-        initial::finish_combined_admission(txn, id).await?;
-    }
-    db::machine::update_state(
-        txn,
-        &id,
-        &ManagedHostState::NicFirmwareUpdating {
-            operation: *operation,
-        },
-    )
-    .await?;
-    Ok(true)
+    .await
 }

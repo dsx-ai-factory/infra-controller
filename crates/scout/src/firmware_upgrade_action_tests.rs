@@ -427,7 +427,7 @@ async fn poll_firmware_task() {
         },
         script_poll,
         None,
-        &mut false,
+        &mut None,
     ))
     .await;
     assert!(!format!("{logs:?}").contains("staging-path-signature"));

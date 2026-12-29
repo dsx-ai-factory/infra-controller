@@ -4,6 +4,7 @@
 use carbide_libmlx_model::device::info::MlxDeviceInfo;
 use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 use chrono::{DateTime, Utc};
+use model::instance::snapshot::InstanceSnapshot;
 use model::machine::HostMachine;
 use model::machine::nic_firmware::baseline::{
     NicFirmwareBaseline, VerifiedNicFirmware, observed_identity, usable_mac,
@@ -20,7 +21,7 @@ use model::machine::nic_firmware::{
 use model::machine::status::{MlxDeviceObservation, managed_dpu_machine_ids};
 use model::nic_firmware::NicFirmwareCardSelector;
 
-use super::{Plan, SelectedCard, physical_card, plan};
+use super::{Plan, SelectedCard, allocation_plan, physical_card, plan};
 use crate::credential_rotation::{CredentialRotationType, device_rotation_operation_state};
 use crate::db_read::AsDbReader;
 use crate::{DatabaseError, DatabaseResult};
@@ -30,18 +31,29 @@ use crate::{DatabaseError, DatabaseResult};
 pub enum Check {
     /// More inventory, lockdown evidence or hardware recovery is required.
     Waiting,
-    /// Selection, credentials, platform policy or Scout capability prevents a write.
+    /// Selection, credentials, platform policy, Scout capability or an earlier
+    /// operation's pending lockdown restoration prevents a write.
     /// A combined idle check may return to Pending if it has no readiness obligation.
     PolicyBlocked,
-    /// Every selected card is current; the controller can save these approvals.
+    /// Every selected card is current. Baseline preparation can save these approvals.
+    /// An allocation can proceed without changing the provider's approvals.
     Current(Vec<VerifiedNicFirmware>),
     /// The manager must recheck the proposed operation before it can run.
     Update {
-        /// Approvals for selected cards that already run their requested firmware.
+        /// Baseline approvals for cards already running their requested firmware.
+        /// Empty for an allocation, whose operation saves them in `current_cards` for handoff.
         current: Vec<VerifiedNicFirmware>,
         /// Proposed work the manager has yet to admit and save.
         operation: Box<NicFirmwareOperation>,
     },
+}
+
+type QualifiedOptions = Result<Option<NicFirmwareExecutionOptions>, NicFirmwareQualificationError>;
+
+#[derive(Clone, Copy)]
+enum Preparation<'a> {
+    Baseline,
+    Allocation(&'a InstanceSnapshot),
 }
 
 /// Recheck the candidate and update its pending inventory, targets and diagnostic
@@ -64,11 +76,54 @@ pub async fn assess<DB: AsDbReader>(
     pending: &mut NicFirmwarePreparation,
     delivery: FirmwareDeliveryMode,
     scout_timeout: chrono::TimeDelta,
-    qualify: impl FnOnce(
-        &[SelectedCard],
-        &[NicFirmwarePreparationTarget],
+    qualify: impl FnOnce(&[SelectedCard], &[NicFirmwarePreparationTarget]) -> QualifiedOptions,
+) -> DatabaseResult<Check> {
+    assess_preparation(
+        db,
+        host,
+        pending,
+        Preparation::Baseline,
+        delivery,
+        scout_timeout,
+        qualify,
     )
-        -> Result<Option<NicFirmwareExecutionOptions>, NicFirmwareQualificationError>,
+    .await
+}
+
+/// Check an enrolled allocation against the instance's frozen selections using the
+/// same inventory, hardware and lockdown preflight as baseline preparation. The caller
+/// must lock and reload both the instance owner and the host before saving the result.
+/// `Check::Current` describes tenant firmware and must not replace release approvals.
+/// A SiteCache write needs physical Scout capability reported within `scout_timeout`.
+pub async fn assess_allocation<DB: AsDbReader>(
+    db: &mut DB,
+    host: &HostMachine,
+    pending: &mut NicFirmwarePreparation,
+    instance: &InstanceSnapshot,
+    delivery: FirmwareDeliveryMode,
+    scout_timeout: chrono::TimeDelta,
+    qualify: impl FnOnce(&[SelectedCard], &[NicFirmwarePreparationTarget]) -> QualifiedOptions,
+) -> DatabaseResult<Check> {
+    assess_preparation(
+        db,
+        host,
+        pending,
+        Preparation::Allocation(instance),
+        delivery,
+        scout_timeout,
+        qualify,
+    )
+    .await
+}
+
+async fn assess_preparation<DB: AsDbReader>(
+    db: &mut DB,
+    host: &HostMachine,
+    pending: &mut NicFirmwarePreparation,
+    preparation: Preparation<'_>,
+    delivery: FirmwareDeliveryMode,
+    scout_timeout: chrono::TimeDelta,
+    qualify: impl FnOnce(&[SelectedCard], &[NicFirmwarePreparationTarget]) -> QualifiedOptions,
 ) -> DatabaseResult<Check> {
     let dispatch = host.status.hardware_dispatch.as_ref();
     let token = dispatch.map(|command| command.token);
@@ -86,7 +141,22 @@ pub async fn assess<DB: AsDbReader>(
             pending.diagnostic = None;
         }
     }
-    let cards = match plan(db.as_db_reader(), host, report).await? {
+    let selected = match preparation {
+        Preparation::Baseline => plan(db.as_db_reader(), host, report).await?,
+        Preparation::Allocation(instance) => match &instance.nic_firmware_snapshot {
+            Some(snapshot)
+                if snapshot.check_before_handoff
+                    && instance.machine_id == host.id
+                    && instance.deleted.is_none() =>
+            {
+                allocation_plan(host, report, snapshot)
+            }
+            _ => Plan::InvalidSelection(
+                "host has no live instance enrolled for NIC firmware preparation".into(),
+            ),
+        },
+    };
+    let cards = match selected {
         Plan::Selected(cards) => cards,
         Plan::InvalidSelection(reason) => {
             pending.targets.clear();
@@ -109,10 +179,13 @@ pub async fn assess<DB: AsDbReader>(
         super::checking_baseline(db.as_db_reader(), host.id).await?;
     // Only the cards promised by this initial lifecycle remain due after a
     // policy edit. Other historical write markers belong to their own lifecycle.
-    let committed = match &baseline.initial_preparation {
-        Some(
-            InitialNicFirmwareStage::Requalifying { cards, .. }
-            | InitialNicFirmwareStage::Checked { cards },
+    let committed = match (preparation, &baseline.initial_preparation) {
+        (
+            Preparation::Baseline,
+            Some(
+                InitialNicFirmwareStage::Requalifying { cards, .. }
+                | InitialNicFirmwareStage::Checked { cards },
+            ),
         ) => cards.as_slice(),
         _ => &[],
     };
@@ -213,7 +286,17 @@ pub async fn assess<DB: AsDbReader>(
     if changes.is_empty() {
         return Ok(Check::Current(current));
     }
-    if delivery == FirmwareDeliveryMode::SiteCache && first_write_pending {
+    if matches!(preparation, Preparation::Allocation(_)) && baseline.restoring.is_some() {
+        pending.targets.clear();
+        pending.diagnostic = Some(
+            "another NIC firmware operation still owns verification before lockdown restoration"
+                .into(),
+        );
+        return Ok(Check::PolicyBlocked);
+    }
+    if delivery == FirmwareDeliveryMode::SiteCache
+        && (first_write_pending || matches!(preparation, Preparation::Allocation(_)))
+    {
         if scout_timeout <= chrono::TimeDelta::zero() {
             // No poll can meet this cutoff. The unsubmitted window may yield.
             pending.targets.clear();
@@ -252,8 +335,9 @@ pub async fn assess<DB: AsDbReader>(
     }
     // A verified update can retain an older writer's evidence. Another
     // identical flash cannot resolve that history, so keep the obligation visible.
-    if let Some(InitialNicFirmwareStage::Requalifying { submitted, .. }) =
-        &baseline.initial_preparation
+    if matches!(preparation, Preparation::Baseline)
+        && let Some(InitialNicFirmwareStage::Requalifying { submitted, .. }) =
+            &baseline.initial_preparation
         && cards.iter().any(|card| {
             let device = &devices[card.device_index];
             card.versions_match
@@ -341,6 +425,7 @@ pub async fn assess<DB: AsDbReader>(
             resolution: change.resolution.clone(),
             original_lockdown,
             supervisor_instance_id: None,
+            first_handout_pending: false,
             receipt: None,
             diagnostic: None,
             delivery_error_code: None,
@@ -348,9 +433,15 @@ pub async fn assess<DB: AsDbReader>(
     }
     let operation = NicFirmwareOperation {
         operation_id: format!("nic-{}-{}", host.id, host.state.version),
-        purpose: NicFirmwarePurpose::Baseline {
-            continuation: NicFirmwareBaselineContinuation::InitialPreparation {
-                skip_reboot_wait: true,
+        purpose: match preparation {
+            Preparation::Baseline => NicFirmwarePurpose::Baseline {
+                continuation: NicFirmwareBaselineContinuation::InitialPreparation {
+                    skip_reboot_wait: true,
+                },
+            },
+            Preparation::Allocation(instance) => NicFirmwarePurpose::Allocation {
+                instance_id: instance.id,
+                current_cards: Some(std::mem::take(&mut current)),
             },
         },
         targets,

@@ -45,7 +45,11 @@ pub fn instance_snapshot_derive_status(
     spx_status: Option<&MachineSpxStatusObservation>,
     host_health: &HealthReportSources,
 ) -> Result<InstanceStatus, RpcDataConversionError> {
-    instance_status_from_config_and_observation(
+    // Operator-managed networking can otherwise report Ready between allocation
+    // and controller pickup. Later states already report their own status.
+    let awaiting_pickup = matches!(managed_host_state, ManagedHostState::Ready)
+        && managed_host_state.awaiting_tenant_nic_firmware(snapshot);
+    let mut status = instance_status_from_config_and_observation(
         dpu_id_to_device_map,
         primary_dpu_machine_id,
         Versioned::new(&snapshot.config, snapshot.config_version),
@@ -67,5 +71,9 @@ pub fn instance_snapshot_derive_status(
         spx_status,
         snapshot.update_network_config_request.is_some(),
         host_health,
-    )
+    )?;
+    if awaiting_pickup && let Some(tenant) = &mut status.tenant {
+        tenant.state = model::instance::status::tenant::TenantState::Provisioning;
+    }
+    Ok(status)
 }
