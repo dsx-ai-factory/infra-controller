@@ -44,8 +44,36 @@ impl AutomaticFirmwareUpdateReference {
     }
 }
 
+/// Names an operator's DPU reprovision in the host's update alert.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ManualDpuReprovisionReference {
+    /// Initiator saved with the DPU request, such as `AdminCli`.
+    pub initiator: String,
+    /// Message of the operator's hold, often a maintenance reference. Empty if there is none.
+    pub message: String,
+}
+
+impl ManualDpuReprovisionReference {
+    /// First part of the rendered form, `ManualDpuReprovision/<initiator>/<message>`.
+    pub const REF_NAME: &'static str = "ManualDpuReprovision";
+
+    /// Reads the form rendered by [`DpuReprovisionInitiator`]. Returns `None` for other text.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.splitn(3, '/');
+        if parts.next() != Some(Self::REF_NAME) {
+            return None;
+        }
+        Some(Self {
+            initiator: parts.next()?.to_string(),
+            message: parts.next()?.to_string(),
+        })
+    }
+}
+
 pub enum DpuReprovisionInitiator {
     Automatic(AutomaticFirmwareUpdateReference),
+    /// An operator requested the reprovision.
+    Manual(ManualDpuReprovisionReference),
 }
 
 impl Display for DpuReprovisionInitiator {
@@ -57,6 +85,13 @@ impl Display for DpuReprovisionInitiator {
                 AutomaticFirmwareUpdateReference::REF_NAME,
                 x.from,
                 x.to
+            ),
+            DpuReprovisionInitiator::Manual(x) => write!(
+                f,
+                "{}/{}/{}",
+                ManualDpuReprovisionReference::REF_NAME,
+                x.initiator,
+                x.message
             ),
         }
     }

@@ -198,6 +198,12 @@ nico-admin-cli -a <core-api-url> dpu reprovision set \
   --update-message "<ticket-or-maintenance-reference>"
 ```
 
+When the reprovision starts, NICo replaces that alert with its own, which still
+prevents allocation. Its message is
+`ManualDpuReprovision/<initiator>/<your-update-message>`, for example
+`ManualDpuReprovision/AdminCli/<ticket-or-maintenance-reference>`. The message
+of an automatic update starts with `AutomaticDpuFirmwareUpdate`.
+
 Passing a host ID requests reprovisioning for all attached DPUs. A host
 provisioned through DPF with multiple DPUs requires the host ID for `set`,
 `clear`, and `restart`. Other hosts also accept a DPU ID to act on that DPU.

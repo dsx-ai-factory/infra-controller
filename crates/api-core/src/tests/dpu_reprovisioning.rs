@@ -38,6 +38,7 @@ use model::machine::{
     ManagedHostState, PowerState, ReprovisionState, SetBootOrderInfo, SetBootOrderState,
     StateMachineArea, UnlockHostState,
 };
+use model::machine_update_module::{DPU_FIRMWARE_UPDATE_TARGET, HOST_UPDATE_HEALTH_REPORT_SOURCE};
 use model::test_support::HardwareInfoTemplate;
 use rpc::forge::MachineArchitecture;
 use rpc::forge::dpu_reprovisioning_request::Mode;
@@ -1462,6 +1463,7 @@ async fn test_dpu_for_reprovisioning_with_no_firmware_upgrade(pool: sqlx::PgPool
             substate: InstallDpuOsState::InstallingBFB
         }),
     );
+    mh.assert_manual_dpu_update_report(&env).await;
 
     env.run_machine_state_controller_iteration().await;
 
@@ -1602,6 +1604,7 @@ async fn instance_reprov_start(
             instance_state: InstanceState::BootingWithDiscoveryImage { .. }
         }
     ));
+    mh.assert_manual_dpu_update_report(env).await;
 
     assert_reprov_tenant_state(env, mh, tinstance, TenantState::Updating).await;
 
@@ -3482,5 +3485,25 @@ impl<ID: HostMachineIdSubtypeTrait> TestAnyManagedHost<ID> {
             ))
             .await
             .unwrap();
+    }
+}
+
+impl TestManagedHost {
+    /// Checks that the running DPU update names the operator's request and keeps the message
+    /// from [`Self::mark_machine_for_updates`].
+    pub(in crate::tests) async fn assert_manual_dpu_update_report(&self, env: &TestEnv) {
+        let host = self.host().db_machine(&env.pool).await;
+        let report = &host.health_reports.merges[HOST_UPDATE_HEALTH_REPORT_SOURCE];
+        let [alert] = report.alerts.as_slice() else {
+            panic!("expected one host update alert: {report:?}");
+        };
+        assert_eq!(alert.message, "ManualDpuReprovision/AdminCli/Update");
+        // Allocation, update cleanup and the REST status depend on these fields.
+        assert_eq!(alert.target.as_deref(), Some(DPU_FIRMWARE_UPDATE_TARGET));
+        assert!(
+            alert
+                .classifications
+                .contains(&health_report::HealthAlertClassification::prevent_allocations())
+        );
     }
 }

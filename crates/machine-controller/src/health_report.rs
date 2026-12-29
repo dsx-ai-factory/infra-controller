@@ -16,10 +16,11 @@
  */
 
 use model::health::HealthReportSources;
+use model::machine::ManagedHostStateSnapshot;
 use model::machine_update_module::{
     AutomaticFirmwareUpdateReference, DPU_FIRMWARE_UPDATE_TARGET, DpuReprovisionInitiator,
     HOST_FW_UPDATE_HEALTH_REPORT_SOURCE, HOST_UPDATE_HEALTH_PROBE_ID,
-    HOST_UPDATE_HEALTH_REPORT_SOURCE,
+    HOST_UPDATE_HEALTH_REPORT_SOURCE, ManualDpuReprovisionReference,
 };
 
 /// Creates a Health override report that indicates that a host update is in progress
@@ -79,7 +80,65 @@ pub fn create_host_update_health_report_dpufw() -> health_report::HealthReport {
     )
 }
 
-/// Whether the stored host-update merge matches the report emitted for DPU firmware work.
+/// Creates the report for the DPU requests that are about to start on a host.
+///
+/// If an operator made any of them, the alert names that request's initiator and keeps the
+/// message of the host-update hold that this report replaces.
+///
+/// # Arguments
+/// * `state` - The host's stored reports and its DPUs' reprovision requests.
+pub fn create_host_update_health_report_for_dpu_requests(
+    state: &ManagedHostStateSnapshot,
+) -> health_report::HealthReport {
+    let manual_request = state
+        .dpu_snapshots
+        .iter()
+        .filter_map(|dpu| dpu.reprovision_requested.as_ref())
+        .find(|request| !AutomaticFirmwareUpdateReference::is_initiator(&request.initiator));
+    match manual_request {
+        Some(request) => create_manual_dpu_health_report(
+            &state.host_snapshot.health_reports,
+            request.initiator.clone(),
+        ),
+        None => create_host_update_health_report_dpufw(),
+    }
+}
+
+fn create_manual_dpu_health_report(
+    reports: &HealthReportSources,
+    initiator: String,
+) -> health_report::HealthReport {
+    let stored = reports
+        .merges
+        .get(HOST_UPDATE_HEALTH_REPORT_SOURCE)
+        .and_then(|report| {
+            report
+                .alerts
+                .iter()
+                .find(|alert| alert.id == *HOST_UPDATE_HEALTH_PROBE_ID)
+        })
+        .map(|alert| alert.message.as_str())
+        .unwrap_or_default();
+    // The stored report can also be the controller's own, from an earlier update or a
+    // start that is being retried. Only an operator's text carries over.
+    let message = if AutomaticFirmwareUpdateReference::is_initiator(stored) {
+        String::new()
+    } else if let Some(previous) = ManualDpuReprovisionReference::parse(stored) {
+        previous.message
+    } else {
+        stored.to_string()
+    };
+
+    create_host_update_health_report(
+        Some(DPU_FIRMWARE_UPDATE_TARGET.to_string()),
+        DpuReprovisionInitiator::Manual(ManualDpuReprovisionReference { initiator, message })
+            .to_string(),
+        false,
+    )
+}
+
+/// Whether the stored host-update merge matches a report emitted for DPU firmware work,
+/// automatic or manual.
 /// An operator or service can publish its own hold under the same source and target.
 ///
 /// # Arguments
@@ -95,6 +154,9 @@ pub fn has_dpu_firmware_update_marker(reports: &HealthReportSources) -> bool {
     // Observation and onset times belong to the persisted occurrence. Compare
     // every other field, including the author, against the producer's report.
     let mut marker = create_host_update_health_report_dpufw();
+    if ManualDpuReprovisionReference::parse(&alert.message).is_some() {
+        marker.alerts[0].message = alert.message.clone();
+    }
     marker.observed_at = report.observed_at;
     marker.alerts[0].in_alert_since = alert.in_alert_since;
     report == &marker
@@ -121,6 +183,41 @@ mod tests {
             "the controller's stored occurrence" { (None, None) => true, }
             "a named operator supplied the same alert" { (Some("operator"), None) => false, }
             "a service supplied its maintenance reason" { (None, Some("replace cable")) => false, }
+            "the controller's report for a manual request" {
+                (None, Some("ManualDpuReprovision/AdminCli/replace cable")) => true,
+            }
+            "a named operator copied the manual report" {
+                (Some("operator"), Some("ManualDpuReprovision/AdminCli/replace cable")) => false,
+            }
+        );
+    }
+
+    #[test]
+    fn manual_dpu_report_keeps_only_the_operators_message() {
+        value_scenarios!(run = |stored: Option<&str>| {
+            let mut reports = HealthReportSources::default();
+            if let Some(message) = stored {
+                let hold = create_host_update_health_report(
+                    Some("admin-cli".into()),
+                    message.into(),
+                    false,
+                );
+                reports.merges.insert(hold.source.clone(), hold);
+            }
+            let report = create_manual_dpu_health_report(&reports, "AdminCli".into());
+            report.alerts[0].message.clone()
+        };
+            "the operator's hold" {
+                Some("ticket 12/rack 3") => "ManualDpuReprovision/AdminCli/ticket 12/rack 3".into(),
+            }
+            "no hold under this source" { None => "ManualDpuReprovision/AdminCli/".into(), }
+            "a report left by an automatic update" {
+                Some("AutomaticDpuFirmwareUpdate//") => "ManualDpuReprovision/AdminCli/".into(),
+            }
+            "the controller's own report on a retry" {
+                Some("ManualDpuReprovision/AdminCli/ticket 12/rack 3") =>
+                    "ManualDpuReprovision/AdminCli/ticket 12/rack 3".into(),
+            }
         );
     }
 }
