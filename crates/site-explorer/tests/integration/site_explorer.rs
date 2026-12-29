@@ -35,6 +35,7 @@ use carbide_secrets::credentials::{
 use carbide_secrets::test_support::credentials::TestCredentialManager;
 use carbide_site_explorer::EndpointExplorationServiceError;
 use carbide_site_explorer::config::SiteExplorerConfig;
+use carbide_site_explorer::errors::SiteExplorerError;
 use carbide_site_explorer::test_support::MockBmcRootReader;
 use carbide_test_harness::network::segment::TestNetworkSegment;
 use carbide_test_harness::prelude::*;
@@ -7515,6 +7516,76 @@ async fn test_queued_refresh_survives_in_flight_exploration(
             !db::explored_endpoints::find_by_ips(&env.pool, vec![address]).await?[0]
                 .exploration_requested
         );
+    }
+    Ok(())
+}
+
+#[sqlx_test]
+async fn failed_batch_preserves_partial_attempt_metrics(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let mut machines = vec![
+        env.new_machine("02:00:00:00:19:01", "Vendor"),
+        env.new_machine("02:00:00:00:19:02", "Vendor"),
+        env.new_machine("02:00:00:00:19:03", "Vendor"),
+    ];
+    machines.discover_dhcp(env.api()).await?;
+    let explorer = env.test_site_explorer(SiteExplorerConfig::default());
+    let mut addresses = machines
+        .iter()
+        .map(|bmc| bmc.ip.parse())
+        .collect::<Result<Vec<IpAddr>, _>>()?;
+    addresses.sort();
+    explorer.insert_endpoints(
+        addresses
+            .iter()
+            .map(|address| (*address, Default::default()))
+            .collect(),
+    );
+    let rejection = format!(
+        "ALTER TABLE explored_endpoints ADD CONSTRAINT reject_second_insert CHECK (address <> '{}'::inet)",
+        addresses[1],
+    );
+    sqlx::query(sqlx::AssertSqlSafe(rejection.as_str()))
+        .execute(&env.pool)
+        .await?;
+
+    let error = explorer
+        .run_single_iteration()
+        .await
+        .expect_err("the second insert must fail");
+    let SiteExplorerError::DatabaseError(db::DatabaseError::Sqlx(query_error)) = error else {
+        panic!("expected the injected insert failure, got {error:?}");
+    };
+    assert_eq!(
+        query_error.source.as_database_error().unwrap().constraint(),
+        Some("reject_second_insert")
+    );
+    assert!(
+        db::explored_endpoints::find_all(&env.pool)
+            .await?
+            .is_empty()
+    );
+    let run = db::site_explorer_run_status::fetch(&env.pool)
+        .await?
+        .unwrap();
+    assert!(!run.success);
+    assert_eq!(run.endpoint_explorations, 2);
+    assert_eq!(run.endpoint_explorations_success, 2);
+    let counts: HashMap<_, _> = env
+        .test_harness
+        .test_meter
+        .parsed_metrics("carbide_site_explorer_update_explored_endpoints_count")
+        .into_iter()
+        .collect();
+    for kind in [
+        "insert_endpoint_attempts",
+        "endpoint_report_update_attempts",
+        "endpoint_error_update_attempts",
+        "firmware_version_update_attempts",
+    ] {
+        assert_eq!(counts[&format!("{{kind=\"{kind}\"}}")], "0");
     }
     Ok(())
 }
