@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -33,6 +34,14 @@ use super::machine::{get_by_id as get_machine_by_id, wait_for_state};
 use crate::api_client;
 
 const POWERED_OFF_ALERT_CLEAR_RETRIES: usize = 60;
+const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(500);
+// Exact wire message for Core's CarbideError::UnhealthyHost. Other
+// FailedPrecondition responses do not establish that allocation was rejected.
+const HEALTH_ADMISSION_REJECTION_MESSAGE: &str =
+    "host is not available for allocation due to health probe alert";
+// Bounds admission of retries after the first rejection. The initial precheck
+// and every admitted RPC keep their own budgets, including the 60s RPC timeout.
+const ALLOCATION_HEALTH_RETRY_WINDOW: Duration = Duration::from_secs(30);
 
 async fn wait_for_powered_off_alert_to_clear(
     addrs: &[SocketAddr],
@@ -53,12 +62,85 @@ async fn wait_for_powered_off_alert_to_clear(
             return Ok(());
         }
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(HEALTH_POLL_INTERVAL).await;
     }
 
     eyre::bail!("machine {host_machine_id} still has a PoweredOff health alert");
 }
 
+async fn allocate_instance(
+    addrs: &[SocketAddr],
+    host_machine_id: &StableHostMachineId,
+    request: InstanceAllocationRequest,
+) -> eyre::Result<Instance> {
+    allocate_with_health_convergence(
+        request,
+        wait_for_powered_off_alert_to_clear(addrs, host_machine_id),
+        |request| async move {
+            api_client::call(addrs, "AllocateInstance", |mut client| async move {
+                client.allocate_instance(request).await
+            })
+            .await
+        },
+    )
+    .await
+}
+
+async fn allocate_with_health_convergence<F, Fut>(
+    request: InstanceAllocationRequest,
+    power_health_precheck: impl Future<Output = eyre::Result<()>>,
+    mut allocate: F,
+) -> eyre::Result<Instance>
+where
+    F: FnMut(InstanceAllocationRequest) -> Fut,
+    Fut: Future<Output = eyre::Result<Instance>>,
+{
+    power_health_precheck.await?;
+    let mut retry_deadline = None;
+    loop {
+        let error = match allocate(request.clone()).await {
+            Ok(instance) => return Ok(instance),
+            Err(error)
+                if error.downcast_ref::<tonic::Status>().is_some_and(|status| {
+                    status.code() == tonic::Code::FailedPrecondition
+                        && status.message() == HEALTH_ADMISSION_REJECTION_MESSAGE
+                }) =>
+            {
+                error
+            }
+            Err(error) => return Err(error),
+        };
+        // Core's is_usable_as_instance check returns CarbideError::UnhealthyHost
+        // before allocation writes. Retry that definitive rejection for any
+        // blocking health alert, including a late Site Explorer PoweredOff report.
+        // Other failures may have committed and must not be replayed.
+        let deadline = *retry_deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + ALLOCATION_HEALTH_RETRY_WINDOW);
+        tracing::info!(
+            host_machine_id = ?request.machine_id,
+            error = %error,
+            "Instance allocation rejected by health admission",
+        );
+        tokio::time::sleep_until(
+            (tokio::time::Instant::now() + HEALTH_POLL_INTERVAL).min(deadline),
+        )
+        .await;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(error.wrap_err(format!(
+                "instance allocation for {:?} still rejected by health admission after {ALLOCATION_HEALTH_RETRY_WINDOW:?} retry window",
+                request.machine_id,
+            )));
+        }
+    }
+}
+
+/// Creates an instance on the requested network segment.
+///
+/// Waits for the host's `PoweredOff` alert to clear, then retries only Core's
+/// definitive health-admission rejection with 500ms backoff for 30s after the first
+/// rejection. Each RPC retains its 60s timeout and may finish after the retry
+/// window. Other failures return immediately without replay. With
+/// `wait_until_ready`, also waits for the host and instance to become ready.
 pub async fn create(
     addrs: &[SocketAddr],
     host_machine_id: &StableHostMachineId,
@@ -96,7 +178,8 @@ pub async fn create(
 }
 
 /// Creates an instance whose HostInband interfaces are resolved automatically
-/// within the requested Flat VPC.
+/// within the requested Flat VPC. Uses the precheck and health-admission retry
+/// policy documented on [`create`].
 pub async fn create_with_auto_host_inband_networking(
     addrs: &[SocketAddr],
     host_machine_id: &StableHostMachineId,
@@ -128,8 +211,6 @@ async fn create_with_network(
     wait_until_ready: bool,
     keyset_ids: &[&str],
 ) -> eyre::Result<String> {
-    wait_for_powered_off_alert_to_clear(addrs, host_machine_id).await?;
-
     let request = InstanceAllocationRequest {
         machine_id: Some(*host_machine_id),
         config: Some(InstanceConfig {
@@ -149,10 +230,7 @@ async fn create_with_network(
         }),
         ..Default::default()
     };
-    let instance = api_client::call(addrs, "AllocateInstance", |mut client| async move {
-        client.allocate_instance(request).await
-    })
-    .await?;
+    let instance = allocate_instance(addrs, host_machine_id, request).await?;
     let instance_id = instance
         .id
         .context("AllocateInstance response has no instance ID")?
@@ -193,6 +271,7 @@ async fn create_with_network(
 
 /// Allocates an instance with dual-stack VPC prefixes.
 /// Takes a primary (v4) VPC prefix ID and an optional v6 VPC prefix ID.
+/// Uses the precheck and health-admission retry policy documented on [`create`].
 pub async fn create_with_vpc_prefixes(
     addrs: &[SocketAddr],
     host_machine_id: &StableHostMachineId,
@@ -225,8 +304,6 @@ pub async fn create_with_vpc_prefixes(
         ..Default::default()
     };
 
-    wait_for_powered_off_alert_to_clear(addrs, host_machine_id).await?;
-
     let request = InstanceAllocationRequest {
         machine_id: Some(*host_machine_id),
         config: Some(InstanceConfig {
@@ -248,10 +325,7 @@ pub async fn create_with_vpc_prefixes(
         }),
         ..Default::default()
     };
-    let instance = api_client::call(addrs, "AllocateInstance", |mut client| async move {
-        client.allocate_instance(request).await
-    })
-    .await?;
+    let instance = allocate_instance(addrs, host_machine_id, request).await?;
     let instance_id = instance
         .id
         .context("AllocateInstance response has no instance ID")?
@@ -449,4 +523,224 @@ pub async fn wait_for_instance_state(
         "even after {MAX_WAIT:?} time, {instance_id} did not reach state {target_state}\n
         latest state: {latest_state}"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::future::ready;
+
+    use super::*;
+
+    const HEALTH_REJECTION: &str = "host is not available for allocation due to health probe alert";
+
+    fn rejected_by_health() -> eyre::Result<Instance> {
+        Err::<Instance, _>(tonic::Status::failed_precondition(HEALTH_REJECTION))
+            .wrap_err_with(|| "calling AllocateInstance")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn allocation_preserves_precheck_request_and_inflight_budgets() {
+        let prechecked = Cell::new(false);
+        let mut requests = Vec::new();
+        let expected = Instance {
+            id: Some(
+                "180d757d-0693-484a-ab28-647621916a56"
+                    .parse()
+                    .expect("instance ID"),
+            ),
+            ..Default::default()
+        };
+        let request = InstanceAllocationRequest {
+            machine_id: Some(
+                "fm100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0"
+                    .parse()
+                    .expect("host machine ID"),
+            ),
+            config: Some(InstanceConfig {
+                tenant: Some(TenantConfig {
+                    tenant_organization_id: "tenant_organization".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!request.allow_unhealthy_machine);
+        let started = tokio::time::Instant::now();
+        let instance = allocate_with_health_convergence(
+            request.clone(),
+            async {
+                tokio::time::sleep(Duration::from_secs(31)).await;
+                prechecked.set(true);
+                Ok(())
+            },
+            |request| {
+                assert!(prechecked.get(), "precheck must finish before allocation");
+                requests.push(request);
+                let result = match requests.len() {
+                    1 => rejected_by_health(),
+                    2 => Ok(expected.clone()),
+                    _ => panic!("successful allocation must not be replayed"),
+                };
+                async move {
+                    // Both the first and retried RPC may exceed the retry window.
+                    tokio::time::sleep(Duration::from_secs(59)).await;
+                    result
+                }
+            },
+        )
+        .await
+        .expect("allocation recovers from the definitive rejection");
+
+        assert_eq!(instance, expected);
+        assert_eq!(requests, vec![request.clone(), request]);
+        assert_eq!(started.elapsed(), Duration::from_millis(149_500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn allocation_preserves_precheck_failure_without_sending_request() {
+        let error = allocate_with_health_convergence(
+            InstanceAllocationRequest::default(),
+            async {
+                tokio::time::sleep(Duration::from_secs(31)).await;
+                Err(
+                    std::io::Error::other("machine host still has a PoweredOff health alert")
+                        .into(),
+                )
+            },
+            |_| -> std::future::Ready<eyre::Result<Instance>> {
+                panic!("failed precheck must prevent allocation")
+            },
+        )
+        .await
+        .expect_err("precheck failure");
+
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .expect("original precheck error")
+                .to_string(),
+            "machine host still has a PoweredOff health alert",
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn allocation_preserves_terminal_errors_without_replay() {
+        struct Case {
+            name: &'static str,
+            health_rejected_first: bool,
+            delay: Duration,
+            error: eyre::Report,
+        }
+        let cases = [
+            Case {
+                name: "different admission message containing health text",
+                health_rejected_first: false,
+                delay: Duration::ZERO,
+                error: tonic::Status::failed_precondition(format!(
+                    "{HEALTH_REJECTION}: outcome unknown"
+                ))
+                .into(),
+            },
+            Case {
+                name: "same message with ambiguous status",
+                health_rejected_first: false,
+                delay: Duration::ZERO,
+                error: tonic::Status::unavailable(HEALTH_REJECTION).into(),
+            },
+            Case {
+                name: "ambiguous RPC failure after safe rejection",
+                health_rejected_first: true,
+                delay: Duration::from_secs(59),
+                error: tonic::Status::unavailable("allocation reply lost").into(),
+            },
+            Case {
+                name: "ambiguous timeout after safe rejection",
+                health_rejected_first: true,
+                delay: Duration::from_secs(60),
+                error: eyre::eyre!("AllocateInstance timed out after 60s"),
+            },
+        ];
+        for case in cases {
+            let expected = format!("{:#}", case.error);
+            let expected_code = case
+                .error
+                .downcast_ref::<tonic::Status>()
+                .map(tonic::Status::code);
+            let mut results = VecDeque::new();
+            if case.health_rejected_first {
+                results.push_back((Duration::ZERO, rejected_by_health()));
+            }
+            results.push_back((case.delay, Err(case.error)));
+            let started = tokio::time::Instant::now();
+            let returned = allocate_with_health_convergence(
+                InstanceAllocationRequest::default(),
+                ready(Ok(())),
+                |_| {
+                    let (delay, result) = results
+                        .pop_front()
+                        .expect("terminal error must not be replayed");
+                    async move {
+                        tokio::time::sleep(delay).await;
+                        result
+                    }
+                },
+            )
+            .await
+            .expect_err(case.name);
+
+            assert_eq!(format!("{returned:#}"), expected, "{}", case.name);
+            assert_eq!(
+                returned
+                    .downcast_ref::<tonic::Status>()
+                    .map(tonic::Status::code),
+                expected_code,
+                "{}",
+                case.name,
+            );
+            let backoff = if case.health_rejected_first {
+                HEALTH_POLL_INTERVAL
+            } else {
+                Duration::ZERO
+            };
+            assert_eq!(started.elapsed(), case.delay + backoff, "{}", case.name);
+            assert!(results.is_empty(), "{}", case.name);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn allocation_stops_before_retry_deadline_without_starting_another_rpc() {
+        let mut attempts = 0;
+        let started = tokio::time::Instant::now();
+        let error = tokio::time::timeout(
+            ALLOCATION_HEALTH_RETRY_WINDOW + Duration::from_secs(1),
+            allocate_with_health_convergence(
+                InstanceAllocationRequest::default(),
+                ready(Ok(())),
+                |_| {
+                    attempts += 1;
+                    assert!(attempts <= 60, "retry loop must make bounded progress");
+                    ready(rejected_by_health())
+                },
+            ),
+        )
+        .await
+        .expect("retry loop must finish before the watchdog")
+        .expect_err("persistent health rejection");
+
+        assert_eq!(started.elapsed(), ALLOCATION_HEALTH_RETRY_WINDOW);
+        assert_eq!(attempts, 60, "no attempt may start at the deadline");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("{ALLOCATION_HEALTH_RETRY_WINDOW:?} retry window"))
+        );
+        let status = error
+            .downcast_ref::<tonic::Status>()
+            .expect("final health rejection");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(status.message(), HEALTH_REJECTION);
+    }
 }

@@ -73,6 +73,8 @@ use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 const UNDERLAY_DHCP_RELAY_ADDRESS: Ipv4Addr = Ipv4Addr::new(172, 20, 1, 1);
+// Scenarios using this delay wait for stable states, not reboot-length transients.
+const SIMULATED_REBOOT_DURATION: Duration = Duration::from_millis(100);
 
 #[ctor::ctor(unsafe)]
 fn setup() {
@@ -1524,6 +1526,10 @@ async fn run_metrics_integration() -> eyre::Result<()> {
         1,
         1,
         false,
+        // Keep a 1s reboot so `instance::release` can observe
+        // `BootingWithDiscoveryImage` between its 500ms polls. The gauge check below
+        // also needs time to sample `Discovered`.
+        Duration::from_secs(1),
         &test_env,
         &bmc_address_registry,
         UNDERLAY_DHCP_RELAY_ADDRESS,
@@ -1616,7 +1622,7 @@ async fn run_metrics_integration() -> eyre::Result<()> {
 
                 machine::wait_for_state(&carbide_api_addrs, &host_machine_id, "Discovered").await?;
 
-                // It stays in Discovered until we notify that reboot happened, which this test doesn't
+                // Check the transient `Discovered` gauge sample; publication can lag Core's state.
                 let metrics = metrics::wait_for_metric_line(
                     &carbide_metrics_addrs,
                     r#"carbide_machines_per_state{fresh="true",state="hostnotready",substate="discovered"} 1"#,
@@ -1683,6 +1689,7 @@ async fn test_force_delete_waits_for_instance_dpu(
         1,
         1,
         false,
+        SIMULATED_REBOOT_DURATION,
         test_env,
         bmc_mock_registry,
         UNDERLAY_DHCP_RELAY_ADDRESS,
@@ -1781,6 +1788,7 @@ async fn test_machine_a_tron_multidpu(
         1,
         2,
         false,
+        SIMULATED_REBOOT_DURATION,
         test_env,
         bmc_mock_registry,
         underlay_dhcp_relay_address,
@@ -1902,6 +1910,7 @@ async fn test_machine_a_tron_zerodpu(
         1,
         0,
         false,
+        SIMULATED_REBOOT_DURATION,
         test_env,
         bmc_mock_registry,
         UNDERLAY_DHCP_RELAY_ADDRESS,
@@ -1977,6 +1986,7 @@ async fn test_machine_a_tron_nic_mode(
         1,
         1,
         true,
+        SIMULATED_REBOOT_DURATION,
         test_env,
         bmc_mock_registry,
         UNDERLAY_DHCP_RELAY_ADDRESS,
@@ -2168,6 +2178,7 @@ async fn test_machine_a_tron_dual_stack(
         1,
         1,
         false,
+        SIMULATED_REBOOT_DURATION,
         test_env,
         bmc_mock_registry,
         underlay_dhcp_relay_address,
@@ -2294,6 +2305,7 @@ async fn test_machine_a_tron_dual_stack_l2(
         1,
         1,
         false,
+        SIMULATED_REBOOT_DURATION,
         test_env,
         bmc_mock_registry,
         underlay_dhcp_relay_address,
@@ -2433,6 +2445,7 @@ async fn test_machine_a_tron_scout_stream(
         2,
         0,
         false,
+        SIMULATED_REBOOT_DURATION,
         test_env,
         bmc_mock_registry,
         underlay_dhcp_relay_address,
@@ -2497,6 +2510,9 @@ async fn test_machine_a_tron_scout_stream(
 
 /// Simulates `host_count` hosts of `hw_type` with machine-a-tron against the
 /// integration test API and hands the ingested state to the caller's check.
+/// `reboot_duration` sets the simulated host and DPU power-on and reboot delay.
+/// Callers that observe intermediate states need enough time for polling and
+/// metric sampling.
 /// Returns the running simulator group so the caller controls teardown order.
 #[allow(clippy::too_many_arguments)]
 async fn run_machine_a_tron_machine_test<F, O>(
@@ -2504,6 +2520,7 @@ async fn run_machine_a_tron_machine_test<F, O>(
     host_count: u32,
     dpu_per_host_count: u32,
     dpus_in_nic_mode: bool,
+    reboot_duration: Duration,
     test_env: &IntegrationTestEnvironment,
     bmc_mock_registry: &BmcMockRegistry,
     underlay_dhcp_relay_address: Ipv4Addr,
@@ -2537,7 +2554,7 @@ where
                 timing_overrides: Some(LifecycleTimingOverrides {
                     host: PartialLifecycleTimings {
                         power_off_force: Some(Duration::from_millis(100)),
-                        reboot: Some(Duration::from_secs(1)),
+                        reboot: Some(reboot_duration),
                         // ZERO disables the BMC self-reset offline window entirely,
                         // keeping ingestion at its pre-feature pace
                         bmc_reset: Some(Duration::ZERO),
@@ -2545,7 +2562,7 @@ where
                     },
                     dpu: PartialLifecycleTimings {
                         power_off_force: Some(Duration::from_millis(100)),
-                        reboot: Some(Duration::from_secs(1)),
+                        reboot: Some(reboot_duration),
                         // ZERO disables the BMC self-reset offline window entirely,
                         // keeping ingestion at its pre-feature pace
                         bmc_reset: Some(Duration::ZERO),
