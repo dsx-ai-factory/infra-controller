@@ -366,7 +366,7 @@ Per gateway: `status.state` and `status.message`, which name the DPU that has no
 
 **(d) Translate twice.** Section 3.5. It is the best option that needs nothing new from HBN, if open question 3 is answered with yes, and it has a side benefit in taking the VPC's routing instance off the GW DPUs. It is kept as the fallback and not chosen first because it adds a leaf VRF, an address pool and a hop to work around something a zone removes, and it still leaves the GW DPU's table shared.
 
-**Refuse overlap permanently.** The guard rails as the final answer. On a site that enables prefix reuse, the VPCs that share a prefix would never get a shared egress address, an GW-placed public IP or an interconnect attachment.
+**Refuse overlap permanently.** The guard rails as the final answer. On a site that enables prefix reuse, the VPCs that share a prefix would never get a shared egress address, a GW-placed public IP or an interconnect attachment.
 
 **Narrow the checks to instance addresses.** Section 3.1. Fewer refusals, but the answer would change with every address allocation, and tenants choose their own addresses.
 
