@@ -60,8 +60,8 @@ struct BmcPasswordRotationFinished {
     /// The device's stable identity (it keys the vault credential entry).
     #[context]
     bmc_mac_address: MacAddress,
-    /// The vendor the BMC's service root names; an expected power shelf may
-    /// name none.
+    /// The vendor the BMC's service root names; absent for an expected power
+    /// shelf, whose root is not read.
     #[context]
     vendor: Option<String>,
     /// The rotation failure, when there was one; empty on success.
@@ -281,7 +281,7 @@ impl BmcCredentialReconciler {
         &self,
         bmc_ip_address: SocketAddr,
         bmc_mac_address: MacAddress,
-        root: &ServiceRootIdentity,
+        root: Option<&ServiceRootIdentity>,
         expected: Option<&ExpectedEntity>,
         sitewide_bmc_password: &SiteWideBmcPassword,
     ) -> Result<Credentials, EndpointExplorationError> {
@@ -291,10 +291,9 @@ impl BmcCredentialReconciler {
             "Site explorer could not find a BMC root credential entry in vault - this is expected if the BMC has never been seen before.",
         );
 
-        let vendor = root.named_vendor();
+        let vendor = root.and_then(ServiceRootIdentity::named_vendor);
         let dpu_model = root
-            .product
-            .as_deref()
+            .and_then(|root| root.product.as_deref())
             .and_then(DpuModel::from_service_root_product);
         // When no expected entity is present and the service root's `Product`
         // names a BlueField DPU, look up that model's factory default from vault
@@ -329,8 +328,7 @@ impl BmcCredentialReconciler {
                     return Err(EndpointExplorationError::MissingCredentials {
                         key: "expected_machine".to_owned(),
                         cause: format!(
-                            "The expected machine credentials do not exist for {} machine {bmc_ip_address}/{bmc_mac_address} ",
-                            vendor.unwrap_or_default()
+                            "The expected machine credentials do not exist for machine {bmc_ip_address}/{bmc_mac_address}"
                         ),
                     });
                 };
@@ -516,12 +514,9 @@ impl BmcCredentialReconciler {
 
         let root = self
             .bmc_client
-            .resolve_service_root(
-                address,
-                matches!(expected, Some(ExpectedEntity::PowerShelf(_))),
-            )
+            .resolve_service_root(address, expected)
             .await?;
-        self.ingest_bmc_credentials(address, mac, &root, expected, sitewide_bmc_password)
+        self.ingest_bmc_credentials(address, mac, root.as_ref(), expected, sitewide_bmc_password)
             .await?;
         Ok(())
     }

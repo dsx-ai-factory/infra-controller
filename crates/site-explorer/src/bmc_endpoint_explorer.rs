@@ -144,28 +144,23 @@ impl AuthenticatedBmcClient {
     /// vendor; a root that names none fails with `MissingVendor`.
     ///
     /// Lite-On and Delta power shelves omit ServiceRoot vendor details, so an
-    /// expected power shelf skips the check, and a failed read leaves the
-    /// credentialed steps that follow to report why the shelf is unreachable.
+    /// expected power shelf is not read (`None`); the credentialed steps that
+    /// follow report whether it is reachable.
     pub(super) async fn resolve_service_root(
         &self,
         bmc_ip_address: SocketAddr,
-        expected_power_shelf: bool,
-    ) -> Result<ServiceRootIdentity, EndpointExplorationError> {
+        expected: Option<&ExpectedEntity>,
+    ) -> Result<Option<ServiceRootIdentity>, EndpointExplorationError> {
+        if matches!(expected, Some(ExpectedEntity::PowerShelf(_))) {
+            return Ok(None);
+        }
         let error = match self
             .redfish_client
             .anonymous_service_root(bmc_ip_address)
             .await
         {
-            Ok(root) if expected_power_shelf || root.named_vendor().is_some() => return Ok(root),
+            Ok(root) if root.named_vendor().is_some() => return Ok(Some(root)),
             Ok(_) => EndpointExplorationError::MissingVendor { observed: None },
-            Err(error) if expected_power_shelf => {
-                tracing::debug!(
-                    %bmc_ip_address,
-                    %error,
-                    "Failed to read an expected power shelf's Redfish service root"
-                );
-                return Ok(ServiceRootIdentity::default());
-            }
             Err(error) => error,
         };
         tracing::error!(
@@ -305,20 +300,18 @@ impl EndpointExplorer for BmcEndpointExplorer {
         }
 
         let bmc_mac_address = interface.mac_address;
-        let root = self
+        if let Some(root) = self
             .bmc_client
-            .resolve_service_root(
-                bmc_ip_address,
-                matches!(expected, Some(ExpectedEntity::PowerShelf(_))),
-            )
-            .await?;
-
-        tracing::debug!(
-            target: "carbide_diagnostics::bmc_redfish_supported",
-            %bmc_ip_address,
-            vendor = root.named_vendor(),
-            "BMC supports Redfish"
-        );
+            .resolve_service_root(bmc_ip_address, expected)
+            .await?
+        {
+            tracing::debug!(
+                target: "carbide_diagnostics::bmc_redfish_supported",
+                %bmc_ip_address,
+                vendor = root.named_vendor(),
+                "BMC supports Redfish"
+            );
+        }
 
         match self
             .generate_exploration_report(
@@ -1198,10 +1191,7 @@ mod tests {
                 .ingest_bmc_credentials(
                     "127.0.0.1:443".parse().unwrap(),
                     mac,
-                    &ServiceRootIdentity {
-                        vendor: Some("LITE-ON TECHNOLOGY CORP.".to_string()),
-                        ..Default::default()
-                    },
+                    None,
                     Some(&expected),
                     &SiteWideBmcPassword {
                         version: 0,
@@ -1243,7 +1233,7 @@ mod tests {
     }
 
     /// A root that names no vendor fails once, at error level, unless the
-    /// endpoint is an expected power shelf, whose root is accepted as is.
+    /// endpoint is an expected power shelf, whose root is not read.
     #[tokio::test]
     async fn root_without_a_vendor_fails_unless_it_is_an_expected_power_shelf() {
         let sim = Arc::new(RedfishSim::default());
@@ -1254,7 +1244,7 @@ mod tests {
         let (result, logs) = capture_logs_async(
             explorer
                 .bmc_client
-                .resolve_service_root(bmc_ip_address, false),
+                .resolve_service_root(bmc_ip_address, None),
         )
         .await;
         assert!(matches!(
@@ -1268,13 +1258,14 @@ mod tests {
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].level, tracing::Level::ERROR);
 
+        let shelf = ExpectedEntity::PowerShelf(ExpectedPowerShelf::default());
         let (result, logs) = capture_logs_async(
             explorer
                 .bmc_client
-                .resolve_service_root(bmc_ip_address, true),
+                .resolve_service_root(bmc_ip_address, Some(&shelf)),
         )
         .await;
-        assert_eq!(result.unwrap().named_vendor(), None);
+        assert_eq!(result.unwrap(), None);
         assert!(
             logs.iter()
                 .all(|log| log.message != "Failed to probe Redfish service root endpoint")
@@ -1906,11 +1897,11 @@ mod tests {
             .ingest_bmc_credentials(
                 fixture.bmc_ip_address,
                 fixture.interface.mac_address,
-                &ServiceRootIdentity {
+                Some(&ServiceRootIdentity {
                     vendor: Some("Nvidia".to_string()),
                     product: Some(fixture.product.to_string()),
                     oem_keys: Vec::new(),
-                },
+                }),
                 None,
                 &password,
             )
