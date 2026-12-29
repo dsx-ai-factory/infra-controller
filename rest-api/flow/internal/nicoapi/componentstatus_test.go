@@ -27,12 +27,14 @@ func TestMapComponentOperationStatus_Compute(t *testing.T) {
 		{"dpu_discovering", "DPUDiscovering/Unknown", types.PhaseInitializing, allComputeOps()},
 		{"dpu_initializing", "DPUInitializing/Init", types.PhaseInitializing, allComputeOps()},
 		{"host_initializing", "HostInitializing/Init", types.PhaseInitializing, allComputeOps()},
+		// Initial ingestion checks NIC firmware before the host can be assigned.
+		{"host_initializing_checking_nic_firmware", "HostInitializing/CheckingNicFirmware", types.PhaseInitializing, allComputeOps()},
 		{"measuring", "Measuring/Boot", types.PhaseInitializing, allComputeOps()},
 		{"pre_assigned_measuring", "PreAssignedMeasuring/Idle", types.PhaseInitializing, allComputeOps()},
 		{"post_assigned_measuring", "PostAssignedMeasuring/MeasuredBoot/Idle", types.PhaseInitializing, allComputeOps()},
 		{"bom_validating", "BomValidating/Some", types.PhaseInitializing, allComputeOps()},
 
-		// Assigned heads — no operations blocked, regardless of substate.
+		// Ordinary assigned states allow power and firmware operations.
 		{"assigned_ready", "Assigned/Ready", types.PhaseReady, nil},
 		{"assigned_provisioning", "Assigned/Provisioning", types.PhaseReady, nil},
 		{"assigned_reprovision", "Assigned/Reprovision/Init", types.PhaseReady, nil},
@@ -49,6 +51,7 @@ func TestMapComponentOperationStatus_Compute(t *testing.T) {
 		{"rotating_dpu_uefi", "RotatingDpuUefi/machine-1", types.PhaseInUse, allComputeOps()},
 		{"rotating_nic_lockdown", "RotatingNicLockdown", types.PhaseInUse, allComputeOps()},
 		// Firmware reconciliation must exclude competing power and firmware work.
+		{"assigned_checking_nic_firmware", "Assigned/CheckingNicFirmware", types.PhaseInUse, allComputeOps()},
 		{"nic_firmware_updating", "NicFirmwareUpdating/Reobserving", types.PhaseInUse, allComputeOps()},
 
 		// Terminal.

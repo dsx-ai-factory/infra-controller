@@ -40,6 +40,11 @@ func mapComputeStatus(raw string) types.ComponentOperationStatus {
 		return types.ComponentOperationStatus{Phase: types.PhaseUnknown, Reason: "no controller_state from core"}
 	}
 
+	// Core assigns the host before checking tenant firmware. Power and firmware operations wait for that check.
+	if raw == "Assigned/CheckingNicFirmware" {
+		return mappedStatus(types.PhaseInUse, raw, types.ComponentTypeCompute)
+	}
+
 	head := raw
 	i := strings.IndexAny(raw, "/(")
 	if i >= 0 {
