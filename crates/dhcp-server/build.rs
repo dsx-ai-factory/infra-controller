@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed=proto");
+
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(false)

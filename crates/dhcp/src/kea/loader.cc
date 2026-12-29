@@ -26,7 +26,7 @@
 
 #include "carbide_logger.h"
 #include "callouts.h"
-#include "carbide_rust.h"
+#include <carbide_rust.h>
 
 isc::log::Logger loader_logger("kea-shim-loader");
 

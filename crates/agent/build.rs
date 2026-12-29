@@ -17,23 +17,26 @@
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     carbide_version::build();
+
+    let dhcp_proto = "../dhcp-server/proto/dhcp_server_control.proto";
+    let protos = ["proto/weave_ew_vpc.proto", "proto/xplane_maintenance.proto"];
+    println!("cargo:rerun-if-changed={dhcp_proto}");
+    for proto in protos {
+        println!("cargo:rerun-if-changed={proto}");
+    }
+    println!("cargo:rerun-if-changed=proto/buf/validate/validate.proto");
+
     tonic_prost_build::configure()
         .build_server(false)
         .build_client(true)
         .protoc_arg("--experimental_allow_proto3_optional")
-        .compile_protos(
-            &["../dhcp-server/proto/dhcp_server_control.proto"],
-            &["../dhcp-server/proto"],
-        )?;
+        .compile_protos(&[dhcp_proto], &["../dhcp-server/proto"])?;
 
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
         .protoc_arg("--experimental_allow_proto3_optional")
-        .compile_protos(
-            &["proto/weave_ew_vpc.proto", "proto/xplane_maintenance.proto"],
-            &["proto", "/usr/include"],
-        )?;
+        .compile_protos(&protos, &["proto", "/usr/include"])?;
 
     Ok(())
 }
