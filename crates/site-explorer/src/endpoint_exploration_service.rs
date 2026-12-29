@@ -109,11 +109,11 @@ pub(super) struct EndpointProbeFailure {
     pub(super) latency: Duration,
 }
 
-impl From<EndpointProbeFailure> for EndpointExplorationReport {
-    fn from(failure: EndpointProbeFailure) -> Self {
+impl From<&EndpointProbeFailure> for EndpointExplorationReport {
+    fn from(failure: &EndpointProbeFailure) -> Self {
         Self {
             last_exploration_latency: Some(failure.latency),
-            ..Self::new_with_error(failure.error)
+            ..Self::new_with_error(failure.error.clone())
         }
     }
 }
