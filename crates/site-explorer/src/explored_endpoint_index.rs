@@ -16,6 +16,7 @@
  */
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use carbide_uuid::rack::RackId;
@@ -26,7 +27,6 @@ use model::expected_power_shelf::ExpectedPowerShelf;
 use model::expected_switch::ExpectedSwitch;
 use model::machine::MachineInterfaceSnapshot;
 use model::network_segment::NetworkSegmentType;
-use model::site_explorer::ExploredEndpoint;
 use sqlx::PgPool;
 
 use crate::errors::SiteExplorerResult;
@@ -48,7 +48,7 @@ pub(crate) struct LoadMetrics {
 /// including addresses without reports.
 pub struct ExploredEndpointIndex {
     explored_underlay_interfaces: HashMap<MacAddress, MachineInterfaceSnapshot>,
-    expected: HashMap<MacAddress, ExpectedEntity>,
+    expected: HashMap<MacAddress, Arc<ExpectedEntity>>,
     expected_bmc_macs: HashSet<MacAddress>,
 
     // 2-level index: Look up the IpAddr to get the MacAddress, then look that up to get the actual data.
@@ -205,9 +205,9 @@ impl ExploredEndpointIndex {
         ExploredEndpointIndexBuilder::new(explored_underlay_interfaces)
     }
 
-    /// Get a HashMap of expected entities, indexed by their MAC address
-    pub fn expected(&self) -> &HashMap<MacAddress, ExpectedEntity> {
-        &self.expected
+    /// Get the expected entity declared for a BMC MAC.
+    pub(super) fn expected_by_mac(&self, mac: &MacAddress) -> Option<&ExpectedEntity> {
+        self.expected.get(mac).map(Arc::as_ref)
     }
 
     /// All declared BMC MACs, including DPU BMC interfaces declared on expected machines.
@@ -223,7 +223,7 @@ impl ExploredEndpointIndex {
     }
 
     /// Get the [`ExpectedEntity`] that was matched with an ExploredEndpoint, if one was given.
-    pub fn matched_expected(&self, addr: &IpAddr) -> Option<&ExpectedEntity> {
+    pub(super) fn matched_expected(&self, addr: &IpAddr) -> Option<&Arc<ExpectedEntity>> {
         self.explored_machines_addr_index
             .get(addr)
             .or_else(|| self.explored_power_shelves_addr_index.get(addr))
@@ -234,7 +234,7 @@ impl ExploredEndpointIndex {
     /// Get the [`ExpectedMachine`] that was matched with an ExploredEndpoint, if one was given.
     pub fn matched_expected_machine(&self, addr: &IpAddr) -> Option<&ExpectedMachine> {
         self.explored_machines_addr_index.get(addr).and_then(|mac| {
-            if let Some(ExpectedEntity::Machine(v)) = self.expected.get(mac) {
+            if let Some(ExpectedEntity::Machine(v)) = self.expected_by_mac(mac) {
                 Some(v)
             } else {
                 None
@@ -247,7 +247,7 @@ impl ExploredEndpointIndex {
         self.explored_power_shelves_addr_index
             .get(addr)
             .and_then(|mac| {
-                if let Some(ExpectedEntity::PowerShelf(v)) = self.expected.get(mac) {
+                if let Some(ExpectedEntity::PowerShelf(v)) = self.expected_by_mac(mac) {
                     Some(v)
                 } else {
                     None
@@ -258,7 +258,7 @@ impl ExploredEndpointIndex {
     /// Get the [`ExpectedSwitch`] that was matched with an ExploredEndpoint, if one was given.
     pub fn matched_expected_switch(&self, addr: &IpAddr) -> Option<&ExpectedSwitch> {
         self.explored_switches_addr_index.get(addr).and_then(|mac| {
-            if let Some(ExpectedEntity::Switch(v)) = self.expected.get(mac) {
+            if let Some(ExpectedEntity::Switch(v)) = self.expected_by_mac(mac) {
                 Some(v)
             } else {
                 None
@@ -281,12 +281,12 @@ impl ExploredEndpointIndex {
     /// Return scannable addresses and interfaces missing from the supplied report snapshot.
     pub fn get_unexplored_endpoints(
         &self,
-        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
+        explored_addresses: &HashSet<IpAddr>,
     ) -> Vec<(IpAddr, &MachineInterfaceSnapshot)> {
         self.underlay_interfaces_addr_index
             .iter()
             .filter_map(|(address, mac)| {
-                if explored_endpoints.contains_key(address) {
+                if explored_addresses.contains(address) {
                     None
                 } else {
                     let iface = self.explored_underlay_interfaces
@@ -304,7 +304,7 @@ impl ExploredEndpointIndex {
     pub(crate) fn expected_hosts_per_rack(&self) -> HashMap<&RackId, usize> {
         let mut counts = HashMap::new();
         for expected in self.expected.values() {
-            if let ExpectedEntity::Machine(machine) = expected
+            if let ExpectedEntity::Machine(machine) = expected.as_ref()
                 && let Some(rack_id) = machine.data.rack_id.as_ref()
             {
                 *counts.entry(rack_id).or_default() += 1;
@@ -318,7 +318,7 @@ impl ExploredEndpointIndex {
         self.expected
             .iter()
             .filter_map(|(mac, expected)| {
-                if let ExpectedEntity::Machine(expected_machine) = expected
+                if let ExpectedEntity::Machine(expected_machine) = expected.as_ref()
                     && self.explored_underlay_interfaces.contains_key(mac)
                 {
                     Some((*mac, expected_machine))
@@ -339,7 +339,7 @@ impl ExploredEndpointIndex {
 /// values out of it.
 struct ExploredEndpointIndexBuilder {
     explored_underlay_interfaces: HashMap<MacAddress, MachineInterfaceSnapshot>,
-    expected: HashMap<MacAddress, ExpectedEntity>,
+    expected: HashMap<MacAddress, Arc<ExpectedEntity>>,
 
     // 2-level index: Look up the IpAddr to get the MacAddress, then look that up to get the actual data.
     underlay_interfaces_addr_index: HashMap<IpAddr, MacAddress>,
@@ -396,8 +396,10 @@ impl ExploredEndpointIndexBuilder {
                         .insert(*addr, shelf.bmc_mac_address);
                 }
             }
-            self.expected
-                .insert(shelf.bmc_mac_address, ExpectedEntity::PowerShelf(shelf));
+            self.expected.insert(
+                shelf.bmc_mac_address,
+                Arc::new(ExpectedEntity::PowerShelf(shelf)),
+            );
         }
         self
     }
@@ -424,8 +426,10 @@ impl ExploredEndpointIndexBuilder {
                         .insert(*addr, switch.bmc_mac_address);
                 }
             }
-            self.expected
-                .insert(switch.bmc_mac_address, ExpectedEntity::Switch(switch));
+            self.expected.insert(
+                switch.bmc_mac_address,
+                Arc::new(ExpectedEntity::Switch(switch)),
+            );
         }
         self
     }
@@ -441,8 +445,10 @@ impl ExploredEndpointIndexBuilder {
                         .insert(*addr, machine.bmc_mac_address);
                 }
             }
-            self.expected
-                .insert(machine.bmc_mac_address, ExpectedEntity::Machine(machine));
+            self.expected.insert(
+                machine.bmc_mac_address,
+                Arc::new(ExpectedEntity::Machine(machine)),
+            );
         }
         self
     }
@@ -457,7 +463,7 @@ impl ExploredEndpointIndexBuilder {
                 self.expected
                     .values()
                     .filter_map(|expected| {
-                        if let ExpectedEntity::Machine(machine) = expected {
+                        if let ExpectedEntity::Machine(machine) = expected.as_ref() {
                             Some(machine)
                         } else {
                             None

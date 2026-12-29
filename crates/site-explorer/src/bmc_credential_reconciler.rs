@@ -29,7 +29,6 @@ use mac_address::MacAddress;
 use model::expected_entity::{BmcCredentialsData, ExpectedEntity};
 use model::site_explorer::EndpointExplorationError;
 use sqlx::PgPool;
-use tokio::sync::Semaphore;
 
 use super::bmc_endpoint_explorer::AuthenticatedBmcClient;
 use super::credentials::{BMC_AUTH_RETRY_DURATION, CredentialOperation, CredentialTarget};
@@ -572,18 +571,14 @@ impl BmcCredentialReconciler {
         )
     }
 
-    pub(super) async fn reconcile_endpoint<'a>(
+    pub(super) async fn reconcile_endpoint(
         &self,
-        target: CredentialTarget<'a>,
+        target: CredentialTarget<'_>,
         sitewide_bmc_password: &SiteWideBmcPassword,
         service: &EndpointExplorationService,
-        concurrency_limiter: &Semaphore,
-    ) -> Option<EndpointExplorationTaskResult<'a>> {
-        let start = Instant::now();
-        let _permit = concurrency_limiter
-            .acquire()
-            .await
-            .expect("Semaphore can't be closed");
+        _permit: tokio::sync::OwnedSemaphorePermit,
+        start: Instant,
+    ) -> Option<EndpointExplorationTaskResult> {
         let endpoint = target.endpoint;
         let _guard = service.try_claim_planned_endpoint(endpoint)?;
         let reconcile_start = Instant::now();

@@ -28,7 +28,6 @@ use futures_util::future::BoxFuture;
 use mac_address::MacAddress;
 use model::site_explorer::EndpointExplorationError;
 use sqlx::PgPool;
-use tokio::sync::Semaphore;
 
 use super::credentials::{
     BMC_AUTH_RETRY_DURATION, CredentialOperation, CredentialTarget, get_bmc_root_credential_key,
@@ -112,19 +111,15 @@ impl DpfBmcCredentialRecovery {
         )
     }
 
-    pub(super) async fn recover_endpoint<'a>(
+    pub(super) async fn recover_endpoint(
         &self,
-        target: CredentialTarget<'a>,
+        target: CredentialTarget<'_>,
         pool: &PgPool,
         manager: &WorkLockManagerHandle,
         service: &EndpointExplorationService,
-        concurrency_limiter: &Semaphore,
-    ) -> Option<EndpointExplorationTaskResult<'a>> {
-        let start = Instant::now();
-        let _permit = concurrency_limiter
-            .acquire()
-            .await
-            .expect("Semaphore can't be closed");
+        _permit: tokio::sync::OwnedSemaphorePermit,
+        start: Instant,
+    ) -> Option<EndpointExplorationTaskResult> {
         let endpoint = target.endpoint;
         let Some(_guard) = service.try_claim_endpoint(endpoint.target.ip()) else {
             tracing::info!(
