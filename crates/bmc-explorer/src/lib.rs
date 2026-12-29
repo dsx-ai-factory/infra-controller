@@ -96,6 +96,10 @@ fn is_bluefield_system_id(id: &str) -> bool {
     matches!(id, "Bluefield" | "BlueField_0")
 }
 
+fn is_hgx_baseboard_system_id(id: &str) -> bool {
+    id.starts_with("HGX_Baseboard_")
+}
+
 pub struct Config<'a, B: Bmc> {
     pub boot_interface_mac: Option<MacAddress>,
     pub error_classifier: ErrorClassifier<'a, B>,
@@ -162,6 +166,27 @@ fn build_chassis_explore_config<B: Bmc>(root: &ServiceRoot<B>) -> chassis::Confi
     }
 }
 
+/// Index of the host system among a BMC's systems: the first that reports a
+/// BIOS and is not an HGX GPU baseboard, otherwise the first. BMCs list
+/// baseboards before or after the host, and a baseboard can carry a BIOS link
+/// aggregated from the HMC, so neither member order nor the link alone
+/// identifies the host. `None` when the BMC lists no systems.
+fn primary_system_index<B: Bmc>(
+    systems: &[nv_redfish::computer_system::ComputerSystem<B>],
+) -> Option<usize> {
+    if systems.is_empty() {
+        return None;
+    }
+    Some(
+        systems
+            .iter()
+            .position(|system| {
+                system.raw().bios.is_some() && !is_hgx_baseboard_system_id(&system.raw().id)
+            })
+            .unwrap_or(0),
+    )
+}
+
 /// Collects required resources, then converts them into an exploration report.
 pub async fn nv_generate_exploration_report<B: Bmc>(
     mut root: Arc<ServiceRoot<B>>,
@@ -200,16 +225,8 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
         .await
         .map_err(Error::nv_redfish("systems members"))?;
 
-    let primary_index = systems
-        .iter()
-        .enumerate()
-        .skip(1)
-        .find(|(_, system)| system.raw().bios.is_some())
-        .map(|(index, _)| index)
-        .unwrap_or(0);
-    if systems.is_empty() {
-        return Err(Error::bmc_not_provided("at least one computer system")());
-    }
+    let primary_index = primary_system_index(&systems)
+        .ok_or_else(Error::bmc_not_provided("at least one computer system"))?;
     let mut systems = systems;
     let system = systems.swap_remove(primary_index);
     let primary_system_id = system.raw().id.clone();
