@@ -1418,14 +1418,14 @@ function modify_grub_template() {
 	cat >> /mnt/etc/default/grub <<-EOF || return 1
 
 		# Added by NICo to select the serial console. Remove to manage it yourself.
-		nico_args=\$(printf ' %s' "\$GRUB_CMDLINE_LINUX" | sed -E 's/("[^"]*")|[[:space:]]console=[^[:space:]]*/\1/g')
+		nico_args=\$(printf ' %s' "\$GRUB_CMDLINE_LINUX" | sed -E 's/("[^"]*")|[[:space:]]console=[^[:space:]]*/\1/g') || exit 1
 		export GRUB_CMDLINE_LINUX="$consoles\$nico_args"
 		GRUB_SERIAL_COMMAND="serial --speed=115200 --unit=$serial_port_num --word=8 --parity=no --stop=1"
 		GRUB_TERMINAL=serial
 	EOF
-	# Catch a template that cannot be sourced or that ends before these lines.
+	# Catch a template that cannot be sourced or that ends before setting nico_args.
 	# No "sh -e": the template may read /boot, /proc or /sys, not mounted yet.
-	effective=$(chroot /mnt /bin/sh -c '. /etc/default/grub >&2; printf %s "$GRUB_CMDLINE_LINUX"')
+	effective=$(chroot /mnt /bin/sh -c '. /etc/default/grub >&2; printf %s "${nico_args+$GRUB_CMDLINE_LINUX}"')
 	if [[ "$effective " != "$consoles"[[:space:]]* ]]; then
 		echo "Guest /etc/default/grub does not apply the serial console settings" | tee "$log_output" >&2
 		return 1

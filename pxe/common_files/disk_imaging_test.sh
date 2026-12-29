@@ -1974,15 +1974,16 @@ echo "modify_grub_template: keeps the effective kernel arguments and replaces co
 	NOT_MOUNTED_YET=$(false)\nGRUB_CMDLINE_LINUX="quiet"\n|quiet
 	EXTRA='note="keep console=ttyS1 safe"'\nGRUB_CMDLINE_LINUX="quiet $EXTRA console=ttyS1"\n|quiet note="keep console=ttyS1 safe"
 	CASES
-	! sh -ec 'sed() { return 1; }; . "$1"' sh "$grub_file" || fail "hid a failed console filter"
+	ln -s "$(type -P false)" "$grub_root/sed"
+	! PATH="$grub_root:$PATH" modify_grub_template 2>/dev/null || fail "hid a failed console filter"
 	printf 'GRUB_CMDLINE_LINUX="ro_arg=1"\n' >"$grub_file"
 	modify_grub_template
 	sed -i 's/GRUB_CMDLINE_LINUX="[^"]*/& iommu=pt/' "$grub_file"
 	assert_eq "unanchored tenant edit" "console=tty0 console=ttyS0,115200 ro_arg=1 iommu=pt iommu=pt" \
 		"$(sh -c '. "$1"; printf %s "$GRUB_CMDLINE_LINUX"' sh "$grub_file")"
-	for template in 'GRUB_CMDLINE_LINUX="quiet\n' 'GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,1152000"\nreturn 0\n'; do
+	for template in 'GRUB_CMDLINE_LINUX="quiet\n' 'GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200"\nreturn 0\n'; do
 		printf '%b' "$template" >"$grub_file"
-		! modify_grub_template 2>/dev/null || fail "accepted [$template] without the consoles"
+		! modify_grub_template 2>/dev/null || fail "accepted [$template] without the NICo settings"
 	done
 	printf 'GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200 quiet"\n' >"$grub_file"
 	cat() { return 1; }
