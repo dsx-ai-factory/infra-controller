@@ -2820,7 +2820,8 @@ pub struct LockdownInfo {
     pub state: LockdownState,
     pub mode: LockdownMode,
     /// BIOS retries used before lockdown had to be disabled. Restored when the
-    /// host returns to `WaitingForPlatformConfiguration`.
+    /// host returns to `WaitingForPlatformConfiguration`. Read as 0 from states
+    /// saved without this field, and always written.
     #[serde(default)]
     pub bios_retry_count: u32,
 }
