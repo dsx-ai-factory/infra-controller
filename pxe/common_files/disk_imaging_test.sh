@@ -2157,16 +2157,23 @@ for distro_name in ubuntu debian; do
 	good_digest=${good_digest%% *}
 	bad_digest=$("$digest_tool" "$image_name.old")
 	bad_digest=${bad_digest%% *}
-	for manifest_case in neighbour text binary missing; do
-		echo "get_distro_image: $distro_name checksum $manifest_case"
-		marker='*'
-		if [ "$manifest_case" == text ]; then
-			marker=' '
-		fi
+	for scenario in \
+		'neighbour| |.old' \
+		'neighbour|*|.old' \
+		'neighbour| | old' \
+		'neighbour|*| old' \
+		'text| |' \
+		'binary|*|' \
+		'missing| |.old' \
+		'missing|*|.old' \
+		'missing| | old' \
+		'missing|*| old'; do
+		IFS='|' read -r manifest_case marker neighbour_suffix <<<"$scenario"
+		echo "get_distro_image: $distro_name checksum $scenario"
 		curl() {
 			: >shafile
 			if [ "$manifest_case" == neighbour ] || [ "$manifest_case" == missing ]; then
-				printf '%s *%s.old\n' "$bad_digest" "$image_name" >>shafile
+				printf '%s %s%s%s\n' "$bad_digest" "$marker" "$image_name" "$neighbour_suffix" >>shafile
 			fi
 			if [ "$manifest_case" != missing ]; then
 				printf '%s %s%s\n' "$good_digest" "$marker" "$image_name" >>shafile
