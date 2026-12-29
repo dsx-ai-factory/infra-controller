@@ -366,6 +366,8 @@ impl TestEnv {
         Box::pin(create_test_env_with_overrides_inner(
             self.pool.clone(),
             TestEnvOverrides {
+                // The env applies `fnn_config` over the config's own.
+                fnn_config: config.fnn.clone(),
                 config: Some(Box::new(config)),
                 dpf_sdk: self.api.dpf_sdk.clone(),
                 ..TestEnvOverrides::no_network_segments()

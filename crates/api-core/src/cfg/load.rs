@@ -477,6 +477,7 @@ pub fn parse_carbide_config_with_deferred_diagnostics(
     if let Some(fnn) = &config.fnn {
         fnn.validate_route_targets()?;
     }
+    config.validate_gw_route_target()?;
     // Reject endpoints with embedded secrets before tracing the configuration.
     config.validate_resource_pool_backends()?;
     config.api_admission_control.validate()?;

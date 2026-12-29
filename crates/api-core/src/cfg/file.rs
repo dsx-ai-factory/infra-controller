@@ -379,6 +379,10 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub gw_dpus: Vec<GwDpuConfig>,
 
+    /// The route target GW DPUs export under, one per VPC. Required with `gw_dpus`.
+    #[serde(default)]
+    pub gw_route_target: Option<GwRouteTargetConfig>,
+
     /// The most VPCs one GW DPU carries, 1 to 1000.
     #[serde(default = "default_gw_max_vpcs_per_dpu")]
     pub gw_max_vpcs_per_dpu: u32,
@@ -3499,6 +3503,8 @@ const GW_GROUP_NAME_MAX_LENGTH: usize = 32;
 /// The number of routing instances the DPU software is validated for.
 const DEFAULT_GW_MAX_VPCS_PER_DPU: u32 = 20;
 const GW_MAX_VPCS_PER_DPU_LIMIT: u32 = 1000;
+/// Stands in for a four-byte ASN in two-byte fields (RFC 6793).
+const AS_TRANS: u32 = 23456;
 
 /// The VLANs HBN takes L3 VNI VLANs from itself by default. A fixed VLAN in
 /// it could collide with one HBN picks for another routing instance.
@@ -3548,6 +3554,26 @@ pub struct GwSlotConfig {
     pub address: Ipv4Network,
     /// The border's address on the slot.
     pub gateway: Ipv4Addr,
+}
+
+/// The administrator half of every VPC's GW route target, `<asn>:<vni>`. GW DPUs export under
+/// it, the VPC's other DPUs import it, and a peered VPC does not, so a peered VPC never learns
+/// what the GW DPUs add.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GwRouteTargetConfig {
+    pub asn: u32,
+}
+
+impl GwRouteTargetConfig {
+    /// The GW route target of the VPC with this L3 VNI.
+    pub fn for_vni(&self, vni: u32) -> rpc::common::RouteTarget {
+        rpc::common::RouteTarget::from(RouteTargetConfig {
+            asn: self.asn,
+            vni: Some(vni),
+            vni_self: false,
+        })
+    }
 }
 
 /// A DPU that translates the public IPs of the VPCs placed on its group.
@@ -3820,6 +3846,31 @@ pub struct FnnRoutingProfileConfig {
 }
 
 impl FnnRoutingProfileConfig {
+    /// Every route target the profile names, with the field that names it.
+    fn route_targets(&self) -> impl Iterator<Item = (&'static str, &RouteTargetConfig)> {
+        [
+            ("route_target_imports", self.route_target_imports.as_deref()),
+            (
+                "route_targets_on_exports",
+                self.route_targets_on_exports.as_deref(),
+            ),
+        ]
+        .into_iter()
+        .flat_map(|(field, targets)| {
+            targets
+                .unwrap_or_default()
+                .iter()
+                .map(move |target| (field, target))
+        })
+        .chain(
+            self.route_targets_on_exports_by_prefix
+                .iter()
+                .flatten()
+                .flat_map(|entry| entry.route_targets.iter())
+                .map(|target| ("route_targets_on_exports_by_prefix", target)),
+        )
+    }
+
     /// `is_eligible_for_tenant_prefix_overlap` returns whether the resolved
     /// profile meets every profile condition for exact prefix reuse.
     ///
@@ -4462,6 +4513,61 @@ impl CarbideConfig {
                 end < i64::from(vlans.start) || start > i64::from(vlans.end),
                 "gw_l3vni_vlans overlaps the vlan-id pool range {start} to {end}"
             );
+        }
+        Ok(())
+    }
+
+    /// Refuses GW DPUs without `[gw_route_target]`, an ASN that could make a GW route target
+    /// equal a VPC's own target, and any other configured target under the GW ASN.
+    pub(crate) fn validate_gw_route_target(&self) -> eyre::Result<()> {
+        // Without it the GW DPUs would export under the VPC's own target, which every peered
+        // VPC imports.
+        let Some(gw) = self.gw_route_target else {
+            eyre::ensure!(
+                self.gw_dpus.is_empty(),
+                "[[gw_dpus]] needs a [gw_route_target] section"
+            );
+            return Ok(());
+        };
+        // A four-byte ASN leaves 16 bits for the number half, too few for a VNI.
+        eyre::ensure!(
+            (1..=65534).contains(&gw.asn) && gw.asn != AS_TRANS,
+            "gw_route_target.asn must be a two-byte ASN from 1 to 65534 other than {AS_TRANS}, got {}",
+            gw.asn
+        );
+        eyre::ensure!(
+            gw.asn != self.datacenter_asn,
+            "gw_route_target.asn must differ from datacenter_asn {}",
+            self.datacenter_asn
+        );
+        let Some(fnn) = &self.fnn else {
+            return Ok(());
+        };
+        // A VPC that imported another VPC's GW route target would learn what that VPC's
+        // interconnect peers announce.
+        let reserved = |path: &str, target: &RouteTargetConfig| -> eyre::Result<()> {
+            eyre::ensure!(
+                target.asn != gw.asn,
+                "{path} names a target under gw_route_target.asn {}, which only GW route targets may use",
+                gw.asn
+            );
+            Ok(())
+        };
+        if let Some(target) = &fnn.common_internal_route_target {
+            reserved("fnn.common_internal_route_target", target)?;
+        }
+        for target in &fnn.additional_route_target_imports {
+            reserved("fnn.additional_route_target_imports", target)?;
+        }
+        if let Some(admin_vpc) = &fnn.admin_vpc {
+            for (field, target) in admin_vpc.routing_profile.route_targets() {
+                reserved(&format!("fnn.admin_vpc.routing_profile.{field}"), target)?;
+            }
+        }
+        for (name, profile) in &fnn.routing_profiles {
+            for (field, target) in profile.route_targets() {
+                reserved(&format!("fnn.routing_profiles.{name}.{field}"), target)?;
+            }
         }
         Ok(())
     }
@@ -7376,6 +7482,116 @@ path = "credentials.yaml"
             .validate_public_ip_config()
             .expect_err("a host is not a GW DPU");
         assert!(error.to_string().contains("is not a DPU"), "{error}");
+    }
+
+    #[test]
+    fn gw_dpus_need_a_gw_route_target_whose_asn_no_other_target_uses() {
+        let parse = |toml: &str| -> CarbideConfig {
+            Figment::new()
+                .merge(Toml::string(&format!(
+                    "database_url = \"postgres://test\"\nlisten = \"[::]:1081\"\nasn = 1\n{toml}"
+                )))
+                .extract()
+                .expect("the configuration must parse")
+        };
+        const GW_DPU: &str = "[[gw_dpus]]\n\
+            dpu_machine_id = \"fm100dskla0ihp0pn4tv7v1js2k2mo37sl0jjr8141okqg8pjpdpfihaa80\"\n";
+        const GW_TARGET: &str = "[gw_route_target]\nasn = 65000\n";
+        const PROFILE: &str = "[fnn.routing_profiles.EXTERNAL]\n";
+
+        let valid = parse(&format!(
+            "{GW_DPU}{GW_TARGET}{PROFILE}route_target_imports = [{{ asn = 65001, vni_self = true }}]\n"
+        ));
+        let gw = valid.gw_route_target.expect("the section must parse");
+        assert_eq!(
+            gw.for_vni(2024501),
+            rpc::common::RouteTarget {
+                asn: 65000,
+                vni: Some(2024501),
+                vni_self: false,
+            }
+        );
+        assert!(valid.validate_gw_route_target().is_ok());
+        assert!(
+            parse("").validate_gw_route_target().is_ok(),
+            "a site without GW DPUs needs no GW route target"
+        );
+
+        let cases = [
+            (
+                "GW DPUs without it",
+                GW_DPU.to_string(),
+                "needs a [gw_route_target] section",
+            ),
+            (
+                "asn 0",
+                "[gw_route_target]\nasn = 0\n".to_string(),
+                "from 1 to 65534",
+            ),
+            (
+                "the AS_TRANS placeholder",
+                "[gw_route_target]\nasn = 23456\n".to_string(),
+                "other than 23456",
+            ),
+            (
+                "a four-byte asn",
+                "[gw_route_target]\nasn = 4200000000\n".to_string(),
+                "from 1 to 65534",
+            ),
+            (
+                "the datacenter asn",
+                format!("datacenter_asn = 65000\n{GW_TARGET}"),
+                "differ from datacenter_asn",
+            ),
+            (
+                "a profile import",
+                format!(
+                    "{GW_TARGET}{PROFILE}route_target_imports = [{{ asn = 65000, vni_self = true }}]\n"
+                ),
+                "fnn.routing_profiles.EXTERNAL.route_target_imports names",
+            ),
+            (
+                "a profile export",
+                format!(
+                    "{GW_TARGET}{PROFILE}route_targets_on_exports = [{{ asn = 65000, vni = 7 }}]\n"
+                ),
+                "fnn.routing_profiles.EXTERNAL.route_targets_on_exports names",
+            ),
+            (
+                "a conditional export",
+                format!(
+                    "{GW_TARGET}{PROFILE}route_targets_on_exports_by_prefix = \
+                     [{{ prefix = \"10.0.0.0/8\", route_targets = [{{ asn = 65000, vni = 7 }}] }}]\n"
+                ),
+                "fnn.routing_profiles.EXTERNAL.route_targets_on_exports_by_prefix names",
+            ),
+            (
+                "a site import",
+                format!(
+                    "{GW_TARGET}[fnn]\nadditional_route_target_imports = [{{ asn = 65000, vni = 7 }}]\n"
+                ),
+                "fnn.additional_route_target_imports names",
+            ),
+            (
+                "the common internal target",
+                format!(
+                    "{GW_TARGET}[fnn]\ncommon_internal_route_target = {{ asn = 65000, vni = 7 }}\n"
+                ),
+                "fnn.common_internal_route_target names",
+            ),
+            (
+                "the admin VPC profile",
+                format!(
+                    "{GW_TARGET}[fnn.admin_vpc]\nenabled = false\n\
+                     [fnn.admin_vpc.routing_profile]\nroute_target_imports = [{{ asn = 65000, vni = 7 }}]\n"
+                ),
+                "fnn.admin_vpc.routing_profile.route_target_imports names",
+            ),
+        ];
+        for (scenario, toml, expected) in cases {
+            let error = parse(&toml).validate_gw_route_target().expect_err(scenario);
+            assert!(error.to_string().contains(expected), "{scenario}: {error}");
+        }
     }
 
     #[test]

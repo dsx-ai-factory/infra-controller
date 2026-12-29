@@ -24,7 +24,7 @@ use config_version::ConfigVersion;
 use model::dns::DnsZone;
 use model::vpc::{
     ChangeVpcRoutingProfile, NewVpc, PowerResourceGroupUpdate, UpdateVpc, UpdateVpcVirtualization,
-    Vpc, VpcStatus,
+    Vpc, VpcRoutingProfileOverrides, VpcStatus,
 };
 use sqlx::PgConnection;
 
@@ -283,6 +283,22 @@ pub async fn find_private_dns_zones_by_vpc_ids(
         }
     }
     Ok(zones)
+}
+
+/// Returns the routing-profile overrides of every live VPC that has them.
+pub async fn find_routing_profile_overrides(
+    db: impl DbReader<'_>,
+) -> DatabaseResult<Vec<(VpcId, VpcRoutingProfileOverrides)>> {
+    let query = "SELECT id, routing_profile_overrides FROM vpcs
+        WHERE deleted IS NULL AND routing_profile_overrides IS NOT NULL";
+    let rows: Vec<(VpcId, sqlx::types::Json<VpcRoutingProfileOverrides>)> = sqlx::query_as(query)
+        .fetch_all(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(rows
+        .into_iter()
+        .map(|(vpc_id, overrides)| (vpc_id, overrides.0))
+        .collect())
 }
 
 pub async fn find_by_vni(conn: impl DbReader<'_>, vni: i32) -> Result<Vec<Vpc>, DatabaseError> {

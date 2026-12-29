@@ -48,7 +48,7 @@ use tonic::{Request, Response, Status};
 use super::{tenant_prefix_overlap, vni};
 use crate::CarbideError;
 use crate::api::{Api, log_request_data};
-use crate::cfg::file::FnnConfig;
+use crate::cfg::file::{FnnConfig, GwRouteTargetConfig};
 
 /// `create` checks admission, prepares a VNI, then saves it with the VPC.
 /// Admission is checked again because it can change during provider work.
@@ -365,6 +365,10 @@ async fn prepare_create(
 
     let requested_profile_type = vpc_creation_request.routing_profile_type.clone();
     let mut new_vpc = NewVpc::try_from(vpc_creation_request.clone())?;
+    refuse_gw_route_targets(
+        new_vpc.routing_profile_overrides.as_ref(),
+        api.runtime_config.gw_route_target,
+    )?;
 
     let ResolvedVpcRouting {
         profile_type: resolved_profile_type,
@@ -443,6 +447,10 @@ pub(crate) async fn update(
             }
             error => Status::from(error),
         })?;
+    refuse_gw_route_targets(
+        vpc_update.routing_profile_overrides.as_ref(),
+        api.runtime_config.gw_route_target,
+    )?;
 
     let mut txn = api.txn_begin().await?;
     let observed_vpc = db::vpc::find_by(
@@ -1909,6 +1917,24 @@ fn validate_requested_route_targets(
                 .resolve(vpc_vni)
                 .map_err(|error| route_target_resolution_error(error, source))?;
         }
+    }
+    Ok(())
+}
+
+/// Refuses overrides that name a target under the GW route target ASN. A VPC that imported
+/// another VPC's GW route target would learn what that VPC's GW DPUs add, without peering.
+fn refuse_gw_route_targets(
+    overrides: Option<&VpcRoutingProfileOverrides>,
+    gw_route_target: Option<GwRouteTargetConfig>,
+) -> Result<(), CarbideError> {
+    let (Some(overrides), Some(gw)) = (overrides, gw_route_target) else {
+        return Ok(());
+    };
+    if overrides.route_targets().any(|target| target.asn == gw.asn) {
+        return Err(CarbideError::InvalidArgument(format!(
+            "route target ASN {} is reserved for GW route targets",
+            gw.asn
+        )));
     }
     Ok(())
 }

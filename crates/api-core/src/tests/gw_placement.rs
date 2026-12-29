@@ -17,15 +17,17 @@
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::public_ip::PublicIpId;
 use carbide_uuid::vpc::VpcId;
+use rpc::common::{RouteTarget, RouteTargets};
 use rpc::forge::forge_server::Forge;
 use rpc::forge::{
     GwObjectState, GwSlotConfig as RpcGwSlotConfig, ManagedHostNetworkConfigRequest,
     ManagedHostNetworkConfigResponse, MarkDpuFencedRequest, Metadata, PublicIpCreationRequest,
-    PublicIpDeletionRequest, VpcPrefixConfig, VpcPrefixCreationRequest, VpcVirtualizationType,
+    PublicIpDeletionRequest, VpcPeeringCreationRequest, VpcPrefixConfig, VpcPrefixCreationRequest,
+    VpcRoutingProfileOverrides, VpcUpdateRequest, VpcVirtualizationType,
 };
 use tonic::{Code, Request};
 
-use crate::cfg::file::{CarbideConfig, GwDpuConfig, GwSlotConfig};
+use crate::cfg::file::{CarbideConfig, GwDpuConfig, GwRouteTargetConfig, GwSlotConfig};
 use crate::handlers::gw_slot::apply_site_config;
 use crate::test_support::network_segment::{
     FIXTURE_TENANT_NETWORK_SEGMENT_GATEWAYS, FIXTURE_TENANT_ORG_ID, create_tenant_network_segment,
@@ -37,10 +39,13 @@ use crate::tests::common::api_fixtures::{
 };
 use crate::tests::common::rpc_builder::VpcCreationRequest;
 
+const GW_ASN: u32 = 65000;
+
 async fn gw_env(pool: sqlx::PgPool) -> TestEnv {
     let mut config = get_config();
     config.internet_routing_profiles = vec!["EXTERNAL".to_string()];
     config.public_ip_pool = Some("203.0.113.0/25".parse().unwrap());
+    config.gw_route_target = Some(GwRouteTargetConfig { asn: GW_ASN });
     let env = create_test_env_with_overrides(
         pool,
         TestEnvOverrides::with_config(config).with_fnn_config(None),
@@ -505,5 +510,155 @@ async fn a_gw_dpu_taken_out_of_the_configuration_keeps_its_slots_until_it_droppe
     applied(&left, &a1).await;
     assert_eq!(slot_count(&left, &a1).await, 0);
     assert_eq!(carried(&left, &a2).await, vec![(vpc_1.to_string(), 3001)]);
+    Ok(())
+}
+
+/// The route targets `host`'s DPU imports for the VPC of its one tenant interface, and the VNIs
+/// of the VPC's peers.
+async fn tenant_imports(env: &TestEnv, host: &TestManagedHost) -> (Vec<RouteTarget>, Vec<u32>) {
+    let config = dpu_config(env, host).await;
+    let [interface] = config.tenant_interfaces.as_slice() else {
+        panic!("one tenant interface")
+    };
+    let profile = interface
+        .vpc_routing_profile
+        .clone()
+        .expect("VPC routing profile");
+    (
+        profile.route_target_imports,
+        interface.vpc_peer_vnis.clone(),
+    )
+}
+
+fn gw_targets(imports: &[RouteTarget]) -> Vec<&RouteTarget> {
+    imports
+        .iter()
+        .filter(|target| target.asn == GW_ASN)
+        .collect()
+}
+
+#[crate::sqlx_test]
+async fn a_vpcs_dpus_import_its_gw_route_target_while_it_holds_a_slot_and_its_peers_never_do(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = gw_env(pool).await;
+    let (vpc_1, segment_1) = fnn_vpc(&env, "vpc 1", 0).await;
+    let (vpc_2, segment_2) = fnn_vpc(&env, "vpc 2", 1).await;
+    env.api
+        .create_vpc_peering(Request::new(VpcPeeringCreationRequest {
+            vpc_id: Some(vpc_1),
+            peer_vpc_id: Some(vpc_2),
+            id: None,
+        }))
+        .await?;
+    let (host_1, host_2, a1) = (
+        create_managed_host(&env).await,
+        create_managed_host(&env).await,
+        create_managed_host(&env).await,
+    );
+    for (host, segment) in [(&host_1, segment_1), (&host_2, segment_2)] {
+        host.instance_builer(&env)
+            .tenant_org(FIXTURE_TENANT_ORG_ID)
+            .single_interface_network_config(segment)
+            .build()
+            .await;
+    }
+    let env = with_gw_dpus(&env, vec![gw_dpu(&a1, "a", &[3001])]).await;
+    assert!(gw_targets(&tenant_imports(&env, &host_1).await.0).is_empty());
+
+    let public_ip = create_public_ip(&env, vpc_1, None).await?;
+    let [gw_vpc] = dpu_config(&env, &a1).await.gw_vpcs.try_into().unwrap();
+    let gw_route_target = RouteTarget {
+        asn: GW_ASN,
+        vni: Some(gw_vpc.vni),
+        vni_self: false,
+    };
+    assert_eq!(gw_vpc.gw_route_target, Some(gw_route_target));
+    let (imports, _) = tenant_imports(&env, &host_1).await;
+    assert_eq!(gw_targets(&imports), vec![&gw_route_target]);
+
+    // The peer learns vpc 1's own routes and nothing the GW DPUs add.
+    let (imports, peer_vnis) = tenant_imports(&env, &host_2).await;
+    assert_eq!(peer_vnis, vec![gw_vpc.vni]);
+    assert!(gw_targets(&imports).is_empty());
+
+    delete_public_ip(&env, public_ip).await;
+    assert!(gw_targets(&tenant_imports(&env, &host_1).await.0).is_empty());
+    Ok(())
+}
+
+fn importing(asn: u32) -> VpcRoutingProfileOverrides {
+    VpcRoutingProfileOverrides {
+        route_target_imports: Some(RouteTargets {
+            values: vec![RouteTarget {
+                asn,
+                vni: Some(50000),
+                vni_self: false,
+            }],
+        }),
+        ..Default::default()
+    }
+}
+
+#[crate::sqlx_test]
+async fn no_vpc_can_name_a_target_under_the_gw_asn(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = gw_env(pool).await;
+    let create = |name: &str, overrides: VpcRoutingProfileOverrides| {
+        Request::new(
+            VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID)
+                .network_virtualization_type(VpcVirtualizationType::Fnn as i32)
+                .metadata(Metadata {
+                    name: name.to_string(),
+                    ..Default::default()
+                })
+                .routing_profile_overrides(overrides)
+                .rpc(),
+        )
+    };
+    let error = env
+        .api
+        .create_vpc(create("imports a GW target", importing(GW_ASN)))
+        .await
+        .expect_err("the import would learn another VPC's GW routes");
+    assert_eq!(error.code(), Code::InvalidArgument, "{error}");
+    assert!(
+        error.message().contains("reserved for GW route targets"),
+        "{error}"
+    );
+
+    let vpc_id = env
+        .api
+        .create_vpc(create("imports another target", importing(65010)))
+        .await?
+        .into_inner()
+        .id;
+    let error = env
+        .api
+        .update_vpc(Request::new(VpcUpdateRequest {
+            id: vpc_id,
+            metadata: Some(Metadata {
+                name: "imports another target".to_string(),
+                ..Default::default()
+            }),
+            routing_profile_overrides: Some(VpcRoutingProfileOverrides {
+                route_targets_on_exports: importing(GW_ASN).route_target_imports,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await
+        .expect_err("an export under the GW ASN is refused too");
+    assert_eq!(error.code(), Code::InvalidArgument, "{error}");
+
+    // A target the site already stores on a VPC keeps the ASN from becoming the GW ASN.
+    let mut config: CarbideConfig = env.api.runtime_config.as_ref().clone();
+    config.gw_route_target = Some(GwRouteTargetConfig { asn: 65010 });
+    let reused = env.restart_with_config(config).await;
+    let error = apply_site_config(&reused.api)
+        .await
+        .expect_err("a VPC override names a target under 65010");
+    assert!(error.to_string().contains("choose another asn"), "{error}");
     Ok(())
 }

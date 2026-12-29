@@ -40,7 +40,7 @@ use model::vpc::Vpc;
 use sqlx::PgConnection;
 
 use crate::api::Api;
-use crate::cfg::file::{CarbideConfig, GwDpuConfig, GwSlotConfig};
+use crate::cfg::file::{CarbideConfig, GwDpuConfig, GwRouteTargetConfig, GwSlotConfig};
 use crate::handlers::tray_internet;
 use crate::{CarbideError, CarbideResult};
 
@@ -299,6 +299,7 @@ pub(crate) async fn check_new_prefix(
 pub(crate) async fn gw_vpcs_for_dpu(
     txn: &mut PgConnection,
     gw_dpu: &GwDpuConfig,
+    gw_route_target: Option<GwRouteTargetConfig>,
     dpu_machine_id: &DpuMachineId,
 ) -> CarbideResult<Vec<rpc::GwVpc>> {
     let mut gw_vpcs = Vec::new();
@@ -344,6 +345,7 @@ pub(crate) async fn gw_vpcs_for_dpu(
                 border_asn: gw_dpu.border_asn,
             }),
             public_ips,
+            gw_route_target: gw_route_target.map(|gw| gw.for_vni(vni)),
             l3vni_vlan: u32::from(assignment.l3vni_vlan),
         });
     }
@@ -352,13 +354,25 @@ pub(crate) async fn gw_vpcs_for_dpu(
 
 /// Brings stored assignments in line with the configured GW DPUs before
 /// Core serves requests. Refuses to start when a site pool overlaps a stored
-/// VPC or segment prefix, or when a GW DPU holds slots of another group
+/// VPC or segment prefix, when a stored VPC override names a target under
+/// the GW route target ASN, or when a GW DPU holds slots of another group
 /// than the one configured. A GW DPU added to a group takes an internet
 /// slot for each VPC of the group, and Core refuses to start when it lacks
 /// them.
 pub(crate) async fn apply_site_config(api: &Api) -> CarbideResult<()> {
     let config = &api.runtime_config;
     let mut txn = api.txn_begin().await?;
+    if let Some(gw) = config.gw_route_target {
+        for (vpc_id, overrides) in db::vpc::find_routing_profile_overrides(&mut txn).await? {
+            if overrides.route_targets().any(|target| target.asn == gw.asn) {
+                return Err(config_error(format!(
+                    "VPC {vpc_id} has a route target override under gw_route_target.asn {}; \
+                     choose another asn",
+                    gw.asn
+                )));
+            }
+        }
+    }
     for (name, pool) in config.public_ip_site_pools() {
         if let Some((vpc_id, prefix)) =
             db::gw_slot::find_prefix_in(&mut txn, &[IpNetwork::V4(pool)]).await?

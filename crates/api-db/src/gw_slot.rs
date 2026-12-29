@@ -100,6 +100,17 @@ pub async fn find_for_vpc(
         .map_err(|error| DatabaseError::query(&query, error))
 }
 
+/// Returns whether the VPC holds a slot on any GW DPU.
+pub async fn vpc_holds_slot(db: impl DbReader<'_>, vpc_id: VpcId) -> DatabaseResult<bool> {
+    let query = "SELECT EXISTS (SELECT 1 FROM gw_slot_assignments
+        WHERE vpc_id = $1 AND released_version IS NULL)";
+    sqlx::query_scalar(query)
+        .bind(vpc_id)
+        .fetch_one(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 /// Returns the slots of each GW DPU that are taken, as uplink and VLAN. A
 /// released slot stays taken until its row is removed.
 pub async fn find_taken_slots(

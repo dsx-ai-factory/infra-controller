@@ -6326,6 +6326,9 @@ message GwVpc {
   GwSlotConfig internet_slot = 4;
   // One-to-one translations, ordered by public address.
   repeated PublicIpMapping public_ips = 5;
+  // The VPC's GW route target. The routing instance imports it next to the
+  // VPC's own target and exports under it only.
+  common.RouteTarget gw_route_target = 9;
   // The VLAN of the VPC's L3 VNI on this GW DPU, fixed by Core from
   // gw_l3vni_vlans so it never moves while the VPC holds a slot here.
   uint32 l3vni_vlan = 10;

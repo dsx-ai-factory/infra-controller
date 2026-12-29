@@ -63,7 +63,8 @@ compatibility parsing does not restore their former behavior.
 | `public_ip_placement` | `PublicIpPlacement` | `gw` | `networking` | Which DPU translates a public IP: `gw`, every GW DPU of the VPC's group on the VPC's internet slot, or `tray`, the DPU of the target instance on its internet link for the VPC. `tray` needs `tray_internet`. |
 | `tray_internet` | `Option<TrayInternetConfig>` | — | `networking` | Links between each DPU and its leaf on which the DPU translates its instance's public IPs (see [TrayInternetConfig](#trayinternetconfig)). |
 | `internet_routing_profiles` | `Vec<String>` | `[]` | `networking` | Routing profiles whose VPCs can have public IPs. A public IP in a VPC with another profile, or one that overrides its route-target imports, is refused. Required when `public_ip_pool`, `tray_internet` or a GW DPU with internet slots is set. |
-| `gw_dpus` | `Vec<GwDpuConfig>` | `[]` | `networking` | DPUs that translate public IPs in GW placement (see [GwDpuConfig](#gwdpuconfig)). Needs `site_global_vpc_vni` unset and `fnn.admin_vpc.enabled`, because a GW DPU renders its GW VPCs next to the admin network. |
+| `gw_dpus` | `Vec<GwDpuConfig>` | `[]` | `networking` | DPUs that translate public IPs in GW placement (see [GwDpuConfig](#gwdpuconfig)). Needs `site_global_vpc_vni` unset, `gw_route_target` set and `fnn.admin_vpc.enabled`, because a GW DPU renders its GW VPCs next to the admin network. |
+| `gw_route_target` | `Option<GwRouteTargetConfig>` | — | `networking` | The route target GW DPUs export under, one per VPC (see [GwRouteTargetConfig](#gwroutetargetconfig)). Required with `gw_dpus`. |
 | `gw_max_vpcs_per_dpu` | `u32` | `20` | `networking` | The most VPCs one GW DPU carries, 1 to 1000. When every GW group has a GW DPU at this number, a public IP in a VPC that holds no internet slot yet is refused until a GW group is added. |
 | `gw_l3vni_vlans` | `Option<GwL3VniVlans>` | — | `networking` | The VLANs of the L3 VNIs on GW DPUs, as `{ start, end }`, required with `gw_dpus`. A VPC takes the lowest free one on a GW DPU with its first slot there and keeps it while it holds a slot there, so adding a VPC never moves another VPC's L3 VNI interface. Left to HBN, the VLAN comes from a 65-VLAN range and is hashed again on every revision. Core refuses to start when the range leaves 2 to 4094, holds fewer VLANs than `gw_max_vpcs_per_dpu`, or overlaps 4000 to 4064 (where HBN picks L3 VNI VLANs itself), a slot VLAN or the `vlan-id` pool. |
 | `gw_report_stale_after` | `Duration` | `3m` | `networking` | How long a DPU's last report confirms the public IPs it renders. A public IP whose DPU has not reported for longer keeps its state, and its status reads "not confirmed since" the time of that report. |
@@ -1433,6 +1434,14 @@ A GW DPU translates the public IPs of the VPCs placed on its group, each on the 
 | `internet_routes` | `Vec<Ipv4Network>` | `[]` | Destinations reached through an internet slot, for example `0.0.0.0/0`. |
 | `border_asn` | `Option<u32>` | — | AS of the border, required with internet slots. The GW DPU peers with the border on each one and announces the VPC's public addresses to it. Must not be 0. |
 | `internet_slots` | `Vec<GwSlotConfig>` | `[]` | Sub-interfaces toward the border, each with `uplink`, `vlan_id` (1 to 4094, once per uplink), `address` (the DPU's address with the slot's prefix length) and `gateway` (the border's address inside the slot). |
+
+### `GwRouteTargetConfig`
+
+Every VPC has a GW route target, `<asn>:<vni>`, where `vni` is the VPC's L3 VNI. A GW DPU imports it next to the VPC's own route target and exports under it only. The VPC's other DPUs import it while the VPC holds a slot on GW DPUs. A peered VPC imports the VPC's own target only, so it does not learn what the GW DPUs add, such as the default route of an internet slot.
+
+| Field | Type | Default | Description |
+| ------- | ------ | --------- | ------------- |
+| `asn` | `u32` | required | Administrator half of every GW route target. A two-byte ASN from 1 to 65534 other than 23456, and not `datacenter_asn`. No routing profile, `fnn.additional_route_target_imports`, `fnn.common_internal_route_target` or VPC override may name a target under it: Core refuses to start with one in site configuration or stored on a VPC, and refuses a VPC override that names one with `INVALID_ARGUMENT`. A new `asn` moves every VPC to a new GW route target at once, so a site picks it once. |
 
 ### `FnnConfig`
 

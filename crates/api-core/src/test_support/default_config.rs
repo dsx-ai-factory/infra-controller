@@ -204,6 +204,7 @@ pub fn get() -> CarbideConfig {
         tray_internet: None,
         internet_routing_profiles: Vec::new(),
         gw_dpus: Vec::new(),
+        gw_route_target: None,
         gw_max_vpcs_per_dpu: 20,
         gw_l3vni_vlans: Some(crate::cfg::file::GwL3VniVlans {
             start: 1000,

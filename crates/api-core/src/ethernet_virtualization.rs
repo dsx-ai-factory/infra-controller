@@ -43,7 +43,7 @@ use model::vpc_prefix::VpcPrefix;
 use sqlx::PgConnection;
 
 use crate::CarbideError;
-use crate::cfg::file::{FnnConfig, FnnRoutingProfileConfig, VpcPeeringPolicy};
+use crate::cfg::file::{FnnConfig, FnnRoutingProfileConfig, GwRouteTargetConfig, VpcPeeringPolicy};
 
 #[derive(Default, Clone)]
 pub(crate) struct EthVirtData {
@@ -694,6 +694,7 @@ pub(crate) async fn resolve_vpc_network_config(
     vpc_id: VpcId,
     vpc_peering_policy_on_existing: Option<VpcPeeringPolicy>,
     fnn_config: Option<&FnnConfig>,
+    gw_route_target: Option<GwRouteTargetConfig>,
 ) -> Result<ResolvedVpcNetworkConfig, tonic::Status> {
     // Load the selected VPC and its complete active prefix set before resolving dependent policy.
     let vpc = db::vpc::find_by(&mut *txn, ObjectColumnFilter::One(vpc::IdColumn, &vpc_id))
@@ -756,11 +757,12 @@ pub(crate) async fn resolve_vpc_network_config(
                 .copied()
                 .filter(|vpc_type| vpc_type.vni_advertised_to_peers())
                 .collect();
-            vpc_peer_vnis = db::vpc_peering::get_active_vpc_peer_vnis(txn, vpc_id, vni_peer_types)
-                .await?
-                .into_iter()
-                .map(|(_, vni)| vni as u32)
-                .collect();
+            vpc_peer_vnis =
+                db::vpc_peering::get_active_vpc_peer_vnis(&mut *txn, vpc_id, vni_peer_types)
+                    .await?
+                    .into_iter()
+                    .map(|(_, vni)| vni as u32)
+                    .collect();
         }
     }
     // Keep API responses deterministic so downstream config rendering does
@@ -779,12 +781,21 @@ pub(crate) async fn resolve_vpc_network_config(
             })?;
     let vpc_routing_profile = match fnn_config {
         Some(fnn) if vpc.config.network_virtualization_type == VpcVirtualizationType::Fnn => {
-            let profile = fnn.resolve_vpc_routing_profile(&vpc.config)?;
-            Some(
-                profile
-                    .to_rpc(vpc_vni)
-                    .map_err(|error| CarbideError::FailedPrecondition(error.to_string()))?,
-            )
+            let mut profile = fnn
+                .resolve_vpc_routing_profile(&vpc.config)?
+                .to_rpc(vpc_vni)
+                .map_err(|error| CarbideError::FailedPrecondition(error.to_string()))?;
+            // The GW DPUs export what they add for the VPC under its GW route target only, so
+            // a peered VPC, which imports the VPC's own target, does not learn it.
+            if let (Some(gw), Some(vni)) = (gw_route_target, vpc_vni)
+                && db::gw_slot::vpc_holds_slot(&mut *txn, vpc_id).await?
+            {
+                let target = gw.for_vni(vni);
+                if !profile.route_target_imports.contains(&target) {
+                    profile.route_target_imports.push(target);
+                }
+            }
+            Some(profile)
         }
         None if vpc.config.network_virtualization_type == VpcVirtualizationType::Fnn => {
             return Err(CarbideError::Internal {
@@ -886,6 +897,7 @@ pub(crate) async fn tenant_network(
     vpc_peering_policy_on_existing: Option<VpcPeeringPolicy>,
     booturl: &Option<String>,
     fnn_config: Option<&FnnConfig>,
+    gw_route_target: Option<GwRouteTargetConfig>,
     dhcp_options: Option<&DhcpOptions>,
 ) -> Result<rpc::FlatInterfaceConfig, tonic::Status> {
     // Any stretchable segment is treated as L2 segment by FNN.
@@ -925,8 +937,14 @@ pub(crate) async fn tenant_network(
 
     let resolved_vpc = match segment.config.vpc_id {
         Some(vpc_id) => Some(
-            resolve_vpc_network_config(txn, vpc_id, vpc_peering_policy_on_existing, fnn_config)
-                .await?,
+            resolve_vpc_network_config(
+                txn,
+                vpc_id,
+                vpc_peering_policy_on_existing,
+                fnn_config,
+                gw_route_target,
+            )
+            .await?,
         ),
         None => None,
     };

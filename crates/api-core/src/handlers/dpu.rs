@@ -396,6 +396,7 @@ async fn service_interfaces_for_dpu(
                     endpoint.vpc_id,
                     peering_policy,
                     api.runtime_config.fnn.as_ref(),
+                    api.runtime_config.gw_route_target,
                 )
                 .await?,
             ),
@@ -908,6 +909,7 @@ async fn render_network_config(
                     },
                     &booturl_override,
                     api.runtime_config.fnn.as_ref(),
+                    api.runtime_config.gw_route_target,
                     instance_dhcp_options.as_ref(),
                 )
                 .await?;
@@ -944,7 +946,15 @@ async fn render_network_config(
         None
     };
     let gw_vpcs = match gw_dpu {
-        Some(gw_dpu) => gw_slot::gw_vpcs_for_dpu(&mut txn, gw_dpu, &dpu_machine_id).await?,
+        Some(gw_dpu) => {
+            gw_slot::gw_vpcs_for_dpu(
+                &mut txn,
+                gw_dpu,
+                api.runtime_config.gw_route_target,
+                &dpu_machine_id,
+            )
+            .await?
+        }
         None => Vec::new(),
     };
     // Internet links carry the public IPs of the instance this DPU serves, so a DPU on the admin
