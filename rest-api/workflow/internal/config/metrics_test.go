@@ -11,15 +11,17 @@ import (
 
 func TestMetricsConfig(t *testing.T) {
 	type args struct {
+		host      string
 		enabled   bool
 		port      int
 		namespace string
 	}
 
 	tests := []struct {
-		name string
-		args args
-		want *MetricsConfig
+		name     string
+		args     args
+		want     *MetricsConfig
+		wantAddr string
 	}{
 		{
 			name: "initialize Metrics config",
@@ -33,27 +35,31 @@ func TestMetricsConfig(t *testing.T) {
 				Port:      6930,
 				Namespace: DefaultMetricsNamespace,
 			},
+			wantAddr: ":6930",
 		},
 		{
-			name: "initialize Metrics config with an overridden namespace",
+			name: "initialize Metrics config with an IPv6 bind address and overridden namespace",
 			args: args{
+				host:      "::1",
 				enabled:   true,
 				port:      6930,
 				namespace: "acme_workflow",
 			},
 			want: &MetricsConfig{
+				Host:      "::1",
 				Enabled:   true,
 				Port:      6930,
 				Namespace: "acme_workflow",
 			},
+			wantAddr: "[::1]:6930",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := NewMetricsConfig(tt.args.enabled, tt.args.port, tt.args.namespace)
+			got := NewMetricsConfig(tt.args.enabled, tt.args.host, tt.args.port, tt.args.namespace)
 
 			assert.Equal(t, tt.want, got)
-			assert.Equal(t, tt.want.GetListenAddr(), got.GetListenAddr())
+			assert.Equal(t, tt.wantAddr, got.GetListenAddr())
 		})
 	}
 }

@@ -181,6 +181,7 @@ func NewElektraConfig(utMode bool) *conftypes.Config {
 	log.Info().Msg("Flow gRPC client Key Path:" + conf.FlowGrpc.ClientKeyPath)
 
 	// General config
+	flag.StringVar(&conf.Host, "host", os.Getenv("ESA_HOST"), "Bind host for status and metrics")
 	flag.StringVar(&conf.MetricsPort, "metricsPort", os.Getenv("METRICS_PORT"), "Metrics port number")
 	flag.StringVar(&conf.MetricsNamespace, "metricsNamespace", os.Getenv("METRICS_NAMESPACE"), "Prefix applied to every exposed metric name")
 	flag.StringVar(&conf.Temporal.Host, "temporalHost", os.Getenv("TEMPORAL_HOST"), "Temporal hostname/IP")

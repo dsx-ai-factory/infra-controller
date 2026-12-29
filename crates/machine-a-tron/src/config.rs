@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -553,6 +553,11 @@ pub struct MachineATronConfig {
 
     #[serde(default = "default_bmc_mock_port")]
     pub bmc_mock_port: u16,
+
+    /// Bind address for the BMC mock and its console listeners.
+    /// Defaults to a dual-stack wildcard for HTTPS and an IPv4 wildcard for the consoles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bmc_mock_listen_ip: Option<IpAddr>,
 
     #[serde(default)]
     pub bmc_mock_certs_dir: Option<PathBuf>,
@@ -1963,6 +1968,32 @@ scout_run_interval = "5s"
     #[test]
     fn ipmi_simulation_is_disabled_by_default() {
         assert!(!rack_config().enable_ipmi_simulation);
+    }
+
+    #[test]
+    fn bmc_mock_listen_ip_accepts_both_address_families() {
+        assert_eq!(rack_config().bmc_mock_listen_ip, None);
+        check_values(
+            [
+                Check {
+                    scenario: "IPv4 loopback",
+                    input: "127.0.0.1",
+                    expect: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                },
+                Check {
+                    scenario: "IPv6 loopback",
+                    input: "::1",
+                    expect: Some(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)),
+                },
+            ],
+            |address| {
+                let config: MachineATronConfig = toml::from_str(&format!(
+                    "bmc_mock_listen_ip = \"{address}\"\n{RACK_CONFIG_TOML}"
+                ))
+                .unwrap();
+                config.bmc_mock_listen_ip
+            },
+        );
     }
 
     #[test]

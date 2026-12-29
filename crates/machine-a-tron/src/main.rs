@@ -22,7 +22,7 @@ mod rms_mock;
 mod ufm_mock;
 
 use std::error::Error;
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -114,6 +114,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     );
 
     let bmc_mock_port = app_config.bmc_mock_port;
+    let bmc_mock_address = SocketAddr::new(
+        app_config
+            .bmc_mock_listen_ip
+            .unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+        bmc_mock_port,
+    );
     let hw_mac_address_ranges = app_config
         .hw_mac_address_ranges
         .as_ref()
@@ -183,8 +189,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     )?;
 
     // Launch the control UI after the machines are created so it can report their handles. In
-    // combined-BMC mode it shares the combined BMC listener. In per-IP mode it listens on the
-    // loopback address at the same port, independently of the per-machine BMC listeners.
+    // combined-BMC mode it shares the combined BMC listener.
     let control_state = ControlState::new(
         simulators.clone(),
         DeviceStatusConfig::new(bmc_mock_port),
@@ -219,7 +224,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let router = router
             .merge(hosted_rms.router())
             .merge(hosted_nmxc.router());
-        start_bmc_server(router, bmc_mock_port, certs_dir).await?
+        start_bmc_server(router, bmc_mock_address, certs_dir).await?
     };
 
     let (stop_tx, stop_rx) = mpsc::channel(1);
@@ -252,14 +257,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 async fn start_bmc_server(
     router: axum::Router,
-    port: u16,
+    address: SocketAddr,
     certs_dir: Option<&Path>,
 ) -> Result<CombinedServer, Box<dyn Error>> {
     let server_config = bmc_mock::tls::server_config(certs_dir)?;
-    // IPv6 pod probes and IPv4 clients must reach the same Redfish/control listener.
-    let listener =
-        metrics_endpoint::bind_tcp_listener(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)))
-            .await?;
+    let listener = metrics_endpoint::bind_tcp_listener(address).await?;
     Ok(CombinedServer::run_router(
         "bmc-mock",
         router,
@@ -292,9 +294,13 @@ mod tests {
             DeviceStatusConfig::new(0),
             "mat-listener-test".into(),
         );
-        let mut server = start_bmc_server(append_control_routes(None, control_state), 0, None)
-            .await
-            .expect("start MAT control server");
+        let mut server = start_bmc_server(
+            append_control_routes(None, control_state),
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+            None,
+        )
+        .await
+        .expect("start MAT control server");
         let client = reqwest::Client::builder()
             .danger_accept_invalid_certs(true)
             .no_proxy()

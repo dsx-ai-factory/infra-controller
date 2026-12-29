@@ -4,6 +4,7 @@
 package managers
 
 import (
+	"net"
 	"net/http"
 
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/components/managers/machinevalidation"
@@ -221,8 +222,8 @@ func newMetricsServeMux() *http.ServeMux {
 // StartMetricServer - Start serving Metric Server
 func StartMetricServer() {
 	log.Info().Msgf("Beginning to serve on port %v", ManagerAccess.Conf.EB.MetricsPort)
-	port := ":" + ManagerAccess.Conf.EB.MetricsPort
+	addr := net.JoinHostPort(ManagerAccess.Conf.EB.Host, ManagerAccess.Conf.EB.MetricsPort)
 	mux := newMetricsServeMux()
-	err := http.ListenAndServe(port, mux)
+	err := http.ListenAndServe(addr, mux)
 	log.Error().Err(err).Msg("Managers: metrics server stopped")
 }

@@ -17,7 +17,7 @@
 
 use std::ffi::OsStr;
 use std::io::ErrorKind;
-use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::pin::Pin;
@@ -149,12 +149,9 @@ struct Reservations {
 }
 
 impl Reservations {
-    fn new() -> Result<Self, std::io::Error> {
+    fn new(lan_ip: IpAddr) -> Result<Self, std::io::Error> {
         Ok(Self {
-            ipmi_sim_lan_socket: UdpSocket::bind(SocketAddr::new(
-                IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                0,
-            ))?,
+            ipmi_sim_lan_socket: UdpSocket::bind((lan_ip, 0))?,
             ipmi_sim_serial_listener: TcpListener::bind((
                 IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 0,
@@ -162,8 +159,8 @@ impl Reservations {
         })
     }
 
-    fn ipmi_sim_lan_port(&self) -> Result<u16, std::io::Error> {
-        Ok(self.ipmi_sim_lan_socket.local_addr()?.port())
+    fn ipmi_sim_lan_address(&self) -> Result<SocketAddr, std::io::Error> {
+        self.ipmi_sim_lan_socket.local_addr()
     }
 
     fn ipmi_sim_serial_port(&self) -> Result<u16, std::io::Error> {
@@ -179,6 +176,22 @@ pub async fn start<C: Callbacks>(
     state: &BmcState<C>,
     config: IpmiSimConfig,
     console_output: Option<ConsoleOutputStreamFactory>,
+) -> Result<IpmiSimHandle, Error> {
+    start_on(
+        state,
+        config,
+        console_output,
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    )
+    .await
+}
+
+/// Starts an IPMI simulator with its LAN socket bound to the supplied IP address.
+pub async fn start_on<C: Callbacks>(
+    state: &BmcState<C>,
+    config: IpmiSimConfig,
+    console_output: Option<ConsoleOutputStreamFactory>,
+    lan_ip: IpAddr,
 ) -> Result<IpmiSimHandle, Error> {
     let (username, password) = state
         .account_service_state
@@ -200,8 +213,9 @@ pub async fn start<C: Callbacks>(
     let mut last_error = None;
 
     for attempt in 1..=START_ATTEMPTS {
-        let reservations = Reservations::new()?;
-        let ipmi_sim_lan_port = reservations.ipmi_sim_lan_port()?;
+        let reservations = Reservations::new(lan_ip)?;
+        let ipmi_sim_lan_address = reservations.ipmi_sim_lan_address()?;
+        let ipmi_sim_lan_port = ipmi_sim_lan_address.port();
         let ipmi_sim_serial_port = reservations.ipmi_sim_serial_port()?;
         let state_dir = temp_dir.path().join(format!("state-{attempt}"));
         std::fs::create_dir(&state_dir)?;
@@ -211,7 +225,7 @@ pub async fn start<C: Callbacks>(
             &config,
             &username,
             &password,
-            ipmi_sim_lan_port,
+            ipmi_sim_lan_address,
             ipmi_sim_serial_port,
             console.bmc_mock_console_port,
         )?;
@@ -232,9 +246,13 @@ pub async fn start<C: Callbacks>(
             .kill_on_drop(true)
             .spawn()?;
 
-        match wait_until_ready(&mut child, ipmi_sim_lan_port, ipmi_sim_serial_port).await {
+        match wait_until_ready(&mut child, ipmi_sim_lan_address, ipmi_sim_serial_port).await {
             Ok(()) => {
-                let connect_ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+                let connect_ip = match lan_ip {
+                    IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    ip => ip,
+                };
                 let password_updater: Arc<dyn PasswordUpdater> = Arc::new(IpmiPasswordUpdater {
                     connect_ip,
                     ipmi_sim_lan_port,
@@ -427,16 +445,18 @@ fn write_config(
     config: &IpmiSimConfig,
     username: &str,
     password: &str,
-    ipmi_sim_lan_port: u16,
+    ipmi_sim_lan_address: SocketAddr,
     ipmi_sim_serial_port: u16,
     bmc_mock_console_port: u16,
 ) -> Result<(), std::io::Error> {
+    let ipmi_sim_lan_ip = ipmi_sim_lan_address.ip();
+    let ipmi_sim_lan_port = ipmi_sim_lan_address.port();
     let lan_config = format!(
         r#"name "ManagedHostBmc"
 set_working_mc 0x20
 
 startlan 1
-  addr 0.0.0.0 {ipmi_sim_lan_port}
+  addr {ipmi_sim_lan_ip} {ipmi_sim_lan_port}
   priv_limit admin
   allowed_auths_admin none md2 md5 straight none
   guid {}
@@ -486,7 +506,7 @@ fn stable_guid(stable_id: &str) -> String {
 
 async fn wait_until_ready(
     child: &mut tokio::process::Child,
-    ipmi_sim_lan_port: u16,
+    ipmi_sim_lan_address: SocketAddr,
     ipmi_sim_serial_port: u16,
 ) -> Result<(), Error> {
     let deadline = Instant::now() + READY_TIMEOUT;
@@ -495,7 +515,9 @@ async fn wait_until_ready(
             return Err(Error::EarlyExit(status));
         }
 
-        if udp_port_is_claimed(ipmi_sim_lan_port)? && tcp_port_is_claimed(ipmi_sim_serial_port)? {
+        if port_is_claimed(UdpSocket::bind(ipmi_sim_lan_address))?
+            && tcp_port_is_claimed(ipmi_sim_serial_port)?
+        {
             tokio::time::sleep(READY_POLL_INTERVAL).await;
             if let Some(status) = child.try_wait()? {
                 return Err(Error::EarlyExit(status));
@@ -508,13 +530,6 @@ async fn wait_until_ready(
         }
         tokio::time::sleep(READY_POLL_INTERVAL).await;
     }
-}
-
-fn udp_port_is_claimed(port: u16) -> Result<bool, std::io::Error> {
-    port_is_claimed(UdpSocket::bind(SocketAddr::new(
-        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-        port,
-    )))
 }
 
 fn tcp_port_is_claimed(port: u16) -> Result<bool, std::io::Error> {
@@ -619,6 +634,8 @@ async fn serve_console(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::ErrorKind;
+    use std::net::{IpAddr, Ipv6Addr, UdpSocket};
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
@@ -628,8 +645,8 @@ mod tests {
 
     use super::{
         ChassisControlEvent, ConsoleOutputStream, ConsoleOutputStreamFactory, Error,
-        IPMI_SIM_EXECUTABLE, IpmiSimConfig, MockConsole, stable_guid, start, validate_credential,
-        validate_executable_in_path,
+        IPMI_SIM_EXECUTABLE, IpmiSimConfig, MockConsole, stable_guid, start, start_on,
+        validate_credential, validate_executable_in_path,
     };
     use crate::ResourceResetType;
 
@@ -703,6 +720,38 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(error, Error::MissingPowerControlCallback));
+    }
+
+    #[tokio::test]
+    async fn ipmi_sim_binds_ipv6_lan_socket() {
+        let listen_ip = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        if let Err(error) = UdpSocket::bind((listen_ip, 0)) {
+            eprintln!("IPv6 loopback unavailable: {error}");
+            return;
+        }
+
+        let (_, state) = crate::test_support::create_test_bmc(
+            &crate::test_support::host_info(crate::HardwareType::GenericSupermicro),
+            crate::test_support::TestBmcConfig::default(),
+            "test-host-id".to_string(),
+            false,
+            crate::MachineRouterOptions::default(),
+        );
+        let simulator = start_on(
+            &state,
+            IpmiSimConfig {
+                stable_id: "ipv6-lan".to_string(),
+                console_prompt: "root@bmc-mock # ".to_string(),
+            },
+            None,
+            listen_ip,
+        )
+        .await
+        .expect("start IPMI simulator on the IPv6 loopback address");
+
+        let error = UdpSocket::bind((listen_ip, simulator.port))
+            .expect_err("IPMI simulator should hold the IPv6 UDP port");
+        assert_eq!(error.kind(), ErrorKind::AddrInUse);
     }
 
     #[tokio::test]

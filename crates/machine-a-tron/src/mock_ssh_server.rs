@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr};
 use std::result::Result as StdResult;
 use std::sync::Arc;
 
@@ -77,6 +77,23 @@ pub async fn spawn(
     prompt_behavior: PromptBehavior,
     console_output: Option<ConsoleOutputController>,
 ) -> eyre::Result<MockSshServerHandle> {
+    spawn_on(
+        SocketAddr::from((Ipv4Addr::UNSPECIFIED, port.unwrap_or(0))),
+        prompt_hostname,
+        require_credentials,
+        prompt_behavior,
+        console_output,
+    )
+    .await
+}
+
+pub(super) async fn spawn_on(
+    listen_addr: SocketAddr,
+    prompt_hostname: Arc<dyn HostnameQuerying>,
+    require_credentials: Option<Credentials>,
+    prompt_behavior: PromptBehavior,
+    console_output: Option<ConsoleOutputController>,
+) -> eyre::Result<MockSshServerHandle> {
     let mut rng = SysRng;
     let host_key =
         russh::keys::PrivateKey::random(&mut UnwrapErr(&mut rng), russh::keys::Algorithm::Ed25519)?;
@@ -89,16 +106,9 @@ pub async fn spawn(
         console_output,
         cancel_token: cancel_token.clone(),
     };
-    let listener = if let Some(port) = port {
-        let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-        TcpListener::bind(socket_addr)
-            .await
-            .with_context(|| format!("error listening on {socket_addr}"))?
-    } else {
-        TcpListener::bind("0.0.0.0:0")
-            .await
-            .context("error listening on 0.0.0.0:0")?
-    };
+    let listener = TcpListener::bind(listen_addr)
+        .await
+        .with_context(|| format!("error listening on {listen_addr}"))?;
 
     let port = listener.local_addr()?.port();
 

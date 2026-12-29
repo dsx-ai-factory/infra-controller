@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -110,7 +111,7 @@ func TestRunWorker(t *testing.T) {
 	}
 }
 
-func TestRegisterHealthRoutes(t *testing.T) {
+func TestHealthServeMux(t *testing.T) {
 	tests := []struct {
 		name       string
 		method     string
@@ -151,8 +152,7 @@ func TestRegisterHealthRoutes(t *testing.T) {
 		},
 	}
 
-	mux := http.NewServeMux()
-	registerHealthRoutes(mux)
+	mux := newHealthServeMux()
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -162,6 +162,28 @@ func TestRegisterHealthRoutes(t *testing.T) {
 			assert.Equal(t, tt.wantStatus, response.Code)
 			assert.Equal(t, tt.wantAllow, response.Header().Get("Allow"))
 			assert.Equal(t, tt.wantBody, response.Body.String())
+		})
+	}
+}
+
+func TestWorkerHTTPServeMuxIsolation(t *testing.T) {
+	health := newHealthServeMux()
+	metrics := newMetricsServeMux(prometheus.NewRegistry())
+	for _, tc := range []struct {
+		name   string
+		mux    *http.ServeMux
+		path   string
+		status int
+	}{
+		{"health listener rejects metrics", health, "/metrics", http.StatusNotFound},
+		{"metrics listener serves metrics", metrics, "/metrics", http.StatusOK},
+		{"metrics listener rejects health probe", metrics, "/healthz", http.StatusNotFound},
+		{"metrics listener rejects readiness probe", metrics, "/readyz", http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			tc.mux.ServeHTTP(response, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			assert.Equal(t, tc.status, response.Code)
 		})
 	}
 }

@@ -258,6 +258,7 @@ async fn run_machine_a_tron_racks_test(
         log_file: None,
         log_format: LogFormat::Compact,
         bmc_mock_port: 0,
+        bmc_mock_listen_ip: None,
         bmc_mock_certs_dir: None,
         configure_carbide_bmc_proxy_host: None,
         persist_dir: None,

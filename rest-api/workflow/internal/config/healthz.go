@@ -4,24 +4,27 @@
 package config
 
 import (
-	"fmt"
+	"net"
+	"strconv"
 )
 
 // HealthzConfig holds configuration of Healthz
 type HealthzConfig struct {
 	Enabled bool
+	Host    string
 	Port    int
 }
 
-// GetListenAddr returns the local address for listen socket.
+// GetListenAddr returns the host:port address to bind.
 func (hccfg *HealthzConfig) GetListenAddr() string {
-	return fmt.Sprintf(":%v", hccfg.Port)
+	return net.JoinHostPort(hccfg.Host, strconv.Itoa(hccfg.Port))
 }
 
 // NewHealthzConfig initializes and returns a configuration object for managing Healthz
-func NewHealthzConfig(enabled bool, port int) *HealthzConfig {
+func NewHealthzConfig(enabled bool, host string, port int) *HealthzConfig {
 	return &HealthzConfig{
 		Enabled: enabled,
+		Host:    host,
 		Port:    port,
 	}
 }

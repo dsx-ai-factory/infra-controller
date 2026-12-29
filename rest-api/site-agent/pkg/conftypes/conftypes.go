@@ -164,6 +164,7 @@ type Config struct {
 	PodName             string        `json:"podName"`
 	PodNamespace        string        `json:"podNamespace"`
 	TemporalSecret      string        `json:"temporalSecret"`
+	Host                string        `json:"host"`
 	MetricsPort         string        `json:"metricsPort"`
 	MetricsNamespace    string        `json:"metricsNamespace"`
 	SiteVersion         string        `json:"siteVersion"`

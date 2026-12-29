@@ -8,40 +8,23 @@ import (
 )
 
 func TestHealthzConfig(t *testing.T) {
-	type args struct {
-		enabled bool
-		port    int
-	}
-
-	hccfg := HealthzConfig{
-		Enabled: true,
-		Port:    6930,
-	}
-
 	tests := []struct {
-		name string
-		args args
-		want *HealthzConfig
+		name     string
+		host     string
+		wantAddr string
 	}{
-		{
-			name: "initialize Healthz config",
-			args: args{
-				enabled: true,
-				port:    hccfg.Port,
-			},
-			want: &hccfg,
-		},
+		{name: "default host", wantAddr: ":6930"},
+		{name: "IPv6 host", host: "::1", wantAddr: "[::1]:6930"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := NewHealthzConfig(tt.args.enabled, tt.args.port)
+			cfg := NewHealthzConfig(true, tt.host, 6930)
 
-			if p := got.Port; p != tt.want.Port {
-				t.Errorf("got.Port = %v, want %v", p, tt.want.Port)
+			if cfg.Port != 6930 {
+				t.Errorf("Port = %d, want 6930", cfg.Port)
 			}
-
-			if got := got.GetListenAddr(); got != tt.want.GetListenAddr() {
-				t.Errorf("GetListenAddr() = %v, want %v", got, tt.want.GetListenAddr())
+			if got := cfg.GetListenAddr(); got != tt.wantAddr {
+				t.Errorf("GetListenAddr() = %q, want %q", got, tt.wantAddr)
 			}
 		})
 	}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -53,6 +54,8 @@ const (
 	ConfigAPIName = "api.name"
 	// ConfigAPIPort specifies the port the API server listens on
 	ConfigAPIPort = "api.port"
+	// ConfigAPIHost specifies the bind host. An empty host binds to all interfaces.
+	ConfigAPIHost = "api.host"
 	// ConfigAPIRouteVersion specifies the version of the API
 	ConfigAPIRouteVersion = "api.route.version"
 	// ConfigExpectedMachineBatchRecoveryEnabled enables durable reservations
@@ -122,6 +125,8 @@ const (
 	ConfigMetricsEnabled = "metrics.enabled"
 	// ConfigMetricsPort specifies the port for Prometheus metrics
 	ConfigMetricsPort = "metrics.port"
+	// ConfigMetricsHost specifies the bind host for Prometheus metrics.
+	ConfigMetricsHost = "metrics.host"
 	// ConfigMetricsNamespace specifies the prefix for every exposed metric name
 	ConfigMetricsNamespace = "metrics.namespace"
 
@@ -566,7 +571,7 @@ func (c *Config) GetSiteConfig() *SiteConfig {
 
 // GetMetricsConfig returns the Metrics config
 func (c *Config) GetMetricsConfig() *MetricsConfig {
-	return NewMetricsConfig(c.GetMetricsEnabled(), c.GetMetricsPort(), c.GetMetricsNamespace())
+	return NewMetricsConfig(c.GetMetricsEnabled(), c.v.GetString(ConfigMetricsHost), c.GetMetricsPort(), c.GetMetricsNamespace())
 }
 
 // GetRateLimiterConfig returns the rate limiter config
@@ -865,6 +870,11 @@ func (c *Config) GetAPIName() string {
 // GetAPIPort returns the port the API server listens on
 func (c *Config) GetAPIPort() int {
 	return c.v.GetInt(ConfigAPIPort)
+}
+
+// GetAPIListenAddr returns the local address the API server listens on.
+func (c *Config) GetAPIListenAddr() string {
+	return net.JoinHostPort(c.v.GetString(ConfigAPIHost), strconv.Itoa(c.GetAPIPort()))
 }
 
 // GetAPIRouteVersion returns the version of the API

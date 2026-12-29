@@ -4,7 +4,8 @@
 package config
 
 import (
-	"fmt"
+	"net"
+	"strconv"
 )
 
 // DefaultMetricsNamespace prefixes every metric this server exposes and matches
@@ -16,19 +17,21 @@ const DefaultMetricsNamespace = "nico_rest_api"
 // MetricsConfig holds configuration of Metrics
 type MetricsConfig struct {
 	Enabled   bool
+	Host      string
 	Port      int
 	Namespace string
 }
 
-// GetListenAddr returns the local address for listen socket.
+// GetListenAddr returns the host:port address to bind.
 func (mcfg *MetricsConfig) GetListenAddr() string {
-	return fmt.Sprintf(":%v", mcfg.Port)
+	return net.JoinHostPort(mcfg.Host, strconv.Itoa(mcfg.Port))
 }
 
 // NewMetricsConfig initializes and returns a configuration object for managing Metrics
-func NewMetricsConfig(enabled bool, port int, namespace string) *MetricsConfig {
+func NewMetricsConfig(enabled bool, host string, port int, namespace string) *MetricsConfig {
 	return &MetricsConfig{
 		Enabled:   enabled,
+		Host:      host,
 		Port:      port,
 		Namespace: namespace,
 	}

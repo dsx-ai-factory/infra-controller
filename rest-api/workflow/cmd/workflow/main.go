@@ -504,10 +504,10 @@ func run(ctx context.Context) error {
 	// A failing health or metrics server stops the worker so the failure
 	// leaves through run instead of a panic in a goroutine.
 	serveErrs := make(chan error, 2)
-	serve := func(name, addr string) {
+	serve := func(name, addr string, handler http.Handler) {
 		go func() {
 			log.Info().Msgf("starting %s server", name)
-			if err := http.ListenAndServe(addr, nil); err != nil {
+			if err := http.ListenAndServe(addr, handler); err != nil {
 				serveErrs <- fmt.Errorf("%s server on %s: %w", name, addr, err)
 			}
 		}()
@@ -515,13 +515,11 @@ func run(ctx context.Context) error {
 
 	hconfig := cfg.GetHealthzConfig()
 	if hconfig.Enabled {
-		registerHealthRoutes(http.DefaultServeMux)
-		serve("health check API", hconfig.GetListenAddr())
+		serve("health check API", hconfig.GetListenAddr(), newHealthServeMux())
 	}
 
 	if mconfig.Enabled {
-		http.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
-		serve("Prometheus metrics", mconfig.GetListenAddr())
+		serve("Prometheus metrics", mconfig.GetListenAddr(), newMetricsServeMux(reg))
 	}
 
 	interrupt := make(chan interface{}, 1)
@@ -570,11 +568,19 @@ func run(ctx context.Context) error {
 	return nil
 }
 
-// registerHealthRoutes serves the health status on GET and HEAD only, so any
+// newHealthServeMux serves the health status on GET and HEAD only, so any
 // other method gets 405 rather than a healthy response.
-func registerHealthRoutes(mux *http.ServeMux) {
+func newHealthServeMux() *http.ServeMux {
+	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", cwfh.StatusHandler)
 	mux.HandleFunc("GET /readyz", cwfh.StatusHandler)
+	return mux
+}
+
+func newMetricsServeMux(reg *prometheus.Registry) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}))
+	return mux
 }
 
 // runWorker triggers the cron workflows of the worker's namespace, then runs w until interruptCh

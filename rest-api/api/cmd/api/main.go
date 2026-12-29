@@ -159,7 +159,7 @@ func run(ctx context.Context) (retErr error) {
 
 	// Initialize API Echo instance
 	e := capis.InitAPIServer(cfg, dbSession, tc, tnc, scp, powerProvisioner)
-	e.Server.Addr = fmt.Sprintf(":%d", cfg.GetAPIPort())
+	e.Server.Addr = cfg.GetAPIListenAddr()
 	servers := []*echo.Echo{e}
 
 	mconfig := cfg.GetMetricsConfig()

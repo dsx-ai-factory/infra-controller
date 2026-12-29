@@ -5,6 +5,7 @@ package managers
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"time"
 
@@ -132,10 +133,10 @@ func newStatusServeMux() *http.ServeMux {
 
 // StartHTTPServer - start a web server on the specified port.
 func StartHTTPServer() {
-	port := ":" + computils.StatusPort()
+	addr := net.JoinHostPort(ManagerAccess.Conf.EB.Host, computils.StatusPort())
 	mux := newStatusServeMux()
 	go func() {
-		err := http.ListenAndServe(port, mux)
+		err := http.ListenAndServe(addr, mux)
 		log.Error().Err(err).Msg("Managers: status and probe server stopped")
 	}()
 }

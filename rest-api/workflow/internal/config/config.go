@@ -106,6 +106,8 @@ const (
 	ConfigMetricsEnabled = "metrics.enabled"
 	// ConfigMetricsPort specifies the port for Prometheus metrics
 	ConfigMetricsPort = "metrics.port"
+	// ConfigMetricsHost specifies the bind host for Prometheus metrics.
+	ConfigMetricsHost = "metrics.host"
 	// ConfigMetricsNamespace specifies the prefix for every exposed metric name
 	ConfigMetricsNamespace = "metrics.namespace"
 
@@ -113,6 +115,8 @@ const (
 	ConfigHealthzEnabled = "healthz.enabled"
 	// ConfigHealthzPort specifies the port for health check endpoint
 	ConfigHealthzPort = "healthz.port"
+	// ConfigHealthzHost specifies the bind host for the health check endpoint.
+	ConfigHealthzHost = "healthz.host"
 
 	// ConfigTracingEnabled is a feature flag for tracing
 	ConfigTracingEnabled = "tracing.enabled"
@@ -410,12 +414,12 @@ func (c *Config) GetTemporalConfig() (*cconfig.TemporalConfig, error) {
 
 // GetMetricsConfig returns the Metrics config
 func (c *Config) GetMetricsConfig() *MetricsConfig {
-	return NewMetricsConfig(c.GetMetricsEnabled(), c.GetMetricsPort(), c.GetMetricsNamespace())
+	return NewMetricsConfig(c.GetMetricsEnabled(), c.v.GetString(ConfigMetricsHost), c.GetMetricsPort(), c.GetMetricsNamespace())
 }
 
 // GetHealthzConfig returns the Healthz config
 func (c *Config) GetHealthzConfig() *HealthzConfig {
-	return NewHealthzConfig(c.GetHealthzEnabled(), c.GetHealthzPort())
+	return NewHealthzConfig(c.GetHealthzEnabled(), c.v.GetString(ConfigHealthzHost), c.GetHealthzPort())
 }
 
 /* Config getters */

@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -413,9 +413,14 @@ impl<C: Callbacks> BmcMockWrapper<C> {
         let ssh_handle = if self.app_context.app_config.mock_bmc_ssh_server
             && (self.requires_ssh_console || self.bmc_mock_state.has_enabled_ssh_serial_console())
         {
+            let listen_ip = self
+                .app_context
+                .app_config
+                .bmc_mock_listen_ip
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
             Some(
-                mock_ssh_server::spawn(
-                    None,
+                mock_ssh_server::spawn_on(
+                    SocketAddr::from((listen_ip, 0)),
                     self.hostname.clone(),
                     None,
                     self.ssh_prompt_behavior,
@@ -458,13 +463,17 @@ impl<C: Callbacks> BmcMockWrapper<C> {
         let console_prompt = format!("root@{} # ", self.hostname.get_hostname());
         let console_output = console_output.clone();
         let console_output: ConsoleOutputStreamFactory = Box::new(move || console_output.stream());
-        bmc_mock::ipmi_sim::start(
+        bmc_mock::ipmi_sim::start_on(
             &self.bmc_mock_state,
             IpmiSimConfig {
                 stable_id: self.stable_id.clone(),
                 console_prompt,
             },
             Some(console_output),
+            self.app_context
+                .app_config
+                .bmc_mock_listen_ip
+                .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
         )
         .await
         .map_err(MachineStateError::IpmiSim)

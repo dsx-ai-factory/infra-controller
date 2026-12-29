@@ -68,28 +68,38 @@ func TestNewConfig(t *testing.T) {
 
 func TestConfig_GetAPIPort(t *testing.T) {
 	tests := []struct {
-		name      string
-		configure func(c *Config)
-		want      int
+		name     string
+		config   string
+		want     int
+		wantAddr string
 	}{
 		{
-			name:      "unset falls back to the default",
-			configure: func(c *Config) {},
-			want:      8388,
+			name:     "unset falls back to the default",
+			config:   "{}",
+			want:     8388,
+			wantAddr: ":8388",
 		},
 		{
-			name:      "override is honored",
-			configure: func(c *Config) { c.v.Set(ConfigAPIPort, 18388) },
-			want:      18388,
+			name:     "override is honored",
+			config:   "api:\n  port: 18388\n",
+			want:     18388,
+			wantAddr: ":18388",
+		},
+		{
+			name:     "IPv6 host and port are used together",
+			config:   "api:\n  host: \"::1\"\n  port: 18388\n",
+			want:     18388,
+			wantAddr: "[::1]:18388",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := NewConfig()
-			tt.configure(c)
-			defer c.v.Set(ConfigAPIPort, 8388)
+			c := &Config{v: newAPIConfigViper()}
+			c.v.SetConfigType("yaml")
+			require.NoError(t, c.v.ReadConfig(strings.NewReader(tt.config)))
 
 			assert.Equal(t, tt.want, c.GetAPIPort())
+			assert.Equal(t, tt.wantAddr, c.GetAPIListenAddr())
 		})
 	}
 }
