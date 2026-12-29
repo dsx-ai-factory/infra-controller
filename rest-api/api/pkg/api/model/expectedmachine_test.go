@@ -21,42 +21,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-func TestAPIExpectedMachineChassisSerialNumber(t *testing.T) {
-	const invalidSerial = "chassisSerialNumber: Chassis serial number must be 4-32 ASCII letters, digits, hyphens, or underscores."
-	tests := []struct {
-		name   string
-		serial string
-		valid  bool
-	}{
-		{"too short", "ABC", false},
-		{"minimum length", "Ab12", true},
-		{"hyphen and underscore", "ABC-123_456", true},
-		{"non-ASCII at maximum length", "0123456789ab" + strings.Repeat("é", 20), false},
-		{"non-ASCII over maximum length", strings.Repeat("é", 33), false},
-		{"period", "ABC.123", false},
-		{"space", "ABC 123", false},
-		{"only spaces", "    ", false},
-		{"trailing carriage return", "ABC123\r", false},
-		{"trailing newline", "ABC123\n", false},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			create := APIExpectedMachineCreateRequest{
-				BmcMacAddress:       "00:11:22:33:44:55",
-				ChassisSerialNumber: tc.serial,
-			}
-			update := APIExpectedMachineUpdateRequest{ChassisSerialNumber: &tc.serial}
-			if tc.valid {
-				assert.NoError(t, create.Validate())
-				assert.NoError(t, update.Validate())
-				return
-			}
-			assert.EqualError(t, create.Validate(), invalidSerial)
-			assert.EqualError(t, update.Validate(), invalidSerial)
-		})
-	}
-}
+const expectedMachineInvalidChassisSerialError = "chassisSerialNumber: Chassis serial number must be 4-32 ASCII letters, digits, hyphens, or underscores."
 
 func TestAPIExpectedMachineCreateRequest_Validate(t *testing.T) {
 	emptyString := ""
@@ -257,7 +222,93 @@ func TestAPIExpectedMachineCreateRequest_Validate(t *testing.T) {
 			},
 			expectErr: true,
 		},
-		// Boundary tests for chassis serial number (max 32 characters)
+		// Chassis serial number validation.
+		{
+			desc: "error when chassis serial number is 3 ASCII characters",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: "ABC",
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "ok when chassis serial number is 4 ASCII characters",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: "Ab12",
+			},
+		},
+		{
+			desc: "ok when chassis serial number contains a hyphen and underscore",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: "ABC-123_456",
+			},
+		},
+		{
+			desc: "error when chassis serial number is 32 characters with 20 non-ASCII characters",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: "0123456789ab" + strings.Repeat("é", 20),
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "error when chassis serial number is 33 non-ASCII characters",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: strings.Repeat("é", 33),
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "error when chassis serial number contains a period",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: "ABC.123",
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "error when chassis serial number contains a space",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: "ABC 123",
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "error when chassis serial number contains only spaces",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: "    ",
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "error when chassis serial number has a trailing carriage return",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: "ABC123\r",
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "error when chassis serial number has a trailing newline",
+			obj: APIExpectedMachineCreateRequest{
+				BmcMacAddress:       "00:11:22:33:44:55",
+				ChassisSerialNumber: "ABC123\n",
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
 		{
 			desc: "ok when chassis serial number is exactly 32 characters",
 			obj: APIExpectedMachineCreateRequest{
@@ -276,7 +327,8 @@ func TestAPIExpectedMachineCreateRequest_Validate(t *testing.T) {
 				DefaultBmcPassword:  &validPassword,
 				ChassisSerialNumber: strings.Repeat("a", 33),
 			},
-			expectErr: true,
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
 		},
 		{
 			desc: "ok when optional fields are empty",
@@ -1456,7 +1508,83 @@ func TestAPIExpectedMachineUpdateRequest_Validate(t *testing.T) {
 			},
 			expectErr: true,
 		},
-		// Boundary tests for chassis serial number (max 32 characters)
+		// Chassis serial number validation.
+		{
+			desc: "error when chassis serial number is 3 ASCII characters",
+			obj: APIExpectedMachineUpdateRequest{
+				ChassisSerialNumber: cutil.GetPtr("ABC"),
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "ok when chassis serial number is 4 ASCII characters",
+			obj: APIExpectedMachineUpdateRequest{
+				ChassisSerialNumber: cutil.GetPtr("Ab12"),
+			},
+		},
+		{
+			desc: "ok when chassis serial number contains a hyphen and underscore",
+			obj: APIExpectedMachineUpdateRequest{
+				ChassisSerialNumber: cutil.GetPtr("ABC-123_456"),
+			},
+		},
+		{
+			desc: "error when chassis serial number is 32 characters with 20 non-ASCII characters",
+			obj: APIExpectedMachineUpdateRequest{
+				ChassisSerialNumber: cutil.GetPtr("0123456789ab" + strings.Repeat("é", 20)),
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "error when chassis serial number is 33 non-ASCII characters",
+			obj: APIExpectedMachineUpdateRequest{
+				ChassisSerialNumber: cutil.GetPtr(strings.Repeat("é", 33)),
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "error when chassis serial number contains a period",
+			obj: APIExpectedMachineUpdateRequest{
+				ChassisSerialNumber: cutil.GetPtr("ABC.123"),
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "error when chassis serial number contains a space",
+			obj: APIExpectedMachineUpdateRequest{
+				ChassisSerialNumber: cutil.GetPtr("ABC 123"),
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "error when chassis serial number contains only spaces",
+			obj: APIExpectedMachineUpdateRequest{
+				ChassisSerialNumber: cutil.GetPtr("    "),
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "error when chassis serial number has a trailing carriage return",
+			obj: APIExpectedMachineUpdateRequest{
+				ChassisSerialNumber: cutil.GetPtr("ABC123\r"),
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
+		{
+			desc: "error when chassis serial number has a trailing newline",
+			obj: APIExpectedMachineUpdateRequest{
+				ChassisSerialNumber: cutil.GetPtr("ABC123\n"),
+			},
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
+		},
 		{
 			desc: "ok when chassis serial number is exactly 32 characters",
 			obj: APIExpectedMachineUpdateRequest{
@@ -1475,7 +1603,8 @@ func TestAPIExpectedMachineUpdateRequest_Validate(t *testing.T) {
 				DefaultBmcPassword:  &validPassword,
 				Labels:              map[string]string{"env": "test"},
 			},
-			expectErr: true,
+			expectErr:     true,
+			expectedError: expectedMachineInvalidChassisSerialError,
 		},
 		// BmcIpAddress validation tests
 		{
