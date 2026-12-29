@@ -215,9 +215,10 @@ impl NicFirmwareProfileConfig {
             }
             entry
                 .image
-                .validate_and_normalize(&format!("entries[{index}].image"))?;
+                .validate_and_normalize(format_args!("entries[{index}].image"))?;
             if let Some(device_config) = &mut entry.device_config {
-                device_config.validate_and_normalize(&format!("entries[{index}].device_config"))?;
+                device_config
+                    .validate_and_normalize(format_args!("entries[{index}].device_config"))?;
             }
         }
         Ok(self)
@@ -397,7 +398,10 @@ pub fn resolve_nic_firmware(
 }
 
 impl NicFirmwareArtifact {
-    fn validate_and_normalize(&mut self, path: &str) -> Result<(), ConfigValidationError> {
+    fn validate_and_normalize(
+        &mut self,
+        path: impl fmt::Display,
+    ) -> Result<(), ConfigValidationError> {
         let url = &self.url;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()

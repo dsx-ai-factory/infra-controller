@@ -111,11 +111,14 @@ impl TryFrom<rpc::NicFirmwareProfileConfig> for NicFirmwareProfileConfig {
                 };
                 Ok(NicFirmwareProfileEntry {
                     firmware: firmware.into(),
-                    image: artifact_from_rpc(image, &format!("entries[{index}].image"))?,
+                    image: artifact_from_rpc(image, format_args!("entries[{index}].image"))?,
                     device_config: entry
                         .device_config
                         .map(|config| {
-                            artifact_from_rpc(config, &format!("entries[{index}].device_config"))
+                            artifact_from_rpc(
+                                config,
+                                format_args!("entries[{index}].device_config"),
+                            )
                         })
                         .transpose()?,
                     approach,
@@ -128,7 +131,7 @@ impl TryFrom<rpc::NicFirmwareProfileConfig> for NicFirmwareProfileConfig {
 
 fn artifact_from_rpc(
     artifact: rpc::NicFirmwareArtifact,
-    path: &str,
+    path: impl std::fmt::Display,
 ) -> Result<NicFirmwareArtifact, ConfigValidationError> {
     Ok(NicFirmwareArtifact {
         url: artifact.url.parse().map_err(|_| {
@@ -508,6 +511,11 @@ mod tests {
 
     #[test]
     fn rejects_invalid_profile_messages() {
+        let mut two_entries = config();
+        let mut second = two_entries.entries[0].clone();
+        second.firmware.as_mut().unwrap().psid = "PSID2".into();
+        two_entries.entries.push(second);
+
         check_values(
             [
                 Check {
@@ -540,21 +548,48 @@ mod tests {
                 Check {
                     scenario: "malformed image URL",
                     input: {
-                        let mut input = config();
-                        input.entries[0].image.as_mut().unwrap().url = "not an absolute URL".into();
+                        let mut input = two_entries.clone();
+                        input.entries[1].image.as_mut().unwrap().url = "not an absolute URL".into();
                         input
                     },
-                    expect: Some("entries[0].image.url must be absolute HTTP(S)".to_string()),
+                    expect: Some("entries[1].image.url must be absolute HTTP(S)".to_string()),
                 },
                 Check {
                     scenario: "malformed optional device config URL",
                     input: {
-                        let mut input = config();
-                        input.entries[0].device_config.as_mut().unwrap().url = String::new();
+                        let mut input = two_entries.clone();
+                        input.entries[1].device_config.as_mut().unwrap().url = String::new();
                         input
                     },
                     expect: Some(
-                        "entries[0].device_config.url must be absolute HTTP(S)".to_string(),
+                        "entries[1].device_config.url must be absolute HTTP(S)".to_string(),
+                    ),
+                },
+                Check {
+                    scenario: "image URL with an unsupported scheme",
+                    input: {
+                        let mut input = two_entries.clone();
+                        input.entries[1].image.as_mut().unwrap().url = "file:///image.bin".into();
+                        input
+                    },
+                    expect: Some(
+                        "entries[1].image.url must be HTTP(S) without userinfo, query or fragment"
+                            .to_string(),
+                    ),
+                },
+                Check {
+                    scenario: "invalid device config digest on the second entry",
+                    input: {
+                        two_entries.entries[1]
+                            .device_config
+                            .as_mut()
+                            .unwrap()
+                            .sha256
+                            .clear();
+                        two_entries
+                    },
+                    expect: Some(
+                        "entries[1].device_config.sha256 must be 64 hexadecimal digits".to_string(),
                     ),
                 },
             ],
