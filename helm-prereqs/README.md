@@ -374,7 +374,7 @@ VIP requirements below apply to enabled external `LoadBalancer` Services.
 |-----|---------|-------------|-------------|
 | `nico-rest-api.config.keycloak.enabled` | `true` | No | Use bundled dev Keycloak. Set `false` for BYO IdP. |
 | `nico-rest-api.config.keycloak.baseURL` | `"http://keycloak.nico-rest:8082"` | For prod | Internal Keycloak URL. Change if using external Keycloak. |
-| `nico-rest-api.config.keycloak.externalBaseURL` | `"http://keycloak.nico-rest:8082"` | For prod | External Keycloak URL returned in tokens |
+| `nico-rest-api.config.keycloak.externalBaseURL` | `"http://keycloak.nico-rest:8082"` | For prod | Keycloak base URL without a trailing `/`; `<externalBaseURL>/realms/<realm>` must match the token issuer exactly |
 
 ### `values/nico-site-agent.yaml`
 

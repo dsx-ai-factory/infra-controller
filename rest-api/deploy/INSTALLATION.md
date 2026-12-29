@@ -812,7 +812,7 @@ siteManager:
 keycloak:
   enabled: true
   baseURL: http://keycloak:8082
-  externalBaseURL: http://localhost:8082   # browser-facing URL for OIDC redirects
+  externalBaseURL: http://localhost:8082   # issuer base URL without a trailing slash
   realm: nico-dev
   clientID: nico-api
   clientSecretPath: /var/secrets/keycloak/client-secret
