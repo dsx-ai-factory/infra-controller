@@ -1925,11 +1925,19 @@ impl OperatorError for EndpointExplorationError {
                  (https://docs.nvidia.com/infra-controller/documentation/reference/hardware-compatibility-list); \
                  an unsupported or unidentified BMC cannot be explored.",
             ),
+            // `refresh` keeps a stored `Unauthorized` and records `AvoidLockout`
+            // again, so only clearing the error lets exploration resume.
             EndpointExplorationError::Unauthorized { .. }
-            | EndpointExplorationError::MissingCredentials { .. }
-            | EndpointExplorationError::SecretsEngineError { .. }
-            | EndpointExplorationError::SetCredentials { .. }
             | EndpointExplorationError::AvoidLockout => Some(
+                "Set or correct this endpoint's BMC credentials with \
+                 `PUT /v2/org/{org}/nico/credential/bmc` or \
+                 `nicocli bmc-credential create`, then clear the lockout with \
+                 `nico-admin-cli site-explorer clear-error <bmc-ip>`; site explorer \
+                 explores it again on its next run (~2 min).",
+            ),
+            EndpointExplorationError::MissingCredentials { .. }
+            | EndpointExplorationError::SecretsEngineError { .. }
+            | EndpointExplorationError::SetCredentials { .. } => Some(
                 "Set or correct this endpoint's BMC credentials with \
                  `PUT /v2/org/{org}/nico/credential/bmc` or \
                  `nicocli bmc-credential create`, then re-explore it with \
@@ -4709,6 +4717,35 @@ mod tests {
                     response_code: Some(401),
                     consecutive_count: 1,
                 } => true,
+            }
+        );
+    }
+
+    /// `site-explorer refresh` records `AvoidLockout` again for an endpoint that
+    /// last failed with `Unauthorized`, so only `clear-error` recovers it.
+    #[test]
+    fn lockout_mitigation_names_the_command_that_recovers_it() {
+        value_scenarios!(
+            run = |error: EndpointExplorationError| {
+                let mitigation = error.operator_error_schema().mitigation.unwrap();
+                (
+                    mitigation.contains("site-explorer clear-error <bmc-ip>"),
+                    mitigation.contains("site-explorer refresh <bmc-ip>"),
+                )
+            };
+            "latched until cleared" {
+                EndpointExplorationError::Unauthorized {
+                    details: "unauthorized".to_string(),
+                    response_body: None,
+                    response_code: Some(401),
+                } => (true, false),
+                EndpointExplorationError::AvoidLockout => (true, false),
+            }
+            "recovered by refresh" {
+                EndpointExplorationError::MissingCredentials {
+                    key: "bmc".to_string(),
+                    cause: "missing".to_string(),
+                } => (false, true),
             }
         );
     }
