@@ -483,13 +483,12 @@ async fn check_restricted_mode(hr: &mut health_report::HealthReport) {
         .arg("mlxprivhost -d /dev/mst/mt*_pciconf0 query");
     cmd.kill_on_drop(true);
 
-    let cmd_str = super::pretty_cmd(cmd.as_std());
     let Ok(cmd_res) = timeout(Duration::from_secs(10), cmd.output()).await else {
         failed(
             hr,
             probe_ids::RestrictedMode.clone(),
             None,
-            format!("Timeout running '{cmd_str}'."),
+            format!("Timeout running '{}'.", super::pretty_cmd(cmd.as_std())),
         );
         return;
     };
@@ -500,14 +499,15 @@ async fn check_restricted_mode(hr: &mut health_report::HealthReport) {
                 hr,
                 probe_ids::RestrictedMode.clone(),
                 None,
-                format!("Error running '{cmd_str}'. {err}"),
+                format!("Error running '{}'. {err}", super::pretty_cmd(cmd.as_std())),
             );
             return;
         }
     };
     if !out.status.success() {
+        let command = super::pretty_cmd(cmd.as_std());
         tracing::debug!(
-            command = %super::pretty_cmd(cmd.as_std()),
+            %command,
             stderr = %String::from_utf8_lossy(&out.stderr),
             "STDERR"
         );
@@ -515,11 +515,7 @@ async fn check_restricted_mode(hr: &mut health_report::HealthReport) {
             hr,
             probe_ids::RestrictedMode.clone(),
             None,
-            format!(
-                "{} for cmd '{}'",
-                out.status,
-                super::pretty_cmd(cmd.as_std())
-            ),
+            format!("{} for cmd '{command}'", out.status),
         );
         return;
     }
@@ -567,13 +563,12 @@ async fn check_disk_utilization(hr: &mut health_report::HealthReport) {
     cmd.arg("-c").arg("df -HP");
     cmd.kill_on_drop(true);
 
-    let cmd_str = super::pretty_cmd(cmd.as_std());
     let Ok(cmd_res) = timeout(Duration::from_secs(10), cmd.output()).await else {
         failed(
             hr,
             probe_ids::DpuDiskUtilizationCheck.clone(),
             None,
-            format!("Timeout running '{cmd_str}'."),
+            format!("Timeout running '{}'.", super::pretty_cmd(cmd.as_std())),
         );
         return;
     };
@@ -584,14 +579,15 @@ async fn check_disk_utilization(hr: &mut health_report::HealthReport) {
                 hr,
                 probe_ids::DpuDiskUtilizationCheck.clone(),
                 None,
-                format!("Error running '{cmd_str}'. {err}"),
+                format!("Error running '{}'. {err}", super::pretty_cmd(cmd.as_std())),
             );
             return;
         }
     };
     if !out.status.success() {
+        let command = super::pretty_cmd(cmd.as_std());
         tracing::debug!(
-            command = %super::pretty_cmd(cmd.as_std()),
+            %command,
             stderr = %String::from_utf8_lossy(&out.stderr),
             "STDERR"
         );
@@ -599,11 +595,7 @@ async fn check_disk_utilization(hr: &mut health_report::HealthReport) {
             hr,
             probe_ids::DpuDiskUtilizationCheck.clone(),
             None,
-            format!(
-                "{} for cmd '{}'",
-                out.status,
-                super::pretty_cmd(cmd.as_std())
-            ),
+            format!("{} for cmd '{command}'", out.status),
         );
         return;
     }
