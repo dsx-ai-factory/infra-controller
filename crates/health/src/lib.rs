@@ -50,7 +50,7 @@ use crate::endpoint::{
     ClusterEndpointSource, CompositeEndpointSource, EndpointSource, StaticEndpointSource,
 };
 use crate::limiter::{BucketLimiter, NoopLimiter, RateLimiter};
-use crate::metrics::{BmcLatencyMetrics, MetricsManager, run_metrics_server};
+use crate::metrics::{BmcLatencyMetrics, MetricsManager, spawn_metrics_server};
 use crate::processor::{
     BmcIntrusionEventProcessor, EventProcessingPipeline, EventProcessor, HealthReportProcessor,
     LeakEventProcessor, NmxcDomainStateProcessor, RackLeakProcessor,
@@ -129,6 +129,11 @@ pub enum HealthError {
     /// Client TLS material could not be read, validated, or applied.
     #[error("TLS profile error: {0}")]
     Tls(#[source] Box<dyn std::error::Error + Send + Sync>),
+
+    /// The metrics listener, which also serves `/livez`, could not start or
+    /// stopped.
+    #[error("metrics listener failed: {0}")]
+    MetricsListener(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl From<String> for HealthError {
@@ -404,8 +409,8 @@ impl discovery::DiscoveryIteration for ServiceDiscoveryIteration {
 ///
 /// # Errors
 ///
-/// Returns an error when startup validation or initialization fails, or when a
-/// long-running service task exits with an error.
+/// Returns an error when startup validation or initialization fails, or when
+/// the metrics listener cannot start or stops.
 pub async fn run_service(config: Config) -> Result<(), HealthError> {
     if let Some(tls_config) = &config.tls.switch {
         tls::preflight(tls_config).await?;
@@ -448,10 +453,7 @@ pub async fn run_service(config: Config) -> Result<(), HealthError> {
     carbide_instrument::log_events::register(&framework_metrics.meter);
     metrics_manager.expose_framework_registry(framework_metrics.registry.clone());
 
-    let join_listener = tokio::spawn(run_metrics_server(
-        metrics_endpoint,
-        metrics_manager.clone(),
-    ));
+    let listener = spawn_metrics_server(metrics_endpoint, metrics_manager.clone());
 
     let registry = metrics_manager.global_registry();
     let active_endpoints_gauge = Gauge::new(
@@ -530,18 +532,11 @@ pub async fn run_service(config: Config) -> Result<(), HealthError> {
     });
 
     tokio::select! {
-        res = join_listener => {
-            match res {
-                Ok(Ok(_)) => {
-                    tracing::info!("Metrics listener shutdown");
-                }
-                 Ok(Err(e)) => {
-                    tracing::error!(error=?e, "Metrics listener failed");
-                }
-                Err(e) => {
-                    tracing::error!(error=?e, "Metrics listener join error");
-                }
-            }
+        error = listener => {
+            tracing::error!(%error, "Metrics listener failed");
+
+            // Nothing answers /livez after this, so the process must not exit 0.
+            return Err(HealthError::MetricsListener(error));
         }
         res = join_discovery => {
             match res {

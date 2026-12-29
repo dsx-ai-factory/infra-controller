@@ -17,9 +17,12 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::hash::Hash;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use dashmap::DashMap;
 use http::Response;
@@ -34,6 +37,8 @@ use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounterVec, Registry, TextEncoder, proto,
 };
 use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::HealthError;
 
@@ -649,10 +654,157 @@ impl Collector for GaugeMetrics {
     }
 }
 
-pub async fn run_metrics_server(
-    metrics_endpoint: std::net::SocketAddr,
+/// Delay before accepting again after an accept error. Descriptor exhaustion
+/// lasts until a descriptor is closed, so an immediate retry would spin.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Retries allowed in one run of consecutive accept failures: 30 s at
+/// `ACCEPT_RETRY_DELAY`, well under the liveness probe's failure window. The
+/// next failure stops the server.
+const ACCEPT_RETRY_LIMIT: u32 = 300;
+
+/// A run of consecutive accept failures is logged at its first failure and
+/// then once per this many retries: 10 s at `ACCEPT_RETRY_DELAY`.
+const ACCEPT_RETRIES_PER_WARNING: u32 = 100;
+
+/// Exports of one kind that may run at once across all connections. Each
+/// scraper has one scrape in flight, so four covers a pair of scraper replicas
+/// plus one retry each. A further request is rejected, not queued, so a stalled
+/// collector holds at most this many blocking threads however often the
+/// scrapers retry.
+const EXPORT_LIMIT: usize = 4;
+
+/// A run of consecutive rejected exports is logged at its first rejection and
+/// then once per this many rejections, so a stalled export stays visible
+/// without a line per request.
+const EXPORT_REJECTIONS_PER_WARNING: u64 = 20;
+
+/// Accept kept failing through `ACCEPT_RETRY_LIMIT` retries.
+#[derive(Debug, thiserror::Error)]
+#[error("accept failed after {limit} retries: {source}", limit = ACCEPT_RETRY_LIMIT)]
+struct AcceptFailed {
+    source: std::io::Error,
+}
+
+/// Limit on concurrent exports of one kind, shared by every connection of a
+/// server.
+struct ExportLimit {
+    /// The export this limits, as it appears in logs and rejections.
+    export_name: &'static str,
+
+    permits: Arc<Semaphore>,
+
+    /// Rejections since the last granted permit.
+    rejections: AtomicU64,
+}
+
+impl ExportLimit {
+    fn new(export_name: &'static str) -> Self {
+        Self {
+            export_name,
+            permits: Arc::new(Semaphore::new(EXPORT_LIMIT)),
+            rejections: AtomicU64::new(0),
+        }
+    }
+
+    /// Takes the permit for one export, which ends a run of rejections.
+    /// Returns `None` and counts a rejection when `EXPORT_LIMIT` exports are
+    /// running.
+    fn try_acquire(&self) -> Option<OwnedSemaphorePermit> {
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            let rejections = self.rejections.fetch_add(1, Ordering::Relaxed);
+
+            if rejections.is_multiple_of(EXPORT_REJECTIONS_PER_WARNING) {
+                tracing::warn!(
+                    export_name = self.export_name,
+                    export_limit = EXPORT_LIMIT,
+                    consecutive_rejection_count = rejections + 1,
+                    "Metrics export rejected; export limit reached"
+                );
+            }
+
+            return None;
+        };
+
+        self.rejections.store(0, Ordering::Relaxed);
+
+        Some(permit)
+    }
+}
+
+/// The export limits of one server, one per export kind so that stalled
+/// `/metrics` exports do not reject `/telemetry` scrapes.
+struct ExportLimits {
+    metrics: ExportLimit,
+    telemetry: ExportLimit,
+}
+
+impl ExportLimits {
+    fn new() -> Self {
+        Self {
+            metrics: ExportLimit::new("service metrics"),
+            telemetry: ExportLimit::new("telemetry metrics"),
+        }
+    }
+}
+
+/// Starts the metrics server on its own thread with a single-threaded runtime,
+/// so work on the caller's runtime cannot delay `/livez`.
+///
+/// The returned future resolves when the server stops, with the reason it
+/// could not start or keep serving. Dropping the future leaves the server
+/// running.
+pub(crate) fn spawn_metrics_server(
+    addr: SocketAddr,
+    manager: Arc<MetricsManager>,
+) -> impl Future<Output = BoxedErr> {
+    let (stopped_tx, stopped_rx) = oneshot::channel();
+
+    let spawned = std::thread::Builder::new()
+        .name("metrics-server".to_string())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    stopped_tx.send(BoxedErr::from(error)).ok();
+                    return;
+                }
+            };
+
+            // Rebound after the runtime so that a panic drops the sender first.
+            let stopped_tx = stopped_tx;
+
+            let Err(error) = runtime.block_on(run_metrics_server(addr, manager));
+
+            // The receiver is gone when the service has already exited.
+            stopped_tx.send(error).ok();
+
+            // Dropping the runtime instead would wait without limit for
+            // exports still running on the blocking pool.
+            runtime.shutdown_background();
+        });
+
+    async move {
+        // The thread is detached and reports through the channel.
+        if let Err(error) = spawned {
+            return error.into();
+        }
+
+        // The sender is dropped without a result only when the thread panics.
+        stopped_rx
+            .await
+            .unwrap_or_else(|_| "metrics server thread panicked".into())
+    }
+}
+
+/// Serves metrics until accept keeps failing.
+async fn run_metrics_server(
+    metrics_endpoint: SocketAddr,
     metrics_manager: Arc<MetricsManager>,
-) -> Result<(), BoxedErr> {
+) -> Result<Infallible, BoxedErr> {
     let listener = metrics_endpoint::bind_tcp_listener(metrics_endpoint)
         .await
         .map_err(|e| Box::new(e) as BoxedErr)?;
@@ -662,20 +814,64 @@ pub async fn run_metrics_server(
         "Metrics server listening (paths: /metrics, /telemetry, /livez)"
     );
 
+    Err(Box::new(
+        serve_connections(|| listener.accept(), metrics_manager).await,
+    ))
+}
+
+/// Accepts and serves connections. An accept error is retried after
+/// `ACCEPT_RETRY_DELAY`, and an accepted connection ends the run of failures.
+///
+/// `accept` is a parameter so accept errors can be injected.
+///
+/// Returns only when accept still fails after `ACCEPT_RETRY_LIMIT` retries in
+/// one run.
+async fn serve_connections<F>(
+    mut accept: impl FnMut() -> F,
+    metrics_manager: Arc<MetricsManager>,
+) -> AcceptFailed
+where
+    F: Future<Output = std::io::Result<(TcpStream, SocketAddr)>>,
+{
+    let exports = Arc::new(ExportLimits::new());
+
+    // Retries since the last accepted connection.
+    let mut retries = 0_u32;
+
     loop {
-        let (stream, _) = listener
-            .accept()
-            .await
-            .map_err(|e| Box::new(e) as BoxedErr)?;
+        let stream = match accept().await {
+            Ok((stream, _)) => {
+                retries = 0;
+                stream
+            }
+            Err(error) => {
+                if retries == ACCEPT_RETRY_LIMIT {
+                    return AcceptFailed { source: error };
+                }
+
+                if retries.is_multiple_of(ACCEPT_RETRIES_PER_WARNING) {
+                    tracing::warn!(
+                        %error,
+                        consecutive_failure_count = retries + 1,
+                        "Metrics server accept failed; retrying"
+                    );
+                }
+
+                retries += 1;
+
+                tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+
+                continue;
+            }
+        };
 
         let io = TokioIo::new(stream);
         let metrics_manager = metrics_manager.clone();
+        let exports = exports.clone();
 
         tokio::spawn(async move {
-            let service = service_fn(move |req| {
-                let metrics_manager = metrics_manager.clone();
-                async move { serve_request(req, metrics_manager) }
-            });
+            let service =
+                service_fn(move |req| serve_request(req, metrics_manager.clone(), exports.clone()));
 
             if let Err(e) = http1::Builder::new().serve_connection(io, service).await {
                 tracing::error!(error=?e, "metrics server connection error");
@@ -684,9 +880,10 @@ pub async fn run_metrics_server(
     }
 }
 
-fn serve_request<B>(
+async fn serve_request<B>(
     req: Request<B>,
     metrics_manager: Arc<MetricsManager>,
+    exports: Arc<ExportLimits>,
 ) -> Result<Response<String>, hyper::Error> {
     match req.uri().path() {
         "/livez" => Ok(Response::builder()
@@ -694,14 +891,53 @@ fn serve_request<B>(
             .header(CONTENT_TYPE, "text/plain; charset=utf-8")
             .body("ok".to_string())
             .expect("BUG: Response::builder error")),
-        "/metrics" => serve_prometheus(metrics_manager.export_metrics(), "service metrics"),
-        "/telemetry" => serve_prometheus(metrics_manager.export_telemetry(), "telemetry metrics"),
+        "/metrics" => {
+            serve_export(&exports.metrics, move || metrics_manager.export_metrics()).await
+        }
+        "/telemetry" => {
+            serve_export(&exports.telemetry, move || {
+                metrics_manager.export_telemetry()
+            })
+            .await
+        }
         _ => Ok(Response::builder()
             .status(http::StatusCode::NOT_FOUND)
             .header(CONTENT_TYPE, "text/plain; charset=utf-8")
             .body("not found; use /metrics, /telemetry, or /livez".to_string())
             .expect("BUG: Response::builder error")),
     }
+}
+
+/// Runs one export within `limit` and answers with its exposition, or with
+/// 503 when `EXPORT_LIMIT` exports of this kind are already running.
+///
+/// Gathering walks every collector registry, so it runs on the blocking pool
+/// and leaves the listener thread free to answer `/livez`. The export keeps
+/// its permit until it finishes, even after the client has disconnected.
+async fn serve_export(
+    limit: &ExportLimit,
+    export: impl FnOnce() -> Result<String, HealthError> + Send + 'static,
+) -> Result<Response<String>, hyper::Error> {
+    let export_name = limit.export_name;
+
+    let Some(permit) = limit.try_acquire() else {
+        return Ok(Response::builder()
+            .status(http::StatusCode::SERVICE_UNAVAILABLE)
+            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(format!("too many {export_name} exports in progress"))
+            .expect("BUG: Response::builder error"));
+    };
+
+    let exposition = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+
+        export()
+    })
+    .await
+    .map_err(HealthError::from)
+    .flatten();
+
+    serve_prometheus(exposition, export_name)
 }
 
 fn serve_prometheus(
@@ -751,12 +987,18 @@ pub fn sanitize_unit(unit: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::sync::{Mutex, mpsc};
+    use std::time::Instant;
+
+    use carbide_instrument::testing::{capture_logs, capture_logs_async};
     use carbide_test_support::{Check, check_values};
+    use futures::FutureExt;
 
     use super::*;
 
-    #[test]
-    fn unknown_metrics_route_returns_not_found() {
+    #[tokio::test]
+    async fn unknown_metrics_route_returns_not_found() {
         let request = Request::builder()
             .uri("/definitely-not-a-route")
             .body(())
@@ -765,8 +1007,9 @@ mod tests {
             MetricsManager::new("test").expect("metrics manager should initialize for test"),
         );
 
-        let response =
-            serve_request(request, metrics_manager).expect("request should produce a response");
+        let response = serve_request(request, metrics_manager, Arc::new(ExportLimits::new()))
+            .await
+            .expect("request should produce a response");
 
         assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
         assert_eq!(
@@ -780,6 +1023,264 @@ mod tests {
             response.body(),
             "not found; use /metrics, /telemetry, or /livez",
         );
+    }
+
+    #[tokio::test]
+    async fn livez_answers_while_the_callers_runtime_cannot_run_tasks() {
+        let addr = spawn_server(Arc::new(MetricsManager::new("test").unwrap()));
+
+        // The blocking client never yields, so this single-threaded runtime polls
+        // nothing: only the server's own thread can answer.
+        let response = read_response(send_request(addr, "/livez"));
+
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.ends_with("\r\n\r\nok"), "{response}");
+    }
+
+    #[test]
+    fn livez_and_telemetry_answer_and_another_scrape_is_rejected_while_metrics_exports_are_blocked()
+    {
+        let (manager, entered, release) = blocked_exports();
+        let addr = spawn_server(manager);
+        let mut scrapes = Vec::new();
+
+        // Each scrape has its own connection, as a scrape retry does.
+        for _ in 0..EXPORT_LIMIT {
+            scrapes.push(send_request(addr, "/metrics"));
+            entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+
+        for (path, status) in [
+            ("/livez", "HTTP/1.1 200 OK\r\n"),
+            ("/telemetry", "HTTP/1.1 200 OK\r\n"),
+            ("/metrics", "HTTP/1.1 503 Service Unavailable\r\n"),
+        ] {
+            let response = read_response(send_request(addr, path));
+
+            assert!(response.starts_with(status), "{path}: {response}");
+        }
+
+        drop(release);
+
+        for scrape in scrapes {
+            let response = read_response(scrape);
+
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        }
+    }
+
+    #[test]
+    fn export_rejections_are_logged_at_the_start_of_each_run_and_then_once_per_interval() {
+        const MESSAGE: &str = "Metrics export rejected; export limit reached";
+
+        let exports = ExportLimit::new("service metrics");
+
+        let logs = capture_logs(|| {
+            // The permit granted at the start of the second pass ends the first run.
+            for _ in 0..2 {
+                let permits: Vec<_> = (0..EXPORT_LIMIT)
+                    .map(|_| exports.try_acquire().expect("a permit is free"))
+                    .collect();
+
+                for _ in 0..=EXPORT_REJECTIONS_PER_WARNING {
+                    assert!(exports.try_acquire().is_none());
+                }
+
+                drop(permits);
+            }
+        });
+
+        let warnings: Vec<_> = logs
+            .iter()
+            .filter(|log| log.level == tracing::Level::WARN && log.message == MESSAGE)
+            .map(|log| log.field("consecutive_rejection_count"))
+            .collect();
+
+        // Each run logs its first rejection and the one a full interval later.
+        assert_eq!(warnings, [Some("1"), Some("21"), Some("1"), Some("21")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_failures_stop_the_server_only_after_an_unbroken_run_of_retries() {
+        const MESSAGE: &str = "Metrics server accept failed; retrying";
+
+        let warnings_per_run = ACCEPT_RETRY_LIMIT.div_ceil(ACCEPT_RETRIES_PER_WARNING) as usize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let _client = client.unwrap();
+
+        // Each case accepts the scripted results in order and then fails forever.
+        for (scenario, script, retries, warnings) in [
+            (
+                "every accept fails",
+                Vec::new(),
+                ACCEPT_RETRY_LIMIT,
+                warnings_per_run,
+            ),
+            (
+                "an accepted connection starts a new run",
+                vec![Err(std::io::Error::other("connection aborted")), accepted],
+                ACCEPT_RETRY_LIMIT + 1,
+                warnings_per_run + 1,
+            ),
+        ] {
+            let mut script = script.into_iter();
+            let start = tokio::time::Instant::now();
+
+            // The timeout turns a server that never stops into a failure.
+            let (stopped, logs) =
+                capture_logs_async(tokio::time::timeout(
+                    ACCEPT_RETRY_DELAY * ACCEPT_RETRY_LIMIT * 2,
+                    serve_connections(
+                        || {
+                            std::future::ready(script.next().unwrap_or_else(|| {
+                                Err(std::io::Error::other("too many open files"))
+                            }))
+                        },
+                        Arc::new(MetricsManager::new("test").unwrap()),
+                    ),
+                ))
+                .await;
+
+            let error = stopped.expect(scenario);
+
+            assert_eq!(
+                error.source.to_string(),
+                "too many open files",
+                "{scenario}"
+            );
+            assert_eq!(start.elapsed(), ACCEPT_RETRY_DELAY * retries, "{scenario}");
+
+            assert_eq!(
+                logs.iter()
+                    .filter(|log| log.level == tracing::Level::WARN && log.message == MESSAGE)
+                    .count(),
+                warnings,
+                "{scenario}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_failure_resolves_the_server_future_with_the_error() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+
+        let stopped = spawn_metrics_server(
+            occupied.local_addr().unwrap(),
+            Arc::new(MetricsManager::new("test").unwrap()),
+        );
+
+        let error = tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .expect("the server thread reports that it stopped");
+
+        assert!(is_addr_in_use(&error), "{error}");
+    }
+
+    /// Starts the server on its own thread at a free loopback port and waits
+    /// until the port accepts connections. The server runs until the test
+    /// process exits.
+    fn spawn_server(manager: Arc<MetricsManager>) -> SocketAddr {
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        'port: loop {
+            let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = reservation.local_addr().unwrap();
+
+            drop(reservation);
+
+            let mut stopped = spawn_metrics_server(addr, manager.clone()).boxed();
+
+            loop {
+                // Another socket can take the port before the server binds it.
+                // The pause lets the server report that first, so a connection
+                // to the other socket is not taken for readiness.
+                std::thread::sleep(Duration::from_millis(10));
+
+                match stopped.as_mut().now_or_never() {
+                    None => {}
+                    Some(error) if is_addr_in_use(&error) => continue 'port,
+                    Some(error) => panic!("metrics server stopped before serving: {error}"),
+                }
+
+                if std::net::TcpStream::connect(addr).is_ok() {
+                    return addr;
+                }
+
+                assert!(Instant::now() < deadline, "metrics server did not start");
+            }
+        }
+    }
+
+    /// Collector that blocks a `/metrics` export until the sender of `release` is
+    /// dropped.
+    struct BlockedCollector {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Collector for BlockedCollector {
+        fn desc(&self) -> Vec<&Desc> {
+            Vec::new()
+        }
+
+        fn collect(&self) -> Vec<proto::MetricFamily> {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().ok();
+            Vec::new()
+        }
+    }
+
+    /// Returns a manager whose `/metrics` exports block, a receiver that reports
+    /// each export as it blocks, and the sender whose drop releases them all.
+    fn blocked_exports() -> (Arc<MetricsManager>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, entered_rx) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel();
+        let manager = Arc::new(MetricsManager::new("test").unwrap());
+
+        manager
+            .global_registry()
+            .register(Box::new(BlockedCollector {
+                entered,
+                release: Mutex::new(release),
+            }))
+            .unwrap();
+
+        (manager, entered_rx, release_tx)
+    }
+
+    fn is_addr_in_use(error: &BoxedErr) -> bool {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::AddrInUse)
+    }
+
+    /// Sends a request from a blocking client, which needs no runtime to make
+    /// progress.
+    fn send_request(addr: SocketAddr, path: &str) -> std::net::TcpStream {
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        write!(
+            client,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+
+        client
+    }
+
+    fn read_response(mut client: std::net::TcpStream) -> String {
+        let mut response = String::new();
+
+        client.read_to_string(&mut response).unwrap();
+
+        response
     }
 
     #[test]
