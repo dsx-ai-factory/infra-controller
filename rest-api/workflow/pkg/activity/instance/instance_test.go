@@ -3618,15 +3618,6 @@ func TestManageInstance_UpdateInstancesInDB(t *testing.T) {
 				rows, _, err := dao.GetAll(ctx, nil, filter, cdbp.PageInput{}, nil)
 				require.NoError(t, err)
 				require.Len(t, rows, len(bindings))
-				filter.PartitionMismatch = cutil.GetPtr(true)
-				mismatches, _, err := dao.GetAll(ctx, nil, filter, cdbp.PageInput{}, nil)
-				require.NoError(t, err)
-				if tt.wantStatus == cdbm.NVLinkInterfaceStatusError {
-					require.Len(t, mismatches, 1)
-					assert.Equal(t, bindings[1].ID, mismatches[0].ID)
-				} else {
-					assert.Empty(t, mismatches)
-				}
 				for _, row := range rows {
 					require.True(t, row.DeviceInstance >= 0 && row.DeviceInstance < len(bindings))
 					before := bindings[row.DeviceInstance]

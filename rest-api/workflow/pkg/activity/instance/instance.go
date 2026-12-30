@@ -1304,7 +1304,6 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 						_, updateErr := nvlifcDAO.Update(ctx, nil, cdbm.NVLinkInterfaceUpdateInput{
 							NVLinkInterfaceID: nvlifc.ID,
 							Status:            cwutil.GetPtr(cdbm.NVLinkInterfaceStatusError),
-							PartitionMismatch: true,
 							ExpectedStatus:    cwutil.GetPtr(cdbm.NVLinkInterfaceStatusReady),
 						})
 						if updateErr != nil && updateErr != cdb.ErrDoesNotExist {

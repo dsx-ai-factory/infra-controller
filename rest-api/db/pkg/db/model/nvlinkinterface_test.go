@@ -727,7 +727,6 @@ func TestNVLinkInterfaceSQLDAO_Update(t *testing.T) {
 			got, err := dao.Update(ctx, nil, NVLinkInterfaceUpdateInput{
 				NVLinkInterfaceID: row.ID,
 				Status:            cutil.GetPtr(NVLinkInterfaceStatusError),
-				PartitionMismatch: true,
 				ExpectedStatus:    cutil.GetPtr(NVLinkInterfaceStatusReady),
 			})
 			if tt.wantErr == nil {
@@ -743,10 +742,6 @@ func TestNVLinkInterfaceSQLDAO_Update(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, rows, 1)
 			assert.Equal(t, tt.wantStatus, rows[0].Status)
-			var mismatch bool
-			err = session.DB.QueryRowContext(ctx, "SELECT partition_mismatch FROM nvlink_interface WHERE id = ?", row.ID).Scan(&mismatch)
-			require.NoError(t, err)
-			assert.Equal(t, tt.wantErr == nil, mismatch)
 			assert.Equal(t, tt.softDelete, rows[0].Deleted != nil)
 		})
 	}
