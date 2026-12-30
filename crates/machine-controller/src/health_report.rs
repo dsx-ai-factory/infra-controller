@@ -121,10 +121,10 @@ fn create_manual_dpu_health_report(
         .unwrap_or_default();
     // The stored report can also be the controller's own, from an earlier update or a
     // start that is being retried. Only an operator's text carries over.
-    let message = if AutomaticFirmwareUpdateReference::is_initiator(stored) {
-        String::new()
-    } else if let Some(previous) = ManualDpuReprovisionReference::parse(stored) {
-        previous.message
+    let message = if has_dpu_firmware_update_marker(reports) {
+        ManualDpuReprovisionReference::parse(stored)
+            .map(|previous| previous.message)
+            .unwrap_or_default()
     } else {
         stored.to_string()
     };
@@ -194,28 +194,32 @@ mod tests {
 
     #[test]
     fn manual_dpu_report_keeps_only_the_operators_message() {
-        value_scenarios!(run = |stored: Option<&str>| {
+        const OPERATOR: &str = "admin-cli";
+        value_scenarios!(run = |stored: Option<(&str, &str)>| {
             let mut reports = HealthReportSources::default();
-            if let Some(message) = stored {
-                let hold = create_host_update_health_report(
-                    Some("admin-cli".into()),
-                    message.into(),
-                    false,
-                );
-                reports.merges.insert(hold.source.clone(), hold);
+            if let Some((target, message)) = stored {
+                let report =
+                    create_host_update_health_report(Some(target.into()), message.into(), false);
+                reports.merges.insert(report.source.clone(), report);
             }
             let report = create_manual_dpu_health_report(&reports, "AdminCli".into());
             report.alerts[0].message.clone()
         };
             "the operator's hold" {
-                Some("ticket 12/rack 3") => "ManualDpuReprovision/AdminCli/ticket 12/rack 3".into(),
+                Some((OPERATOR, "ticket 12/rack 3")) =>
+                    "ManualDpuReprovision/AdminCli/ticket 12/rack 3".into(),
+                Some((OPERATOR, "ManualDpuReprovision/change/12")) =>
+                    "ManualDpuReprovision/AdminCli/ManualDpuReprovision/change/12".into(),
+                Some((OPERATOR, "AutomaticDpuFirmwareUpdate/failed on rack 3")) =>
+                    "ManualDpuReprovision/AdminCli/AutomaticDpuFirmwareUpdate/failed on rack 3".into(),
             }
             "no hold under this source" { None => "ManualDpuReprovision/AdminCli/".into(), }
             "a report left by an automatic update" {
-                Some("AutomaticDpuFirmwareUpdate//") => "ManualDpuReprovision/AdminCli/".into(),
+                Some((DPU_FIRMWARE_UPDATE_TARGET, "AutomaticDpuFirmwareUpdate//")) =>
+                    "ManualDpuReprovision/AdminCli/".into(),
             }
             "the controller's own report on a retry" {
-                Some("ManualDpuReprovision/AdminCli/ticket 12/rack 3") =>
+                Some((DPU_FIRMWARE_UPDATE_TARGET, "ManualDpuReprovision/AdminCli/ticket 12/rack 3")) =>
                     "ManualDpuReprovision/AdminCli/ticket 12/rack 3".into(),
             }
         );
