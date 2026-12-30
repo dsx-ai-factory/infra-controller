@@ -209,6 +209,25 @@ pub(crate) fn instance_vf_inventory_source(
     }
 }
 
+/// Rejects conflicting `roce_config` across Interfaces targeting the same DPU on `mh_snapshot`.
+pub(crate) fn validate_instance_roce_config_against_host(
+    network: &InstanceNetworkConfig,
+    mh_snapshot: &ManagedHostStateSnapshot,
+) -> CarbideResult<()> {
+    let primary_dpu_locator = mh_snapshot
+        .host_snapshot
+        .primary_attached_dpu_machine_id()
+        .and_then(|dpu_id| {
+            mh_snapshot
+                .host_snapshot
+                .get_device_locator_for_dpu_id(&dpu_id)
+                .ok()
+        });
+    network
+        .validate_roce_config_dpu_consistency(primary_dpu_locator.as_ref())
+        .map_err(CarbideError::from)
+}
+
 /// Rejects instance VFs that are absent from the effective DPU interface inventory.
 ///
 /// Every DPF profile uses configured intercept topology when present. Topology-free Astra uses its
@@ -2519,6 +2538,7 @@ pub(crate) async fn batch_allocate_instances(
                 .map(|vc| vc.allow_instance_vf)
                 .unwrap_or(true),
         )?;
+        validate_instance_roce_config_against_host(&request.config.network, &mh_snapshot)?;
         validate_instance_vfs_against_effective_dpu_inventory(
             &request.config.network,
             &api.runtime_config,

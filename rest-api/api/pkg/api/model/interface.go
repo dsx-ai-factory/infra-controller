@@ -41,6 +41,8 @@ type APIInterfaceCreateOrUpdateRequest struct {
 	IPAddress *string `json:"ipAddress"`
 	// InlineRoutingProfile narrows VPC routing-profile options for this Interface.
 	InlineRoutingProfile *APIInterfaceInlineRoutingProfile `json:"inlineRoutingProfile"`
+	// RoceConfig carries RoCE runtime QoS parameters (port-scoped on the DPU uplink).
+	RoceConfig *APIInterfaceRoceConfig `json:"roceConfig"`
 	// Device is the device name of the Interface
 	Device *string `json:"device"`
 	// DeviceInstance is the ID of the DeviceInstance
@@ -55,6 +57,111 @@ type APIInterfaceCreateOrUpdateRequest struct {
 type APIInterfaceInlineRoutingProfile struct {
 	// AllowedAnycastPrefixes is the list of CIDR prefixes this interface may announce as anycast.
 	AllowedAnycastPrefixes []string `json:"allowedAnycastPrefixes"`
+}
+
+// APIInterfaceRoceTrustMode is the QoS trust mode for RoCE runtime configuration.
+type APIInterfaceRoceTrustMode string
+
+const (
+	// APIInterfaceRoceTrustModeDscp trusts Differentiated Services Code Point.
+	APIInterfaceRoceTrustModeDscp APIInterfaceRoceTrustMode = "Dscp"
+	// APIInterfaceRoceTrustModePcp trusts Priority Code Point.
+	APIInterfaceRoceTrustModePcp APIInterfaceRoceTrustMode = "Pcp"
+)
+
+// APIInterfaceRoceConfig captures optional RoCE runtime QoS settings applied
+// on the DPU physical uplink. Interfaces that share an uplink must agree.
+type APIInterfaceRoceConfig struct {
+	// TrustMode is how the uplink classifies traffic (Dscp or Pcp).
+	TrustMode *APIInterfaceRoceTrustMode `json:"trustMode"`
+	// PfcPriorities lists IEEE 802.1Q priorities (0-7) with PFC enabled.
+	PfcPriorities []int `json:"pfcPriorities"`
+}
+
+// Validate ensures RoCE runtime fields are within bounds.
+func (rc *APIInterfaceRoceConfig) Validate() error {
+	if rc == nil {
+		return nil
+	}
+	if rc.PfcPriorities == nil {
+		rc.PfcPriorities = []int{}
+	}
+
+	errs := validation.Errors{}
+	if rc.TrustMode != nil {
+		switch *rc.TrustMode {
+		case APIInterfaceRoceTrustModeDscp, APIInterfaceRoceTrustModePcp:
+		default:
+			errs["trustMode"] = fmt.Errorf("invalid trustMode `%s`", *rc.TrustMode)
+		}
+	}
+
+	seen := map[int]struct{}{}
+	for _, priority := range rc.PfcPriorities {
+		if priority < 0 || priority > 7 {
+			errs["pfcPriorities"] = fmt.Errorf("pfcPriorities entry `%d` must be between 0 and 7", priority)
+			break
+		}
+		_, ok := seen[priority]
+		if ok {
+			errs["pfcPriorities"] = fmt.Errorf("pfcPriorities entry `%d` is duplicated", priority)
+			break
+		}
+		seen[priority] = struct{}{}
+	}
+
+	if len(errs) > 0 {
+		return errs
+	}
+	return nil
+}
+
+type rocePortKey struct {
+	trust APIInterfaceRoceTrustMode
+	pfc   [8]int
+}
+
+func (rc *APIInterfaceRoceConfig) portKey() rocePortKey {
+	trust := APIInterfaceRoceTrustModeDscp
+	if rc.TrustMode != nil {
+		trust = *rc.TrustMode
+	}
+	var mask [8]int
+	for _, priority := range rc.PfcPriorities {
+		if priority >= 0 && priority <= 7 {
+			mask[priority] = 1
+		}
+	}
+	return rocePortKey{trust: trust, pfc: mask}
+}
+
+// ToDB converts the API RoCE config into the DB model.
+func (rc *APIInterfaceRoceConfig) ToDB() *cdbm.InterfaceRoceConfig {
+	if rc == nil {
+		return nil
+	}
+	var trustMode *string
+	if rc.TrustMode != nil {
+		trustMode = cutil.GetPtr(string(*rc.TrustMode))
+	}
+	return &cdbm.InterfaceRoceConfig{
+		TrustMode:     trustMode,
+		PfcPriorities: append([]int{}, rc.PfcPriorities...),
+	}
+}
+
+// FromDB populates the API RoCE config from the DB model.
+func (rc *APIInterfaceRoceConfig) FromDB(dbConfig *cdbm.InterfaceRoceConfig) {
+	if rc == nil || dbConfig == nil {
+		return
+	}
+	rc.PfcPriorities = append([]int{}, dbConfig.PfcPriorities...)
+	if dbConfig.TrustMode != nil {
+		mode := APIInterfaceRoceTrustMode(*dbConfig.TrustMode)
+		rc.TrustMode = &mode
+	} else {
+		rc.TrustMode = nil
+	}
 }
 
 // Validate ensures the routing profile contains valid CIDR prefixes.
@@ -147,6 +254,7 @@ func (ifcr *APIInterfaceCreateOrUpdateRequest) Validate() error {
 			validation.When(ifcr.IPAddress != nil, validation.By(validateInterfaceRequestedIpAddressHostBit)),
 		),
 		validation.Field(&ifcr.InlineRoutingProfile),
+		validation.Field(&ifcr.RoceConfig),
 		validation.Field(&ifcr.DeviceInstance,
 			validation.Min(0).Error("deviceInstance must be equal or greater than 0")),
 		validation.Field(&ifcr.VirtualFunctionID,
@@ -328,6 +436,8 @@ type APIInterface struct {
 	RequestedIpAddress *string `json:"requestedIpAddress"`
 	// InlineRoutingProfile contains interface-local routing profile options.
 	InlineRoutingProfile *APIInterfaceInlineRoutingProfile `json:"inlineRoutingProfile"`
+	// RoceConfig contains RoCE runtime QoS parameters for this PF or VF.
+	RoceConfig *APIInterfaceRoceConfig `json:"roceConfig"`
 	// Status is the status of the Interface
 	Status string `json:"status"`
 	// Created is the date and time the entity was created
@@ -355,6 +465,11 @@ func NewAPIInterface(dbis *cdbm.Interface) *APIInterface {
 	if dbis.InlineRoutingProfile != nil {
 		apiInterface.InlineRoutingProfile = &APIInterfaceInlineRoutingProfile{}
 		apiInterface.InlineRoutingProfile.FromDB(dbis.InlineRoutingProfile)
+	}
+
+	if dbis.RoceConfig != nil {
+		apiInterface.RoceConfig = &APIInterfaceRoceConfig{}
+		apiInterface.RoceConfig.FromDB(dbis.RoceConfig)
 	}
 
 	if dbis.Instance != nil {

@@ -213,6 +213,46 @@ func ValidateInterfaces(ifcs *[]APIInterfaceCreateOrUpdateRequest) error {
 		}
 	}
 
+	err := validateRoceConfigPortConsistency(*ifcs)
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// validateRoceConfigPortConsistency rejects differing roceConfig on one DPU.
+func validateRoceConfigPortConsistency(ifcs []APIInterfaceCreateOrUpdateRequest) error {
+	type dpuKey struct {
+		device         string
+		deviceInstance int
+		hasDevice      bool
+	}
+	byDPU := map[dpuKey]rocePortKey{}
+	for _, ifc := range ifcs {
+		if ifc.RoceConfig == nil {
+			continue
+		}
+		var key dpuKey
+		if ifc.IsMultiEthernetInterface() {
+			key = dpuKey{
+				device:         *ifc.Device,
+				deviceInstance: *ifc.DeviceInstance,
+				hasDevice:      true,
+			}
+		}
+		desired := ifc.RoceConfig.portKey()
+		existing, ok := byDPU[key]
+		if ok {
+			if existing != desired {
+				return validation.Errors{
+					"roceConfig": errors.New("interfaces that share a DPU must use the same trustMode and pfcPriorities"),
+				}
+			}
+			continue
+		}
+		byDPU[key] = desired
+	}
 	return nil
 }
 
@@ -1025,6 +1065,7 @@ func BuildInterfacesForCrossTenantAuthorization(interfaces []APIInterfaceCreateO
 			IsPhysical:           ifc.IsPhysical,
 			RequestedIpAddress:   ifc.IPAddress,
 			InlineRoutingProfile: ifc.InlineRoutingProfile.ToDB(),
+			RoceConfig:           ifc.RoceConfig.ToDB(),
 		}
 
 		switch {

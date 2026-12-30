@@ -1,0 +1,98 @@
+suite: roce-qos hostNetwork helper
+templates:
+  - roce-qos-daemonset.yaml
+tests:
+  - it: should run mlnx_qos apply on the host network via chroot into /host
+    set:
+      image:
+        repository: test
+        tag: test
+    asserts:
+      - equal:
+          path: spec.template.spec.hostNetwork
+          value: true
+      - equal:
+          path: spec.template.spec.dnsPolicy
+          value: ClusterFirstWithHostNet
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: nico-roce-qos
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            privileged: true
+            runAsUser: 0
+      - equal:
+          path: spec.template.spec.containers[0].args[0]
+          value: roce-qos-mode
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--socket-path=/var/run/nico/roce-qos/apply.sock"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--host-root=/host"
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: host-root
+            mountPath: /host
+            mountPropagation: HostToContainer
+            readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: host-proc
+            mountPath: /host/proc
+            readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: host-sys
+            mountPath: /host/sys
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: roce-qos-socket
+            mountPath: /var/run/nico/roce-qos
+      - equal:
+          path: metadata.labels["app.kubernetes.io/name"]
+          value: nico-roce-qos
+      - equal:
+          path: metadata.labels["app.kubernetes.io/component"]
+          value: roce-qos
+
+  - it: truncates long fullname prefixes to 63 characters and protects selector labels
+    release:
+      name: release-name-that-pushes-fullname-beyond-fifty-four
+    set:
+      image:
+        repository: test
+        tag: test
+      serviceDaemonSet:
+        labels:
+          app.kubernetes.io/name: dpf-injected-name
+          app.kubernetes.io/instance: dpf-injected-instance
+          app.kubernetes.io/component: dpf-injected-component
+          svc.dpu.nvidia.com/service: nico-dpu-agent
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: "^.{1,63}$"
+      - equal:
+          path: metadata.labels["svc.dpu.nvidia.com/service"]
+          value: nico-dpu-agent
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/name"]
+          value: nico-roce-qos
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/name"]
+          value: nico-roce-qos
+      - equal:
+          path: spec.selector.matchLabels["app.kubernetes.io/component"]
+          value: roce-qos
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/component"]
+          value: roce-qos
+      - equal:
+          path: spec.template.metadata.labels["svc.dpu.nvidia.com/service"]
+          value: nico-dpu-agent

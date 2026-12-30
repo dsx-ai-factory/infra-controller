@@ -71,9 +71,9 @@ use crate::instance::{
     load_extension_services, load_ib_partition_pkeys,
     reject_unsupported_external_validation_binding, requests_implicit_vf_allocation,
     validate_external_boot_option_sets, validate_ib_partition_ownership,
-    validate_instance_extension_services, validate_instance_vfs_against_effective_dpu_inventory,
-    validate_os_definition_usable, validate_spx_partition_ownership,
-    validate_tenant_nic_firmware_preparation,
+    validate_instance_extension_services, validate_instance_roce_config_against_host,
+    validate_instance_vfs_against_effective_dpu_inventory, validate_os_definition_usable,
+    validate_spx_partition_ownership, validate_tenant_nic_firmware_preparation,
 };
 use crate::{CarbideError, CarbideResult};
 
@@ -2106,6 +2106,7 @@ async fn update_instance_network_config(
                 .unwrap_or(true),
         )
         .map_err(CarbideError::from)?;
+    validate_instance_roce_config_against_host(network, mh_snapshot)?;
     validate_instance_vfs_against_effective_dpu_inventory(
         network,
         runtime_config,

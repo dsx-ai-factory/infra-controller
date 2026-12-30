@@ -1,0 +1,118 @@
+{{- /*
+  HostNetwork helper for uplink RoCE QoS (mlnx_qos on p0 and p1). Kept as a
+  separate DaemonSet so the agent pod stays off hostNetwork and avoids host
+  filesystem mounts (DHCP and OTel pattern).
+*/}}
+{{- $daemonName := printf "%s-roce-qos" (include "nico-dpu-agent.fullname" . | trunc 54 | trimSuffix "-") }}
+{{- $daemonSelectorLabels := dict
+  "app.kubernetes.io/name" "nico-roce-qos"
+  "app.kubernetes.io/instance" .Release.Name
+  "app.kubernetes.io/component" "roce-qos"
+}}
+{{- $daemonLabels := omit (.Values.serviceDaemonSet.labels | default dict) "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/component" }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $daemonName }}
+  labels:
+    helm.sh/chart: {{ include "nico-dpu-agent.chart" . }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+    {{- with $daemonLabels }}
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- toYaml $daemonSelectorLabels | nindent 4 }}
+  annotations:
+    {{- with .Values.serviceDaemonSet.annotations }}
+      {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- with .Values.serviceDaemonSet.updateStrategy }}
+  updateStrategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- toYaml $daemonSelectorLabels | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        {{- with .Values.serviceDaemonSet.annotations }}
+          {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- with $daemonLabels }}
+          {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- toYaml $daemonSelectorLabels | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- if not (empty .Values.serviceDaemonSet.nodeSelector) }}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+              {{- toYaml .Values.serviceDaemonSet.nodeSelector | nindent 12 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: nico-roce-qos
+          securityContext:
+            privileged: true
+            runAsUser: 0
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          args:
+            - roce-qos-mode
+            - "--socket-path={{ .Values.roce_qos.socket_path }}"
+            - "--host-root=/host"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.roce_qos.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: RUST_BACKTRACE
+              value: "full"
+            - name: RUST_LIB_BACKTRACE
+              value: "0"
+            - name: RUST_LOG
+              value: "info"
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          volumeMounts:
+            - name: roce-qos-socket
+              mountPath: {{ .Values.roce_qos.socket_dir }}
+            - name: host-root
+              mountPath: /host
+              mountPropagation: HostToContainer
+              readOnly: true
+            - name: host-proc
+              mountPath: /host/proc
+              readOnly: true
+            - name: host-sys
+              mountPath: /host/sys
+      volumes:
+        - name: roce-qos-socket
+          hostPath:
+            path: {{ .Values.roce_qos.socket_dir }}
+            type: DirectoryOrCreate
+        - name: host-root
+          hostPath:
+            path: /
+        - name: host-proc
+          hostPath:
+            path: /proc
+        - name: host-sys
+          hostPath:
+            path: /sys
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

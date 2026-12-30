@@ -580,6 +580,11 @@ func TestBuildInterfacesForCrossTenantAuthorization(t *testing.T) {
 	deviceInstance := 1
 	virtualFunctionID := 2
 	requestedIPAddress := "192.0.2.10"
+	dscp := APIInterfaceRoceTrustModeDscp
+	roceConfig := &APIInterfaceRoceConfig{
+		TrustMode:     &dscp,
+		PfcPriorities: []int{3},
+	}
 	vpc := &cdbm.Vpc{ID: vpcID}
 	vpcPrefix := &cdbm.VpcPrefix{ID: vpcPrefixID, VpcID: vpcID}
 
@@ -593,6 +598,7 @@ func TestBuildInterfacesForCrossTenantAuthorization(t *testing.T) {
 				DeviceInstance:    &deviceInstance,
 				VirtualFunctionID: &virtualFunctionID,
 				IsPhysical:        true,
+				RoceConfig:        roceConfig,
 			},
 			{VpcPrefixID: cutil.GetPtr(vpcPrefixID.String())},
 			{VpcID: cutil.GetPtr(uuid.NewString())},
@@ -611,8 +617,109 @@ func TestBuildInterfacesForCrossTenantAuthorization(t *testing.T) {
 	assert.Equal(t, &deviceInstance, requested[0].DeviceInstance)
 	assert.Equal(t, &virtualFunctionID, requested[0].VirtualFunctionID)
 	assert.True(t, requested[0].IsPhysical)
+	require.NotNil(t, requested[0].RoceConfig)
+	assert.Equal(t, "Dscp", *requested[0].RoceConfig.TrustMode)
+	assert.Equal(t, []int{3}, requested[0].RoceConfig.PfcPriorities)
 	assert.Equal(t, &vpcPrefixID, requested[1].VpcPrefixID)
 	assert.Same(t, vpcPrefix, requested[1].VpcPrefix)
+	assert.Nil(t, requested[1].RoceConfig)
+}
+
+func TestValidateInterfaces(t *testing.T) {
+	dscp := APIInterfaceRoceTrustModeDscp
+	pcp := APIInterfaceRoceTrustModePcp
+	device := "MT43244 BlueField-3 integrated ConnectX-7 network controller"
+
+	tests := []struct {
+		name        string
+		ifcs        []APIInterfaceCreateOrUpdateRequest
+		wantErrText string
+	}{
+		{
+			name: "conflicting roceConfig without device locators is rejected",
+			ifcs: []APIInterfaceCreateOrUpdateRequest{
+				{
+					VpcPrefixID: cutil.GetPtr(uuid.NewString()),
+					IsPhysical:  true,
+					RoceConfig: &APIInterfaceRoceConfig{
+						TrustMode:     &dscp,
+						PfcPriorities: []int{3},
+					},
+				},
+				{
+					VpcPrefixID:       cutil.GetPtr(uuid.NewString()),
+					VirtualFunctionID: cutil.GetPtr(1),
+					RoceConfig: &APIInterfaceRoceConfig{
+						TrustMode:     &pcp,
+						PfcPriorities: []int{3},
+					},
+				},
+			},
+			wantErrText: "interfaces that share a DPU must use the same trustMode and pfcPriorities",
+		},
+		{
+			name: "matching explicit and default DSCP on same DPU succeeds",
+			ifcs: []APIInterfaceCreateOrUpdateRequest{
+				{
+					VpcPrefixID:    cutil.GetPtr(uuid.NewString()),
+					Device:         &device,
+					DeviceInstance: cutil.GetPtr(0),
+					IsPhysical:     true,
+					RoceConfig: &APIInterfaceRoceConfig{
+						TrustMode:     &dscp,
+						PfcPriorities: []int{3},
+					},
+				},
+				{
+					VpcPrefixID:       cutil.GetPtr(uuid.NewString()),
+					Device:            &device,
+					DeviceInstance:    cutil.GetPtr(0),
+					VirtualFunctionID: cutil.GetPtr(1),
+					RoceConfig: &APIInterfaceRoceConfig{
+						PfcPriorities: []int{3},
+					},
+				},
+			},
+		},
+		{
+			name: "distinct DPUs may use different roceConfig settings",
+			ifcs: []APIInterfaceCreateOrUpdateRequest{
+				{
+					VpcPrefixID:    cutil.GetPtr(uuid.NewString()),
+					Device:         &device,
+					DeviceInstance: cutil.GetPtr(0),
+					IsPhysical:     true,
+					RoceConfig: &APIInterfaceRoceConfig{
+						TrustMode:     &dscp,
+						PfcPriorities: []int{3},
+					},
+				},
+				{
+					VpcPrefixID:    cutil.GetPtr(uuid.NewString()),
+					Device:         &device,
+					DeviceInstance: cutil.GetPtr(1),
+					IsPhysical:     true,
+					RoceConfig: &APIInterfaceRoceConfig{
+						TrustMode:     &pcp,
+						PfcPriorities: []int{5},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ifcs := tc.ifcs
+			err := ValidateInterfaces(&ifcs)
+			if tc.wantErrText != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErrText)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestHasNewCrossTenantInterface(t *testing.T) {

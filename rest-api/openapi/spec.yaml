@@ -32160,6 +32160,16 @@ components:
             - $ref: '#/components/schemas/InterfaceInlineRoutingProfile'
             - type: 'null'
           description: Inline interface-local routing profile options. Only valid for VPC-backed interfaces.
+        roceConfig:
+          oneOf:
+            - $ref: '#/components/schemas/InterfaceRoceConfig'
+            - type: 'null'
+          description: |-
+            Optional RoCE runtime QoS settings for this Interface (trust mode
+            and PFC priorities). These are physical-port settings applied on
+            the DPU uplinks (`p0`, plus `p1` when present on the DPU);
+            Interfaces on the same DPU must use the same values. Valid on
+            Subnet, VPC Prefix and VPC selection Interfaces.
         status:
           $ref: '#/components/schemas/InterfaceStatus'
           description: 'Status of the Interface'
@@ -32202,6 +32212,55 @@ components:
           items:
             type: string
             example: 192.0.2.0/24
+    InterfaceRoceTrustMode:
+      title: InterfaceRoceTrustMode
+      type: string
+      description: |-
+        How the DPU physical uplink classifies traffic for RoCE QoS. `Dscp`
+        trusts the IP Differentiated Services field; `Pcp` trusts the VLAN
+        Priority Code Point. Omission or null leaves the stored trust mode
+        unset; apply uses `Dscp` when trust is omitted.
+      enum:
+        - Dscp
+        - Pcp
+    InterfaceRoceConfig:
+      title: InterfaceRoceConfig
+      type: object
+      description: |-
+        Optional RoCE runtime QoS settings for an Instance Interface: trust
+        mode and PFC priorities. These are physical-port settings applied on
+        the DPU uplinks (`p0`, plus `p1` when present on the DPU). Interfaces
+        on the same DPU must use the same values. Distinct from persistent DPU
+        firmware configuration. Allowed on Subnet, VPC Prefix and VPC selection
+        Interfaces (unlike `inlineRoutingProfile`, which Subnet Interfaces
+        reject).
+      examples:
+        - trustMode: Dscp
+          pfcPriorities:
+            - 3
+      properties:
+        trustMode:
+          oneOf:
+            - $ref: '#/components/schemas/InterfaceRoceTrustMode'
+            - type: 'null'
+          description: |-
+            Traffic classification trust mode on the DPU physical uplink.
+            Omission or null leaves the stored trust mode unset when
+            `roceConfig` is present; apply uses `Dscp` when trust is omitted.
+            Specify `Dscp` or `Pcp` to set it explicitly.
+        pfcPriorities:
+          type: array
+          description: |-
+            IEEE 802.1Q priorities (0-7) with priority flow control enabled on
+            the DPU physical uplink. Entries must be unique. An empty list
+            means no PFC priorities.
+          default: []
+          uniqueItems: true
+          items:
+            type: integer
+            minimum: 0
+            maximum: 7
+            example: 3
     InterfaceCreateRequest:
       title: InterfaceCreateRequest
       type: object
@@ -32264,6 +32323,34 @@ components:
             - $ref: '#/components/schemas/InterfaceInlineRoutingProfile'
             - type: 'null'
           description: Inline interface-local routing profile options. It cannot be specified for Subnet-based interfaces.
+        roceConfig:
+          oneOf:
+            - $ref: '#/components/schemas/InterfaceRoceConfig'
+            - type: 'null'
+          description: |-
+            Optional RoCE runtime QoS settings for this Interface. Allowed for
+            Subnet, VPC Prefix and VPC selection Interfaces. When supplying a
+            replacement Interface list, include the configuration to retain it:
+            omission or null removes the stored configuration. An empty object
+            stores an empty configuration and applies DSCP trust with PFC
+            disabled on the DPU uplinks.
+
+            NICo compares desired settings against the live uplink values on
+            `p0` (plus `p1` when present on the DPU) and can acknowledge the
+            network update even if applying or clearing QoS fails. Failures
+            surface a `RoceQos` DPU health alert (`PreventAllocations`) without
+            blocking Instance configuration or release.
+
+            When no Interface on a DPU supplies a configuration, NICo resets
+            uplinks it previously configured back to DSCP trust with PFC
+            disabled. Managed uplinks are recorded on the DPU runtime tmpfs so
+            process or pod restarts preserve cleanup on Instance release, while
+            a full DPU reboot resets both the uplink state and the tmpfs
+            record. DPUs that have not applied `roceConfig` are left untouched.
+
+            Removing one Interface's configuration leaves the DPU uplinks
+            configured if another Interface on that DPU still supplies a
+            configuration. Interfaces on the same DPU must use the same values.
         isPhysical:
           type: boolean
           description: Specifies whether this network should be attached to the Instance over a physical interface.
