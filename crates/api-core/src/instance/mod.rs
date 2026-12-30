@@ -2519,6 +2519,20 @@ pub(crate) async fn batch_allocate_instances(
                 .map(|vc| vc.allow_instance_vf)
                 .unwrap_or(true),
         )?;
+        let primary_dpu_locator = mh_snapshot
+            .host_snapshot
+            .primary_attached_dpu_machine_id()
+            .and_then(|dpu_id| {
+                mh_snapshot
+                    .host_snapshot
+                    .get_device_locator_for_dpu_id(&dpu_id)
+                    .ok()
+            });
+        request
+            .config
+            .network
+            .validate_roce_config_dpu_consistency(primary_dpu_locator.as_ref())
+            .map_err(CarbideError::from)?;
         validate_instance_vfs_against_effective_dpu_inventory(
             &request.config.network,
             &api.runtime_config,

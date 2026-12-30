@@ -519,6 +519,18 @@ impl InstanceNetworkConfig {
         Ok(())
     }
 
+    /// Rejects conflicting `roce_config` across Interfaces that route to the
+    /// same DPU once the host's primary DPU `DeviceLocator` is known.
+    ///
+    /// Legacy Interfaces with `device_locator: None` route to the primary DPU
+    /// alongside Interfaces whose `device_locator` names that DPU explicitly.
+    pub fn validate_roce_config_dpu_consistency(
+        &self,
+        primary_dpu_locator: Option<&DeviceLocator>,
+    ) -> Result<(), ConfigValidationError> {
+        validate_roce_config_port_consistency_with_primary(&self.interfaces, primary_dpu_locator)
+    }
+
     pub fn verify_update_allowed_to(
         &self,
         _new_config: &Self,
@@ -927,30 +939,41 @@ impl InstanceInterfaceRoceConfig {
     }
 }
 
-/// Uplink key for port-scoped RoCE QoS: device locator, or a single default
-/// uplink when locators are absent (typical single-port DPU).
-fn roce_uplink_key(device_locator: Option<&DeviceLocator>) -> String {
-    match device_locator {
+/// DPU key for RoCE QoS consistency: explicit `DeviceLocator`, the host's
+/// primary DPU locator for legacy `None` Interfaces when known, or a fallback
+/// primary-DPU sentinel when validating without a host snapshot.
+fn roce_uplink_key(
+    device_locator: Option<&DeviceLocator>,
+    primary_dpu_locator: Option<&DeviceLocator>,
+) -> String {
+    match device_locator.or(primary_dpu_locator) {
         Some(locator) => locator.to_string(),
         None => "p0".to_string(),
     }
 }
 
-/// Rejects Interfaces that share an uplink but disagree on trust or PFC.
+/// Rejects Interfaces that share a DPU but disagree on trust or PFC.
 fn validate_roce_config_port_consistency(
     interfaces: &[InstanceInterfaceConfig],
+) -> Result<(), ConfigValidationError> {
+    validate_roce_config_port_consistency_with_primary(interfaces, None)
+}
+
+fn validate_roce_config_port_consistency_with_primary(
+    interfaces: &[InstanceInterfaceConfig],
+    primary_dpu_locator: Option<&DeviceLocator>,
 ) -> Result<(), ConfigValidationError> {
     let mut by_uplink: HashMap<String, (InstanceInterfaceRoceTrustMode, [u8; 8])> = HashMap::new();
     for iface in interfaces {
         let Some(roce) = iface.roce_config.as_ref() else {
             continue;
         };
-        let key = roce_uplink_key(iface.device_locator.as_ref());
+        let key = roce_uplink_key(iface.device_locator.as_ref(), primary_dpu_locator);
         let desired = roce.port_key();
         if let Some(existing) = by_uplink.get(&key) {
             if *existing != desired {
                 return Err(ConfigValidationError::InvalidValue(format!(
-                    "roce_config conflict on uplink `{key}`: Interfaces that share a DPU physical port must use the same trustMode and pfcPriorities"
+                    "roce_config conflict on DPU `{key}`: Interfaces that share a DPU must use the same trustMode and pfcPriorities"
                 )));
             }
         } else {
@@ -1222,10 +1245,8 @@ mod tests {
 
     use super::*;
 
-    /// Verifies durable service interfaces require canonical point-to-point prefixes matching their
-    /// registered family so malformed stored links cannot reach allocation or networking.
-    // Distinct regression: PFC priority bounds and uniqueness are enforced at
-    // the model boundary before persistence.
+    // PFC priority bounds and uniqueness are enforced at the model boundary
+    // before persistence.
     #[test]
     fn roce_config_validate_rejects_invalid_pfc_priorities() {
         value_scenarios!(
@@ -1242,7 +1263,7 @@ mod tests {
                     pfc_priorities: vec![3, 3],
                 } => Err(())
             }
-            "valid operator default shape" {
+            "valid operator default" {
                 InstanceInterfaceRoceConfig {
                     trust_mode: None,
                     pfc_priorities: vec![3],
@@ -1255,7 +1276,15 @@ mod tests {
     fn roce_config_port_consistency_rejects_conflicting_uplink_values() {
         let segment_a = NetworkSegmentId::from(uuid::Uuid::new_v4());
         let segment_b = NetworkSegmentId::from(uuid::Uuid::new_v4());
-        let mk = |function_id, segment, roce| InstanceInterfaceConfig {
+        let primary_dpu = DeviceLocator {
+            device: "MT43244 BlueField-3 integrated ConnectX-7 network controller".to_string(),
+            device_instance: 0,
+        };
+        let secondary_dpu = DeviceLocator {
+            device: primary_dpu.device.clone(),
+            device_instance: 1,
+        };
+        let mk = |function_id, segment, device_locator, roce| InstanceInterfaceConfig {
             function_id,
             network_details: Some(NetworkDetails::NetworkSegment(segment)),
             vpc_selection: None,
@@ -1268,72 +1297,158 @@ mod tests {
             interface_prefixes: Default::default(),
             network_segment_gateways: Default::default(),
             host_inband_mac_address: None,
-            device_locator: None,
+            device_locator,
             internal_uuid: uuid::Uuid::new_v4(),
             vpc_id: None,
         };
-        let conflict = InstanceNetworkConfig {
+        let net = |interfaces| InstanceNetworkConfig {
             auto_config: None,
-            interfaces: vec![
-                mk(
-                    InterfaceFunctionId::Physical {},
-                    segment_a,
-                    Some(InstanceInterfaceRoceConfig {
-                        trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
-                        pfc_priorities: vec![3],
-                    }),
-                ),
-                mk(
-                    InterfaceFunctionId::Virtual { id: 1 },
-                    segment_b,
-                    Some(InstanceInterfaceRoceConfig {
-                        trust_mode: Some(InstanceInterfaceRoceTrustMode::Pcp),
-                        pfc_priorities: vec![3],
-                    }),
-                ),
-            ],
+            interfaces,
             service_interfaces: vec![],
             vpc_local_interfaces: vec![],
         };
-        let err = conflict.validate(true).unwrap_err();
-        assert!(
-            err.to_string().contains("roce_config conflict"),
-            "unexpected error: {err}"
-        );
 
-        let agree = InstanceNetworkConfig {
-            auto_config: None,
-            interfaces: vec![
-                mk(
-                    InterfaceFunctionId::Physical {},
-                    segment_a,
-                    Some(InstanceInterfaceRoceConfig {
-                        trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
-                        pfc_priorities: vec![3],
-                    }),
-                ),
-                mk(
-                    InterfaceFunctionId::Virtual { id: 1 },
-                    segment_b,
-                    Some(InstanceInterfaceRoceConfig {
-                        trust_mode: None,
-                        pfc_priorities: vec![3],
-                    }),
-                ),
-            ],
-            service_interfaces: vec![],
-            vpc_local_interfaces: vec![],
-        };
-        // May still fail on missing IP prefixes etc.; only assert conflict is gone.
-        match agree.validate(true) {
-            Ok(()) => {}
-            Err(e) => assert!(
-                !e.to_string().contains("roce_config conflict"),
-                "unexpected roce conflict: {e}"
-            ),
-        }
+        scenarios!(
+            run = |(config, primary): (InstanceNetworkConfig, Option<DeviceLocator>)| {
+                config
+                    .validate_roce_config_dpu_consistency(primary.as_ref())
+                    .map_err(|err| {
+                        assert!(
+                            err.to_string().contains("roce_config conflict"),
+                            "unexpected error: {err}"
+                        );
+                    })
+            };
+            "conflicting trust without locators" {
+                (
+                    net(vec![
+                        mk(
+                            InterfaceFunctionId::Physical {},
+                            segment_a,
+                            None,
+                            Some(InstanceInterfaceRoceConfig {
+                                trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
+                                pfc_priorities: vec![3],
+                            }),
+                        ),
+                        mk(
+                            InterfaceFunctionId::Virtual { id: 1 },
+                            segment_b,
+                            None,
+                            Some(InstanceInterfaceRoceConfig {
+                                trust_mode: Some(InstanceInterfaceRoceTrustMode::Pcp),
+                                pfc_priorities: vec![3],
+                            }),
+                        ),
+                    ]),
+                    None,
+                ) => Fails,
+            }
+            "matching default and explicit DSCP trust without locators" {
+                (
+                    net(vec![
+                        mk(
+                            InterfaceFunctionId::Physical {},
+                            segment_a,
+                            None,
+                            Some(InstanceInterfaceRoceConfig {
+                                trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
+                                pfc_priorities: vec![3],
+                            }),
+                        ),
+                        mk(
+                            InterfaceFunctionId::Virtual { id: 1 },
+                            segment_b,
+                            None,
+                            Some(InstanceInterfaceRoceConfig {
+                                trust_mode: None,
+                                pfc_priorities: vec![3],
+                            }),
+                        ),
+                    ]),
+                    None,
+                ) => Yields(()),
+            }
+            "conflicting omitted locator PF and explicit primary DPU VF" {
+                (
+                    net(vec![
+                        mk(
+                            InterfaceFunctionId::Physical {},
+                            segment_a,
+                            None,
+                            Some(InstanceInterfaceRoceConfig {
+                                trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
+                                pfc_priorities: vec![3],
+                            }),
+                        ),
+                        mk(
+                            InterfaceFunctionId::Virtual { id: 1 },
+                            segment_b,
+                            Some(primary_dpu.clone()),
+                            Some(InstanceInterfaceRoceConfig {
+                                trust_mode: Some(InstanceInterfaceRoceTrustMode::Pcp),
+                                pfc_priorities: vec![4],
+                            }),
+                        ),
+                    ]),
+                    Some(primary_dpu.clone()),
+                ) => Fails,
+            }
+            "matching omitted locator PF and explicit primary DPU VF" {
+                (
+                    net(vec![
+                        mk(
+                            InterfaceFunctionId::Physical {},
+                            segment_a,
+                            None,
+                            Some(InstanceInterfaceRoceConfig {
+                                trust_mode: None,
+                                pfc_priorities: vec![3],
+                            }),
+                        ),
+                        mk(
+                            InterfaceFunctionId::Virtual { id: 1 },
+                            segment_b,
+                            Some(primary_dpu.clone()),
+                            Some(InstanceInterfaceRoceConfig {
+                                trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
+                                pfc_priorities: vec![3],
+                            }),
+                        ),
+                    ]),
+                    Some(primary_dpu.clone()),
+                ) => Yields(()),
+            }
+            "distinct primary and secondary DPUs may carry different settings" {
+                (
+                    net(vec![
+                        mk(
+                            InterfaceFunctionId::Physical {},
+                            segment_a,
+                            None,
+                            Some(InstanceInterfaceRoceConfig {
+                                trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
+                                pfc_priorities: vec![3],
+                            }),
+                        ),
+                        mk(
+                            InterfaceFunctionId::Physical {},
+                            segment_b,
+                            Some(secondary_dpu),
+                            Some(InstanceInterfaceRoceConfig {
+                                trust_mode: Some(InstanceInterfaceRoceTrustMode::Pcp),
+                                pfc_priorities: vec![5],
+                            }),
+                        ),
+                    ]),
+                    Some(primary_dpu),
+                ) => Yields(()),
+            }
+        );
     }
 
+    /// Verifies durable service interfaces require canonical point-to-point prefixes matching their
+    /// registered family so malformed stored links cannot reach allocation or networking.
     #[test]
     fn service_vpc_interface_validates_canonical_link_prefixes() {
         let service_interface = |link_prefix: &str| InstanceServiceInterfaceConfig {

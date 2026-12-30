@@ -1873,7 +1873,7 @@ func (InstanceInterfaceIpFamilyMode) EnumDescriptor() ([]byte, []int) {
 	return file_nico_nico_proto_rawDescGZIP(), []int{29}
 }
 
-// Trust mode for RoCE runtime QoS classification on a NIC PF/VF.
+// Trust mode for RoCE runtime QoS classification on a DPU physical uplink.
 type InstanceInterfaceRoceTrustMode int32
 
 const (
@@ -25719,10 +25719,9 @@ type InstanceInterfaceConfig struct {
 	// narrow prefix-list options that are already allowed by the owning VPC's
 	// routing profile.
 	RoutingProfile *InstanceInterfaceRoutingProfile `protobuf:"bytes,12,opt,name=routing_profile,json=routingProfile,proto3,oneof" json:"routing_profile,omitempty"`
-	// Optional RoCE runtime QoS parameters for this PF or VF. Matches NIC
-	// Configuration Operator `roceOptimized` runtime knobs (PFC / trust / ToS),
-	// not persistent firmware nvconfig. Values are accepted and persisted;
-	// host/DPU on-wire apply is a separate enforcement path.
+	// Optional RoCE runtime QoS parameters for this PF or VF. Trust mode and PFC
+	// priorities apply on the DPU physical uplinks rather than persistent
+	// firmware nvconfig.
 	RoceConfig    *InstanceInterfaceRoceConfig `protobuf:"bytes,14,opt,name=roce_config,json=roceConfig,proto3,oneof" json:"roce_config,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

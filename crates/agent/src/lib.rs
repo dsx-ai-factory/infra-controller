@@ -639,7 +639,7 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
         Some(AgentCommand::SidecarMode) => run_lldp_sidecar().await,
 
         Some(AgentCommand::RoceQosMode(options)) => {
-            roce_qos::run_helper(options.socket_path).await?;
+            roce_qos::run_helper(options.socket_path, options.host_root).await?;
         }
 
         // One-off network monitor check.

@@ -134,6 +134,7 @@ pub(super) fn setup_agent_run_options(
             override_network_virtualization_type: None,
             skip_upgrade_check: false,
             dhcp_grpc_server: None,
+            roce_qos_socket: None,
             fmds_grpc_server: None,
             fmds_connect_timeout_secs: 3,
             hbn_config_mode: crate::command_line::HbnConfigMode::ContainerExec,

@@ -104,6 +104,10 @@ pub struct RoceQosModeOptions {
     /// Unix socket path the helper listens on for agent apply requests.
     #[clap(long, default_value = "/var/run/nico/roce-qos/apply.sock")]
     pub socket_path: PathBuf,
+
+    /// Host root directory to chroot into before invoking mlnx_qos.
+    #[clap(long)]
+    pub host_root: Option<PathBuf>,
 }
 
 #[derive(Parser, Debug)]

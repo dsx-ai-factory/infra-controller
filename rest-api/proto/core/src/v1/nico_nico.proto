@@ -4833,10 +4833,9 @@ message InstanceInterfaceConfig {
   // routing profile.
   optional InstanceInterfaceRoutingProfile routing_profile = 12;
 
-  // Optional RoCE runtime QoS parameters for this PF or VF. Matches NIC
-  // Configuration Operator `roceOptimized` runtime knobs (PFC / trust / ToS),
-  // not persistent firmware nvconfig. Values are accepted and persisted;
-  // host/DPU on-wire apply is a separate enforcement path.
+  // Optional RoCE runtime QoS parameters for this PF or VF. Trust mode and PFC
+  // priorities apply on the DPU physical uplinks rather than persistent
+  // firmware nvconfig.
   optional InstanceInterfaceRoceConfig roce_config = 14;
 }
 
@@ -4889,7 +4888,7 @@ message InstanceInterfaceRoceConfig {
   reserved "tos";
 }
 
-// Trust mode for RoCE runtime QoS classification on a NIC PF/VF.
+// Trust mode for RoCE runtime QoS classification on a DPU physical uplink.
 enum InstanceInterfaceRoceTrustMode {
   INSTANCE_INTERFACE_ROCE_TRUST_MODE_UNSPECIFIED = 0;
   // Differentiated Services Code Point trust (mlnx_qos `--trust dscp`).

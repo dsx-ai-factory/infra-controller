@@ -147,6 +147,26 @@ fn add_post_config_wait_alert(
     }
 }
 
+/// Records the latest RoCE uplink QoS outcome when QoS was applied or cleared
+/// on this DPU. `None` emits nothing on DPUs that have not managed RoCE QoS.
+/// Failures prevent new Instance allocations without blocking Host state
+/// transitions during configuration or release.
+pub(crate) fn record_roce_qos_status(
+    health_report: &mut health_report::HealthReport,
+    status: Option<&Result<(), String>>,
+) {
+    match status {
+        None => {}
+        Some(Ok(())) => passed(health_report, probe_ids::RoceQos.clone(), None),
+        Some(Err(error)) => health_report.alerts.push(make_classified_alert(
+            probe_ids::RoceQos.clone(),
+            None,
+            format!("RoCE QoS update failed: {error}"),
+            vec![health_report::HealthAlertClassification::prevent_allocations()],
+        )),
+    }
+}
+
 /// Is enough of HBN ready so that we can configure it?
 pub(super) fn is_up(health_report: &health_report::HealthReport) -> bool {
     let has_failed_services = health_report
@@ -1159,6 +1179,38 @@ tmpfs           3.4G     0  3.4G   0% /run/user/1002
                 SctlState::Fatal => "FATAL".to_string(),
                 SctlState::Unknown => "UNKNOWN".to_string(),
             }
+        );
+    }
+
+    #[test]
+    fn test_record_roce_qos_status() {
+        let mut idle = health_report::HealthReport::empty("forge-dpu-agent".into());
+        record_roce_qos_status(&mut idle, None);
+        assert!(idle.successes.is_empty());
+        assert!(idle.alerts.is_empty());
+
+        let mut healthy = health_report::HealthReport::empty("forge-dpu-agent".into());
+        record_roce_qos_status(&mut healthy, Some(&Ok(())));
+        assert_eq!(healthy.successes.len(), 1);
+        assert_eq!(healthy.successes[0].id, *probe_ids::RoceQos);
+        assert!(healthy.alerts.is_empty());
+
+        let mut failed_report = health_report::HealthReport::empty("forge-dpu-agent".into());
+        record_roce_qos_status(
+            &mut failed_report,
+            Some(&Err("mlnx_qos -i p1 failed".to_string())),
+        );
+        assert!(failed_report.successes.is_empty());
+        assert_eq!(failed_report.alerts.len(), 1);
+        assert_eq!(failed_report.alerts[0].id, *probe_ids::RoceQos);
+        assert_eq!(
+            failed_report.alerts[0].classifications,
+            vec![health_report::HealthAlertClassification::prevent_allocations()]
+        );
+        assert!(
+            failed_report.alerts[0]
+                .message
+                .contains("mlnx_qos -i p1 failed")
         );
     }
 }

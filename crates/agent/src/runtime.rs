@@ -85,12 +85,13 @@ pub trait AgentPlatform: Send {
 
     async fn ensure_mtu(&mut self) {}
 
-    /// Applies port-scoped RoCE trust/PFC on physical uplinks (`p0`/`p1`).
+    /// Applies or clears RoCE trust and PFC on physical uplinks (`p0`/`p1`).
+    /// Returns `None` when RoCE QoS is inactive on this DPU.
     async fn ensure_roce_qos(
         &mut self,
         _conf: &ManagedHostNetworkConfigResponse,
-    ) -> eyre::Result<()> {
-        Ok(())
+    ) -> Option<eyre::Result<()>> {
+        None
     }
 
     /// Returns whether the required OVS restart has completed.
@@ -174,6 +175,7 @@ pub(super) struct NetworkUpdate {
     pub(super) check_ipv6_unicast: bool,
     pub(super) dhcp_server_update: Option<eyre::Result<()>>,
     pub(super) astra_result: Option<eyre::Result<()>>,
+    pub(super) roce_qos_update: Option<Result<(), String>>,
 }
 
 pub(super) async fn reconcile_network(
@@ -254,11 +256,18 @@ pub(super) async fn reconcile_network(
             if version_recorded {
                 update.applied = true;
                 platform.ensure_mtu().await;
-                // Uplink QoS must not gate OVS restart or Admin network ACK: a
-                // failed clear/apply would otherwise strand release in
-                // WaitingForNetworkReconfig while unrelated dataplane work is ready.
-                if let Err(err) = platform.ensure_roce_qos(conf).await {
-                    tracing::error!(error = format!("{err:#}"), "Applying RoCE uplink QoS");
+                // Uplink QoS must not gate OVS restart or Admin network ACK. A
+                // failed clear or apply surfaces through DPU health so release
+                // never stalls in WaitingForNetworkReconfig.
+                if let Some(result) = platform.ensure_roce_qos(conf).await {
+                    match result {
+                        Ok(()) => update.roce_qos_update = Some(Ok(())),
+                        Err(err) => {
+                            let message = format!("{err:#}");
+                            tracing::error!(error = %message, "Applying RoCE uplink QoS");
+                            update.roce_qos_update = Some(Err(message));
+                        }
+                    }
                 }
                 if platform.restart_ovs(conf, status).await {
                     ack_network_config_update(

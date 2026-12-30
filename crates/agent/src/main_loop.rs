@@ -534,7 +534,7 @@ pub(super) async fn setup_and_run(
         fmds_instance_config_version: FmdsInstanceConfigVersion::default(),
         last_ovs_restart_version: None,
         ovs_restart_retry_backoff: None,
-        last_applied_roce_qos: Default::default(),
+        roce_qos_status: None,
         background_tasks,
         cancel_token: &cancel_token,
         fmds_ipv6_gateway: None,
@@ -624,8 +624,8 @@ struct LinuxAgentPlatform<'a> {
     fmds_instance_config_version: FmdsInstanceConfigVersion,
     last_ovs_restart_version: Option<String>,
     ovs_restart_retry_backoff: Option<OvsRestartRetryBackoff>,
-    /// Last successfully applied RoCE QoS per physical uplink (`p0`/`p1`).
-    last_applied_roce_qos: std::collections::BTreeMap<String, crate::roce_qos::DesiredRoceQos>,
+    /// Latest RoCE uplink QoS apply or clear status for DPU health reporting.
+    roce_qos_status: Option<Result<(), String>>,
     background_tasks: &'a mut JoinSet<()>,
     cancel_token: &'a CancellationToken,
     fmds_ipv6_gateway: Option<Ipv6Network>,
@@ -1268,6 +1268,9 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
             )
             .map(|version| version.version_string());
 
+        if update.applied {
+            self.roce_qos_status = update.roce_qos_update.clone();
+        }
         let tenant_peers = ethernet_virtualization::tenant_peers(conf);
         let min_healthy_links = conf.min_dpu_functioning_links.unwrap_or(2) as usize;
         let mut health_report = match self.nvue_context.as_ref() {
@@ -1302,7 +1305,6 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
                 .await
             }
         };
-
         // Include Astra failures in the DPU health report.
         // The health::is_up() check below saves HBN availability for the next
         // iteration. If that check found HBN unavailable in the previous
@@ -1311,6 +1313,7 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
         if astra_required {
             health::record_astra_update(&mut health_report, update.astra_result.as_ref());
         }
+        health::record_roce_qos_status(&mut health_report, self.roce_qos_status.as_ref());
 
         // Check if HBN is up, this determines whether the next iteration can
         // reconcile network configuration.
@@ -1753,12 +1756,16 @@ impl AgentPlatform for LinuxAgentPlatform<'_> {
     async fn ensure_roce_qos(
         &mut self,
         conf: &ManagedHostNetworkConfigResponse,
-    ) -> eyre::Result<()> {
+    ) -> Option<eyre::Result<()>> {
         if let Some(socket) = self.options.roce_qos_socket.as_ref() {
-            // Containerized path: hostNetwork + OFED tools live in the roce-qos helper.
+            // Containerized path: hostNetwork and OFED tools live in the roce-qos helper.
             crate::roce_qos::ensure_via_socket(conf, socket).await
+        } else if self.options.agent_platform_type.is_dpu_os()
+            && !self.agent_config.machine.is_fake_dpu
+        {
+            crate::roce_qos::ensure_for_network_config(conf).await
         } else {
-            crate::roce_qos::ensure_for_network_config(conf, &mut self.last_applied_roce_qos).await
+            None
         }
     }
 

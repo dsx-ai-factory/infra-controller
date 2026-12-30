@@ -213,14 +213,15 @@ func ValidateInterfaces(ifcs *[]APIInterfaceCreateOrUpdateRequest) error {
 		}
 	}
 
-	if err := validateRoceConfigPortConsistency(*ifcs); err != nil {
+	err := validateRoceConfigPortConsistency(*ifcs)
+	if err != nil {
 		return err
 	}
 
 	return nil
 }
 
-// roceUplinkKey groups Interfaces that share a DPU physical uplink.
+// roceUplinkKey groups Interfaces that share a DPU.
 func roceUplinkKey(ifc APIInterfaceCreateOrUpdateRequest) string {
 	if ifc.Device != nil && ifc.DeviceInstance != nil {
 		return fmt.Sprintf("%s/%d", *ifc.Device, *ifc.DeviceInstance)
@@ -228,7 +229,7 @@ func roceUplinkKey(ifc APIInterfaceCreateOrUpdateRequest) string {
 	return "p0"
 }
 
-// validateRoceConfigPortConsistency rejects differing roceConfig on one uplink.
+// validateRoceConfigPortConsistency rejects differing roceConfig on one DPU.
 func validateRoceConfigPortConsistency(ifcs []APIInterfaceCreateOrUpdateRequest) error {
 	type portKey struct {
 		trust APIInterfaceRoceTrustMode
@@ -244,10 +245,11 @@ func validateRoceConfigPortConsistency(ifcs []APIInterfaceCreateOrUpdateRequest)
 			trust: ifc.RoceConfig.EffectiveTrustMode(),
 			pfc:   ifc.RoceConfig.PfcMask(),
 		}
-		if existing, ok := byUplink[key]; ok {
+		existing, ok := byUplink[key]
+		if ok {
 			if existing != desired {
 				return validation.Errors{
-					"roceConfig": errors.New("Interfaces that share a DPU physical port must use the same trustMode and pfcPriorities"),
+					"roceConfig": errors.New("interfaces that share a DPU must use the same trustMode and pfcPriorities"),
 				}
 			}
 			continue

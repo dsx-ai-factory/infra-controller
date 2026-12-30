@@ -102,7 +102,8 @@ func (rc *APIInterfaceRoceConfig) Validate() error {
 			errs["pfcPriorities"] = fmt.Errorf("pfcPriorities entry `%d` must be between 0 and 7", priority)
 			break
 		}
-		if _, ok := seen[priority]; ok {
+		_, ok := seen[priority]
+		if ok {
 			errs["pfcPriorities"] = fmt.Errorf("pfcPriorities entry `%d` is duplicated", priority)
 			break
 		}
@@ -137,7 +138,7 @@ func (rc *APIInterfaceRoceConfig) PfcMask() [8]int {
 	return mask
 }
 
-// ToDB converts the API RoCE config into the DB model shape.
+// ToDB converts the API RoCE config into the DB model.
 func (rc *APIInterfaceRoceConfig) ToDB() *cdbm.InterfaceRoceConfig {
 	if rc == nil {
 		return nil
@@ -156,7 +157,7 @@ func (rc *APIInterfaceRoceConfig) ToDB() *cdbm.InterfaceRoceConfig {
 	}
 }
 
-// FromDB populates the API RoCE config from the DB model shape.
+// FromDB populates the API RoCE config from the DB model.
 func (rc *APIInterfaceRoceConfig) FromDB(dbConfig *cdbm.InterfaceRoceConfig) {
 	if rc == nil || dbConfig == nil {
 		return
