@@ -243,13 +243,16 @@ GET /redfish/v1/UpdateService/FirmwareInventory/{id}  (for each item)
 ```
 
 Each firmware item that reports a `Version` becomes a firmware event; items
-without one are skipped. The event carries the item's `Name` as `firmware_name`
-and its `Version` as `version`. Only these sinks record it:
+without one are skipped. Only these sinks record it:
 
 - **Tracing sink** (`[sinks.tracing]`) — logs a `Firmware info event` line with
-  `endpoint`, `collector`, `firmware_name`, and `version`.
+  `endpoint`, `collector`, `firmware_name` (the item's `Name`), and `version`.
 - **OTLP sink** (`[sinks.otlp]`) — exports a log record with the body
-  `<firmware_name>: <version>` and the attribute `event.type=firmware`.
+  `<Name>: <Version>` and the single attribute `event.type=firmware`; the record
+  has no `firmware_name` or `version` attribute. Each target queues one pending
+  record per endpoint and `Name`, so when two items on an endpoint share a
+  `Name`, or a newer event arrives before the queue drains, the later event
+  replaces the queued one and only its version is exported.
 
 Both sinks are disabled by default. The Prometheus sink does not export firmware
 versions, so `/telemetry` has no firmware series.
