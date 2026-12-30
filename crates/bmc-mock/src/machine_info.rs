@@ -84,11 +84,10 @@ trait HardwareTypeExt {
 impl HardwareTypeExt for HardwareType {
     fn infiniband_port_count(&self) -> usize {
         match self {
-            HardwareType::WiwynnGB200Nvl => 4,
+            HardwareType::WiwynnGB200Nvl | HardwareType::LenovoGB300Nvl => 4,
             HardwareType::NvidiaDgxH100 => 8,
             HardwareType::DellPowerEdgeR750
             | HardwareType::DellPowerEdgeR760Bf4
-            | HardwareType::LenovoGB300Nvl
             | HardwareType::NvidiaDgxGb300
             | HardwareType::SupermicroGb300Nvl
             | HardwareType::NvidiaDgxVr

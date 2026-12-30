@@ -101,14 +101,20 @@ RESOURCE_OVERRIDES = {
         'scope_fields': ['site_id'],
     },
 
-    # Task rule and DNS domain carry their owning site in the update body,
-    # but the API uses it only to select the site client — the owner never
-    # moves. A change must plan a replacement.
+    # Task rule, DNS domain, and attestation profile carry their owning site
+    # in the update body, but the API uses it only to select the site client —
+    # the owner never moves. A change must plan a replacement.
     'task_rule': {
         'replace_fields': ['site_id'],
     },
     'domain_dns': {
         'replace_fields': ['site_id'],
+    },
+    'attestation_profile': {
+        'replace_fields': ['site_id'],
+    },
+    'attestation_job': {
+        'cursor_list_items': 'jobs',
     },
 
     # Allocation constraint: nested under allocation

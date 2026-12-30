@@ -21,10 +21,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use bmc_explorer::Product;
+use bmc_platform::ServiceRootIdentity;
+use bmc_vendor::DpuModel;
 use carbide_secrets::credentials::Credentials;
 use db::TransactionVending as _;
-use libredfish::model::service_root::RedfishVendor;
 use mac_address::MacAddress;
 use model::expected_entity::{BmcCredentialsData, ExpectedEntity};
 use model::site_explorer::EndpointExplorationError;
@@ -60,8 +60,10 @@ struct BmcPasswordRotationFinished {
     /// The device's stable identity (it keys the vault credential entry).
     #[context]
     bmc_mac_address: MacAddress,
+    /// The vendor the BMC's service root names; absent for an expected power
+    /// shelf, whose root is not read.
     #[context]
-    vendor: RedfishVendor,
+    vendor: Option<String>,
     /// The rotation failure, when there was one; empty on success.
     #[context]
     error: String,
@@ -192,18 +194,6 @@ impl BmcCredentialReconciler {
         })
     }
 
-    /// The factory credentials for the DPU model a service root's `Product`
-    /// names, or the catch-all ones when it names none.
-    async fn get_dpu_factory_default_credentials(&self, product: Option<&str>) -> Credentials {
-        let model = product
-            .map(::bmc_vendor::DpuModel::from_service_root_product)
-            .unwrap_or_default();
-        self.bmc_client
-            .credential_client
-            .get_dpu_factory_default_credentials(model)
-            .await
-    }
-
     async fn set_bmc_root_credentials(
         &self,
         bmc_mac_address: MacAddress,
@@ -291,8 +281,7 @@ impl BmcCredentialReconciler {
         &self,
         bmc_ip_address: SocketAddr,
         bmc_mac_address: MacAddress,
-        vendor: RedfishVendor,
-        product: Option<&str>,
+        root: Option<&ServiceRootIdentity>,
         expected: Option<&ExpectedEntity>,
         sitewide_bmc_password: &SiteWideBmcPassword,
     ) -> Result<Credentials, EndpointExplorationError> {
@@ -302,16 +291,23 @@ impl BmcCredentialReconciler {
             "Site explorer could not find a BMC root credential entry in vault - this is expected if the BMC has never been seen before.",
         );
 
-        // When no expected entity is present and the vendor is a DPU, look up the
-        // per-model factory default from vault (or fall back to the hardcoded default).
-        // Declared before `bmc_cred_data` so it outlives the borrow.
-        let dpu_factory_creds = if expected.is_none() && vendor == RedfishVendor::NvidiaDpu {
-            Some(self.get_dpu_factory_default_credentials(product).await)
-        } else {
-            None
+        let vendor = root.and_then(ServiceRootIdentity::named_vendor);
+        let dpu_model = root
+            .and_then(|root| root.product.as_deref())
+            .and_then(DpuModel::from_service_root_product);
+        // When no expected entity is present and the service root's `Product`
+        // names a BlueField DPU, look up that model's factory default from vault
+        // (or fall back to the hardcoded default). Declared before
+        // `bmc_cred_data` so it outlives the borrow.
+        let dpu_factory_creds = match (expected, dpu_model) {
+            (None, Some(model)) => Some(
+                self.bmc_client
+                    .credential_client
+                    .get_dpu_factory_default_credentials(model)
+                    .await,
+            ),
+            _ => None,
         };
-
-        let is_bf4_dpu = bmc_explorer::is_bf4_product(product.map(Product::new));
 
         let bmc_cred_data = match expected {
             Some(v) => {
@@ -324,29 +320,22 @@ impl BmcCredentialReconciler {
                 v.bmc_credentials_data()
             }
             None => {
-                tracing::info!(%bmc_ip_address, %bmc_mac_address, %vendor, "No expected machine found, could be a BlueField");
-                match vendor {
-                    RedfishVendor::NvidiaDpu => {
-                        // This machine is a DPU. Use the per-model factory default credential
-                        // (looked up above from vault, with hardcoded fallback).
-                        let Credentials::UsernamePassword {
-                            ref username,
-                            ref password,
-                        } = *dpu_factory_creds.as_ref().unwrap();
-                        BmcCredentialsData {
-                            username,
-                            password,
-                            retain_credentials: false,
-                        }
-                    }
-                    _ => {
-                        return Err(EndpointExplorationError::MissingCredentials {
-                            key: "expected_machine".to_owned(),
-                            cause: format!(
-                                "The expected machine credentials do not exist for {vendor} machine {bmc_ip_address}/{bmc_mac_address} "
-                            ),
-                        });
-                    }
+                tracing::info!(%bmc_ip_address, %bmc_mac_address, vendor, "No expected machine found, could be a BlueField");
+                // A DPU uses its model's factory default credential (looked up
+                // above from vault, with hardcoded fallback).
+                let Some(Credentials::UsernamePassword { username, password }) = &dpu_factory_creds
+                else {
+                    return Err(EndpointExplorationError::MissingCredentials {
+                        key: "expected_machine".to_owned(),
+                        cause: format!(
+                            "The expected machine credentials do not exist for machine {bmc_ip_address}/{bmc_mac_address}"
+                        ),
+                    });
+                };
+                BmcCredentialsData {
+                    username,
+                    password,
+                    retain_credentials: false,
                 }
             }
         };
@@ -355,7 +344,7 @@ impl BmcCredentialReconciler {
             && !bmc_cred_data.password.is_empty()
         {
             tracing::info!(
-                %bmc_ip_address, %bmc_mac_address, %vendor,
+                %bmc_ip_address, %bmc_mac_address, vendor,
                 "bmc_retain_credentials is set; skipping BMC password rotation + storing existing credentials"
             );
             let credentials = Credentials::new(bmc_cred_data.username, bmc_cred_data.password);
@@ -390,7 +379,7 @@ impl BmcCredentialReconciler {
             }
         };
 
-        if is_bf4_dpu && !self.dpf_per_dpu_bmc_credentials {
+        if dpu_model == Some(DpuModel::BlueField4) && !self.dpf_per_dpu_bmc_credentials {
             self.rotate_dpu_service_password_from_factory_defaults(
                 bmc_ip_address,
                 bmc_mac_address,
@@ -408,7 +397,7 @@ impl BmcCredentialReconciler {
         &self,
         bmc_ip_address: SocketAddr,
         bmc_mac_address: MacAddress,
-        vendor: RedfishVendor,
+        vendor: Option<&str>,
         cred_data: BmcCredentialsData<'_>,
         sitewide_bmc_password: &SiteWideBmcPassword,
     ) -> Result<Credentials, EndpointExplorationError> {
@@ -425,7 +414,7 @@ impl BmcCredentialReconciler {
             username: cred_data.username.to_string(),
             password: cred_data.password.to_string(),
         };
-        tracing::info!(%bmc_ip_address, %bmc_mac_address, %vendor, "attempting to set the administrative credentials to the site password");
+        tracing::info!(%bmc_ip_address, %bmc_mac_address, vendor, "attempting to set the administrative credentials to the site password");
         let rotation = self
             .bmc_client
             .set_bmc_root_password(
@@ -440,7 +429,7 @@ impl BmcCredentialReconciler {
             outcome: carbide_instrument::Outcome::from(&rotation),
             bmc_ip_address,
             bmc_mac_address,
-            vendor,
+            vendor: vendor.map(str::to_owned),
             error: rotation
                 .as_ref()
                 .err()
@@ -523,26 +512,12 @@ impl BmcCredentialReconciler {
             super::dpf_bmc_credential_recovery::check_exploration_allowed(pool, mac).await?;
         }
 
-        let shelf_credentials = match expected {
-            Some(ExpectedEntity::PowerShelf(shelf)) => Some(Credentials::new(
-                shelf.bmc_username.as_str(),
-                shelf.bmc_password.as_str(),
-            )),
-            _ => None,
-        };
-        let (vendor, product) = self
+        let root = self
             .bmc_client
-            .resolve_redfish_vendor(address, shelf_credentials)
+            .resolve_service_root(address, expected)
             .await?;
-        self.ingest_bmc_credentials(
-            address,
-            mac,
-            vendor,
-            product.as_deref(),
-            expected,
-            sitewide_bmc_password,
-        )
-        .await?;
+        self.ingest_bmc_credentials(address, mac, root.as_ref(), expected, sitewide_bmc_password)
+            .await?;
         Ok(())
     }
 
@@ -631,14 +606,14 @@ mod tests {
                 outcome: Outcome::Ok,
                 bmc_ip_address,
                 bmc_mac_address,
-                vendor: RedfishVendor::Dell,
+                vendor: Some("Dell".to_string()),
                 error: String::new(),
             });
             metrics.instrumentation().emit(BmcPasswordRotationFinished {
                 outcome: Outcome::Error,
                 bmc_ip_address,
                 bmc_mac_address,
-                vendor: RedfishVendor::Dell,
+                vendor: Some("Dell".to_string()),
                 error: "unable to log into the BMC".to_string(),
             });
         });

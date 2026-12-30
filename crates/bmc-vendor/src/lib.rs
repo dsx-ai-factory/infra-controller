@@ -142,18 +142,25 @@ impl From<&str> for DpuModel {
 
 impl DpuModel {
     /// Identify the DPU generation from the Redfish service root `Product` field,
-    /// which BlueField BMCs set to a human-readable model string (e.g. "BlueField-3 DPU").
-    /// Returns `Unknown` for unrecognized strings so callers can fall back gracefully.
-    pub fn from_service_root_product(product: &str) -> Self {
+    /// which BlueField BMCs set to a human-readable model string (e.g. "BlueField-3 DPU")
+    /// or a board name (`Nvidia-BMCMezz` on BlueField-3, `B4240V` on BlueField-4).
+    /// Returns `None` for a product that names no BlueField DPU.
+    pub fn from_service_root_product(product: &str) -> Option<Self> {
         let lower = product.to_lowercase();
         if lower.contains("bluefield-2") || lower.contains("bluefield 2") {
-            DpuModel::BlueField2
-        } else if lower.contains("bluefield-3") || lower.contains("bluefield 3") {
-            DpuModel::BlueField3
-        } else if lower.contains("bluefield-4") || lower.contains("bluefield 4") {
-            DpuModel::BlueField4
+            Some(DpuModel::BlueField2)
+        } else if lower.contains("bluefield-3")
+            || lower.contains("bluefield 3")
+            || lower == "nvidia-bmcmezz"
+        {
+            Some(DpuModel::BlueField3)
+        } else if lower.contains("bluefield-4")
+            || lower.contains("bluefield 4")
+            || lower == "b4240v"
+        {
+            Some(DpuModel::BlueField4)
         } else {
-            DpuModel::Unknown
+            None
         }
     }
 
@@ -425,6 +432,27 @@ mod tests {
             }
             "unrecognized names become Unknown" {
                 "Acme" => BMCVendor::Unknown,
+            }
+        );
+    }
+
+    #[test]
+    fn dpu_model_follows_the_service_root_product() {
+        value_scenarios!(DpuModel::from_service_root_product:
+            "model names" {
+                "BlueField-2 DPU" => Some(DpuModel::BlueField2),
+                "BlueField-3 DPU" => Some(DpuModel::BlueField3),
+                "BlueField-4" => Some(DpuModel::BlueField4),
+            }
+
+            "board names" {
+                "Nvidia-BMCMezz" => Some(DpuModel::BlueField3),
+                "B4240V" => Some(DpuModel::BlueField4),
+            }
+
+            "products that name no DPU" {
+                "GB200 NVL" => None,
+                "P3809" => None,
             }
         );
     }

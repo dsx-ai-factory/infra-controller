@@ -9,6 +9,17 @@ the auto-generated resource config.
 """
 
 RESOURCE_OVERRIDES = {
+    # The attestation reads return a report or one cursor page as an object.
+    'attestation_coverage': {'list_is_object': True},
+    'attestation_job': {'list_is_object': True},
+    'attestation_status': {'list_is_object': True},
+    'machine_attestation_status': {'list_is_object': True},
+
+    'attestation_profile': {
+        # Acknowledgment controls a write but is never stored on a profile.
+        'patch_control_fields': ['acknowledge_fallback_impact'],
+    },
+
     # Machine: update/delete only (no create; machines are discovered)
     'machine': {
         'no_create': True,

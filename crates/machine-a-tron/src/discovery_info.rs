@@ -340,7 +340,7 @@ fn wiwynn_gb200(host: &HostMachineInfo) -> DiscoveryInfo {
                 Some("MT43244 BlueField-3 integrated ConnectX-7 network controller"),
             ),
         ],
-        infiniband_interfaces: gb200_infiniband_interfaces(host),
+        infiniband_interfaces: gb_infiniband_interfaces(host, GbNic::ConnectX7),
         cpu_info: vec![CpuInfo {
             model: "Neoverse-V2".into(),
             vendor: "ARM".into(),
@@ -400,6 +400,7 @@ fn lenovo_gb300(host: &HostMachineInfo) -> DiscoveryInfo {
 
     DiscoveryInfo {
         network_interfaces: lenovo_network_interfaces(host),
+        infiniband_interfaces: gb_infiniband_interfaces(host, GbNic::ConnectX8),
         cpu_info: vec![CpuInfo {
             model: "Neoverse-V2".into(),
             vendor: "ARM".into(),
@@ -816,32 +817,64 @@ fn gb300_gpus(host: &HostMachineInfo) -> Vec<Gpu> {
         .collect()
 }
 
-fn gb200_infiniband_interfaces(host: &HostMachineInfo) -> Vec<InfinibandInterface> {
+enum GbNic {
+    ConnectX7,
+    ConnectX8,
+}
+
+impl GbNic {
+    fn pci_properties(
+        &self,
+        domain: u16,
+        function: u8,
+        numa_node: i32,
+        interface: &str,
+    ) -> PciDeviceProperties {
+        // Preserve the GB200 fixture's short hex path and decimal slot domains.
+        let (device, path_domain, slot) = match self {
+            Self::ConnectX7 => (
+                "MT2910 Family [ConnectX-7]",
+                format!("{domain:02x}"),
+                format!("{domain}:03:00.{function}"),
+            ),
+            Self::ConnectX8 => (
+                "CX8 Family [ConnectX-8]",
+                format!("{domain:04x}"),
+                format!("{domain:04x}:03:00.{function}"),
+            ),
+        };
+        PciDeviceProperties {
+            vendor: "Mellanox Technologies".into(),
+            device: device.into(),
+            path: format!(
+                "/devices/pci{path_domain}:00/{path_domain}:00:00.0/{path_domain}:01:00.0/{path_domain}:02:00.0/{path_domain}:03:00.{function}/{interface}"
+            ),
+            numa_node,
+            description: Some(device.into()),
+            slot: Some(slot),
+            device_id: None,
+        }
+    }
+}
+
+/// Both NVL72 trays expose one IB port per adapter. The simulated scout and
+/// the UFM inventory use the same GUIDs in PCI domain order.
+fn gb_infiniband_interfaces(host: &HostMachineInfo, nic: GbNic) -> Vec<InfinibandInterface> {
     let guids: [Guid; 4] = host
         .infiniband_port_guids()
         .try_into()
-        .expect("GB200 has four InfiniBand interfaces");
+        .expect("NVL72 compute trays have four InfiniBand interfaces");
     [(0x0000, 0), (0x0002, 0), (0x0010, 1), (0x0012, 1)]
         .into_iter()
         .zip(guids)
         .map(|((domain, numa_node), guid)| {
-            let device_name = if domain == 0 {
-                "ibp3s0".to_string()
+            let interface = if domain == 0 {
+                "infiniband/ibp3s0".to_string()
             } else {
-                format!("ibP{domain}p3s0")
+                format!("infiniband/ibP{domain}p3s0")
             };
             InfinibandInterface {
-                pci_properties: Some(PciDeviceProperties {
-                    vendor: "Mellanox Technologies".into(),
-                    device: "MT2910 Family [ConnectX-7]".into(),
-                    path: format!(
-                        "/devices/pci{domain:02x}:00/{domain:02x}:00:00.0/{domain:02x}:01:00.0/{domain:02x}:02:00.0/{domain:02x}:03:00.0/infiniband/{device_name}"
-                    ),
-                    numa_node,
-                    description: Some("MT2910 Family [ConnectX-7]".into()),
-                    slot: Some(format!("{domain}:03:00.0")),
-                    device_id: None,
-                }),
+                pci_properties: Some(nic.pci_properties(domain, 0, numa_node, &interface)),
                 guid: guid.to_string(),
             }
         })
@@ -902,23 +935,16 @@ fn cx8_network_interface(
     function: u8,
     numa_node: i32,
 ) -> NetworkInterface {
-    let device_name = if domain == 0 {
-        format!("enp3s0f{function}np{function}")
+    let interface = if domain == 0 {
+        format!("net/enp3s0f{function}np{function}")
     } else {
-        format!("enP{domain}p3s0f{function}np{function}")
+        format!("net/enP{domain}p3s0f{function}np{function}")
     };
-    let path = format!(
-        "/devices/pci{domain:04x}:00/{domain:04x}:00:00.0/{domain:04x}:01:00.0/{domain:04x}:02:00.0/{domain:04x}:03:00.{function}/net/{device_name}"
-    );
-    let slot = format!("{domain:04x}:03:00.{function}");
-    network_interface(
-        mac_address,
-        "Mellanox Technologies",
-        "CX8 Family [ConnectX-8]",
-        &path,
-        &slot,
-        numa_node,
-    )
+    let pci = GbNic::ConnectX8.pci_properties(domain, function, numa_node, &interface);
+    NetworkInterface {
+        mac_address: mac_address.to_string(),
+        pci_properties: Some(pci),
+    }
 }
 
 fn dgx_h100_infiniband_interfaces(host: &HostMachineInfo) -> Vec<InfinibandInterface> {
@@ -1086,6 +1112,19 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1]
         );
+        let ib = &discovery.infiniband_interfaces;
+        assert_eq!(ib.len(), 4);
+        for ((port, guid), index) in ib
+            .iter()
+            .zip(host.infiniband_port_guids())
+            .zip([0, 4, 7, 9])
+        {
+            assert_eq!(port.guid, guid.to_string());
+            let pci = port.pci_properties.as_ref().expect("IB PCI properties");
+            assert_eq!(pci.device, "CX8 Family [ConnectX-8]");
+            assert_eq!(pci.slot, pci_properties[index].slot);
+            assert_eq!(pci.numa_node, pci_properties[index].numa_node);
+        }
         assert_eq!(discovery.cpu_info[0].model, "Neoverse-V2");
         assert_eq!(discovery.machine_type, "aarch64");
         assert_eq!(discovery.block_devices.len(), 5);
@@ -1213,6 +1252,45 @@ mod tests {
         for platform in platforms {
             for_machine(&host_for_platform(platform));
         }
+    }
+
+    #[test]
+    fn nvl72_ib_ports_keep_platform_pci_format() {
+        check_values(
+            [
+                Check {
+                    scenario: "Wiwynn GB200",
+                    input: HardwareType::WiwynnGB200Nvl,
+                    expect: (
+                        "16:03:00.0".into(),
+                        "/devices/pci10:00/10:00:00.0/10:01:00.0/10:02:00.0/\
+                         10:03:00.0/infiniband/ibP16p3s0"
+                            .into(),
+                    ),
+                },
+                Check {
+                    scenario: "Lenovo GB300",
+                    input: HardwareType::LenovoGB300Nvl,
+                    expect: (
+                        "0010:03:00.0".into(),
+                        "/devices/pci0010:00/0010:00:00.0/0010:01:00.0/0010:02:00.0/\
+                         0010:03:00.0/infiniband/ibP16p3s0"
+                            .into(),
+                    ),
+                },
+            ],
+            |platform| {
+                let discovery = for_machine(&host_for_platform(platform));
+                // Domain 0x10 distinguishes decimal, short hex and padded hex.
+                let pci = discovery
+                    .infiniband_interfaces
+                    .into_iter()
+                    .nth(2)
+                    .and_then(|port| port.pci_properties)
+                    .expect("IB PCI properties");
+                (pci.slot.expect("PCI slot"), pci.path)
+            },
+        );
     }
 
     #[test]
