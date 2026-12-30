@@ -5857,6 +5857,17 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	assert.NotNil(t, testInstanceBuildInstanceInterface(t, dbSession, instUpdateRebootFull.ID, nil, &vpcPrefixPrimaryFull.ID, nil, cdbm.InterfaceStatusReady))
 	assert.NotNil(t, testInstanceBuildInstanceInterface(t, dbSession, instUpdatePartial.ID, nil, &vpcPrefixPrimaryPartial.ID, nil, cdbm.InterfaceStatusReady))
 
+	// Instances whose only Interface references a VPC that has since been deleted,
+	// so NSG propagation details cannot find any VPC for the Instance.
+	vpcPrimaryMissing, vpcSecondaryMissing, _, vpcPrefixSecondaryMissing := buildNsgPropagationMultiVpcPair("test-update-vpc-primary-missing", "test-update-vpc-secondary-missing", "test-update-vpcprefix-missing-primary", "test-update-vpcprefix-missing-secondary", "192.181.0.0", "192.182.0.0")
+	instUpdateMissingVpc := testInstanceBuildInstance(t, dbSession, "test-instance-update-vpc-missing", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpcPrimaryMissing.ID, cutil.GetPtr(mc7.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
+	assert.NotNil(t, instUpdateMissingVpc)
+	instRebootMissingVpc := testInstanceBuildInstance(t, dbSession, "test-instance-reboot-vpc-missing", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpcPrimaryMissing.ID, cutil.GetPtr(mc7.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
+	assert.NotNil(t, instRebootMissingVpc)
+	assert.NotNil(t, testInstanceBuildInstanceInterface(t, dbSession, instUpdateMissingVpc.ID, nil, &vpcPrefixSecondaryMissing.ID, nil, cdbm.InterfaceStatusReady))
+	assert.NotNil(t, testInstanceBuildInstanceInterface(t, dbSession, instRebootMissingVpc.ID, nil, &vpcPrefixSecondaryMissing.ID, nil, cdbm.InterfaceStatusReady))
+	require.NoError(t, cdbm.NewVpcDAO(dbSession).DeleteByID(ctx, nil, vpcSecondaryMissing.ID))
+
 	nsgTenant1Site3 := testBuildNetworkSecurityGroup(t, dbSession, "test-nsg-4", tn1, st3, cdbm.NetworkSecurityGroupStatusReady)
 	assert.NotNil(t, nsgTenant1Site3)
 
@@ -6387,6 +6398,8 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 		respUserDataContains                  *string
 		respUserData                          *string
 		respMessage                           *string
+		// respOnlyAPIError asserts that respMessage is the body's only JSON value.
+		respOnlyAPIError                      bool
 		expectedDesdIDs                       []string
 		expectedSecondaryVpcIDs               []string
 		expectedNetworkSecurityGroupInherited *bool
@@ -9287,6 +9300,52 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name: "test Instance update API endpoint when NSG propagation details find no VPC - renders only the error response",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					Name:       cutil.GetPtr("test-instance-update-vpc-missing-renamed"),
+					IpxeScript: os2.IpxeScript,
+				},
+				reqInstance:           instUpdateMissingVpc.ID.String(),
+				cleanInstanceToStatus: instUpdateMissingVpc.Status,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusInternalServerError,
+				respMessage:           cutil.GetPtr("Failed to find any VPC for Instance based on Interfaces"),
+				respOnlyAPIError:      true,
+			},
+			wantErr: false,
+		},
+		{
+			name: "test Instance reboot API endpoint when NSG propagation details find no VPC - renders only the error response",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				scp:       scp,
+				cfg:       cfg,
+			},
+			args: args{
+				reqData: &model.APIInstanceUpdateRequest{
+					TriggerReboot:        cutil.GetPtr(true),
+					RebootWithCustomIpxe: cutil.GetPtr(true),
+				},
+				reqInstance:           instRebootMissingVpc.ID.String(),
+				cleanInstanceToStatus: instRebootMissingVpc.Status,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusInternalServerError,
+				respMessage:           cutil.GetPtr("Failed to find any VPC for Instance based on Interfaces"),
+				respOnlyAPIError:      true,
+			},
+			wantErr: false,
+		},
+		{
 			name: "test Instance update API endpoint failed when requested secondary VPCs do not match interface VPCs",
 			fields: fields{
 				dbSession: dbSession,
@@ -10486,6 +10545,9 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			require.Equal(t, tt.args.respCode, rec.Code)
 			if tt.args.respMessage != nil {
 				assert.Contains(t, rec.Body.String(), *tt.args.respMessage)
+				if tt.args.respOnlyAPIError {
+					assertSingleAPIErrorResponse(t, ec, rec, tt.args.respCode, *tt.args.respMessage)
+				}
 			}
 			if tt.args.afterHandle != nil {
 				tt.args.afterHandle(t)
