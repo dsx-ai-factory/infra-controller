@@ -423,7 +423,7 @@ paths:
 
         `enabled` is returned `true` when:
         - Custom JWT issuer auth is configured and `isServiceAccount` is `true` in claim mapping for the org in request
-        - Keycloak auth is configured with `keycloak.serviceAccount` set to `true`, the token is a client credentials token, `keycloak.serviceAccountOrgs` lists the org in request, and the token carries roles in that org with both the `PROVIDER_ADMIN` and `TENANT_ADMIN` suffix
+        - Keycloak auth is configured with `keycloak.serviceAccount` set to `true`, the token is a client credentials token, `keycloak.serviceAccountOrgs` lists the org in request and the token carries roles in that org with both the `PROVIDER_ADMIN` and `TENANT_ADMIN` suffix
       parameters: []
       tags:
         - Service Account

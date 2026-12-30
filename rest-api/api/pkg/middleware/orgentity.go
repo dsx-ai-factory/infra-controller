@@ -37,16 +37,21 @@ type orgEntityContextKey string
 
 const orgEntityKey orgEntityContextKey = "orgEntity"
 
+type pendingTenantCreate struct {
+	run       temporalClient.WorkflowRun
+	startedAt time.Time
+}
+
 // OrgEntity carries the org's Infrastructure Provider and Tenant resolved for the request user's roles.
 // InfrastructureProvider is set for Provider Admins and Viewers, Tenant for Tenant Admins.
 type OrgEntity struct {
 	InfrastructureProvider *cdbm.InfrastructureProvider
 	Tenant                 *cdbm.Tenant
 	IsServiceAccount       bool
+	pendingTenantCreates   *sync.Map
 }
 
-// WithOrgEntity returns a copy of ctx that carries oe.
-func WithOrgEntity(ctx context.Context, oe *OrgEntity) context.Context {
+func withOrgEntity(ctx context.Context, oe *OrgEntity) context.Context {
 	return context.WithValue(ctx, orgEntityKey, oe)
 }
 
@@ -87,7 +92,7 @@ func OrgEntityMiddleware(dbSession *cdb.Session, scp *sc.ClientPool) echo.Middle
 			wantTenant := authz.ValidateUserRoles(user, org, nil, authz.TenantAdminRole)
 			isServiceAccount := cauth.GetIsServiceAccountFromContext(c) && wantProvider && wantTenant
 			if !wantProvider && !wantTenant {
-				c.SetRequest(c.Request().WithContext(WithOrgEntity(c.Request().Context(), &OrgEntity{})))
+				c.SetRequest(c.Request().WithContext(withOrgEntity(c.Request().Context(), &OrgEntity{})))
 				return next(c)
 			}
 
@@ -130,6 +135,9 @@ func OrgEntityMiddleware(dbSession *cdb.Session, scp *sc.ClientPool) echo.Middle
 					if prev != nil {
 						*merged = *prev
 					}
+					if merged.pendingTenantCreates == nil {
+						merged.pendingTenantCreates = &sync.Map{}
+					}
 					if resolved.InfrastructureProvider != nil {
 						merged.InfrastructureProvider = resolved.InfrastructureProvider
 					}
@@ -138,6 +146,12 @@ func OrgEntityMiddleware(dbSession *cdb.Session, scp *sc.ClientPool) echo.Middle
 					}
 					if resolved.IsServiceAccount {
 						merged.IsServiceAccount = true
+					}
+					if resolved.pendingTenantCreates != nil {
+						resolved.pendingTenantCreates.Range(func(k, v any) bool {
+							merged.pendingTenantCreates.Store(k, v)
+							return true
+						})
 					}
 					cache[org] = merged
 					return merged, nil
@@ -158,9 +172,10 @@ func OrgEntityMiddleware(dbSession *cdb.Session, scp *sc.ClientPool) echo.Middle
 			if wantTenant && cached.Tenant != nil {
 				tn := *cached.Tenant
 				oe.Tenant = &tn
+				oe.pendingTenantCreates = cached.pendingTenantCreates
 			}
 
-			c.SetRequest(c.Request().WithContext(WithOrgEntity(c.Request().Context(), oe)))
+			c.SetRequest(c.Request().WithContext(withOrgEntity(c.Request().Context(), oe)))
 			return next(c)
 		}
 	}
@@ -298,7 +313,8 @@ func syncOrgEntities(
 		logger.Info().Bool("Service Account", isServiceAccount).Msg("created or updated org's Infrastructure Provider/Tenant")
 	}
 	if serviceAccountRepaired {
-		err = EnsurePrivilegedTenantSites(ctx, dbSession, scp, logger, resolved.Tenant, createdBy)
+		resolved.pendingTenantCreates = &sync.Map{}
+		err = EnsurePrivilegedTenantSites(withOrgEntity(ctx, resolved), dbSession, scp, logger, resolved.Tenant, createdBy)
 		if err != nil {
 			logger.Warn().Err(err).Msg("failed to ensure privileged Tenant/Site associations")
 		}
@@ -392,6 +408,26 @@ func EnsurePrivilegedTenantSites(ctx context.Context, dbSession *cdb.Session, sc
 	if err != nil || len(siteIDs) == 0 {
 		return err
 	}
+	oe := GetOrgEntity(ctx)
+	if len(onlySiteIDs) > 0 && oe != nil && oe.pendingTenantCreates != nil {
+		for _, siteID := range siteIDs {
+			v, ok := oe.pendingTenantCreates.Load(siteID)
+			if !ok {
+				continue
+			}
+			p := v.(pendingTenantCreate)
+			if time.Since(p.startedAt) < cutil.WorkflowContextTimeout {
+				wctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+				_ = p.run.Get(wctx, nil)
+				if wctx.Err() == nil {
+					oe.pendingTenantCreates.Delete(siteID)
+				}
+				cancel()
+			} else {
+				oe.pendingTenantCreates.Delete(siteID)
+			}
+		}
+	}
 	tsDAO := cdbm.NewTenantSiteDAO(dbSession)
 	tenantSites, _, err := tsDAO.GetAll(ctx, nil, cdbm.TenantSiteFilterInput{
 		TenantIDs: []uuid.UUID{tenant.ID}, SiteIDs: siteIDs,
@@ -456,11 +492,15 @@ func EnsurePrivilegedTenantSites(ctx context.Context, dbSession *cdb.Session, sc
 		if err != nil {
 			logger.Error().Err(err).Str("Site ID", site.ID.String()).Str("Tenant ID", tenant.ID.String()).Msg("failed to trigger Tenant creation; inventory reconciliation will retry")
 		}
-		if we != nil && len(onlySiteIDs) > 0 {
-			wctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
-			// Core reports a Tenant that is still missing, waiting only avoids racing its creation.
-			_ = we.Get(wctx, nil)
-			cancel()
+		if we != nil {
+			if len(onlySiteIDs) > 0 {
+				wctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+				// Core reports a Tenant that is still missing, waiting only avoids racing its creation.
+				_ = we.Get(wctx, nil)
+				cancel()
+			} else if oe != nil && oe.pendingTenantCreates != nil {
+				oe.pendingTenantCreates.Store(site.ID, pendingTenantCreate{run: we, startedAt: time.Now()})
+			}
 		}
 	}
 	return errors.Join(errs...)

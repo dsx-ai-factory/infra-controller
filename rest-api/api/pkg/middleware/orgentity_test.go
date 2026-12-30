@@ -318,11 +318,16 @@ func TestOrgEntityMiddleware(t *testing.T) {
 			}
 			scp := sc.NewClientPool(nil)
 			siteClients := map[string]*tmocks.Client{}
+			siteRuns := map[string]*tmocks.WorkflowRun{}
+			siteByName := map[string]*cdbm.Site{}
 			for _, site := range sites {
 				stc := &tmocks.Client{}
-				stc.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateTenant", mock.Anything).Return(&tmocks.WorkflowRun{}, nil).Maybe()
+				wrun := &tmocks.WorkflowRun{}
+				stc.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateTenant", mock.Anything).Return(wrun, nil).Maybe()
 				scp.IDClientMap[site.ID.String()] = stc
 				siteClients[site.Name] = stc
+				siteRuns[site.Name] = wrun
+				siteByName[site.Name] = site
 			}
 
 			orgParam := tt.orgParam
@@ -406,6 +411,12 @@ func TestOrgEntityMiddleware(t *testing.T) {
 					}
 				}
 				stc.AssertNumberOfCalls(t, "ExecuteWorkflow", wantCalls)
+				if wantCalls == 1 && oe != nil && oe.Tenant != nil {
+					wrun := siteRuns[name]
+					wrun.On("Get", mock.Anything, nil).Return(nil).Once()
+					require.NoError(t, EnsurePrivilegedTenantSites(withOrgEntity(ctx, oe), dbSession, scp, zerolog.Nop(), oe.Tenant, user.ID, siteByName[name].ID))
+					wrun.AssertExpectations(t)
+				}
 			}
 			if tt.check != nil {
 				tt.check(t, tt.org, oe)
@@ -423,8 +434,9 @@ func TestEnsurePrivilegedTenantSites(t *testing.T) {
 	tsDAO := cdbm.NewTenantSiteDAO(dbSession)
 
 	tests := []struct {
-		name      string
-		onlyFirst bool
+		name           string
+		onlyFirst      bool
+		primeAsyncInit bool
 	}{
 		{
 			name: "creates missing associations on Registered Sites without altering existing ones",
@@ -432,6 +444,11 @@ func TestEnsurePrivilegedTenantSites(t *testing.T) {
 		{
 			name:      "provisions only requested Sites and awaits CreateTenant when onlySiteIDs are given",
 			onlyFirst: true,
+		},
+		{
+			name:           "awaits CreateTenant started asynchronously on the same pod when onlySiteIDs are given",
+			onlyFirst:      true,
+			primeAsyncInit: true,
 		},
 	}
 
@@ -467,16 +484,27 @@ func TestEnsurePrivilegedTenantSites(t *testing.T) {
 			wrun := &tmocks.WorkflowRun{}
 			if tt.onlyFirst {
 				wrun.On("Get", mock.Anything, nil).Return(nil).Once()
-			} else {
+			}
+			if !tt.onlyFirst || tt.primeAsyncInit {
 				otherStc.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateTenant", tenant.ToCreateRequestProto()).Return(&tmocks.WorkflowRun{}, nil).Once()
 			}
 			stc.On("ExecuteWorkflow", mock.Anything, mock.Anything, "CreateTenant", tenant.ToCreateRequestProto()).Return(wrun, nil).Once()
+
+			reqCtx := withOrgEntity(ctx, &OrgEntity{Tenant: tenant, pendingTenantCreates: &sync.Map{}})
+			if tt.primeAsyncInit {
+				require.NoError(t, EnsurePrivilegedTenantSites(reqCtx, dbSession, scp, zerolog.Nop(), tenant, user.ID))
+				wrun.AssertNotCalled(t, "Get", mock.Anything, nil)
+			}
 
 			var onlySiteIDs []uuid.UUID
 			if tt.onlyFirst {
 				onlySiteIDs = []uuid.UUID{registered.ID}
 			}
-			require.NoError(t, EnsurePrivilegedTenantSites(ctx, dbSession, scp, zerolog.Nop(), tenant, user.ID, onlySiteIDs...), "case %d", i)
+			require.NoError(t, EnsurePrivilegedTenantSites(reqCtx, dbSession, scp, zerolog.Nop(), tenant, user.ID, onlySiteIDs...), "case %d", i)
+			if tt.primeAsyncInit {
+				// Completed runs are cleared, so later Site-scoped calls do not await them again.
+				require.NoError(t, EnsurePrivilegedTenantSites(reqCtx, dbSession, scp, zerolog.Nop(), tenant, user.ID, registered.ID))
+			}
 			stc.AssertExpectations(t)
 			otherStc.AssertExpectations(t)
 			wrun.AssertExpectations(t)
@@ -486,7 +514,7 @@ func TestEnsurePrivilegedTenantSites(t *testing.T) {
 			assert.Equal(t, user.ID, created.CreatedBy)
 
 			_, err = tsDAO.GetByTenantIDAndSiteID(ctx, nil, tenant.ID, otherRegistered.ID, nil)
-			if tt.onlyFirst {
+			if tt.onlyFirst && !tt.primeAsyncInit {
 				assert.ErrorIs(t, err, cdb.ErrDoesNotExist, "unlisted Sites stay unassociated when onlySiteIDs are given")
 			} else {
 				require.NoError(t, err)

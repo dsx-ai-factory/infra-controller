@@ -535,7 +535,7 @@ caller is and which org they act in**, while the Tenant Account decides **what t
 allowed to do**. A realm role of `acme-corp:TENANT_ADMIN` makes someone a Tenant Admin for
 `acme-corp`; it does not make them privileged. Adding a role such as
 `acme-corp:PROVIDER_ADMIN` does not grant the capability either. It authorizes Provider
-operations for `acme-corp`, and the org's first request with that role creates an
+operations for `acme-corp`. The org's first request with that role creates an
 Infrastructure Provider for it.
 
 ## Setting a Tenant's Token Lifetime
