@@ -32,7 +32,7 @@ type NetworkSecurityGroupCreateRequest struct {
 	Description NullableString `json:"description,omitempty"`
 	// ID of the Site
 	SiteId string `json:"siteId"`
-	// Egress rules with protocol and destination ports defined but without source ports defined should automatically be made stateful.
+	// Permit rules without a source port track connections in both directions, so replies need no rule of their own. For IPv6, only egress TCP and UDP permits with a destination port are tracked.
 	StatefulEgress *bool `json:"statefulEgress,omitempty"`
 	// Rules that belong to the Network Security Group
 	Rules []NetworkSecurityGroupRule `json:"rules,omitempty"`
