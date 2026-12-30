@@ -1996,7 +1996,9 @@ echo "modify_grub_template: keeps the effective kernel arguments and replaces co
 	accepted|GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=ttyS0" GRUB_TERMINAL=console
 	accepted|GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX iommu=pt"
 	accepted|GRUB_CMDLINE_LINUX="audit=1 $GRUB_CMDLINE_LINUX -- debug"
+	accepted|GRUB_CMDLINE_LINUX="note=\"keep -- text\" $GRUB_CMDLINE_LINUX"
 	rejected|GRUB_CMDLINE_LINUX="iommu=pt"
+	rejected|GRUB_CMDLINE_LINUX="note=\"$GRUB_CMDLINE_LINUX\""
 	rejected|GRUB_CMDLINE_LINUX="audit=1 -- $GRUB_CMDLINE_LINUX"
 	CASES
 	rm -r "$grub_file.d"

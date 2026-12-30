@@ -1432,7 +1432,9 @@ function modify_grub_template() {
 		for f in /etc/default/grub.d/*.cfg; do [ ! -e "$f" ] || . "$f" >&2; done
 		printf %s "${nico_args+$GRUB_CMDLINE_LINUX}"')
 	# A grub.d file may add arguments first, but after "--" they go to init.
+	# Ignore quoted text, where "--" and console= are part of a value.
 	effective=" $effective "
+	while [[ "$effective" =~ \"[^\"]*\" ]]; do effective=${effective/"${BASH_REMATCH[0]}"/}; done
 	if [[ "${effective%%[[:space:]]--[[:space:]]*} " != *[[:space:]]"$consoles"[[:space:]]* ]]; then
 		echo "Guest /etc/default/grub does not apply the serial console settings" | tee "$log_output" >&2
 		return 1
