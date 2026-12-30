@@ -3791,17 +3791,30 @@ fn need_upgrade(
     }
     let current_version = current_version?;
 
-    // Now find the desired version, if it's not the version that is currently installed.
-    fw_info
-        .components
-        .get(&firmware_type)?
-        .known_firmware
+    // Choose one target, whatever is installed now. Accepting either version would send the host
+    // back and forth between them.
+    let component = fw_info.components.get(&firmware_type)?;
+    let known_firmware = &component.known_firmware;
+    let target = known_firmware
         .iter()
-        .find(|x| {
-            (x.default || x.preingestion_exclusive_config)
-                && x.version.as_str() != current_version.as_str()
-        })
-        .cloned()
+        .find(|x| x.preingestion_exclusive_config)
+        .or_else(|| known_firmware.iter().find(|x| x.default))?;
+
+    // A host already on the default would only be moved back to it after ingestion, so leave it
+    // there unless the default itself is below the minimum.
+    let below_minimum = component
+        .preingest_upgrade_when_below
+        .as_ref()
+        .is_some_and(|minimum| {
+            component.compare_versions(current_version, minimum) == Some(Ordering::Less)
+        });
+    let on_default = known_firmware
+        .iter()
+        .any(|x| x.default && x.version == *current_version);
+    if target.version == *current_version || (on_default && !below_minimum) {
+        return None;
+    }
+    Some(target.clone())
 }
 
 impl PreingestionManagerStatic {
@@ -4154,6 +4167,7 @@ async fn power_off_for_hgx_reset(
 mod tests {
     use carbide_test_support::value_scenarios;
     use libredfish::RedfishError;
+    use model::site_explorer::{EndpointExplorationReport, Inventory, Service};
 
     use super::*;
 
@@ -4386,6 +4400,85 @@ mod tests {
 
             "default fallback" {
                 "7.00.00.00" => "6.50.00.00".to_string(),
+            }
+        );
+    }
+
+    /// Installs whatever `need_upgrade` asks for until it asks for nothing, as
+    /// the recheck after each update does, and returns the installed versions.
+    #[test]
+    fn need_upgrade_settles_on_one_version() {
+        value_scenarios!(run = |(reported, minimum, preingestion_only)| {
+            let fw_info: Firmware = toml::from_str(&format!(
+                r#"
+vendor = "Dell"
+model = "PowerEdge R760"
+
+[components.bmc]
+current_version_reported_as = "^BMC$"
+preingest_upgrade_when_below = "{minimum}"
+
+[[components.bmc.known_firmware]]
+version = "7.10"
+default = true
+
+[[components.bmc.known_firmware]]
+version = "{preingestion_only}"
+preingestion_exclusive_config = true
+"#
+            ))
+            .unwrap();
+            let mut endpoint = ExploredEndpoint {
+                address: IpAddr::from([192, 0, 2, 1]),
+                report: EndpointExplorationReport {
+                    service: vec![Service {
+                        id: "FirmwareInventory".to_string(),
+                        inventories: vec![Inventory {
+                            id: "BMC".to_string(),
+                            version: Some(reported.to_string()),
+                            ..Inventory::default()
+                        }],
+                    }],
+                    ..EndpointExplorationReport::default()
+                },
+                report_version: "V1-T1666644937952267".parse().unwrap(),
+                preingestion_state: PreingestionState::RecheckVersions,
+                waiting_for_explorer_refresh: false,
+                exploration_requested: false,
+                last_redfish_bmc_reset: None,
+                last_ipmitool_bmc_reset: None,
+                last_redfish_reboot: None,
+                last_redfish_powercycle: None,
+                pause_ingestion_and_poweron: false,
+                pause_remediation: false,
+                boot_interface_mac: None,
+                boot_interface_id: None,
+            };
+
+            let mut installed = Vec::new();
+            while let Some(firmware) =
+                need_upgrade(&endpoint, &fw_info, FirmwareComponentType::Bmc)
+            {
+                installed.push(firmware.version.clone());
+                assert!(installed.len() < 4, "still reflashing after {installed:?}");
+                endpoint.report.service[0].inventories[0].version = Some(firmware.version);
+            }
+            installed
+        };
+            "installs only the preingestion-only version" {
+                ("6.50", "7.00", "7.05") => vec!["7.05".to_string()],
+            }
+
+            "keeps the preingestion-only version" {
+                ("7.05", "7.00", "7.05") => vec![],
+            }
+
+            "keeps the default when another component needs the update" {
+                ("7.10", "7.00", "7.05") => vec![],
+            }
+
+            "replaces a default that is below the minimum" {
+                ("7.10", "7.20", "7.30") => vec!["7.30".to_string()],
             }
         );
     }
