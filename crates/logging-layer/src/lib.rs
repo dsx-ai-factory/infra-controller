@@ -15,7 +15,50 @@
  * limitations under the License.
  */
 
-//! Shared contracts for structured logging layers.
+//! A tracing layer that shares span tracking and event context across output formats.
+//!
+//! Install one layer per formatter type. If a tracing backend removes its context
+//! on span close, install the logging layer first.
+
+mod layer;
+mod span;
+
+use std::collections::BTreeMap;
+use std::io;
+
+pub use layer::{EventField, LogLayer, layer};
+pub use span::FieldValue;
+
+/// Encodes one record into a reusable buffer. The layer adds the trailing newline.
+pub trait Formatter: Send + Sync + 'static {
+    /// Write an event and its resolved fields without a line terminator.
+    fn format_event(&self, event: LogEvent<'_>, out: &mut Vec<u8>) -> io::Result<()>;
+
+    /// Write a completed span without a line terminator.
+    fn format_span(&self, span: LogSpan<'_>, out: &mut Vec<u8>) -> io::Result<()>;
+}
+
+/// Event data borrowed for the duration of a single write.
+pub struct LogEvent<'a> {
+    /// Original event, so a formatter can visit typed fields directly.
+    pub event: &'a tracing::Event<'a>,
+    /// Configured, inherited and trace correlation fields in emission order.
+    pub fields: &'a [(String, FieldValue)],
+    /// Local span identifier, independent of the distributed trace ID.
+    pub span_id: Option<&'a FieldValue>,
+}
+
+/// Final span data after suppression, field resolution and timing calculations.
+pub struct LogSpan<'a> {
+    /// Name from the span's tracing metadata.
+    pub name: &'a str,
+    /// Configured, inherited and trace correlation fields in emission order.
+    pub fields: &'a [(String, FieldValue)],
+    /// Local identifier unless already included in the configured fields.
+    pub span_id: Option<&'a FieldValue>,
+    /// Remaining recorded fields and timings, ordered by key.
+    pub attributes: &'a BTreeMap<String, FieldValue>,
+}
 
 /// Supplies correlation IDs without requiring a particular tracing backend.
 ///

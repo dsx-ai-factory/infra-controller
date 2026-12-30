@@ -7547,7 +7547,6 @@ checksum = "616ec5685824bcc94416c6d4a7a446eea774a31efd7062c8480ba6fd06d7a6e5"
 name = "logfmt"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "criterion",
  "logging-layer",
  "opentelemetry",
@@ -7563,7 +7562,10 @@ dependencies = [
 name = "logging-layer"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "serde",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
