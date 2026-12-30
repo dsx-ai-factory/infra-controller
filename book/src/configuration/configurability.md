@@ -396,6 +396,9 @@ for the admin network segment lock. The nico-api chart exposes it as
 
 `[host_health]` — `hardware_health_reports = "Disabled"` (default),
 `"MonitorOnly"` or `"Enabled"`, plus thresholds for DPU agent compliance.
+`Disabled` ignores hardware health reports. `MonitorOnly` includes their
+successes and alerts but removes the alert classifications. `Enabled` also
+keeps the classifications.
 Operators flip this from `MonitorOnly` to `Enabled` once their fleet's baseline
 is clean.
 
