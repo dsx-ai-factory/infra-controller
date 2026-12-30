@@ -167,6 +167,7 @@ pub fn get() -> CarbideConfig {
         web_ui: Default::default(),
         deprecated_web_ui_sidebar_tools: None,
         deprecated_web_ui_logs_link_template: None,
+        log_format: Default::default(),
         log_history: Default::default(),
         node_auth: Default::default(),
         observability: Default::default(),

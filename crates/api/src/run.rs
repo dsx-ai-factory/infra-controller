@@ -101,6 +101,7 @@ pub async fn run(
     } else {
         setup_logging(
             debug,
+            carbide_config.log_format,
             carbide_machine_controller::extra_logfmt_logging_fields(),
             None::<NoSubscriber>,
             log_history_max_bytes,

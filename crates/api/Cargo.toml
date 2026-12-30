@@ -52,6 +52,7 @@ carbide-site-explorer = { path = "../site-explorer" }
 carbide-version = { path = "../version" }
 carbide-utils = { path = "../utils", default-features = false, features = ["shutdown-handler"] }
 logfmt = { path = "../logfmt" }
+logjson = { path = "../logjson" }
 metrics-endpoint = { path = "../metrics-endpoint" }
 spancounter = { path = "../spancounter" }
 sqlx-query-tracing = { path = "../sqlx-query-tracing" }

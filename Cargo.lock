@@ -1256,6 +1256,7 @@ dependencies = [
  "http",
  "ipnetwork",
  "logfmt",
+ "logjson",
  "metrics-endpoint",
  "opentelemetry",
  "opentelemetry-otlp",
