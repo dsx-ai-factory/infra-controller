@@ -106,6 +106,20 @@ pub struct LogTraceContext {
     dispatch: OnceLock<tracing::dispatcher::WeakDispatch>,
 }
 
+impl logging_layer::TraceContext for LogTraceContext {
+    fn register_dispatch(&self, dispatch: &tracing::Dispatch) {
+        self.register_dispatch(dispatch);
+    }
+
+    fn task_trace_id(&self) -> Option<String> {
+        correlation::local_id().map(|id| id.to_string())
+    }
+
+    fn span_trace_id(&self, id: &tracing::span::Id) -> Option<String> {
+        self.trace_id(id).map(|id| id.to_string())
+    }
+}
+
 impl LogTraceContext {
     /// Remember the owning dispatcher without creating a reference cycle.
     pub fn register_dispatch(&self, dispatch: &tracing::Dispatch) {

@@ -22,6 +22,7 @@ use std::io::Write;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use logging_layer::TraceContext;
 use tracing::field::{self, Field, Visit};
 use tracing::span::{self, Attributes};
 use tracing::{Event, Subscriber};
@@ -92,7 +93,7 @@ pub struct LogFmtLayer<S> {
     /// Span attributes surfaced on event and span lines, each with an optional
     /// fallback. See [`EventField`]. Set via `with_event_fields`.
     event_fields: Vec<EventField>,
-    trace_context: Option<trace_propagation::LogTraceContext>,
+    trace_context: Option<Box<dyn TraceContext>>,
 }
 
 impl<S> LogFmtLayer<S>
@@ -107,9 +108,9 @@ where
     /// Without a configured value, omits the field when no valid context exists,
     /// including when no OTel layer is installed. Install this layer before the OpenTelemetry layer so span
     /// completions can read the context before it is removed. Disabled by default.
-    pub fn with_trace_context(self) -> Self {
+    pub fn with_trace_context(self, context: impl TraceContext + 'static) -> Self {
         Self {
-            trace_context: Some(trace_propagation::LogTraceContext::default()),
+            trace_context: Some(Box::new(context)),
             ..self
         }
     }
@@ -151,6 +152,20 @@ where
                 .filter(|field| seen.insert(field.name.clone()))
                 .collect(),
             ..self
+        }
+    }
+
+    fn add_trace_id(&self, fields: &mut Vec<(String, String)>, span_trace_id: Option<String>) {
+        let Some(context) = &self.trace_context else {
+            return;
+        };
+        if let Some(id) = context.task_trace_id() {
+            fields.retain(|(name, _)| name != "trace_id");
+            fields.push(("trace_id".to_string(), id));
+        } else if let Some(id) = span_trace_id
+            && !fields.iter().any(|(name, _)| name == "trace_id")
+        {
+            fields.push(("trace_id".to_string(), id));
         }
     }
 
@@ -363,7 +378,7 @@ where
         let trace_id = current_span.as_ref().and_then(|span| {
             let trace_context = self.trace_context.as_ref()?;
             span.scope()
-                .find_map(|span| trace_context.trace_id(&span.id()))
+                .find_map(|span| trace_context.span_trace_id(&span.id()))
         });
 
         // Resolve the event fields and read `span_id` under a single extensions
@@ -382,19 +397,7 @@ where
             }
             None => (self.resolve_event_fields(None), None),
         };
-        // Task-local correlation survives filters that disable cm_operation.
-        if let Some(trace_id) = self
-            .trace_context
-            .as_ref()
-            .and_then(|_| trace_propagation::correlation::local_id())
-        {
-            event_fields.retain(|(name, _)| name != "trace_id");
-            event_fields.push(("trace_id".to_string(), trace_id.to_string()));
-        } else if let Some(trace_id) = trace_id
-            && !event_fields.iter().any(|(name, _)| name == "trace_id")
-        {
-            event_fields.push(("trace_id".to_string(), trace_id.to_string()));
-        }
+        self.add_trace_id(&mut event_fields, trace_id);
 
         /// This formatting subfunction exists so that we can use the ? operator
         /// on write! results
@@ -495,23 +498,12 @@ where
 
         let trace_id = self.trace_context.as_ref().and_then(|trace_context| {
             span.scope()
-                .find_map(|span| trace_context.trace_id(&span.id()))
+                .find_map(|span| trace_context.span_trace_id(&span.id()))
         });
 
         // Resolve from this span's own resolved values.
         let mut event_fields = self.resolve_event_fields(Some(&data.resolved_event_fields));
-        if let Some(trace_id) = self
-            .trace_context
-            .as_ref()
-            .and_then(|_| trace_propagation::correlation::local_id())
-        {
-            event_fields.retain(|(name, _)| name != "trace_id");
-            event_fields.push(("trace_id".to_string(), trace_id.to_string()));
-        } else if let Some(trace_id) = trace_id
-            && !event_fields.iter().any(|(name, _)| name == "trace_id")
-        {
-            event_fields.push(("trace_id".to_string(), trace_id.to_string()));
-        }
+        self.add_trace_id(&mut event_fields, trace_id);
 
         data.attributes.insert(
             "timing_start_time".to_string(),
@@ -943,7 +935,7 @@ mod tests {
                 tracing_subscriber::registry()
                     .with(
                         layer()
-                            .with_trace_context()
+                            .with_trace_context(trace_propagation::LogTraceContext::default())
                             .with_event_fields(vec![EventField::new("trace_id")])
                             .with_writer(Arc::new(move || Box::new(output.clone()))),
                     )
@@ -1022,7 +1014,7 @@ mod tests {
             let subscriber = tracing_subscriber::registry()
                 .with(
                     layer()
-                        .with_trace_context()
+                        .with_trace_context(trace_propagation::LogTraceContext::default())
                         .with_writer(Arc::new(move || Box::new(output.clone()))),
                 )
                 .with(
@@ -1094,7 +1086,7 @@ mod tests {
         let output = writer.clone();
         let subscriber = tracing_subscriber::registry().with(
             layer()
-                .with_trace_context()
+                .with_trace_context(trace_propagation::LogTraceContext::default())
                 .with_writer(Arc::new(move || Box::new(output.clone()))),
         );
         tracing::subscriber::with_default(subscriber, || {

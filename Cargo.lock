@@ -7549,6 +7549,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "criterion",
+ "logging-layer",
  "opentelemetry",
  "opentelemetry_sdk",
  "tokio",
@@ -7556,6 +7557,13 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "logging-layer"
+version = "0.1.0"
+dependencies = [
+ "tracing",
 ]
 
 [[package]]
@@ -12540,6 +12548,7 @@ name = "trace-propagation"
 version = "0.0.0"
 dependencies = [
  "http",
+ "logging-layer",
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry_sdk",
