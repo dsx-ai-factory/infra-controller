@@ -23,6 +23,7 @@ pub mod attestation_profile;
 pub mod bmc_metadata;
 pub mod bmc_redfish_session;
 pub mod bmc_suppression;
+pub mod bmcs;
 pub mod carbide_version;
 pub mod cm_action;
 pub mod compute_allocation;

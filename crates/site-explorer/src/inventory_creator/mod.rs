@@ -302,8 +302,8 @@ impl InventoryCreator {
 /// Returns the candidate report after checking completed preingestion for every
 /// allocated BMC address. Creation uses this report because
 /// an explicit refresh can replace reports retained during host creation.
-/// Returns `None` if the candidate no longer belongs to this BMC or any alias
-/// is unexplored or unfinished.
+/// Returns `None` if the candidate no longer belongs to this BMC, any alias
+/// is unexplored or unfinished, or NICo still owes the BMC pending actions.
 /// The caller must retain the interface locks through its inventory creation writes.
 async fn load_completed_bmc_report(
     txn: &mut PgConnection,
@@ -341,6 +341,17 @@ async fn load_completed_bmc_report(
             );
             return Ok(None);
         }
+    }
+    if !db::bmcs::find_pending_actions(&mut *txn, &[bmc_mac_address])
+        .await?
+        .is_empty()
+    {
+        tracing::info!(
+            %bmc_mac_address,
+            %bmc_ip_address,
+            "Waiting for pending BMC actions before ingestion",
+        );
+        return Ok(None);
     }
     Ok(endpoints
         .into_iter()

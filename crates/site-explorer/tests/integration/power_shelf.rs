@@ -392,6 +392,40 @@ async fn power_shelf_creation_rechecks_inventory_and_endpoint(
         .pop()
         .expect("completed power shelf endpoint");
 
+    // A shelf skips preingestion, so creation waits for its account policy.
+    let mut txn = env.pool.txn_begin().await?;
+    db::bmcs::add_pending_action(&mut txn, bmc_mac, db::bmcs::BmcAction::ApplyAccountPolicy)
+        .await?;
+    txn.commit().await?;
+    let pending_shelf = model::expected_power_shelf::ExpectedPowerShelf {
+        expected_power_shelf_id: None,
+        bmc_mac_address: bmc_mac,
+        bmc_username: "admin".to_string(),
+        bmc_password: "password".to_string(),
+        serial_number: "PS-EXISTING".to_string(),
+        bmc_ip_address: Some(bmc_ip),
+        metadata: Metadata {
+            name: "PS-pending-policy".to_string(),
+            description: String::new(),
+            labels: HashMap::new(),
+        },
+        rack_id: None,
+        bmc_retain_credentials: None,
+    };
+    assert!(
+        !power_shelf_creator
+            .create_power_shelf(bmc_ip, &pending_shelf, &env.pool)
+            .await?
+    );
+    assert!(
+        db::power_shelf::find_by_bmc_mac_address(&env.pool, bmc_mac)
+            .await?
+            .is_none()
+    );
+    let mut txn = env.pool.txn_begin().await?;
+    db::bmcs::clear_pending_actions(&mut txn, bmc_mac).await?;
+    txn.commit().await?;
+
     // Report identity can change after candidate selection, even while
     // preingestion remains complete. Creation must use the persisted report.
     let refreshed_report = EndpointExplorationReport {

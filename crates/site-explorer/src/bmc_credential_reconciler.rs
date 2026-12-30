@@ -25,14 +25,18 @@ use bmc_platform::ServiceRootIdentity;
 use bmc_vendor::DpuModel;
 use carbide_secrets::credentials::Credentials;
 use db::TransactionVending as _;
+use db::bmcs::BmcAction;
+use futures_util::FutureExt as _;
+use futures_util::future::BoxFuture;
 use mac_address::MacAddress;
 use model::expected_entity::{BmcCredentialsData, ExpectedEntity};
 use model::site_explorer::EndpointExplorationError;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tokio::sync::Semaphore;
 
 use super::bmc_endpoint_explorer::AuthenticatedBmcClient;
 use super::credentials::{BMC_AUTH_RETRY_DURATION, CredentialOperation, CredentialTarget};
+use super::pending_bmc_actions::PendingBmcActions;
 use super::{
     Endpoint, EndpointExplorationService, EndpointExplorationTaskResult, SiteWideBmcPassword,
 };
@@ -99,6 +103,11 @@ impl BmcCredentialReconciler {
             iteration: AtomicUsize::new(0),
             dpf_per_dpu_bmc_credentials,
         }
+    }
+
+    /// Runs the actions this reconciler records, with the same BMC client.
+    pub(super) fn pending_actions(&self, database_connection: PgPool) -> PendingBmcActions {
+        PendingBmcActions::new(self.bmc_client.clone(), database_connection)
     }
 
     async fn get_sitewide_dpu_bmc_service_password(
@@ -192,6 +201,29 @@ impl BmcCredentialReconciler {
                  the column is constrained non-negative, so this indicates a corrupt database"
             ))
         })
+    }
+
+    /// Updates the BMC's pending actions, reporting a database failure as a
+    /// credential setup error.
+    async fn update_pending_actions(
+        &self,
+        bmc_mac_address: MacAddress,
+        update: impl for<'c> FnOnce(&'c mut PgConnection) -> BoxFuture<'c, db::DatabaseResult<()>>,
+    ) -> Result<(), EndpointExplorationError> {
+        let Some(database_connection) = &self.database_connection else {
+            return Ok(());
+        };
+        let record_err = |cause: String| EndpointExplorationError::SetCredentials {
+            key: format!("bmcs/{bmc_mac_address}"),
+            cause,
+        };
+        let mut conn = database_connection
+            .acquire()
+            .await
+            .map_err(|e| record_err(e.to_string()))?;
+        update(&mut conn)
+            .await
+            .map_err(|e| record_err(e.to_string()))
     }
 
     async fn set_bmc_root_credentials(
@@ -348,10 +380,24 @@ impl BmcCredentialReconciler {
                 "bmc_retain_credentials is set; skipping BMC password rotation + storing existing credentials"
             );
             let credentials = Credentials::new(bmc_cred_data.username, bmc_cred_data.password);
+            self.update_pending_actions(bmc_mac_address, |conn| {
+                db::bmcs::complete_pending_action(
+                    conn,
+                    bmc_mac_address,
+                    BmcAction::ApplyAccountPolicy,
+                )
+                .boxed()
+            })
+            .await?;
             self.set_bmc_root_credentials(bmc_mac_address, &credentials, None)
                 .await?;
             credentials
         } else {
+            self.update_pending_actions(bmc_mac_address, |conn| {
+                db::bmcs::add_pending_action(conn, bmc_mac_address, BmcAction::ApplyAccountPolicy)
+                    .boxed()
+            })
+            .await?;
             match self
                 .set_sitewide_bmc_root_password(
                     bmc_ip_address,
@@ -475,9 +521,6 @@ impl BmcCredentialReconciler {
         let redfish = &self.bmc_client.redfish_client;
         redfish
             .validate_bmc_root_credentials(bmc_ip_address, bmc_mac_address, credentials.clone())
-            .await?;
-        redfish
-            .apply_bmc_root_policy(bmc_ip_address, bmc_mac_address, None, credentials.clone())
             .await?;
 
         self.set_bmc_root_credentials(

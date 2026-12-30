@@ -744,6 +744,8 @@ pub(super) async fn delete_bmc_root_credentials_by_mac(
         db::credential_rotation::CredentialRotationType::Bmc,
     )
     .await?;
+    // The pending actions were for the credential NICo set; a credential supplied later owes none.
+    db::bmcs::clear_pending_actions(&mut txn, bmc_mac_address).await?;
     txn.commit().await?;
 
     api.bmc_session_manager.flush_mac(bmc_mac_address).await;

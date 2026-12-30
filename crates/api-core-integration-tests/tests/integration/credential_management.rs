@@ -209,6 +209,38 @@ async fn firmware_artifact_access_token_can_be_replaced_and_deleted(pool: PgPool
     );
 }
 
+/// Deleting a BMC's root credential clears its pending actions, so a credential
+/// supplied later does not get the account policy applied.
+#[sqlx_test]
+async fn deleting_bmc_root_credential_clears_its_pending_actions(pool: PgPool) {
+    let (env, _) = init(pool.clone()).await;
+    let mac: MacAddress = "02:00:00:00:00:31".parse().unwrap();
+    db::bmcs::add_pending_action(
+        &mut pool.acquire().await.unwrap(),
+        mac,
+        db::bmcs::BmcAction::ApplyAccountPolicy,
+    )
+    .await
+    .unwrap();
+
+    env.api()
+        .delete_credential(tonic::Request::new(CredentialDeletionRequest {
+            credential_type: RpcCredentialType::RootBmcByMacAddress.into(),
+            username: None,
+            mac_address: Some(mac.to_string()),
+            credential_name: None,
+        }))
+        .await
+        .expect("delete the BMC root credential");
+
+    assert!(
+        db::bmcs::find_pending_actions(&pool, &[mac])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[sqlx_test]
 async fn firmware_artifact_access_token_rejects_missing_name_or_token(pool: PgPool) {
     let (env, _) = init(pool).await;

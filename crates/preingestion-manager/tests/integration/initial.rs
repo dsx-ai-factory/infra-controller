@@ -10,6 +10,7 @@ use carbide_test_harness::prelude::*;
 use carbide_test_harness::test_support::default_config;
 use carbide_uuid::machine::MachineInterfaceId;
 use db::TransactionVending as _;
+use db::bmcs::BmcAction;
 use mac_address::MacAddress;
 use model::allocation_type::AllocationType;
 use model::site_explorer::{InitialBmcResetPhase, PreingestionState};
@@ -159,6 +160,34 @@ async fn ipv6_waits_for_allocated_ipv4_to_finish_preingestion(pool: PgPool) -> T
     for address in [ipv4, ipv6] {
         assert_eq!(state(&pool, address).await?, PreingestionState::Complete);
     }
+    Ok(())
+}
+
+/// Preingestion does not start while NICo owes the BMC pending actions.
+#[sqlx_test]
+async fn initial_waits_for_the_pending_bmc_action(pool: PgPool) -> TestResult {
+    let env = TestHarness::builder(pool.clone()).build().await;
+    let address: IpAddr = "192.0.2.72".parse()?;
+    let mac: MacAddress = "02:00:00:00:00:70".parse()?;
+    let mut txn = pool.txn_begin().await?;
+    insert_interface(txn.as_mut(), "pending-action", &[address]).await?;
+    insert_initial_endpoint(txn.as_mut(), address).await?;
+    db::bmcs::add_pending_action(txn.as_mut(), mac, BmcAction::ApplyAccountPolicy).await?;
+    txn.commit().await?;
+
+    manager(&pool, &env).run_single_iteration().await?;
+    assert_eq!(state(&pool, address).await?, PreingestionState::Initial);
+
+    let mut txn = pool.txn_begin().await?;
+    db::bmcs::clear_pending_actions(txn.as_mut(), mac).await?;
+    txn.commit().await?;
+    manager(&pool, &env).run_single_iteration().await?;
+    assert_eq!(
+        state(&pool, address).await?,
+        PreingestionState::InitialBMCReset {
+            phase: InitialBmcResetPhase::Start { attempts: 0 },
+        }
+    );
     Ok(())
 }
 

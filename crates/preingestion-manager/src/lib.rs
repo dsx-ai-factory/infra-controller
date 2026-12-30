@@ -710,8 +710,21 @@ impl PreingestionManagerStatic {
         &self,
         endpoint: &ExploredEndpoint,
     ) -> PreingestionManagerResult<()> {
-        if let Some(interface) =
-            db::machine_interface::find_by_ip(&self.database_connection, endpoint.address).await?
+        let interface =
+            db::machine_interface::find_by_ip(&self.database_connection, endpoint.address).await?;
+        if let Some(interface) = &interface
+            && !db::bmcs::find_pending_actions(&self.database_connection, &[interface.mac_address])
+                .await?
+                .is_empty()
+        {
+            tracing::info!(
+                bmc_ip_address = %endpoint.address,
+                bmc_mac_address = %interface.mac_address,
+                "Waiting for pending BMC actions before preingestion",
+            );
+            return Ok(());
+        }
+        if let Some(interface) = interface
             && let Some(primary_address) = interface.primary_bmc_address()
             && primary_address != endpoint.address
         {
