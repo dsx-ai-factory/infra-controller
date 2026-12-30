@@ -735,6 +735,50 @@ async fn fabric_status_reports_exactly_one_primary_per_configured_rack() {
     assert_eq!(enabled_switches(status), vec!["switch-7".to_string()]);
 }
 
+#[tokio::test]
+async fn one_fabric_request_across_racks_elects_one_primary() {
+    let url = serve_with(vec![a_switch(), a_second_switch()]).await;
+    let mut v2 = RackManagerV2Client::connect(url.clone()).await.unwrap();
+    let mut v1 = RackManagerClient::connect(url).await.unwrap();
+    let nodes = librms::protos::rack_manager::NodeSet {
+        nodes: vec![
+            node_info_in_rack("rack-001", "switch-8", "02:00:11:11:33:33"),
+            node_info_in_rack("rack-002", "switch-7", "02:00:11:11:22:22"),
+        ],
+    };
+    v2.configure_scale_up_fabric_manager(
+        librms::protos::rack_manager_v2::ConfigureScaleUpFabricManagerRequest {
+            layout: None,
+            nodes: Some(nodes.clone()),
+            primary_switch_node_id: None,
+            domain: None,
+            config: Some(fabric_config()),
+        },
+    )
+    .await
+    .unwrap();
+    let status = v1
+        .get_scale_up_fabric_status(
+            librms::protos::rack_manager::GetScaleUpFabricStatusRequest {
+                nodes: Some(nodes),
+                domain: None,
+            },
+        )
+        .await
+        .unwrap()
+        .into_inner()
+        .fabric_status
+        .unwrap();
+    assert_eq!(status.switches.len(), 2);
+    let enabled = status
+        .switches
+        .iter()
+        .filter(|switch| switch.enabled)
+        .map(|switch| switch.node_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(enabled, ["switch-8"]);
+}
+
 /// A switch the mock has no device for is never elected primary, however it
 /// sorts or is requested.
 #[tokio::test]

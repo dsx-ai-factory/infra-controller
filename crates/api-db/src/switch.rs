@@ -704,6 +704,22 @@ pub async fn update_slot_and_tray(
     Ok(())
 }
 
+/// Updates only active fabric members. Callers must check the affected count
+/// before committing the corresponding service statuses.
+pub async fn set_primary_switch_for_members(
+    txn: &mut PgConnection,
+    switch_ids: &[SwitchId],
+    primary: SwitchId,
+) -> DatabaseResult<u64> {
+    sqlx::query("UPDATE switches SET is_primary = (id = $1) WHERE id = ANY($2) AND deleted IS NULL")
+        .bind(primary)
+        .bind(switch_ids)
+        .execute(txn)
+        .await
+        .map(|result| result.rows_affected())
+        .map_err(|e| DatabaseError::new("set_primary_switch_for_members", e))
+}
+
 pub async fn set_primary_switch_for_rack(
     txn: &mut PgConnection,
     rack_id: &RackId,
@@ -896,10 +912,10 @@ pub struct SwitchNvosEndpointRow {
 /// # Examples
 ///
 /// ```no_run
-/// # use carbide_uuid::rack::RackId;
-/// # async fn load(pool: &sqlx::PgPool, rack_id: &RackId) -> Result<(), db::DatabaseError> {
+/// # use carbide_uuid::switch::SwitchId;
+/// # async fn load(pool: &sqlx::PgPool, switch_ids: &[SwitchId]) -> Result<(), db::DatabaseError> {
 /// let rows =
-///     db::switch::find_switch_certificate_endpoint_candidates_by_rack_id(pool, rack_id).await?;
+///     db::switch::find_switch_certificate_endpoint_candidates_by_ids(pool, switch_ids).await?;
 /// for row in rows {
 ///     println!("{}: {:?}", row.switch_id, row.nvos_ip);
 /// }
@@ -1039,7 +1055,7 @@ pub async fn find_switch_nvos_endpoints_by_ids(
         .map_err(|err| DatabaseError::new("switch::find_switch_nvos_endpoints_by_ids", err))
 }
 
-/// Resolves each non-deleted switch in a rack to one NVOS certificate endpoint.
+/// Resolves each selected non-deleted switch to one NVOS certificate endpoint.
 ///
 /// Uses the same NVOS selection as [`find_switch_endpoints_by_ids`]. Each switch
 /// appears once, with nullable fields when its persisted identity or NVOS data
@@ -1049,9 +1065,9 @@ pub async fn find_switch_nvos_endpoints_by_ids(
 /// # Errors
 ///
 /// Returns [`DatabaseError`] when the database query fails.
-pub async fn find_switch_certificate_endpoint_candidates_by_rack_id(
+pub async fn find_switch_certificate_endpoint_candidates_by_ids(
     db: impl crate::db_read::DbReader<'_>,
-    rack_id: &RackId,
+    switch_ids: &[SwitchId],
 ) -> DatabaseResult<Vec<SwitchCertificateEndpointCandidateRow>> {
     let sql = format!(
         r#"
@@ -1076,19 +1092,19 @@ pub async fn find_switch_certificate_endpoint_candidates_by_rack_id(
             ON nvos_mia.interface_id = nvos_mi.id
         LEFT JOIN domains nvos_d
             ON nvos_d.id = nvos_mi.domain_id
-        WHERE s.rack_id = $1
+        WHERE s.id = ANY($1)
           AND s.deleted IS NULL
         ORDER BY s.id, {NVOS_ENDPOINT_ORDER}
     "#
     );
 
     sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
-        .bind(rack_id)
+        .bind(switch_ids)
         .fetch_all(db)
         .await
         .map_err(|err| {
             DatabaseError::new(
-                "switch::find_switch_certificate_endpoint_candidates_by_rack_id",
+                "switch::find_switch_certificate_endpoint_candidates_by_ids",
                 err,
             )
         })
@@ -1610,22 +1626,22 @@ mod tests {
 
             let by_id = find_switch_endpoints_by_ids(txn.as_mut(), &[switch.id]).await?;
 
-            let by_rack =
-                find_switch_certificate_endpoint_candidates_by_rack_id(txn.as_mut(), &rack_id)
+            let certificates =
+                find_switch_certificate_endpoint_candidates_by_ids(txn.as_mut(), &[switch.id])
                     .await?;
 
             let ready = find_ready_control_plane_configured_switch_endpoints(txn.as_mut()).await?;
 
             assert_eq!(by_id.len(), 1, "{name}");
-            assert_eq!(by_rack.len(), 1, "{name}");
+            assert_eq!(certificates.len(), 1, "{name}");
 
             let (expected_mac, expected_ip) = expected;
             let expected_ip = expected_ip.map(str::parse::<IpAddr>).transpose()?;
 
             assert_eq!(by_id[0].nvos_mac, expected_mac, "{name}");
             assert_eq!(by_id[0].nvos_ip, expected_ip, "{name}");
-            assert_eq!(by_rack[0].nvos_mac, by_id[0].nvos_mac, "{name}");
-            assert_eq!(by_rack[0].nvos_ip, by_id[0].nvos_ip, "{name}");
+            assert_eq!(certificates[0].nvos_mac, by_id[0].nvos_mac, "{name}");
+            assert_eq!(certificates[0].nvos_ip, by_id[0].nvos_ip, "{name}");
             assert_eq!(ready.len(), usize::from(expected_ip.is_some()), "{name}");
 
             if let Some(ip) = expected_ip {

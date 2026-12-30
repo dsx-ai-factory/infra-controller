@@ -20,15 +20,34 @@ use std::str::FromStr;
 
 use carbide_secrets::credentials::Credentials;
 use carbide_utils::none_if_empty::NoneIfEmpty;
-use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
 use component_manager::nv_switch_manager::{
     ScaleUpFabricResponseStatus, ScaleUpFabricServiceStatuses, ScaleUpFabricStatus, SwitchEndpoint,
 };
 use db::switch as db_switch;
 use mac_address::MacAddress;
-use model::rack::FirmwareUpgradeDeviceInfo;
+use model::nvlink_domain::NvLinkDomainSnapshot;
+use model::rack::{FirmwareUpgradeDeviceInfo, MaintenanceScope};
 use sqlx::PgConnection;
+use state_controller::state_handler::StateHandlerError;
+
+use crate::NvLinkDomainStateHandlerServices;
+use crate::firmware::member_targets;
+
+/// Even a scoped certificate rotation needs the whole fabric. Wait for all
+/// declared positions before selecting switches across the member racks.
+pub(crate) async fn fabric_switch_ids(
+    state: &NvLinkDomainSnapshot,
+    services: &NvLinkDomainStateHandlerServices,
+) -> Result<Option<Vec<SwitchId>>, StateHandlerError> {
+    let targets = member_targets(state, &MaintenanceScope::default(), services).await?;
+    Ok(targets.map(|racks| {
+        racks
+            .into_values()
+            .flat_map(|rack| rack.switch_ids)
+            .collect()
+    }))
+}
 
 pub(crate) fn validate_switch_inventory_for_nmx_cluster(
     switches: &[FirmwareUpgradeDeviceInfo],
@@ -55,7 +74,6 @@ pub(crate) fn validate_switch_inventory_for_nmx_cluster(
 
 pub(crate) async fn persist_fabric_manager_statuses(
     txn: &mut PgConnection,
-    rack_id: &RackId,
     switches: &[FirmwareUpgradeDeviceInfo],
     response: &ScaleUpFabricServiceStatuses,
 ) -> Result<(), String> {
@@ -98,7 +116,6 @@ pub(crate) async fn persist_fabric_manager_statuses(
             })?;
 
         tracing::info!(
-            rack_id = %rack_id,
             switch_id = %switch.node_id,
             fabric_manager_status = %entry.display_status(),
             raw_fabric_manager_state = ?entry.fabric_manager_state,
@@ -112,7 +129,7 @@ pub(crate) async fn persist_fabric_manager_statuses(
 
 /// Returns the primary switch observed in an RMS ScaleUpFabric status response.
 ///
-/// A valid response must succeed and mark exactly one submitted rack switch as
+/// A valid response must succeed and mark exactly one submitted fabric switch as
 /// enabled.
 ///
 /// # Errors
@@ -170,7 +187,7 @@ pub(crate) fn observed_primary_switch(
         .any(|switch| switch.node_id == enabled_switch.node_id)
     {
         return Err(format!(
-            "RMS returned primary switch {} outside the submitted rack",
+            "RMS returned primary switch {} outside the submitted fabric",
             enabled_switch.node_id
         ));
     }
@@ -183,32 +200,6 @@ pub(crate) fn observed_primary_switch(
     }
 
     Ok(observed_primary)
-}
-
-pub(crate) async fn persist_primary_switch(
-    txn: &mut PgConnection,
-    rack_id: &RackId,
-    primary_switch_node_id: &str,
-) -> Result<(), String> {
-    let primary_switch_id = primary_switch_node_id
-        .parse::<SwitchId>()
-        .map_err(|error| {
-            format!(
-                "selected primary switch '{}' is not a valid SwitchId: {}",
-                primary_switch_node_id, error
-            )
-        })?;
-
-    db_switch::set_primary_switch_for_rack(txn, rack_id, &primary_switch_id)
-        .await
-        .map_err(|error| {
-            format!(
-                "failed to persist primary switch '{}' for rack {}: {}",
-                primary_switch_node_id, rack_id, error
-            )
-        })?;
-
-    Ok(())
 }
 
 /// Builds a Component Manager switch endpoint from RMS firmware inventory.
@@ -417,7 +408,7 @@ mod tests {
                     expect: None,
                 },
                 Check {
-                    scenario: "enabled switch outside submitted rack",
+                    scenario: "enabled switch outside submitted fabric",
                     input: response(
                         ScaleUpFabricResponseStatus::Success,
                         Some(vec![switch_status(
