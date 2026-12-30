@@ -1406,105 +1406,39 @@ function add_testing_user() {
 }
 
 function modify_grub_template() {
-	local cmdline_suffix_pattern='([[:space:]]+#.*)?[[:space:]]*$'
-	local single_quoted_cmdline_pattern="^'([^']*)'$cmdline_suffix_pattern"
-	local quoted_cmdline cmdline_end cmdline_suffix
-	local -a kernel_args
+	local consoles="console=tty0 console=$serial_port,115200" effective grub_file
 
-	if [ ! -f "/mnt/etc/default/grub" ]; then
+	# Resolve symlinks inside the guest, not against the imager's own files.
+	grub_file="/mnt$(guest_realpath /etc/default/grub)" || return 1
+	if [ ! -f "$grub_file" ]; then
 		return 0
 	fi
-	new_grub_template="/mnt/grub_default"
-	echo > $new_grub_template
-	cmdline_found=
-	serial_found=
-	terminal_found=
-	while read -r tmp; do
-		if [[ "$tmp" =~ ^\ *# ]]; then
-			echo "$tmp" >> $new_grub_template
-		else
-			if [[ "$tmp" =~ GRUB_CMDLINE_LINUX= ]]; then
-				first_console_set=
-				second_console_set=
-				if [ -z "$cmdline_found" ]; then
-					# ensure console is set
-					echo -n "GRUB_CMDLINE_LINUX=\"" >> $new_grub_template
-					# Strip the assignment prefix
-					cmdline_args=${tmp#*GRUB_CMDLINE_LINUX=}
-					quoted_cmdline=$cmdline_args
-					cmdline_args=${cmdline_args#\"}
-					cmdline_args=${cmdline_args%\"}
-					if [[ "$quoted_cmdline" =~ $single_quoted_cmdline_pattern ]]; then
-						# Keep single-quoted text literal inside the generated double quotes.
-						cmdline_args=$(sed 's/[\\"$`]/\\&/g' <<< "${BASH_REMATCH[1]}")
-					elif [[ "$quoted_cmdline" == \"* ]]; then
-						for ((cmdline_end=1; cmdline_end<${#quoted_cmdline}; cmdline_end++)); do
-							[[ "${quoted_cmdline:cmdline_end:1}" == '"' ]] || continue
-							cmdline_suffix=${quoted_cmdline:cmdline_end+1}
-							[[ "$cmdline_suffix" =~ ^$cmdline_suffix_pattern ]] || continue
-							# Parse without executing: inner quotes in substitutions do not
-							# complete the assignment, even when followed by a hash.
-							if bash -n <<< "GRUB_CMDLINE_LINUX=${quoted_cmdline:0:cmdline_end+1}" 2>/dev/null; then
-								cmdline_args=${quoted_cmdline:1:cmdline_end-1}
-								break
-							fi
-						done
-					fi
-					read -r -a kernel_args <<< "$cmdline_args"
-					for i in "${kernel_args[@]}"; do
-						kernel_arg=$(grep console <<< "$i")
-						if [ ! -z "$kernel_arg" ]; then
-							if [ -z "$first_console_set" ]; then
-								echo -n "console=tty0 " >> $new_grub_template
-								first_console_set=true
-							elif [ -z "$second_console_set" ]; then
-								echo -n "console=$serial_port " >> $new_grub_template
-								second_console_set=true
-							else
-								echo -n "$kernel_arg " >> $new_grub_template
-							fi
-						else
-							echo -n "$i " >> $new_grub_template
-						fi
-					done
-					# parsed grub cmdline for linux and didnt find any console specified, add it
-					if [ -z "$first_console_set" ]; then
-						echo -n "console=tty0 " >> $new_grub_template
-						first_console_set=true
-					fi
-					if [ -z "$second_console_set" ]; then
-						echo -n "console=$serial_port,115200" >> $new_grub_template
-						second_console_set=true
-					fi
-					echo "\"" >> $new_grub_template
-					cmdline_found="started"
-				fi
-			elif [[ "$tmp" =~ GRUB_TERMINAL ]]; then
-				if [ -z "$terminal_found" ]; then
-					echo "GRUB_TERMINAL=serial" >> $new_grub_template
-					terminal_found=true
-				fi
-			elif [[ "$tmp" =~ GRUB_SERIAL_COMMAND ]]; then
-				if [ -z "$serial_found" ]; then
-					echo "GRUB_SERIAL_COMMAND=\"serial --speed=115200 --unit=$serial_port_num --word=8 --parity=no --stop=1\"" >> $new_grub_template
-					serial_found=true
-				fi
-			else
-				echo "$tmp" >> $new_grub_template
-			fi
-		fi
-	done < "/mnt/etc/default/grub"
-	# done parsing the file, didn't find the grub args
-	if [ -z "$cmdline_found" ]; then
-		echo "GRUB_CMDLINE_LINUX=\"console=tty0 console=$serial_port,115200\"" >> $new_grub_template
+	# The template is a shell script, so append to it and let update-grub evaluate
+	# the image's settings first. "export" hides the line from tools that rewrite
+	# ^GRUB_CMDLINE_LINUX=, and a plain quoted value survives unanchored sed edits.
+	# Consoles go first: arguments after "--" go to init.
+	cat >> "$grub_file" <<-EOF || return 1
+
+		# Added by NICo to select the serial console. Remove to manage it yourself.
+		nico_args=\$(printf ' %s' "\$GRUB_CMDLINE_LINUX" | sed -E 's/("[^"]*")|[[:space:]]console=[^[:space:]]*/\1/g') || exit 1
+		export GRUB_CMDLINE_LINUX="$consoles\$nico_args"
+		GRUB_SERIAL_COMMAND="serial --speed=115200 --unit=$serial_port_num --word=8 --parity=no --stop=1"
+		GRUB_TERMINAL=serial
+	EOF
+	# Catch a template that cannot be sourced or that ends before setting nico_args,
+	# or an Ubuntu grub.d file that replaces the arguments.
+	# No "sh -e": the template may read /boot, /proc or /sys, not mounted yet.
+	effective=$(chroot /mnt /bin/sh -c '. /etc/default/grub >&2
+		for f in /etc/default/grub.d/*.cfg; do [ ! -e "$f" ] || . "$f" >&2; done
+		printf %s "${nico_args+$GRUB_CMDLINE_LINUX}"')
+	# A grub.d file may add arguments first, but after "--" they go to init.
+	# Ignore quoted text, where "--" and console= are part of a value.
+	effective=" $effective "
+	while [[ "$effective" =~ \"[^\"]*\" ]]; do effective=${effective/"${BASH_REMATCH[0]}"/}; done
+	if [[ "${effective%%[[:space:]]--[[:space:]]*} " != *[[:space:]]"$consoles"[[:space:]]* ]]; then
+		echo "Guest /etc/default/grub does not apply the serial console settings" | tee "$log_output" >&2
+		return 1
 	fi
-	if [ -z "$serial_found" ]; then
-		echo "GRUB_SERIAL_COMMAND=\"serial --speed=115200 --unit=$serial_port_num --word=8 --parity=no --stop=1\"" >> $new_grub_template
-	fi
-	if [ -z "$terminal_found" ]; then
-		echo "GRUB_TERMINAL=serial" >> $new_grub_template
-	fi
-	cat $new_grub_template > /mnt/etc/default/grub
 }
 
 function parse_kernel_cmdline_argument() {
@@ -1965,7 +1899,10 @@ function main() {
 			fi
 			if [ "${update_grub_template}" == "yes" ]; then
 				echo "Updating grub template" | tee $log_output
-				modify_grub_template
+				if ! modify_grub_template; then
+					umount /mnt 2>&1 | tee "$log_output"
+					return 1
+				fi
 			fi
 			if [ "${update_grub_cfg}" == "yes" ]; then
 				echo "Updating grub cfg" | tee $log_output
