@@ -948,19 +948,6 @@ impl RedfishClient {
             .map(drop)
             .map_err(map_platform_error)
     }
-
-    /// The manufacturer of the BMC's first chassis that reports one, read
-    /// with `credentials`.
-    pub(super) async fn probe_vendor_name_from_chassis(
-        &self,
-        bmc_ip_address: SocketAddr,
-        credentials: Credentials,
-    ) -> Result<String, EndpointExplorationError> {
-        let root = self
-            .service_root(bmc_ip_address, BmcAccess::Direct(credentials))
-            .await?;
-        chassis_manufacturer(&root).await
-    }
 }
 
 /// The manufacturer of the first chassis under `root` that reports one.
