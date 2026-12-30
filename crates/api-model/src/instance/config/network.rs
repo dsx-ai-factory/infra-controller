@@ -514,13 +514,13 @@ impl InstanceNetworkConfig {
             }
         }
 
-        validate_roce_config_port_consistency(&self.interfaces)?;
+        self.validate_roce_config_dpu_consistency(None)?;
 
         Ok(())
     }
 
     /// Rejects conflicting `roce_config` across Interfaces that route to the
-    /// same DPU once the host's primary DPU `DeviceLocator` is known.
+    /// same DPU.
     ///
     /// Legacy Interfaces with `device_locator: None` route to the primary DPU
     /// alongside Interfaces whose `device_locator` names that DPU explicitly.
@@ -528,7 +528,28 @@ impl InstanceNetworkConfig {
         &self,
         primary_dpu_locator: Option<&DeviceLocator>,
     ) -> Result<(), ConfigValidationError> {
-        validate_roce_config_port_consistency_with_primary(&self.interfaces, primary_dpu_locator)
+        let mut by_dpu: HashMap<Option<&DeviceLocator>, (InstanceInterfaceRoceTrustMode, [u8; 8])> =
+            HashMap::new();
+        for iface in &self.interfaces {
+            let Some(roce) = iface.roce_config.as_ref() else {
+                continue;
+            };
+            let locator = iface.device_locator.as_ref().or(primary_dpu_locator);
+            let desired = roce.port_key();
+            if let Some(existing) = by_dpu.get(&locator) {
+                if *existing != desired {
+                    let target = locator
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "primary DPU".to_string());
+                    return Err(ConfigValidationError::InvalidValue(format!(
+                        "roce_config conflict on DPU `{target}`: Interfaces that share a DPU must use the same trustMode and pfcPriorities"
+                    )));
+                }
+            } else {
+                by_dpu.insert(locator, desired);
+            }
+        }
+        Ok(())
     }
 
     pub fn verify_update_allowed_to(
@@ -917,70 +938,18 @@ impl InstanceInterfaceRoceConfig {
         Ok(())
     }
 
-    /// Effective trust used when applying or comparing port-scoped configs.
-    pub fn effective_trust_mode(&self) -> InstanceInterfaceRoceTrustMode {
-        self.trust_mode
-            .unwrap_or(InstanceInterfaceRoceTrustMode::Dscp)
-    }
-
-    /// Sorted unique PFC mask for equality across interfaces on one uplink.
-    pub fn pfc_mask(&self) -> [u8; 8] {
+    fn port_key(&self) -> (InstanceInterfaceRoceTrustMode, [u8; 8]) {
+        let trust = self
+            .trust_mode
+            .unwrap_or(InstanceInterfaceRoceTrustMode::Dscp);
         let mut mask = [0u8; 8];
         for &priority in &self.pfc_priorities {
             if priority <= ROCE_PFC_PRIORITY_MAX {
                 mask[priority as usize] = 1;
             }
         }
-        mask
+        (trust, mask)
     }
-
-    fn port_key(&self) -> (InstanceInterfaceRoceTrustMode, [u8; 8]) {
-        (self.effective_trust_mode(), self.pfc_mask())
-    }
-}
-
-/// DPU key for RoCE QoS consistency: explicit `DeviceLocator`, the host's
-/// primary DPU locator for legacy `None` Interfaces when known, or a fallback
-/// primary-DPU sentinel when validating without a host snapshot.
-fn roce_uplink_key(
-    device_locator: Option<&DeviceLocator>,
-    primary_dpu_locator: Option<&DeviceLocator>,
-) -> String {
-    match device_locator.or(primary_dpu_locator) {
-        Some(locator) => locator.to_string(),
-        None => "p0".to_string(),
-    }
-}
-
-/// Rejects Interfaces that share a DPU but disagree on trust or PFC.
-fn validate_roce_config_port_consistency(
-    interfaces: &[InstanceInterfaceConfig],
-) -> Result<(), ConfigValidationError> {
-    validate_roce_config_port_consistency_with_primary(interfaces, None)
-}
-
-fn validate_roce_config_port_consistency_with_primary(
-    interfaces: &[InstanceInterfaceConfig],
-    primary_dpu_locator: Option<&DeviceLocator>,
-) -> Result<(), ConfigValidationError> {
-    let mut by_uplink: HashMap<String, (InstanceInterfaceRoceTrustMode, [u8; 8])> = HashMap::new();
-    for iface in interfaces {
-        let Some(roce) = iface.roce_config.as_ref() else {
-            continue;
-        };
-        let key = roce_uplink_key(iface.device_locator.as_ref(), primary_dpu_locator);
-        let desired = roce.port_key();
-        if let Some(existing) = by_uplink.get(&key) {
-            if *existing != desired {
-                return Err(ConfigValidationError::InvalidValue(format!(
-                    "roce_config conflict on DPU `{key}`: Interfaces that share a DPU must use the same trustMode and pfcPriorities"
-                )));
-            }
-        } else {
-            by_uplink.insert(key, desired);
-        }
-    }
-    Ok(())
 }
 
 /// The configuration that a customer desires for an instances network interface
@@ -1249,25 +1218,25 @@ mod tests {
     // before persistence.
     #[test]
     fn roce_config_validate_rejects_invalid_pfc_priorities() {
-        value_scenarios!(
-            run = |config: InstanceInterfaceRoceConfig| config.validate().map_err(|_| ());
+        scenarios!(
+            run = |config: InstanceInterfaceRoceConfig| config.validate().map_err(drop);
             "priority above 7" {
                 InstanceInterfaceRoceConfig {
                     trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
                     pfc_priorities: vec![8],
-                } => Err(())
+                } => Fails,
             }
             "duplicate priority" {
                 InstanceInterfaceRoceConfig {
                     trust_mode: None,
                     pfc_priorities: vec![3, 3],
-                } => Err(())
+                } => Fails,
             }
             "valid operator default" {
                 InstanceInterfaceRoceConfig {
                     trust_mode: None,
                     pfc_priorities: vec![3],
-                } => Ok(())
+                } => Yields(()),
             }
         );
     }
@@ -1344,7 +1313,7 @@ mod tests {
                     None,
                 ) => Fails,
             }
-            "matching default and explicit DSCP trust without locators" {
+            "reordered PFC priorities without locators" {
                 (
                     net(vec![
                         mk(
@@ -1353,7 +1322,7 @@ mod tests {
                             None,
                             Some(InstanceInterfaceRoceConfig {
                                 trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
-                                pfc_priorities: vec![3],
+                                pfc_priorities: vec![3, 4],
                             }),
                         ),
                         mk(
@@ -1361,8 +1330,8 @@ mod tests {
                             segment_b,
                             None,
                             Some(InstanceInterfaceRoceConfig {
-                                trust_mode: None,
-                                pfc_priorities: vec![3],
+                                trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
+                                pfc_priorities: vec![4, 3],
                             }),
                         ),
                     ]),

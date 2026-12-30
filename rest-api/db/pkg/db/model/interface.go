@@ -107,7 +107,6 @@ func (irp *InterfaceInlineRoutingProfile) FromProto(proto *corev1.InstanceInterf
 }
 
 // InterfaceRoceConfig is the DB representation of RoCE runtime QoS parameters.
-// Legacy JSON may still contain a ignored `tos` key from earlier drafts.
 type InterfaceRoceConfig struct {
 	TrustMode     *string `json:"trustMode"`
 	PfcPriorities []int   `json:"pfcPriorities"`

@@ -1325,10 +1325,62 @@ mod tests {
         ));
     }
 
+    // Wire-to-model RoCE conversion normalizes unspecified trust to None and
+    // enforces u8 and 0..=7 PFC priority bounds at the RPC boundary.
     #[test]
-    fn test_interface_roce_config_rpc_roundtrip() {
-        let segment_id = NetworkSegmentId::new();
+    fn test_interface_roce_config_rpc_conversion() {
+        scenarios!(
+            run = |wire: rpc::forge::InstanceInterfaceRoceConfig| {
+                InstanceInterfaceRoceConfig::try_from(wire).map_err(drop)
+            };
+            "DSCP trust and PFC priority 3" {
+                rpc::forge::InstanceInterfaceRoceConfig {
+                    trust_mode: Some(rpc::forge::InstanceInterfaceRoceTrustMode::Dscp as i32),
+                    pfc_priorities: vec![3],
+                } => Yields(InstanceInterfaceRoceConfig {
+                    trust_mode: Some(InstanceInterfaceRoceTrustMode::Dscp),
+                    pfc_priorities: vec![3],
+                }),
+            }
+            "PCP trust and empty PFC priorities" {
+                rpc::forge::InstanceInterfaceRoceConfig {
+                    trust_mode: Some(rpc::forge::InstanceInterfaceRoceTrustMode::Pcp as i32),
+                    pfc_priorities: vec![],
+                } => Yields(InstanceInterfaceRoceConfig {
+                    trust_mode: Some(InstanceInterfaceRoceTrustMode::Pcp),
+                    pfc_priorities: vec![],
+                }),
+            }
+            "unspecified trust normalizes to None" {
+                rpc::forge::InstanceInterfaceRoceConfig {
+                    trust_mode: Some(rpc::forge::InstanceInterfaceRoceTrustMode::Unspecified as i32),
+                    pfc_priorities: vec![3],
+                } => Yields(InstanceInterfaceRoceConfig {
+                    trust_mode: None,
+                    pfc_priorities: vec![3],
+                }),
+            }
+            "unknown trust discriminant fails" {
+                rpc::forge::InstanceInterfaceRoceConfig {
+                    trust_mode: Some(99),
+                    pfc_priorities: vec![3],
+                } => Fails,
+            }
+            "PFC priority above u8::MAX fails" {
+                rpc::forge::InstanceInterfaceRoceConfig {
+                    trust_mode: None,
+                    pfc_priorities: vec![256],
+                } => Fails,
+            }
+            "PFC priority above 7 fails" {
+                rpc::forge::InstanceInterfaceRoceConfig {
+                    trust_mode: None,
+                    pfc_priorities: vec![8],
+                } => Fails,
+            }
+        );
 
+        let segment_id = NetworkSegmentId::new();
         let rpc_config = rpc::InstanceNetworkConfig {
             interfaces: vec![rpc::InstanceInterfaceConfig {
                 function_type: rpc::InterfaceFunctionType::Virtual as i32,
@@ -1343,7 +1395,7 @@ mod tests {
                 ipv6_interface_config: None,
                 routing_profile: None,
                 roce_config: Some(rpc::forge::InstanceInterfaceRoceConfig {
-                    trust_mode: Some(rpc::forge::InstanceInterfaceRoceTrustMode::Dscp as i32),
+                    trust_mode: Some(rpc::forge::InstanceInterfaceRoceTrustMode::Pcp as i32),
                     pfc_priorities: vec![3],
                 }),
             }],
@@ -1353,50 +1405,13 @@ mod tests {
         };
 
         let model: InstanceNetworkConfig = rpc_config.try_into().unwrap();
-        let roce = model.interfaces[0].roce_config.as_ref().unwrap();
-        assert_eq!(roce.trust_mode, Some(InstanceInterfaceRoceTrustMode::Dscp));
-        assert_eq!(roce.pfc_priorities, vec![3]);
-
         let rpc_config: rpc::InstanceNetworkConfig = model.try_into().unwrap();
         let wire = rpc_config.interfaces[0].roce_config.as_ref().unwrap();
         assert_eq!(
             wire.trust_mode,
-            Some(rpc::forge::InstanceInterfaceRoceTrustMode::Dscp as i32)
+            Some(rpc::forge::InstanceInterfaceRoceTrustMode::Pcp as i32)
         );
         assert_eq!(wire.pfc_priorities, vec![3]);
-    }
-
-    #[test]
-    fn test_interface_roce_config_rejects_invalid_pfc_priority() {
-        let segment_id = NetworkSegmentId::new();
-        let rpc_config = rpc::InstanceNetworkConfig {
-            interfaces: vec![rpc::InstanceInterfaceConfig {
-                function_type: rpc::InterfaceFunctionType::Physical as i32,
-                network_segment_id: Some(segment_id),
-                network_details: Some(
-                    rpc::forge::instance_interface_config::NetworkDetails::SegmentId(segment_id),
-                ),
-                device: None,
-                device_instance: 0,
-                virtual_function_id: None,
-                ip_address: None,
-                ipv6_interface_config: None,
-                routing_profile: None,
-                roce_config: Some(rpc::forge::InstanceInterfaceRoceConfig {
-                    trust_mode: None,
-                    pfc_priorities: vec![8],
-                }),
-            }],
-            #[allow(deprecated)]
-            auto: false,
-            auto_config: None,
-        };
-
-        let result: Result<InstanceNetworkConfig, _> = rpc_config.try_into();
-        assert!(matches!(
-            result,
-            Err(RpcDataConversionError::InvalidArgument(_))
-        ));
     }
 
     // ipv6_interface_config alongside ip_address / network_details is gated at the

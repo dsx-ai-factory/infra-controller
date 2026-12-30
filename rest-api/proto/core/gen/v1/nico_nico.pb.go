@@ -89062,12 +89062,12 @@ const file_nico_nico_proto_rawDesc = "" +
 	"ip_address\x18\x02 \x01(\tH\x00R\tipAddress\x88\x01\x01B\r\n" +
 	"\v_ip_address\"{\n" +
 	"\x1fInstanceInterfaceRoutingProfile\x12X\n" +
-	"\x18allowed_anycast_prefixes\x18\x01 \x03(\v2\x1e.forge.PrefixFilterPolicyEntryR\x16allowedAnycastPrefixes\"\xa9\x01\n" +
+	"\x18allowed_anycast_prefixes\x18\x01 \x03(\v2\x1e.forge.PrefixFilterPolicyEntryR\x16allowedAnycastPrefixes\"\x9e\x01\n" +
 	"\x1bInstanceInterfaceRoceConfig\x12I\n" +
 	"\n" +
 	"trust_mode\x18\x01 \x01(\x0e2%.forge.InstanceInterfaceRoceTrustModeH\x00R\ttrustMode\x88\x01\x01\x12%\n" +
 	"\x0epfc_priorities\x18\x02 \x03(\rR\rpfcPrioritiesB\r\n" +
-	"\v_trust_modeJ\x04\b\x03\x10\x04R\x03tos\"\xd9\x02\n" +
+	"\v_trust_mode\"\xd9\x02\n" +
 	"\x19InstanceIBInterfaceConfig\x12\x16\n" +
 	"\x06device\x18\x01 \x01(\tR\x06device\x12\x1b\n" +
 	"\x06vendor\x18\x02 \x01(\tH\x00R\x06vendor\x88\x01\x01\x12'\n" +
@@ -89856,12 +89856,12 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x17_network_security_groupB\x10\n" +
 	"\x0e_internal_uuid\"w\n" +
 	"\x1bFlatInterfaceRoutingProfile\x12X\n" +
-	"\x18allowed_anycast_prefixes\x18\x01 \x03(\v2\x1e.forge.PrefixFilterPolicyEntryR\x16allowedAnycastPrefixes\"\xa5\x01\n" +
+	"\x18allowed_anycast_prefixes\x18\x01 \x03(\v2\x1e.forge.PrefixFilterPolicyEntryR\x16allowedAnycastPrefixes\"\x9a\x01\n" +
 	"\x17FlatInterfaceRoceConfig\x12I\n" +
 	"\n" +
 	"trust_mode\x18\x01 \x01(\x0e2%.forge.InstanceInterfaceRoceTrustModeH\x00R\ttrustMode\x88\x01\x01\x12%\n" +
 	"\x0epfc_priorities\x18\x02 \x03(\rR\rpfcPrioritiesB\r\n" +
-	"\v_trust_modeJ\x04\b\x03\x10\x04R\x03tos\"{\n" +
+	"\v_trust_mode\"{\n" +
 	"\x17FlatInterfaceIpv6Config\x12\x0e\n" +
 	"\x02ip\x18\x01 \x01(\tR\x02ip\x12)\n" +
 	"\x10interface_prefix\x18\x02 \x01(\tR\x0finterfacePrefix\x12\x1a\n" +

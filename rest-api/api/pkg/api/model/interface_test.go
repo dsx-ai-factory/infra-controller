@@ -318,78 +318,48 @@ func TestAPIInterfaceCreateOrUpdateRequest_InlineRoutingProfileValidate(t *testi
 	}
 }
 
-func TestAPIInterfaceCreateOrUpdateRequest_RoceConfigValidate(t *testing.T) {
+func TestAPIInterfaceRoceConfig_Validate(t *testing.T) {
 	dscp := APIInterfaceRoceTrustModeDscp
 	tests := []struct {
 		name              string
-		req               APIInterfaceCreateOrUpdateRequest
+		config            *APIInterfaceRoceConfig
 		wantErr           bool
 		wantErrorContains []string
 	}{
 		{
-			name: "PF accepts operator-default RoCE runtime knobs",
-			req: APIInterfaceCreateOrUpdateRequest{
-				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
-				IsPhysical:  true,
-				RoceConfig: &APIInterfaceRoceConfig{
-					TrustMode:     &dscp,
-					PfcPriorities: []int{3},
-				},
+			name: "nil config is valid",
+		},
+		{
+			name: "operator-default DSCP and priority 3 succeed",
+			config: &APIInterfaceRoceConfig{
+				TrustMode:     &dscp,
+				PfcPriorities: []int{3},
 			},
 		},
 		{
-			name: "VF accepts RoCE runtime knobs",
-			req: APIInterfaceCreateOrUpdateRequest{
-				VpcPrefixID:       cutil.GetPtr(uuid.NewString()),
-				IsPhysical:        false,
-				VirtualFunctionID: cutil.GetPtr(1),
-				RoceConfig: &APIInterfaceRoceConfig{
-					TrustMode:     &dscp,
-					PfcPriorities: []int{3},
-				},
-			},
-		},
-		{
-			name: "Subnet interface accepts RoCE runtime knobs",
-			req: APIInterfaceCreateOrUpdateRequest{
-				SubnetID: cutil.GetPtr(uuid.NewString()),
-				RoceConfig: &APIInterfaceRoceConfig{
-					PfcPriorities: []int{3},
-				},
-			},
+			name:   "empty config normalizes nil priorities to empty slice",
+			config: &APIInterfaceRoceConfig{},
 		},
 		{
 			name: "invalid PFC priority is rejected",
-			req: APIInterfaceCreateOrUpdateRequest{
-				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
-				IsPhysical:  true,
-				RoceConfig: &APIInterfaceRoceConfig{
-					PfcPriorities: []int{8},
-				},
+			config: &APIInterfaceRoceConfig{
+				PfcPriorities: []int{8},
 			},
 			wantErr:           true,
 			wantErrorContains: []string{"pfcPriorities", "between 0 and 7"},
 		},
 		{
 			name: "duplicate PFC priority is rejected",
-			req: APIInterfaceCreateOrUpdateRequest{
-				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
-				IsPhysical:  true,
-				RoceConfig: &APIInterfaceRoceConfig{
-					PfcPriorities: []int{3, 3},
-				},
+			config: &APIInterfaceRoceConfig{
+				PfcPriorities: []int{3, 3},
 			},
 			wantErr:           true,
 			wantErrorContains: []string{"pfcPriorities", "duplicated"},
 		},
 		{
 			name: "invalid trust mode is rejected",
-			req: APIInterfaceCreateOrUpdateRequest{
-				VpcPrefixID: cutil.GetPtr(uuid.NewString()),
-				IsPhysical:  true,
-				RoceConfig: &APIInterfaceRoceConfig{
-					TrustMode: cutil.GetPtr(APIInterfaceRoceTrustMode("dscp")),
-				},
+			config: &APIInterfaceRoceConfig{
+				TrustMode: cutil.GetPtr(APIInterfaceRoceTrustMode("dscp")),
 			},
 			wantErr:           true,
 			wantErrorContains: []string{"trustMode"},
@@ -398,7 +368,7 @@ func TestAPIInterfaceCreateOrUpdateRequest_RoceConfigValidate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := tt.req.Validate()
+			err := tt.config.Validate()
 			if tt.wantErr {
 				require.Error(t, err)
 				for _, want := range tt.wantErrorContains {
@@ -406,14 +376,23 @@ func TestAPIInterfaceCreateOrUpdateRequest_RoceConfigValidate(t *testing.T) {
 				}
 				return
 			}
-			assert.NoError(t, err)
+			require.NoError(t, err)
+			if tt.config != nil {
+				assert.NotNil(t, tt.config.PfcPriorities)
+			}
 		})
 	}
 }
 
-func TestAPIInterfaceRoceConfig_ToDBAndFromDB(t *testing.T) {
+func TestAPIInterfaceRoceConfig_ToDB(t *testing.T) {
 	var nilConfig *APIInterfaceRoceConfig
 	assert.Nil(t, nilConfig.ToDB())
+
+	emptyConfig := (&APIInterfaceRoceConfig{}).ToDB()
+	require.NotNil(t, emptyConfig)
+	assert.Nil(t, emptyConfig.TrustMode)
+	assert.NotNil(t, emptyConfig.PfcPriorities)
+	assert.Empty(t, emptyConfig.PfcPriorities)
 
 	dscp := APIInterfaceRoceTrustModeDscp
 	apiConfig := &APIInterfaceRoceConfig{
@@ -425,10 +404,31 @@ func TestAPIInterfaceRoceConfig_ToDBAndFromDB(t *testing.T) {
 	assert.Equal(t, "Dscp", *dbConfig.TrustMode)
 	assert.Equal(t, []int{3}, dbConfig.PfcPriorities)
 
-	roundTrip := &APIInterfaceRoceConfig{}
-	roundTrip.FromDB(dbConfig)
-	assert.Equal(t, APIInterfaceRoceTrustModeDscp, *roundTrip.TrustMode)
-	assert.Equal(t, []int{3}, roundTrip.PfcPriorities)
+	apiConfig.PfcPriorities[0] = 5
+	assert.Equal(t, []int{3}, dbConfig.PfcPriorities)
+}
+
+func TestAPIInterfaceRoceConfig_FromDB(t *testing.T) {
+	dbConfig := &cdbm.InterfaceRoceConfig{
+		TrustMode:     cutil.GetPtr("Dscp"),
+		PfcPriorities: []int{3},
+	}
+	apiConfig := &APIInterfaceRoceConfig{}
+	apiConfig.FromDB(dbConfig)
+	require.NotNil(t, apiConfig.TrustMode)
+	assert.Equal(t, APIInterfaceRoceTrustModeDscp, *apiConfig.TrustMode)
+	assert.Equal(t, []int{3}, apiConfig.PfcPriorities)
+
+	dbConfig.PfcPriorities[0] = 5
+	assert.Equal(t, []int{3}, apiConfig.PfcPriorities)
+
+	// Reusing a populated receiver clears TrustMode when dbConfig.TrustMode is nil.
+	apiConfig.FromDB(&cdbm.InterfaceRoceConfig{PfcPriorities: []int{}})
+	assert.Nil(t, apiConfig.TrustMode)
+	assert.Empty(t, apiConfig.PfcPriorities)
+
+	var nilConfig *APIInterfaceRoceConfig
+	nilConfig.FromDB(dbConfig)
 }
 
 func TestAPIInterfaceInlineRoutingProfile_ToDB(t *testing.T) {
@@ -478,6 +478,7 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 
 		DeviceInstance    *int
 		VirtualFunctionID *int
+		RoceConfig        *APIInterfaceRoceConfig
 	}
 	tests := []struct {
 		name             string
@@ -492,6 +493,23 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 				SubnetID: cutil.GetPtr(uuid.New().String()),
 			},
 			wantErr: false,
+		},
+		{
+			name: "test valid Interface Subnet request with RoceConfig",
+			fields: fields{
+				SubnetID:   cutil.GetPtr(uuid.New().String()),
+				RoceConfig: &APIInterfaceRoceConfig{PfcPriorities: []int{3}},
+			},
+			wantErr: false,
+		},
+		{
+			name: "test invalid Interface RoceConfig",
+			fields: fields{
+				SubnetID:   cutil.GetPtr(uuid.New().String()),
+				RoceConfig: &APIInterfaceRoceConfig{PfcPriorities: []int{8}},
+			},
+			wantErr:          true,
+			wantErrorMessage: "roceConfig: (pfcPriorities: pfcPriorities entry `8` must be between 0 and 7.).",
 		},
 		{
 			name: "test valid Interface VpcPrefix request",
@@ -807,6 +825,7 @@ func TestAPIInterfaceCreateRequest_Validate(t *testing.T) {
 				Device:            tt.fields.Device,
 				DeviceInstance:    tt.fields.DeviceInstance,
 				VirtualFunctionID: tt.fields.VirtualFunctionID,
+				RoceConfig:        tt.fields.RoceConfig,
 			}
 			err := iscr.Validate()
 			if (err != nil) != tt.wantErr {

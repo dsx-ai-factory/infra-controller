@@ -321,6 +321,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 			slogger.Warn().Msg("instance updated more recently than inventory received time, skipping processing")
 			continue
 		}
+
 		if controllerInstance.Config == nil {
 			slogger.Warn().Msg("instance config missing from Site inventory, skipping processing")
 			continue

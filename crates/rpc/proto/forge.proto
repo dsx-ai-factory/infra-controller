@@ -5044,8 +5044,6 @@ message InstanceInterfaceRoceConfig {
   optional InstanceInterfaceRoceTrustMode trust_mode = 1;
   // IEEE 802.1Q priorities (0-7) with PFC enabled. Entries must be unique.
   repeated uint32 pfc_priorities = 2;
-  reserved 3;
-  reserved "tos";
 }
 
 // Trust mode for RoCE runtime QoS classification on a DPU physical uplink.
@@ -6806,8 +6804,6 @@ message FlatInterfaceRoceConfig {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   optional InstanceInterfaceRoceTrustMode trust_mode = 1;
   repeated uint32 pfc_priorities = 2;
-  reserved 3;
-  reserved "tos";
 }
 
 // IPv6 configuration for an FNN interface that includes IPv6, sent from the

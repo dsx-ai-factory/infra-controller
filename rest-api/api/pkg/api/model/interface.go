@@ -116,26 +116,23 @@ func (rc *APIInterfaceRoceConfig) Validate() error {
 	return nil
 }
 
-// EffectiveTrustMode returns the trust used for port-scoped compare/apply.
-func (rc *APIInterfaceRoceConfig) EffectiveTrustMode() APIInterfaceRoceTrustMode {
-	if rc != nil && rc.TrustMode != nil {
-		return *rc.TrustMode
-	}
-	return APIInterfaceRoceTrustModeDscp
+type rocePortKey struct {
+	trust APIInterfaceRoceTrustMode
+	pfc   [8]int
 }
 
-// PfcMask returns an 8-bit PFC enable mask for port-scoped equality.
-func (rc *APIInterfaceRoceConfig) PfcMask() [8]int {
-	var mask [8]int
-	if rc == nil {
-		return mask
+func (rc *APIInterfaceRoceConfig) portKey() rocePortKey {
+	trust := APIInterfaceRoceTrustModeDscp
+	if rc.TrustMode != nil {
+		trust = *rc.TrustMode
 	}
+	var mask [8]int
 	for _, priority := range rc.PfcPriorities {
 		if priority >= 0 && priority <= 7 {
 			mask[priority] = 1
 		}
 	}
-	return mask
+	return rocePortKey{trust: trust, pfc: mask}
 }
 
 // ToDB converts the API RoCE config into the DB model.
@@ -143,17 +140,13 @@ func (rc *APIInterfaceRoceConfig) ToDB() *cdbm.InterfaceRoceConfig {
 	if rc == nil {
 		return nil
 	}
-	priorities := []int{}
-	if rc.PfcPriorities != nil {
-		priorities = append(priorities, rc.PfcPriorities...)
-	}
 	var trustMode *string
 	if rc.TrustMode != nil {
 		trustMode = cutil.GetPtr(string(*rc.TrustMode))
 	}
 	return &cdbm.InterfaceRoceConfig{
 		TrustMode:     trustMode,
-		PfcPriorities: priorities,
+		PfcPriorities: append([]int{}, rc.PfcPriorities...),
 	}
 }
 
@@ -162,14 +155,12 @@ func (rc *APIInterfaceRoceConfig) FromDB(dbConfig *cdbm.InterfaceRoceConfig) {
 	if rc == nil || dbConfig == nil {
 		return
 	}
-	priorities := []int{}
-	if dbConfig.PfcPriorities != nil {
-		priorities = append(priorities, dbConfig.PfcPriorities...)
-	}
-	rc.PfcPriorities = priorities
+	rc.PfcPriorities = append([]int{}, dbConfig.PfcPriorities...)
 	if dbConfig.TrustMode != nil {
 		mode := APIInterfaceRoceTrustMode(*dbConfig.TrustMode)
 		rc.TrustMode = &mode
+	} else {
+		rc.TrustMode = nil
 	}
 }
 

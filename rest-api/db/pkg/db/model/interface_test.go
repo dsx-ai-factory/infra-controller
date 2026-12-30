@@ -77,29 +77,95 @@ func testInterfaceSetupSchema(t *testing.T, dbSession *db.Session) {
 	assert.Nil(t, err)
 }
 
-func TestInterfaceRoceConfig_ToProtoFromProto(t *testing.T) {
-	var nilConfig *InterfaceRoceConfig
-	assert.Nil(t, nilConfig.ToProto())
-
+func TestInterfaceRoceConfig_ToProto(t *testing.T) {
 	dscp := "Dscp"
-	config := &InterfaceRoceConfig{
-		TrustMode:     &dscp,
-		PfcPriorities: []int{3},
+	pcp := "Pcp"
+	tests := []struct {
+		name      string
+		config    *InterfaceRoceConfig
+		wantNil   bool
+		wantTrust *corev1.InstanceInterfaceRoceTrustMode
+		wantPfc   []uint32
+	}{
+		{
+			name:    "nil config returns nil proto",
+			wantNil: true,
+		},
+		{
+			name: "DSCP trust and PFC priorities convert to proto",
+			config: &InterfaceRoceConfig{
+				TrustMode:     &dscp,
+				PfcPriorities: []int{3},
+			},
+			wantTrust: corev1.InstanceInterfaceRoceTrustMode_INSTANCE_INTERFACE_ROCE_TRUST_MODE_DSCP.Enum(),
+			wantPfc:   []uint32{3},
+		},
+		{
+			name: "PCP trust with empty PFC converts to proto",
+			config: &InterfaceRoceConfig{
+				TrustMode:     &pcp,
+				PfcPriorities: []int{},
+			},
+			wantTrust: corev1.InstanceInterfaceRoceTrustMode_INSTANCE_INTERFACE_ROCE_TRUST_MODE_PCP.Enum(),
+			wantPfc:   []uint32{},
+		},
 	}
-	protoConfig := config.ToProto()
-	require.NotNil(t, protoConfig)
-	require.NotNil(t, protoConfig.TrustMode)
-	assert.Equal(t, corev1.InstanceInterfaceRoceTrustMode_INSTANCE_INTERFACE_ROCE_TRUST_MODE_DSCP, *protoConfig.TrustMode)
-	assert.Equal(t, []uint32{3}, protoConfig.PfcPriorities)
 
-	var roundTrip InterfaceRoceConfig
-	roundTrip.FromProto(protoConfig)
-	assert.Equal(t, "Dscp", *roundTrip.TrustMode)
-	assert.Equal(t, []int{3}, roundTrip.PfcPriorities)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.config.ToProto()
+			if tc.wantNil {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			assert.Equal(t, tc.wantTrust, got.TrustMode)
+			assert.Equal(t, tc.wantPfc, got.PfcPriorities)
+		})
+	}
+}
 
-	roundTrip.FromProto(nil)
-	assert.Nil(t, roundTrip.TrustMode)
-	assert.Nil(t, roundTrip.PfcPriorities)
+func TestInterfaceRoceConfig_FromProto(t *testing.T) {
+	dscp := "Dscp"
+	tests := []struct {
+		name      string
+		initial   InterfaceRoceConfig
+		proto     *corev1.InstanceInterfaceRoceConfig
+		wantTrust *string
+		wantPfc   []int
+	}{
+		{
+			name:    "nil proto resets receiver",
+			initial: InterfaceRoceConfig{TrustMode: &dscp, PfcPriorities: []int{3}},
+		},
+		{
+			name: "DSCP proto populates receiver",
+			proto: &corev1.InstanceInterfaceRoceConfig{
+				TrustMode:     corev1.InstanceInterfaceRoceTrustMode_INSTANCE_INTERFACE_ROCE_TRUST_MODE_DSCP.Enum(),
+				PfcPriorities: []uint32{3},
+			},
+			wantTrust: &dscp,
+			wantPfc:   []int{3},
+		},
+		{
+			name:    "unspecified trust clears stale receiver trust",
+			initial: InterfaceRoceConfig{TrustMode: &dscp},
+			proto: &corev1.InstanceInterfaceRoceConfig{
+				TrustMode:     corev1.InstanceInterfaceRoceTrustMode_INSTANCE_INTERFACE_ROCE_TRUST_MODE_UNSPECIFIED.Enum(),
+				PfcPriorities: []uint32{},
+			},
+			wantPfc: []int{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.initial
+			got.FromProto(tc.proto)
+			assert.Equal(t, tc.wantTrust, got.TrustMode)
+			assert.Equal(t, tc.wantPfc, got.PfcPriorities)
+		})
+	}
 }
 
 func TestInterfaceInlineRoutingProfile_ToProtoFromProto(t *testing.T) {

@@ -221,31 +221,28 @@ func ValidateInterfaces(ifcs *[]APIInterfaceCreateOrUpdateRequest) error {
 	return nil
 }
 
-// roceUplinkKey groups Interfaces that share a DPU.
-func roceUplinkKey(ifc APIInterfaceCreateOrUpdateRequest) string {
-	if ifc.Device != nil && ifc.DeviceInstance != nil {
-		return fmt.Sprintf("%s/%d", *ifc.Device, *ifc.DeviceInstance)
-	}
-	return "p0"
-}
-
 // validateRoceConfigPortConsistency rejects differing roceConfig on one DPU.
 func validateRoceConfigPortConsistency(ifcs []APIInterfaceCreateOrUpdateRequest) error {
-	type portKey struct {
-		trust APIInterfaceRoceTrustMode
-		pfc   [8]int
+	type dpuKey struct {
+		device         string
+		deviceInstance int
+		hasDevice      bool
 	}
-	byUplink := map[string]portKey{}
+	byDPU := map[dpuKey]rocePortKey{}
 	for _, ifc := range ifcs {
 		if ifc.RoceConfig == nil {
 			continue
 		}
-		key := roceUplinkKey(ifc)
-		desired := portKey{
-			trust: ifc.RoceConfig.EffectiveTrustMode(),
-			pfc:   ifc.RoceConfig.PfcMask(),
+		var key dpuKey
+		if ifc.IsMultiEthernetInterface() {
+			key = dpuKey{
+				device:         *ifc.Device,
+				deviceInstance: *ifc.DeviceInstance,
+				hasDevice:      true,
+			}
 		}
-		existing, ok := byUplink[key]
+		desired := ifc.RoceConfig.portKey()
+		existing, ok := byDPU[key]
 		if ok {
 			if existing != desired {
 				return validation.Errors{
@@ -254,7 +251,7 @@ func validateRoceConfigPortConsistency(ifcs []APIInterfaceCreateOrUpdateRequest)
 			}
 			continue
 		}
-		byUplink[key] = desired
+		byDPU[key] = desired
 	}
 	return nil
 }

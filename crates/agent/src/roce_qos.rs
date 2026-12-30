@@ -26,6 +26,7 @@
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -48,11 +49,27 @@ const APPLIED_STATE_FILE_NAME: &str = "applied.json";
 const DEFAULT_DIRECT_STATE_PATH: &str = "/var/run/nico/roce-qos/applied.json";
 const DEFAULT_SYSFS_NET_DIR: &str = "/sys/class/net";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TrustMode {
+    Dscp,
+    Pcp,
+}
+
+impl TrustMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dscp => "dscp",
+            Self::Pcp => "pcp",
+        }
+    }
+}
+
 /// Desired RoCE runtime QoS for a DPU physical uplink.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct DesiredRoceQos {
-    pub trust: String,
-    pub pfc_mask: [u8; 8],
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct DesiredRoceQos {
+    trust: TrustMode,
+    pfc_mask: [u8; 8],
 }
 
 impl DesiredRoceQos {
@@ -61,12 +78,12 @@ impl DesiredRoceQos {
             .trust_mode
             .and_then(
                 |mode| match rpc::InstanceInterfaceRoceTrustMode::try_from(mode) {
-                    Ok(rpc::InstanceInterfaceRoceTrustMode::Dscp) => Some("dscp".to_string()),
-                    Ok(rpc::InstanceInterfaceRoceTrustMode::Pcp) => Some("pcp".to_string()),
+                    Ok(rpc::InstanceInterfaceRoceTrustMode::Dscp) => Some(TrustMode::Dscp),
+                    Ok(rpc::InstanceInterfaceRoceTrustMode::Pcp) => Some(TrustMode::Pcp),
                     Ok(rpc::InstanceInterfaceRoceTrustMode::Unspecified) | Err(_) => None,
                 },
             )
-            .unwrap_or_else(|| "dscp".to_string());
+            .unwrap_or(TrustMode::Dscp);
         let mut pfc_mask = [0u8; 8];
         for priority in &config.pfc_priorities {
             if *priority <= 7 {
@@ -78,7 +95,7 @@ impl DesiredRoceQos {
 
     fn clear() -> Self {
         Self {
-            trust: "dscp".to_string(),
+            trust: TrustMode::Dscp,
             pfc_mask: [0; 8],
         }
     }
@@ -98,27 +115,21 @@ struct PersistedRoceQosState {
 }
 
 /// Builds `mlnx_qos` argv for applying a desired state (without the binary name).
-pub(super) fn mlnx_qos_args(netdev: &str, desired: &DesiredRoceQos) -> Vec<String> {
+fn mlnx_qos_args(netdev: &str, desired: &DesiredRoceQos) -> Vec<String> {
     vec![
         "-i".to_string(),
         netdev.to_string(),
         "--trust".to_string(),
-        desired.trust.clone(),
+        desired.trust.as_str().to_string(),
         "--pfc".to_string(),
         desired.pfc_arg(),
     ]
 }
 
-/// Aggregates flat Interface `roceConfig` into one DPU-wide desired state.
-pub(super) fn desired_roce_qos(
-    network: &rpc::ManagedHostNetworkConfigResponse,
-) -> Option<DesiredRoceQos> {
+/// Aggregates flat Tenant Interface `roceConfig` into one DPU-wide desired state.
+fn desired_roce_qos(network: &rpc::ManagedHostNetworkConfigResponse) -> Option<DesiredRoceQos> {
     let mut desired: Option<DesiredRoceQos> = None;
-    let interfaces = network
-        .admin_interface
-        .iter()
-        .chain(network.tenant_interfaces.iter());
-    for interface in interfaces {
+    for interface in &network.tenant_interfaces {
         let Some(config) = interface.interface_roce_config.as_ref() else {
             continue;
         };
@@ -153,17 +164,21 @@ fn present_uplinks(sysfs_net_dir: &Path) -> eyre::Result<Vec<String>> {
 
 /// Parses `mlnx_qos -i <uplink>` stdout into the active trust mode and PFC mask.
 fn parse_mlnx_qos_output(output: &str) -> eyre::Result<DesiredRoceQos> {
-    let mut trust: Option<String> = None;
+    let mut trust: Option<TrustMode> = None;
     let mut in_pfc_section = false;
     let mut pfc_mask: Option<[u8; 8]> = None;
 
     for line in output.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Priority trust state:") {
-            let parsed = rest.trim().to_ascii_lowercase();
-            if !parsed.is_empty() {
-                trust = Some(parsed);
-            }
+            let parsed = rest.trim();
+            trust = Some(if parsed.eq_ignore_ascii_case("dscp") {
+                TrustMode::Dscp
+            } else if parsed.eq_ignore_ascii_case("pcp") {
+                TrustMode::Pcp
+            } else {
+                eyre::bail!("unexpected mlnx_qos trust state `{parsed}` in `{trimmed}`");
+            });
             continue;
         }
         if trimmed == "PFC configuration:" {
@@ -243,13 +258,6 @@ async fn save_persisted_state(
     tokio::fs::write(&tmp_path, encoded)
         .await
         .wrap_err_with(|| format!("write temporary roce-qos state {}", tmp_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o644);
-        std::fs::set_permissions(&tmp_path, perms)
-            .wrap_err_with(|| format!("chmod roce-qos state {}", tmp_path.display()))?;
-    }
     tokio::fs::rename(&tmp_path, state_path)
         .await
         .wrap_err_with(|| format!("commit roce-qos state {}", state_path.display()))?;
@@ -286,7 +294,7 @@ impl RealUplinkQosBackend {
         if let Some(root) = &self.host_root {
             let c_root = CString::new(root.as_os_str().as_bytes())
                 .wrap_err_with(|| format!("invalid host-root path {}", root.display()))?;
-            // SAFETY: `c_root` is allocated in the parent before `fork`, and the
+            // SAFETY: `c_root` is allocated in the parent before `fork`. The
             // hook invokes only async-signal-safe `chroot` and `chdir` syscalls.
             unsafe {
                 cmd.pre_exec(move || {
@@ -546,13 +554,9 @@ pub(crate) async fn run_helper(
     let listener = UnixListener::bind(&socket_path)
         .wrap_err_with(|| format!("bind roce-qos socket {}", socket_path.display()))?;
     // Allow the agent container (different uid) to dial the hostPath socket.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o666);
-        std::fs::set_permissions(&socket_path, perms)
-            .wrap_err_with(|| format!("chmod roce-qos socket {}", socket_path.display()))?;
-    }
+    let perms = std::fs::Permissions::from_mode(0o666);
+    std::fs::set_permissions(&socket_path, perms)
+        .wrap_err_with(|| format!("chmod roce-qos socket {}", socket_path.display()))?;
     let state_path = applied_state_path(&socket_path);
     let backend = RealUplinkQosBackend { host_root };
     tracing::info!(
@@ -677,7 +681,7 @@ PFC configuration:
                 .lock()
                 .unwrap()
                 .get(netdev)
-                .cloned()
+                .copied()
                 .ok_or_else(|| eyre::eyre!("missing mock uplink {netdev}"))
         }
 
@@ -685,14 +689,14 @@ PFC configuration:
             self.apply_calls
                 .lock()
                 .unwrap()
-                .push((netdev.to_string(), desired.clone()));
+                .push((netdev.to_string(), *desired));
             if self.fail_apply_on.lock().unwrap().contains(netdev) {
                 eyre::bail!("simulated mlnx_qos failure on {netdev}");
             }
             self.live
                 .lock()
                 .unwrap()
-                .insert(netdev.to_string(), desired.clone());
+                .insert(netdev.to_string(), *desired);
             Ok(())
         }
     }
@@ -704,7 +708,7 @@ PFC configuration:
             pfc_priorities: vec![3],
         };
         let desired = DesiredRoceQos::from_flat(&config);
-        assert_eq!(desired.trust, "dscp");
+        assert_eq!(desired.trust, TrustMode::Dscp);
         assert_eq!(desired.pfc_mask[3], 1);
     }
 
@@ -714,7 +718,7 @@ PFC configuration:
             run = |desired: DesiredRoceQos| mlnx_qos_args("p0", &desired);
             "DSCP with PFC on priority 3" {
                 DesiredRoceQos {
-                    trust: "dscp".into(),
+                    trust: TrustMode::Dscp,
                     pfc_mask: [0, 0, 0, 1, 0, 0, 0, 0],
                 } => vec![
                     "-i".into(),
@@ -727,7 +731,7 @@ PFC configuration:
             }
             "PCP with PFC disabled" {
                 DesiredRoceQos {
-                    trust: "pcp".into(),
+                    trust: TrustMode::Pcp,
                     pfc_mask: [0; 8],
                 } => vec![
                     "-i".into(),
@@ -742,28 +746,27 @@ PFC configuration:
     }
 
     #[test]
-    fn desired_roce_qos_aggregates_interfaces() {
+    fn desired_roce_qos_aggregates_tenant_interfaces() {
         let network = rpc::ManagedHostNetworkConfigResponse {
-            admin_interface: Some(rpc::FlatInterfaceConfig {
-                interface_roce_config: Some(rpc::FlatInterfaceRoceConfig {
-                    trust_mode: Some(rpc::InstanceInterfaceRoceTrustMode::Dscp as i32),
-                    pfc_priorities: vec![3],
-                }),
-                ..Default::default()
-            }),
-            tenant_interfaces: vec![rpc::FlatInterfaceConfig {
-                interface_roce_config: Some(rpc::FlatInterfaceRoceConfig {
-                    trust_mode: None,
-                    pfc_priorities: vec![3],
-                }),
-                ..Default::default()
-            }],
+            tenant_interfaces: vec![
+                rpc::FlatInterfaceConfig {
+                    interface_roce_config: None,
+                    ..Default::default()
+                },
+                rpc::FlatInterfaceConfig {
+                    interface_roce_config: Some(rpc::FlatInterfaceRoceConfig {
+                        trust_mode: Some(rpc::InstanceInterfaceRoceTrustMode::Pcp as i32),
+                        pfc_priorities: vec![3],
+                    }),
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
         assert_eq!(
             desired_roce_qos(&network),
             Some(DesiredRoceQos {
-                trust: "dscp".to_string(),
+                trust: TrustMode::Pcp,
                 pfc_mask: [0, 0, 0, 1, 0, 0, 0, 0],
             })
         );
@@ -794,13 +797,13 @@ PFC configuration:
             run = |raw: &str| parse_mlnx_qos_output(raw).map_err(drop);
             "DSCP trust with PFC priority 3" {
                 MLNX_QOS_DSCP_PFC3 => Yields(DesiredRoceQos {
-                    trust: "dscp".to_string(),
+                    trust: TrustMode::Dscp,
                     pfc_mask: [0, 0, 0, 1, 0, 0, 0, 0],
                 }),
             }
             "PCP trust with PFC disabled" {
                 MLNX_QOS_PCP_CLEAR => Yields(DesiredRoceQos {
-                    trust: "pcp".to_string(),
+                    trust: TrustMode::Pcp,
                     pfc_mask: [0; 8],
                 }),
             }
@@ -819,7 +822,7 @@ PFC configuration:
         let state_path = dir.path().join("applied.json");
         let backend = MockQosBackend::dual_port();
 
-        // Untouched DPU with no roceConfig does not touch uplinks or create state.
+        // Untouched DPU without roceConfig does not touch uplinks or create state.
         assert!(
             !reconcile_desired(None, &state_path, &backend)
                 .await
@@ -830,7 +833,7 @@ PFC configuration:
 
         // Applying programs both p0 and p1 and persists ownership.
         let target = DesiredRoceQos {
-            trust: "dscp".to_string(),
+            trust: TrustMode::Dscp,
             pfc_mask: [0, 0, 0, 1, 0, 0, 0, 0],
         };
         assert!(
@@ -840,10 +843,7 @@ PFC configuration:
         );
         assert_eq!(
             backend.take_calls(),
-            vec![
-                ("p0".to_string(), target.clone()),
-                ("p1".to_string(), target.clone()),
-            ]
+            vec![("p0".to_string(), target), ("p1".to_string(), target),]
         );
         assert!(state_path.exists());
 
@@ -866,10 +866,7 @@ PFC configuration:
                 .await
                 .unwrap()
         );
-        assert_eq!(
-            backend.take_calls(),
-            vec![("p1".to_string(), target.clone())]
-        );
+        assert_eq!(backend.take_calls(), vec![("p1".to_string(), target)]);
 
         // Transient failure on p0 during release still clears p1 and keeps p0 tracked.
         backend
@@ -920,7 +917,7 @@ PFC configuration:
             .insert("p0".to_string());
 
         let target = DesiredRoceQos {
-            trust: "pcp".to_string(),
+            trust: TrustMode::Pcp,
             pfc_mask: [0, 0, 0, 1, 0, 0, 0, 0],
         };
         let err = reconcile_desired(Some(&target), &state_path, &backend)
@@ -987,7 +984,7 @@ PFC configuration:
             .unwrap();
         assert!(state_path.exists());
 
-        // Release via socket sees applied.json, dials helper to clear, and removes applied.json.
+        // Release via socket sees applied.json, dials helper to clear and removes applied.json.
         ensure_via_socket(&empty_net, &socket_path)
             .await
             .expect("release clear should report status")
