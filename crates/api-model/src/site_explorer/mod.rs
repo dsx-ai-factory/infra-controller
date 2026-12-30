@@ -1772,12 +1772,12 @@ pub enum EndpointExplorationError {
     /// This field just exists here until site-explorer updates existing records
     #[error("endpoint is not a BMC with redfish support at the specified URI")]
     MissingRedfish { uri: Option<String> },
-    /// The BMC's Redfish ServiceRoot (`/redfish/v1`) did not yield a vendor we
-    /// recognize. `observed` is the raw vendor string we read from the root —
-    /// the `Vendor` field, falling back to the first `Oem` key. `None` means the
-    /// BMC reported neither, which is commonly transient while the BMC is still
-    /// initializing/syncing (exploration will retry). `Some(value)` means the BMC
-    /// reported a vendor we don't support yet — `value` is what it sent.
+    /// The BMC's Redfish ServiceRoot (`/redfish/v1`) named no vendor in its
+    /// `Vendor` field or an `Oem` key, which is commonly transient while the BMC
+    /// is still initializing/syncing (exploration will retry). Site explorer
+    /// records `observed` as `None`; `Some(value)` appears only in errors
+    /// persisted by releases that rejected vendors they did not support, and
+    /// holds the vendor the BMC sent.
     #[error(
         "BMC ServiceRoot (/redfish/v1) did not report a recognized vendor (observed vendor/oem = {observed:?}); an empty value usually means the BMC is still initializing and exploration will retry"
     )]

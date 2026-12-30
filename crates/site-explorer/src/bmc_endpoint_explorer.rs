@@ -19,10 +19,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bmc_backend::redfish_vendor;
-use bmc_explorer::Product;
-use bmc_platform::{LockdownDesiredState, NicMode, PowerState, ResetType};
+use bmc_platform::{LockdownDesiredState, NicMode, PowerState, ResetType, ServiceRootIdentity};
 use bmc_runtime::DriverConnector;
+use bmc_vendor::DpuModel;
 use carbide_hw_identification::host_serial::HostSerialRules;
 use carbide_ipmi::IPMITool;
 use carbide_network::ip::IpAddressFamily;
@@ -31,7 +30,6 @@ use carbide_redfish::libredfish::DirectRedfishPool;
 use carbide_redfish::nv_redfish::NvRedfishClientPool;
 use carbide_secrets::credentials::{CredentialManager, Credentials};
 use db::TransactionVending as _;
-use libredfish::model::service_root::RedfishVendor;
 use mac_address::MacAddress;
 use model::expected_entity::{BmcCredentialsData, ExpectedEntity};
 use model::machine::MachineInterfaceSnapshot;
@@ -70,8 +68,10 @@ struct BmcPasswordRotationFinished {
     /// The device's stable identity (it keys the vault credential entry).
     #[context]
     bmc_mac_address: MacAddress,
+    /// The vendor the BMC's service root names; absent for an expected power
+    /// shelf, whose root is not read.
     #[context]
-    vendor: RedfishVendor,
+    vendor: Option<String>,
     /// The rotation failure, when there was one; empty on success.
     #[context]
     error: String,
@@ -268,18 +268,6 @@ impl BmcEndpointExplorer {
         })
     }
 
-    /// The factory credentials for the DPU model a service root's `Product`
-    /// names, or the catch-all ones when it names none.
-    async fn get_dpu_factory_default_credentials(&self, product: Option<&str>) -> Credentials {
-        let model = product
-            .map(::bmc_vendor::DpuModel::from_service_root_product)
-            .unwrap_or_default();
-        self.bmc_client
-            .credential_client
-            .get_dpu_factory_default_credentials(model)
-            .await
-    }
-
     async fn set_bmc_root_credentials(
         &self,
         bmc_mac_address: MacAddress,
@@ -396,8 +384,7 @@ impl BmcEndpointExplorer {
         &self,
         bmc_ip_address: SocketAddr,
         bmc_mac_address: MacAddress,
-        vendor: RedfishVendor,
-        product: Option<&str>,
+        root: Option<&ServiceRootIdentity>,
         expected: Option<&ExpectedEntity>,
         credentials: EndpointCredentials<'_>,
     ) -> Result<Credentials, EndpointExplorationError> {
@@ -411,16 +398,23 @@ impl BmcEndpointExplorer {
             "Site explorer could not find a BMC root credential entry in vault - this is expected if the BMC has never been seen before.",
         );
 
-        // When no expected entity is present and the vendor is a DPU, look up the
-        // per-model factory default from vault (or fall back to the hardcoded default).
-        // Declared before `bmc_cred_data` so it outlives the borrow.
-        let dpu_factory_creds = if expected.is_none() && vendor == RedfishVendor::NvidiaDpu {
-            Some(self.get_dpu_factory_default_credentials(product).await)
-        } else {
-            None
+        let vendor = root.and_then(ServiceRootIdentity::named_vendor);
+        let dpu_model = root
+            .and_then(|root| root.product.as_deref())
+            .and_then(DpuModel::from_service_root_product);
+        // When no expected entity is present and the service root's `Product`
+        // names a BlueField DPU, look up that model's factory default from vault
+        // (or fall back to the hardcoded default). Declared before
+        // `bmc_cred_data` so it outlives the borrow.
+        let dpu_factory_creds = match (expected, dpu_model) {
+            (None, Some(model)) => Some(
+                self.bmc_client
+                    .credential_client
+                    .get_dpu_factory_default_credentials(model)
+                    .await,
+            ),
+            _ => None,
         };
-
-        let is_bf4_dpu = bmc_explorer::is_bf4_product(product.map(Product::new));
 
         let bmc_cred_data = match expected {
             Some(v) => {
@@ -433,29 +427,22 @@ impl BmcEndpointExplorer {
                 v.bmc_credentials_data()
             }
             None => {
-                tracing::info!(%bmc_ip_address, %bmc_mac_address, %vendor, "No expected machine found, could be a BlueField");
-                match vendor {
-                    RedfishVendor::NvidiaDpu => {
-                        // This machine is a DPU. Use the per-model factory default credential
-                        // (looked up above from vault, with hardcoded fallback).
-                        let Credentials::UsernamePassword {
-                            ref username,
-                            ref password,
-                        } = *dpu_factory_creds.as_ref().unwrap();
-                        BmcCredentialsData {
-                            username,
-                            password,
-                            retain_credentials: false,
-                        }
-                    }
-                    _ => {
-                        return Err(EndpointExplorationError::MissingCredentials {
-                            key: "expected_machine".to_owned(),
-                            cause: format!(
-                                "The expected machine credentials do not exist for {vendor} machine {bmc_ip_address}/{bmc_mac_address} "
-                            ),
-                        });
-                    }
+                tracing::info!(%bmc_ip_address, %bmc_mac_address, vendor, "No expected machine found, could be a BlueField");
+                // A DPU uses its model's factory default credential (looked up
+                // above from vault, with hardcoded fallback).
+                let Some(Credentials::UsernamePassword { username, password }) = &dpu_factory_creds
+                else {
+                    return Err(EndpointExplorationError::MissingCredentials {
+                        key: "expected_machine".to_owned(),
+                        cause: format!(
+                            "The expected machine credentials do not exist for machine {bmc_ip_address}/{bmc_mac_address}"
+                        ),
+                    });
+                };
+                BmcCredentialsData {
+                    username,
+                    password,
+                    retain_credentials: false,
                 }
             }
         };
@@ -464,7 +451,7 @@ impl BmcEndpointExplorer {
             && !bmc_cred_data.password.is_empty()
         {
             tracing::info!(
-                %bmc_ip_address, %bmc_mac_address, %vendor,
+                %bmc_ip_address, %bmc_mac_address, vendor,
                 "bmc_retain_credentials is set; skipping BMC password rotation + storing existing credentials"
             );
             let credentials = Credentials::new(bmc_cred_data.username, bmc_cred_data.password);
@@ -502,7 +489,9 @@ impl BmcEndpointExplorer {
             }
         };
 
-        if is_bf4_dpu && !self.dpf_per_dpu_bmc_credentials.load(Ordering::Relaxed) {
+        if dpu_model == Some(DpuModel::BlueField4)
+            && !self.dpf_per_dpu_bmc_credentials.load(Ordering::Relaxed)
+        {
             self.rotate_dpu_service_password_from_factory_defaults(
                 bmc_ip_address,
                 bmc_mac_address,
@@ -520,7 +509,7 @@ impl BmcEndpointExplorer {
         &self,
         bmc_ip_address: SocketAddr,
         bmc_mac_address: MacAddress,
-        vendor: RedfishVendor,
+        vendor: Option<&str>,
         cred_data: BmcCredentialsData<'_>,
         sitewide_bmc_password: &SiteWideBmcPassword,
         planned_root: Option<&PlannedBmcRootCredentials>,
@@ -538,7 +527,7 @@ impl BmcEndpointExplorer {
             username: cred_data.username.to_string(),
             password: cred_data.password.to_string(),
         };
-        tracing::info!(%bmc_ip_address, %bmc_mac_address, %vendor, "attempting to set the administrative credentials to the site password");
+        tracing::info!(%bmc_ip_address, %bmc_mac_address, vendor, "attempting to set the administrative credentials to the site password");
         let rotation = self
             .bmc_client
             .set_bmc_root_password(
@@ -553,7 +542,7 @@ impl BmcEndpointExplorer {
             outcome: carbide_instrument::Outcome::from(&rotation),
             bmc_ip_address,
             bmc_mac_address,
-            vendor,
+            vendor: vendor.map(str::to_owned),
             error: rotation
                 .as_ref()
                 .err()
@@ -633,86 +622,36 @@ impl BmcEndpointExplorer {
         }
     }
 
-    /// The BMC's vendor and the `Product` its service root reports, from one
-    /// unauthenticated read of the root.
-    async fn resolve_redfish_vendor(
+    /// The BMC's service root, from one unauthenticated read, once it names a
+    /// vendor; a root that names none fails with `MissingVendor`.
+    ///
+    /// Lite-On and Delta power shelves omit ServiceRoot vendor details, so an
+    /// expected power shelf is not read (`None`); the credentialed steps that
+    /// follow report whether it is reachable.
+    async fn resolve_service_root(
         &self,
         bmc_ip_address: SocketAddr,
-        bmc_mac_address: MacAddress,
         expected: Option<&ExpectedEntity>,
-        planned_root: Option<&PlannedBmcRootCredentials>,
-    ) -> Result<(RedfishVendor, Option<String>), EndpointExplorationError> {
-        let (product, service_root_error) = match self
+    ) -> Result<Option<ServiceRootIdentity>, EndpointExplorationError> {
+        if matches!(expected, Some(ExpectedEntity::PowerShelf(_))) {
+            return Ok(None);
+        }
+        let error = match self
             .bmc_client
             .redfish_client
             .anonymous_service_root(bmc_ip_address)
             .await
         {
-            Ok(root) => match redfish_vendor(&root) {
-                Ok(vendor) => return Ok((vendor, root.product)),
-                Err(observed) => (
-                    root.product,
-                    EndpointExplorationError::MissingVendor { observed },
-                ),
-            },
-            Err(error) => (None, error),
+            Ok(root) if root.named_vendor().is_some() => return Ok(Some(root)),
+            Ok(_) => EndpointExplorationError::MissingVendor { observed: None },
+            Err(error) => error,
         };
-
-        // Lite-On and Delta power shelves omit ServiceRoot vendor details, so
-        // their Chassis manufacturer is the authoritative fallback. Other
-        // endpoint kinds should not need this workaround.
-        let Some(ExpectedEntity::PowerShelf(expected_power_shelf)) = expected else {
-            tracing::error!(
-                %bmc_ip_address,
-                error = %service_root_error,
-                "Failed to probe Redfish service root endpoint"
-            );
-            return Err(service_root_error);
-        };
-
-        let credentials = self
-            .root_credentials_for_probe(bmc_mac_address, planned_root)
-            .await
-            .unwrap_or_else(|_| {
-                Credentials::new(
-                    expected_power_shelf.bmc_username.as_str(),
-                    expected_power_shelf.bmc_password.as_str(),
-                )
-            });
-
-        let chassis_vendor = match self
-            .bmc_client
-            .redfish_client
-            .probe_vendor_name_from_chassis(bmc_ip_address, credentials)
-            .await
-        {
-            Ok(vendor) => vendor,
-            Err(fallback_error) => {
-                tracing::error!(
-                    %bmc_ip_address,
-                    error = %service_root_error,
-                    fallback_error = %fallback_error,
-                    "Failed to probe Redfish service root endpoint"
-                );
-                return Err(service_root_error);
-            }
-        };
-
-        let chassis_vendor_lc = chassis_vendor.to_lowercase();
-        let vendor = if chassis_vendor_lc.contains("lite-on") {
-            RedfishVendor::LiteOnPowerShelf
-        } else if chassis_vendor_lc.contains("delta") {
-            RedfishVendor::DeltaPowerShelf
-        } else {
-            tracing::error!(
-                %bmc_ip_address,
-                error = %service_root_error,
-                observed_chassis_vendor = %chassis_vendor,
-                "Failed to probe Redfish service root endpoint"
-            );
-            return Err(service_root_error);
-        };
-        Ok((vendor, product))
+        tracing::error!(
+            %bmc_ip_address,
+            %error,
+            "Failed to probe Redfish service root endpoint"
+        );
+        Err(error)
     }
 }
 
@@ -871,16 +810,16 @@ impl EndpointExplorer for BmcEndpointExplorer {
             super::dpf_bmc_credential_recovery::check_exploration_allowed(pool, bmc_mac_address)
                 .await?;
         }
-        let (vendor, product) = self
-            .resolve_redfish_vendor(bmc_ip_address, bmc_mac_address, expected, planned_root)
-            .await?;
+        let root = self.resolve_service_root(bmc_ip_address, expected).await?;
 
-        tracing::debug!(
-            target: "carbide_diagnostics::bmc_redfish_supported",
-            %bmc_ip_address,
-            %vendor,
-            "BMC supports Redfish"
-        );
+        if let Some(root) = &root {
+            tracing::debug!(
+                target: "carbide_diagnostics::bmc_redfish_supported",
+                %bmc_ip_address,
+                vendor = root.named_vendor(),
+                "BMC supports Redfish"
+            );
+        }
 
         // Authenticate and set the BMC root account credentials
 
@@ -971,8 +910,7 @@ impl EndpointExplorer for BmcEndpointExplorer {
                     .ingest_bmc_credentials(
                         bmc_ip_address,
                         bmc_mac_address,
-                        vendor,
-                        product.as_deref(),
+                        root.as_ref(),
                         expected,
                         credential_inputs,
                     )
@@ -1637,7 +1575,7 @@ mod tests {
 
     use arc_swap::ArcSwap;
     use axum::Router;
-    use bmc_mock::test_support::{delta_powershelf_router, nvidia_gh200_swapped_managers_router};
+    use bmc_mock::test_support::nvidia_gh200_swapped_managers_router;
     use bmc_mock::{CombinedServer, ListenerOrAddress};
     use carbide_instrument::Outcome;
     use carbide_instrument::testing::{
@@ -1654,7 +1592,6 @@ mod tests {
     use carbide_test_support::{Case, check_cases_async};
     use carbide_utils::test_support::test_meter::TestMeter;
     use model::expected_power_shelf::ExpectedPowerShelf;
-    use model::metadata::Metadata;
 
     use super::*;
 
@@ -1706,7 +1643,6 @@ mod tests {
                 .ingest_bmc_credentials(
                     "127.0.0.1:443".parse().unwrap(),
                     mac,
-                    RedfishVendor::LiteOnPowerShelf,
                     None,
                     Some(&expected),
                     EndpointCredentials {
@@ -1765,73 +1701,24 @@ mod tests {
         }
     }
 
+    /// A root that names no vendor fails once, at error level, unless the
+    /// endpoint is an expected power shelf, whose root is not read.
     #[tokio::test]
-    async fn successful_power_shelf_vendor_fallback_does_not_log_service_root_failure() {
-        let test_meter = TestMeter::default();
-        let (server, _) = bmc_mock::test_support::serve_https(
-            "power-shelf-vendor-fallback",
-            delta_powershelf_router(),
-        );
-        let sim = Arc::new(RedfishSim::default());
-        sim.set_service_root_vendor(Some("Unrecognized Vendor".to_string()));
-        let explorer = explorer_with_redfish_sim(
-            sim,
-            carbide_instrument::Instrumentation::new(test_meter.meter()),
-        );
-        let bmc_ip_address = server.address;
-        let bmc_mac_address = "02:00:00:00:00:01".parse().unwrap();
-        let expected = ExpectedEntity::PowerShelf(ExpectedPowerShelf {
-            expected_power_shelf_id: None,
-            bmc_mac_address,
-            bmc_username: "root".to_string(),
-            bmc_password: "factory_password".to_string(),
-            serial_number: "test-power-shelf".to_string(),
-            bmc_ip_address: Some(bmc_ip_address.ip()),
-            metadata: Metadata::default(),
-            rack_id: None,
-            bmc_retain_credentials: None,
-        });
-
-        let (result, logs) = capture_logs_async(explorer.resolve_redfish_vendor(
-            bmc_ip_address,
-            bmc_mac_address,
-            Some(&expected),
-            None,
-        ))
-        .await;
-
-        assert_eq!(result.unwrap().0, RedfishVendor::DeltaPowerShelf);
-        assert!(logs.iter().all(|log| {
-            log.message != "Failed to probe Redfish service root endpoint"
-                && log.message != "BMC ServiceRoot did not report a recognized vendor"
-        }));
-    }
-
-    #[tokio::test]
-    async fn terminal_service_root_failure_is_logged_once() {
+    async fn root_without_a_vendor_fails_unless_it_is_an_expected_power_shelf() {
         let test_meter = TestMeter::default();
         let sim = Arc::new(RedfishSim::default());
-        sim.set_service_root_vendor(Some("Unrecognized Vendor".to_string()));
+        sim.set_service_root_vendor(Some(String::new()));
         let explorer = explorer_with_redfish_sim(
             sim,
             carbide_instrument::Instrumentation::new(test_meter.meter()),
         );
         let bmc_ip_address: SocketAddr = "127.0.0.1:443".parse().unwrap();
-        let bmc_mac_address = "02:00:00:00:00:01".parse().unwrap();
 
-        let (result, logs) = capture_logs_async(explorer.resolve_redfish_vendor(
-            bmc_ip_address,
-            bmc_mac_address,
-            None,
-            None,
-        ))
-        .await;
-
+        let (result, logs) =
+            capture_logs_async(explorer.resolve_service_root(bmc_ip_address, None)).await;
         assert!(matches!(
             result,
-            Err(EndpointExplorationError::MissingVendor {
-                observed: Some(observed)
-            }) if observed == "Unrecognized Vendor"
+            Err(EndpointExplorationError::MissingVendor { observed: None })
         ));
         let failures = logs
             .iter()
@@ -1839,6 +1726,15 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].level, tracing::Level::ERROR);
+
+        let shelf = ExpectedEntity::PowerShelf(ExpectedPowerShelf::default());
+        let (result, logs) =
+            capture_logs_async(explorer.resolve_service_root(bmc_ip_address, Some(&shelf))).await;
+        assert_eq!(result.unwrap(), None);
+        assert!(
+            logs.iter()
+                .all(|log| log.message != "Failed to probe Redfish service root endpoint")
+        );
     }
 
     async fn explore_router_in_default_mode(
@@ -2272,15 +2168,12 @@ mod tests {
         bmc_ip_address: SocketAddr,
         interface: &MachineInterfaceSnapshot,
     ) -> Result<Credentials, EndpointExplorationError> {
-        let (vendor, product) = explorer
-            .resolve_redfish_vendor(bmc_ip_address, interface.mac_address, None, None)
-            .await?;
+        let root = explorer.resolve_service_root(bmc_ip_address, None).await?;
         explorer
             .ingest_bmc_credentials(
                 bmc_ip_address,
                 interface.mac_address,
-                vendor,
-                product.as_deref(),
+                root.as_ref(),
                 None,
                 EndpointCredentials {
                     planned_root: None,
@@ -2538,8 +2431,11 @@ mod tests {
             .ingest_bmc_credentials(
                 fixture.bmc_ip_address,
                 fixture.interface.mac_address,
-                RedfishVendor::NvidiaDpu,
-                Some(fixture.product),
+                Some(&ServiceRootIdentity {
+                    vendor: Some("Nvidia".to_string()),
+                    product: Some(fixture.product.to_string()),
+                    oem_keys: Vec::new(),
+                }),
                 None,
                 EndpointCredentials {
                     planned_root: None,
@@ -2781,14 +2677,14 @@ mod tests {
                 outcome: Outcome::Ok,
                 bmc_ip_address,
                 bmc_mac_address,
-                vendor: RedfishVendor::Dell,
+                vendor: Some("Dell".to_string()),
                 error: String::new(),
             });
             metrics.instrumentation().emit(BmcPasswordRotationFinished {
                 outcome: Outcome::Error,
                 bmc_ip_address,
                 bmc_mac_address,
-                vendor: RedfishVendor::Dell,
+                vendor: Some("Dell".to_string()),
                 error: "unable to log into the BMC".to_string(),
             });
         });
