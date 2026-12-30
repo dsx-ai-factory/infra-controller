@@ -25,6 +25,7 @@ description = "W3C trace-context propagation helpers (extract on ingress, inject
 
 [dependencies]
 http = { workspace = true }
+logging-layer = { path = "../logging-layer" }
 opentelemetry = { workspace = true }
 opentelemetry-http = { workspace = true }
 opentelemetry_sdk = { workspace = true }

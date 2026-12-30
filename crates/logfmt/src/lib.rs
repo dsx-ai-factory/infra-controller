@@ -15,590 +15,102 @@
  * limitations under the License.
  */
 
-use std::any::TypeId;
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::io::Write;
-use std::marker::PhantomData;
-use std::sync::Arc;
+//! Logfmt output for structured events and completed spans.
 
-use tracing::field::{self, Field, Visit};
-use tracing::span::{self, Attributes};
-use tracing::{Event, Subscriber};
-use tracing_subscriber::Layer;
-use tracing_subscriber::layer::Context;
+use std::io::{self, Write};
+
+pub use logging_layer::EventField;
+use logging_layer::{LogEvent, LogSpan};
+use tracing::Subscriber;
+use tracing::field::{Field, Visit};
 use tracing_subscriber::registry::LookupSpan;
 
-/// Construct a new `LogFmtLayer`
+/// A tracing layer that emits logfmt records.
+pub type LogFmtLayer<S> = logging_layer::LogLayer<S, Formatter>;
+
+/// Create a logfmt layer writing to stdout.
 pub fn layer<S>() -> LogFmtLayer<S>
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
 {
-    LogFmtLayer {
-        _registry: PhantomData,
-        make_writer: Arc::new(|| Box::new(std::io::stdout())),
-        emit_span_logs: true,
-        write_end_time: false,
-        event_fields: Vec::new(),
-        trace_context: None,
-    }
+    logging_layer::layer(Formatter)
 }
 
-/// A span attribute surfaced on event and `level=SPAN` lines.
-///
-/// On each line the rendered value is, in precedence order: the value the line's
-/// own span set for `name`; else the value inherited from a parent span; else the
-/// configured default, if any; else the field is omitted. So a field built with
-/// [`EventField::with_default`] renders on every line, and one built with
-/// [`EventField::new`] renders only where a span set or inherited it.
-pub struct EventField {
-    name: String,
-    default: Option<String>,
-}
+/// Encodes events and span completions as logfmt key-value pairs.
+pub struct Formatter;
 
-impl EventField {
-    /// Surfaced only when a span sets or inherits it (no fallback).
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            default: None,
+impl logging_layer::Formatter for Formatter {
+    fn format_event(&self, record: LogEvent<'_>, out: &mut Vec<u8>) -> io::Result<()> {
+        let LogEvent {
+            event,
+            fields: event_fields,
+            span_id,
+        } = record;
+        out.extend_from_slice(b"level=");
+        out.extend_from_slice(event.metadata().level().as_str().as_bytes());
+        out.push(b' ');
+
+        // Configured event fields (the span's own or inherited value, else a
+        // default) are emitted right after `level=`, so every line carries
+        // them — including events emitted outside any span.
+        for (name, value) in event_fields {
+            write!(out, "{} ", kvp(name, value.as_text()))?;
         }
-    }
 
-    /// Surfaced on every line, falling back to `default` when no span set it.
-    pub fn with_default(name: impl Into<String>, default: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            default: Some(default.into()),
+        // span_id correlates the event with the span it was logged in.
+        if let Some(span_id) = span_id {
+            write!(out, "{} ", kvp("span_id", span_id.as_text()))?;
         }
-    }
-}
 
-/// A Layer which emits `Span` events and `Span` attributes in logfmt syntax
-///
-/// For spans the layer will emit a log line starting with `level=SPAN`.
-/// For events log lines starting with the log level (e.g. `level:INFO`) will be
-/// emitted.
-///
-/// If the emission of Span logs should be prevented, a special attribute `logfmt.suppress`
-/// can be set to `true` in the span.
-///
-/// [`Self::with_trace_context`] enables OpenTelemetry trace ID correlation.
-pub struct LogFmtLayer<S> {
-    _registry: std::marker::PhantomData<S>,
-    make_writer: Arc<dyn Fn() -> Box<dyn Write> + Send + Sync>,
-    emit_span_logs: bool,
-    write_end_time: bool,
-    /// Span attributes surfaced on event and span lines, each with an optional
-    /// fallback. See [`EventField`]. Set via `with_event_fields`.
-    event_fields: Vec<EventField>,
-    trace_context: Option<trace_propagation::LogTraceContext>,
-}
-
-impl<S> LogFmtLayer<S>
-where
-    S: Subscriber + for<'span> LookupSpan<'span>,
-{
-    /// Include the originating task-local or enclosing span's OTel `trace_id`,
-    /// retaining the local `span_id`. Task-local correlation takes precedence
-    /// even when its INFO span is filtered out. Configured span fields take
-    /// precedence over the OTel fallback.
-    ///
-    /// Without a configured value, omits the field when no valid context exists,
-    /// including when no OTel layer is installed. Install this layer before the OpenTelemetry layer so span
-    /// completions can read the context before it is removed. Disabled by default.
-    pub fn with_trace_context(self) -> Self {
-        Self {
-            trace_context: Some(trace_propagation::LogTraceContext::default()),
-            ..self
-        }
-    }
-
-    /// Sets a custom writer for events
-    pub fn with_writer(self, make_writer: Arc<dyn Fn() -> Box<dyn Write> + Send + Sync>) -> Self {
-        Self {
-            make_writer,
-            ..self
-        }
-    }
-
-    /// Whether log events for the Span should be enabled
-    pub fn with_span_logs(self, emit_span_logs: bool) -> Self {
-        Self {
-            emit_span_logs,
-            ..self
-        }
-    }
-
-    /// Whether to write a timing_end_time field in spans
-    pub fn with_end_time(self, write_end_time: bool) -> Self {
-        Self {
-            write_end_time,
-            ..self
-        }
-    }
-
-    /// Surface span attributes on event and `level=SPAN` lines. Each [`EventField`]
-    /// renders with its span's own value, else an inherited parent value, else its
-    /// default (if any). Calling this replaces the field set (it assigns, it does
-    /// not append); duplicate names are dropped (the first wins) so a name is never
-    /// emitted twice.
-    pub fn with_event_fields(self, fields: impl IntoIterator<Item = EventField>) -> Self {
-        let mut seen = std::collections::HashSet::new();
-        Self {
-            event_fields: fields
-                .into_iter()
-                .filter(|field| seen.insert(field.name.clone()))
-                .collect(),
-            ..self
-        }
-    }
-
-    /// Iterate the names of every configured event field. Used to decide which of
-    /// a span's attributes are inherited by its child spans.
-    fn configured_field_names(&self) -> impl Iterator<Item = &str> {
-        self.event_fields.iter().map(|field| field.name.as_str())
-    }
-
-    /// Resolve every configured event field for a line from a span's
-    /// `resolved_event_fields` (its own or inherited value), applying each field's
-    /// fallback. A field with a default always yields a value; one without is
-    /// included only when the span set or inherited it.
-    fn resolve_event_fields(
-        &self,
-        resolved: Option<&BTreeMap<String, String>>,
-    ) -> Vec<(String, String)> {
-        self.event_fields
-            .iter()
-            .filter_map(|field| {
-                let value = resolved
-                    .and_then(|fields| fields.get(&field.name))
-                    .cloned()
-                    .or_else(|| field.default.clone());
-                value.map(|value| (field.name.clone(), value))
-            })
-            .collect()
-    }
-}
-
-struct Timing {
-    start_time: chrono::DateTime<chrono::Utc>,
-    start_time_monotonic: std::time::Instant,
-    busy_ns: i64,
-    idle_ns: i64,
-    last: std::time::Instant,
-}
-
-impl Timing {
-    fn new() -> Self {
-        let now = std::time::Instant::now();
-        Self {
-            busy_ns: 0,
-            idle_ns: 0,
-            last: now,
-            start_time: chrono::Utc::now(),
-            start_time_monotonic: now,
-        }
-    }
-}
-
-/// Extension data that is used by the LogFmt Span
-struct LogFmtData {
-    /// Timing data for the Span
-    timing: Timing,
-    /// Whether emitting a Span event should be suppressed
-    suppressed: bool,
-    /// Formatted Span attributes
-    /// This is a BTreeMap to guarantee order when formatting
-    attributes: BTreeMap<String, String>,
-    /// The resolved value of each configured event field for this span (one entry
-    /// per `EventField` set on the layer that this span or an ancestor set). Kept
-    /// separate from `attributes` because it also holds values inherited from
-    /// ancestor spans, which the span never recorded itself.
-    ///
-    /// Computed when the span is created (`on_new_span`): this span's own
-    /// attribute if it set one, otherwise the value inherited from its parent
-    /// span. Refreshed in `on_record` if the span sets a value later. Event and
-    /// span lines read this map directly. A name is absent when neither this span
-    /// nor any of its parent spans set it; the configured default (or omission) is
-    /// applied at write time.
-    ///
-    /// Inheritance is captured at child-creation time: a parent that sets a field
-    /// (via `record`) after a child span already exists does not propagate to that
-    /// child.
-    resolved_event_fields: BTreeMap<String, String>,
-}
-
-impl LogFmtData {
-    fn new() -> Self {
-        Self {
-            timing: Timing::new(),
-            suppressed: false,
-            attributes: BTreeMap::new(),
-            resolved_event_fields: BTreeMap::new(),
-        }
-    }
-
-    fn update_attribute(&mut self, field: &Field, value: String) {
-        // Note that this doesn't use the `.entry()` API to avoid unnecessary
-        // allocations for `.to_string()` if the entry does already exist
-        match self.attributes.get_mut(field.name()) {
-            Some(entry) => {
-                *entry = value;
-            }
-            None => {
-                self.attributes.insert(field.name().to_string(), value);
-            }
-        }
-    }
-}
-
-impl<S> Layer<S> for LogFmtLayer<S>
-where
-    S: Subscriber + for<'span> LookupSpan<'span>,
-{
-    fn on_register_dispatch(&self, dispatch: &tracing::Dispatch) {
-        if let Some(trace_context) = &self.trace_context {
-            trace_context.register_dispatch(dispatch);
-        }
-    }
-
-    fn on_new_span(&self, attrs: &Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
-        let mut data = LogFmtData::new();
-        let mut visitor = SpanAttributeVisitor { data: &mut data };
-        attrs.record(&mut visitor);
-
-        // Resolve every configured field's value now, when the span is
-        // created, so log lines can read it directly.
-        //
-        // Resolve the parent span before locking the new span's extensions.
-        // `attrs.parent()` gives an explicit parent (`span!(parent: ..)`); when
-        // absent and the span is not a root, the parent is the contextual current
-        // span. Copying the parent's already-resolved `resolved_event_fields` (a
-        // small map — only the configured fields) is what lets a field set on a
-        // parent span be inherited here.
-        let parent = if let Some(parent_id) = attrs.parent() {
-            ctx.span(parent_id)
-        } else if attrs.is_root() {
-            None
-        } else {
-            ctx.lookup_current()
+        let mut visitor = FieldVisitor {
+            message: None,
+            fields: Vec::with_capacity(event.metadata().fields().len()),
         };
-        let parent_resolved = parent.as_ref().map(|p| {
-            p.extensions()
-                .get::<LogFmtData>()
-                .map(|d| d.resolved_event_fields.clone())
-                .unwrap_or_default()
-        });
+        event.record(&mut visitor);
 
-        for name in self.configured_field_names() {
-            if let Some(value) = data.attributes.get(name) {
-                // This span set the field itself -> its own value wins.
-                data.resolved_event_fields
-                    .insert(name.to_string(), value.clone());
-            } else if let Some(value) = parent_resolved.as_ref().and_then(|fields| fields.get(name))
+        if let Some(message) = &visitor.message {
+            write!(out, "{} ", kvp("msg", message))?;
+        }
+        visitor.fields.sort_by(RenderedField::emit_order);
+        for field in &visitor.fields {
+            if field.key.as_str() == "trace_id"
+                && event_fields.iter().any(|(name, _)| name == "trace_id")
             {
-                // Inherit the parent's already-resolved value.
-                data.resolved_event_fields
-                    .insert(name.to_string(), value.clone());
+                continue;
             }
-            // Otherwise leave it unset; the default (or omission) is applied at
-            // write time.
+            // Deliberately raw byte copies rather than the obvious
+            // `write!(out, "{key}={value} ")`: this loop is the hottest
+            // path in the layer, and routing each field through
+            // `core::fmt`'s dispatch costs the line a measurable slice of
+            // its win (about -14% per line instead of -25%, per the
+            // `logfmt_event_line_10_fields` bench -- re-verify there when
+            // touching this). It is safe precisely because both parts are
+            // fully rendered at record time: nothing here quotes, escapes,
+            // or interprets -- a field emits as three straight copies into
+            // the reused buffer.
+            out.extend_from_slice(field.key.as_str().as_bytes());
+            out.push(b'=');
+            out.extend_from_slice(field.value.as_bytes());
+            out.push(b' ');
         }
-
-        let span = ctx.span(id).expect("Span not found, this is a bug");
-        let mut extensions = span.extensions_mut();
-        extensions.insert(data);
+        out.extend_from_slice(b"location=\"");
+        out.extend_from_slice(event.metadata().file().unwrap_or_default().as_bytes());
+        write!(out, ":{}\"", event.metadata().line().unwrap_or_default())
     }
 
-    fn on_enter(&self, id: &span::Id, ctx: Context<'_, S>) {
-        let span = ctx.span(id).expect("Span not found, this is a bug");
-        let mut extensions = span.extensions_mut();
-
-        if let Some(data) = extensions.get_mut::<LogFmtData>() {
-            let now = std::time::Instant::now();
-            data.timing.idle_ns +=
-                (now.saturating_duration_since(data.timing.last)).as_nanos() as i64;
-            data.timing.last = now;
+    fn format_span(&self, span: LogSpan<'_>, out: &mut Vec<u8>) -> io::Result<()> {
+        write!(out, "level=SPAN")?;
+        for (name, value) in span.fields {
+            write!(out, " {}", kvp(name, value.as_text()))?;
         }
-    }
-
-    fn on_exit(&self, id: &span::Id, ctx: Context<'_, S>) {
-        let span = ctx.span(id).expect("Span not found, this is a bug");
-        let mut extensions = span.extensions_mut();
-
-        if let Some(data) = extensions.get_mut::<LogFmtData>() {
-            let now = std::time::Instant::now();
-            data.timing.busy_ns +=
-                (now.saturating_duration_since(data.timing.last)).as_nanos() as i64;
-            data.timing.last = now;
+        if let Some(value) = span.span_id {
+            write!(out, " {}", kvp("span_id", value.as_text()))?;
         }
-    }
-
-    fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: Context<'_, S>) {
-        let span = ctx.span(id).expect("Span not found, this is a bug");
-        let mut extensions = span.extensions_mut();
-        if let Some(data) = extensions.get_mut::<LogFmtData>() {
-            values.record(&mut SpanAttributeVisitor { data });
-
-            // A value recorded after span creation (e.g. a field declared
-            // `tracing::field::Empty` and filled in via `span.record`) must update
-            // the span's resolved value. A span's own value always wins over an
-            // inherited one, so re-sync each configured field that now has a
-            // concrete attribute value.
-            for name in self.configured_field_names() {
-                if let Some(value) = data.attributes.get(name).cloned() {
-                    data.resolved_event_fields.insert(name.to_string(), value);
-                }
-            }
+        write!(out, " {}", kvp("span_name", span.name))?;
+        for (key, value) in span.attributes {
+            write!(out, " {}", kvp(key, value.as_text()))?;
         }
-    }
-
-    fn on_follows_from(&self, _id: &span::Id, _follows: &span::Id, _ctx: Context<S>) {}
-
-    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        let current_span = ctx.event_span(event);
-        // Read the OTel context before borrowing extensions: obtaining the
-        // context may start a span and requires its extension lock.
-        let trace_id = current_span.as_ref().and_then(|span| {
-            let trace_context = self.trace_context.as_ref()?;
-            span.scope()
-                .find_map(|span| trace_context.trace_id(&span.id()))
-        });
-
-        // Resolve the event fields and read `span_id` under a single extensions
-        // borrow (no extra clone of the span's resolved map). Outside any span the
-        // fields fall back to their defaults (or are omitted) and there is no
-        // `span_id`.
-        let (mut event_fields, span_id) = match current_span.as_ref() {
-            Some(span) => {
-                let ext = span.extensions();
-                let data = ext
-                    .get::<LogFmtData>()
-                    .expect("Unable to find LogFmtData in extensions; this is a bug");
-                let fields = self.resolve_event_fields(Some(&data.resolved_event_fields));
-                let span_id = data.attributes.get("span_id").cloned();
-                (fields, span_id)
-            }
-            None => (self.resolve_event_fields(None), None),
-        };
-        // Task-local correlation survives filters that disable cm_operation.
-        if let Some(trace_id) = self
-            .trace_context
-            .as_ref()
-            .and_then(|_| trace_propagation::correlation::local_id())
-        {
-            event_fields.retain(|(name, _)| name != "trace_id");
-            event_fields.push(("trace_id".to_string(), trace_id.to_string()));
-        } else if let Some(trace_id) = trace_id
-            && !event_fields.iter().any(|(name, _)| name == "trace_id")
-        {
-            event_fields.push(("trace_id".to_string(), trace_id.to_string()));
-        }
-
-        /// This formatting subfunction exists so that we can use the ? operator
-        /// on write! results
-        fn write_event_data(
-            event: &Event<'_>,
-            out: &mut Vec<u8>,
-            event_fields: &[(String, String)],
-            span_id: Option<&str>,
-        ) -> Result<(), std::io::Error> {
-            write!(out, "level={} ", event.metadata().level())?;
-
-            // Configured event fields (the span's own or inherited value, else a
-            // default) are emitted right after `level=`, so every line carries
-            // them — including events emitted outside any span.
-            for (name, value) in event_fields {
-                write!(out, "{} ", kvp(name, value))?;
-            }
-
-            // span_id correlates the event with the span it was logged in.
-            if let Some(span_id) = span_id {
-                write!(out, "{} ", kvp("span_id", span_id))?;
-            }
-
-            let mut visitor = FieldVisitor {
-                message: None,
-                fields: Vec::with_capacity(event.metadata().fields().len()),
-            };
-            event.record(&mut visitor);
-
-            if let Some(message) = &visitor.message {
-                write!(out, "{} ", kvp("msg", message))?;
-            }
-            visitor.fields.sort_by(RenderedField::emit_order);
-            for field in &visitor.fields {
-                if field.key.as_str() == "trace_id"
-                    && event_fields.iter().any(|(name, _)| name == "trace_id")
-                {
-                    continue;
-                }
-                // Deliberately raw byte copies rather than the obvious
-                // `write!(out, "{key}={value} ")`: this loop is the hottest
-                // path in the layer, and routing each field through
-                // `core::fmt`'s dispatch costs the line a measurable slice of
-                // its win (about -14% per line instead of -25%, per the
-                // `logfmt_event_line_10_fields` bench -- re-verify there when
-                // touching this). It is safe precisely because both parts are
-                // fully rendered at record time: nothing here quotes, escapes,
-                // or interprets -- a field emits as three straight copies into
-                // the reused buffer.
-                out.extend_from_slice(field.key.as_str().as_bytes());
-                out.push(b'=');
-                out.extend_from_slice(field.value.as_bytes());
-                out.push(b' ');
-            }
-            writeln!(
-                out,
-                r#"location="{}:{}""#,
-                event.metadata().file().unwrap_or_default(),
-                event.metadata().line().unwrap_or_default()
-            )?;
-
-            Ok(())
-        }
-
-        // A temporary format buffer is used because accessing stdout can be expensive
-        // The format buffer is kept around as a threadlocal variable to reduce allocations
-        FORMAT_BUFFER.with(|fbuf| {
-            let format_buffer: &mut Vec<u8> = &mut fbuf.borrow_mut();
-            if write_event_data(event, format_buffer, &event_fields, span_id.as_deref()).is_ok() {
-                let mut writer = (self.make_writer)();
-                writer.write_all(format_buffer).ok();
-            }
-            clear_format_buffer(format_buffer);
-        });
-    }
-
-    fn on_close(&self, id: span::Id, ctx: Context<'_, S>) {
-        let span = ctx.span(&id).expect("Span not found, this is a bug");
-
-        let mut extensions = span.extensions_mut();
-
-        let Some(mut data) = extensions.remove::<LogFmtData>() else {
-            return;
-        };
-
-        if !self.emit_span_logs {
-            // Only return after the extension data is removed. We still need the
-            // data around in order to carry the span_id around
-            return;
-        }
-
-        // Release the extension lock
-        drop(extensions);
-
-        if data.suppressed {
-            return;
-        }
-
-        let trace_id = self.trace_context.as_ref().and_then(|trace_context| {
-            span.scope()
-                .find_map(|span| trace_context.trace_id(&span.id()))
-        });
-
-        // Resolve from this span's own resolved values.
-        let mut event_fields = self.resolve_event_fields(Some(&data.resolved_event_fields));
-        if let Some(trace_id) = self
-            .trace_context
-            .as_ref()
-            .and_then(|_| trace_propagation::correlation::local_id())
-        {
-            event_fields.retain(|(name, _)| name != "trace_id");
-            event_fields.push(("trace_id".to_string(), trace_id.to_string()));
-        } else if let Some(trace_id) = trace_id
-            && !event_fields.iter().any(|(name, _)| name == "trace_id")
-        {
-            event_fields.push(("trace_id".to_string(), trace_id.to_string()));
-        }
-
-        data.attributes.insert(
-            "timing_start_time".to_string(),
-            format!("{:?}", data.timing.start_time),
-        );
-        if self.write_end_time {
-            let end_time = chrono::Utc::now();
-            data.attributes
-                .insert("timing_end_time".to_string(), format!("{end_time:?}"));
-        }
-
-        // We use the time when the span was exited the last time to calculate elapsed_us
-        // That prevents the time to look high in case any other piece of code held a reference to the span.
-        let elapsed = data
-            .timing
-            .last
-            .checked_duration_since(data.timing.start_time_monotonic)
-            .unwrap_or_default();
-        data.attributes.insert(
-            "timing_elapsed_us".to_string(),
-            elapsed.as_micros().to_string(),
-        );
-        data.attributes.insert(
-            "timing_busy_ns".to_string(),
-            data.timing.busy_ns.to_string(),
-        );
-        data.attributes.insert(
-            "timing_idle_ns".to_string(),
-            data.timing.idle_ns.to_string(),
-        );
-
-        // Emit span attributes as event
-
-        /// This formatting subfunction exists so that we can use the ? operator
-        /// on write! results
-        fn write_span_data(
-            span_metadata: &tracing::Metadata,
-            mut data: LogFmtData,
-            out: &mut Vec<u8>,
-            event_fields: &[(String, String)],
-        ) -> Result<(), std::io::Error> {
-            write!(out, "level=SPAN")?;
-
-            // Resolved event fields are emitted right after `level=SPAN`, mirroring
-            // event lines. Remove each from the span's own attributes first so it
-            // is not emitted twice (a span may set the attribute directly).
-            for (name, value) in event_fields {
-                data.attributes.remove(name);
-                write!(out, " {}", kvp(name, value))?;
-            }
-
-            // Start writing the span_id and span_name for consistency
-            if let Some(value) = data.attributes.remove("span_id") {
-                write!(out, " {}", kvp("span_id", value))?;
-            }
-
-            let span_name = span_metadata.name();
-            write!(out, " {}", kvp("span_name", span_name))?;
-
-            for (key, value) in data.attributes.iter() {
-                write!(out, " {}", kvp(key, value))?;
-            }
-
-            out.push(b'\n');
-
-            Ok(())
-        }
-
-        // A temporary format buffer is used because accessing stdout can be expensive
-        // The format buffer is kept around as a threadlocal variable to reduce allocations
-        FORMAT_BUFFER.with(|fbuf| {
-            let format_buffer: &mut Vec<u8> = &mut fbuf.borrow_mut();
-            if let Ok(()) = write_span_data(span.metadata(), data, format_buffer, &event_fields) {
-                let mut writer = (self.make_writer)();
-                writer.write_all(format_buffer).ok();
-            }
-            clear_format_buffer(format_buffer);
-        });
-    }
-
-    // SAFETY: this is safe because the `WithContext` function pointer is valid
-    // for the lifetime of `&self`.
-    unsafe fn downcast_raw(&self, id: TypeId) -> Option<*const ()> {
-        match id {
-            id if id == TypeId::of::<Self>() => Some(self as *const _ as *const ()),
-            _ => None,
-        }
+        Ok(())
     }
 }
 
@@ -724,42 +236,6 @@ pub mod bench_hooks {
     #[inline]
     pub fn value_needs_quoting(value: &str) -> bool {
         super::value_needs_quoting(value)
-    }
-}
-
-struct SpanAttributeVisitor<'a> {
-    data: &'a mut LogFmtData,
-}
-
-impl field::Visit for SpanAttributeVisitor<'_> {
-    fn record_bool(&mut self, field: &field::Field, value: bool) {
-        match field.name() {
-            "logfmt.suppress" => {
-                self.data.suppressed = value;
-            }
-            _ => self.data.update_attribute(field, value.to_string()),
-        }
-    }
-
-    fn record_f64(&mut self, field: &field::Field, value: f64) {
-        self.data.update_attribute(field, value.to_string());
-    }
-
-    fn record_i64(&mut self, field: &field::Field, value: i64) {
-        self.data.update_attribute(field, value.to_string());
-    }
-
-    fn record_str(&mut self, field: &field::Field, value: &str) {
-        self.data.update_attribute(field, value.to_string());
-    }
-
-    fn record_debug(&mut self, field: &field::Field, value: &dyn std::fmt::Debug) {
-        let value = format!("{value:?}");
-        self.data.update_attribute(field, value);
-    }
-
-    fn record_error(&mut self, field: &field::Field, value: &(dyn std::error::Error + 'static)) {
-        self.data.update_attribute(field, value.to_string());
     }
 }
 
@@ -898,28 +374,16 @@ impl Visit for FieldVisitor {
     }
 }
 
-thread_local! {
-    static FORMAT_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-fn clear_format_buffer(buf: &mut Vec<u8>) {
-    const MAX_FORMAT_BUFFER_CAPACITY: usize = 1024;
-    buf.clear();
-    if buf.capacity() > MAX_FORMAT_BUFFER_CAPACITY {
-        buf.shrink_to_fit();
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use opentelemetry::trace::{
         SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState, TracerProvider,
     };
     use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
-    use tracing::Level;
     use tracing::level_filters::LevelFilter;
+    use tracing::{Level, field};
     use tracing_opentelemetry::OpenTelemetrySpanExt;
     use tracing_subscriber::EnvFilter;
     use tracing_subscriber::prelude::*;
@@ -943,7 +407,7 @@ mod tests {
                 tracing_subscriber::registry()
                     .with(
                         layer()
-                            .with_trace_context()
+                            .with_trace_context(trace_propagation::LogTraceContext::default())
                             .with_event_fields(vec![EventField::new("trace_id")])
                             .with_writer(Arc::new(move || Box::new(output.clone()))),
                     )
@@ -1022,7 +486,7 @@ mod tests {
             let subscriber = tracing_subscriber::registry()
                 .with(
                     layer()
-                        .with_trace_context()
+                        .with_trace_context(trace_propagation::LogTraceContext::default())
                         .with_writer(Arc::new(move || Box::new(output.clone()))),
                 )
                 .with(
@@ -1094,7 +558,7 @@ mod tests {
         let output = writer.clone();
         let subscriber = tracing_subscriber::registry().with(
             layer()
-                .with_trace_context()
+                .with_trace_context(trace_propagation::LogTraceContext::default())
                 .with_writer(Arc::new(move || Box::new(output.clone()))),
         );
         tracing::subscriber::with_default(subscriber, || {

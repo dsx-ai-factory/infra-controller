@@ -55,6 +55,7 @@ logfmt = { path = "../logfmt" }
 metrics-endpoint = { path = "../metrics-endpoint" }
 spancounter = { path = "../spancounter" }
 sqlx-query-tracing = { path = "../sqlx-query-tracing" }
+trace-propagation = { path = "../trace-propagation" }
 
 # External dependencies. PLEASE KEEP ALPHABETIZED ORDER.
 async-trait = { workspace = true }
@@ -105,7 +106,6 @@ carbide-api-core = { path = "../api-core", default-features = false, features = 
   "test-support",
 ] }
 carbide-test-support = { path = "../test-support" }
-trace-propagation = { path = "../trace-propagation" }
 
 # External dependencies. PLEASE KEEP ALPHABETIZED ORDER.
 http = { workspace = true }

@@ -95,7 +95,7 @@ pub(super) fn setup_logging(
             .map(logfmt::EventField::new),
     );
     let logfmt_stdout_formatter = logfmt::layer()
-        .with_trace_context()
+        .with_trace_context(trace_propagation::LogTraceContext::default())
         .with_event_fields(event_fields);
     let spancount_layer = spancounter::layer();
     let spancount_reader = spancount_layer.reader();
