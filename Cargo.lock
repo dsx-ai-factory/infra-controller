@@ -7569,6 +7569,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "logjson"
+version = "0.1.0"
+dependencies = [
+ "logfmt",
+ "logging-layer",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "loom"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
