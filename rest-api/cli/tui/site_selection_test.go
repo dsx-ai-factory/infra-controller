@@ -344,6 +344,10 @@ func TestGeneratedBodySiteSelection(t *testing.T) {
 			registeredOnly: true,
 		},
 		{
+			command:        "attestation profile create",
+			registeredOnly: true,
+		},
+		{
 			command: "ip-block create",
 		},
 		{
@@ -469,6 +473,18 @@ func testRunGeneratedTUICommand_RegisteredSites(t *testing.T) {
 			name:    "SSH may have no associations",
 			command: "ssh-key-group create",
 			args:    []string{"--data", `{"name":"keys"}`},
+		},
+		{
+			name:      "attestation read with pending query site",
+			command:   "attestation coverage get",
+			args:      []string{"--site-id", "pending"},
+			wantError: true,
+		},
+		{
+			name:      "attestation job action with pending body site",
+			command:   "attestation job action",
+			args:      []string{"--data", `{"siteId":"pending","action":"Waive"}`, "4f0c6f0e-7f1d-4a43-9a52-6a1f6f4c0b11"},
+			wantError: true,
 		},
 		{
 			name:    "IP block allows pending",

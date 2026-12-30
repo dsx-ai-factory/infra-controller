@@ -11,10 +11,70 @@ import (
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
+	validation "github.com/go-ozzo/ozzo-validation/v4"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAPINVLinkLogicalPartitionGetAllRequest_Validate(t *testing.T) {
+	tests := []struct {
+		desc        string
+		obj         APINVLinkLogicalPartitionGetAllRequest
+		expectedKey string
+	}{
+		{
+			desc: "ok when no filters are provided",
+			obj:  APINVLinkLogicalPartitionGetAllRequest{},
+		},
+		{
+			desc: "ok when all valid filters are provided",
+			obj: APINVLinkLogicalPartitionGetAllRequest{
+				SiteID:            uuid.New().String(),
+				Name:              []string{"partition-a", ""},
+				Status:            string(cdbm.NVLinkLogicalPartitionStatusReady),
+				Query:             cutil.GetPtr("training"),
+				IncludeRelation:   []string{cdbm.SiteRelationName, cdbm.TenantRelationName},
+				IncludeInterfaces: true,
+				IncludeVpcs:       true,
+				IncludeStats:      true,
+			},
+		},
+		{
+			desc:        "error when siteId is not a valid UUID",
+			obj:         APINVLinkLogicalPartitionGetAllRequest{SiteID: "not-a-uuid"},
+			expectedKey: "siteId",
+		},
+		{
+			desc:        "error when status is invalid",
+			obj:         APINVLinkLogicalPartitionGetAllRequest{Status: "InvalidStatus"},
+			expectedKey: "status",
+		},
+		{
+			desc:        "error when includeRelation contains empty value",
+			obj:         APINVLinkLogicalPartitionGetAllRequest{IncludeRelation: []string{""}},
+			expectedKey: "includeRelation",
+		},
+		{
+			desc:        "error when includeRelation contains unsupported entity",
+			obj:         APINVLinkLogicalPartitionGetAllRequest{IncludeRelation: []string{"Unsupported"}},
+			expectedKey: "includeRelation",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.desc, func(t *testing.T) {
+			err := tc.obj.Validate()
+			if tc.expectedKey == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			var verrs validation.Errors
+			require.ErrorAs(t, err, &verrs)
+			assert.Contains(t, verrs, tc.expectedKey)
+		})
+	}
+}
 
 func TestAPINVLinkLogicalPartitionCreateRequest_Validate(t *testing.T) {
 	tests := []struct {

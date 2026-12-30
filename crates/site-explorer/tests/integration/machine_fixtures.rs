@@ -49,7 +49,10 @@ pub(super) const TEST_MACHINE_INFO_RACK_PROFILE_ID: &str = "NVL72";
 
 impl Env {
     pub(super) async fn new(pool: PgPool) -> Self {
-        let test_harness = TestHarness::builder(pool.clone()).build().await;
+        let test_harness = TestHarness::builder(pool.clone())
+            .with_sitewide_bmc_credentials()
+            .build()
+            .await;
         let domain = test_harness.test_domain().await;
         let network_controller = test_harness.network_controller();
         let underlay_segment = network_controller.create_underlay_segment(&domain).await;

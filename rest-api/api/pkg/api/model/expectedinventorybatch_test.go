@@ -6,6 +6,8 @@ package model
 import (
 	"testing"
 
+	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
+	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -15,6 +17,14 @@ func TestAPIReplaceAllExpectedMachinesRequest_Validate(t *testing.T) {
 	valid := func(mac, serial string) *APIExpectedMachineCreateRequest {
 		return &APIExpectedMachineCreateRequest{SiteID: expectedInventoryBatchTestSiteID, BmcMacAddress: mac, ChassisSerialNumber: serial}
 	}
+	// On replacement, Core can recognize Fixed as an echo and switch the BMC to Preserved.
+	editPolicy := valid("00:1a:2b:3c:4d:50", "machine-1")
+	editPolicy.BmcIpAllocation = cutil.GetPtr(cdbm.ExpectedMachineBmcIPAllocationFixed)
+	editPolicy.Interfaces = APIExpectedMachineInterfaces{{
+		Identifier:   macIdentifier(editPolicy.BmcMacAddress),
+		Role:         cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc),
+		IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved),
+	}}
 	tests := []struct {
 		name    string
 		request APIReplaceAllExpectedMachinesRequest
@@ -24,6 +34,7 @@ func TestAPIReplaceAllExpectedMachinesRequest_Validate(t *testing.T) {
 		{name: "missing replacement list", request: APIReplaceAllExpectedMachinesRequest{SiteID: expectedInventoryBatchTestSiteID}, wantErr: true},
 		{name: "replacement list exceeds maximum", request: APIReplaceAllExpectedMachinesRequest{SiteID: expectedInventoryBatchTestSiteID, ExpectedMachines: make([]*APIExpectedMachineCreateRequest, ExpectedInventoryMaxReplaceItems+1)}, wantErr: true},
 		{name: "valid replacement", request: APIReplaceAllExpectedMachinesRequest{SiteID: expectedInventoryBatchTestSiteID, ExpectedMachines: []*APIExpectedMachineCreateRequest{valid("00:1a:2b:3c:4d:50", "machine-1")}}},
+		{name: "forward echoed Fixed and nested Preserved without an address", request: APIReplaceAllExpectedMachinesRequest{SiteID: expectedInventoryBatchTestSiteID, ExpectedMachines: []*APIExpectedMachineCreateRequest{editPolicy}}},
 		{name: "null entry", request: APIReplaceAllExpectedMachinesRequest{SiteID: expectedInventoryBatchTestSiteID, ExpectedMachines: []*APIExpectedMachineCreateRequest{nil}}, wantErr: true},
 		{name: "mismatched site", request: APIReplaceAllExpectedMachinesRequest{SiteID: expectedInventoryBatchTestSiteID, ExpectedMachines: []*APIExpectedMachineCreateRequest{{SiteID: "497f6eca-6276-4993-bfeb-53cbbbba6f08", BmcMacAddress: "00:1a:2b:3c:4d:50", ChassisSerialNumber: "machine-1"}}}, wantErr: true},
 		{name: "duplicate normalized MAC", request: APIReplaceAllExpectedMachinesRequest{SiteID: expectedInventoryBatchTestSiteID, ExpectedMachines: []*APIExpectedMachineCreateRequest{valid("00:1A:2B:3C:4D:50", "machine-1"), valid("00-1a-2b-3c-4d-50", "machine-2")}}, wantErr: true},

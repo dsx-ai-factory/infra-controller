@@ -42,6 +42,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"metadata":                  1,
 		"credential":                4,
 		"measured-boot":             6,
+		"attestation":               10,
 		"site-explorer":             2,
 		"service-account":           1,
 		"infrastructure-provider":   4,
@@ -66,7 +67,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"expected-rack-group":       8,
 		"expected-switch":           7,
 		"instance-type":             5,
-		"machine":                   26,
+		"machine":                   28,
 		"allocation":                6,
 		"subnet":                    5,
 		"machine-instance-type":     3,
@@ -84,7 +85,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"task":                      3,
 		"rule":                      5,
 		"run":                       8,
-		"domain":                    12,
+		"domain":                    13,
 		"rack":                      20,
 		"tray":                      16,
 		"stats":                     4,
@@ -279,6 +280,26 @@ func TestNewAPIRoutes(t *testing.T) {
 			assertRouteExists(t, got, http.MethodPost, measuredBootPath+"/trusted-profile")
 			assertRouteExists(t, got, http.MethodGet, measuredBootPath+"/trusted-profile")
 			assertRouteExists(t, got, http.MethodDelete, measuredBootPath+"/trusted-profile/:id")
+			attestationPath := "/org/:orgName/" + cfg.GetAPIName()
+			for _, route := range []struct {
+				method string
+				path   string
+			}{
+				{http.MethodPost, "/attestation/profile"},
+				{http.MethodGet, "/attestation/profile"},
+				{http.MethodGet, "/attestation/profile/:hardwareClass"},
+				{http.MethodPatch, "/attestation/profile/:hardwareClass"},
+				{http.MethodDelete, "/attestation/profile/:hardwareClass"},
+				{http.MethodGet, "/attestation/coverage"},
+				{http.MethodGet, "/attestation/job"},
+				{http.MethodGet, "/attestation/job/:jobId"},
+				{http.MethodPost, "/attestation/job/:jobId/action"},
+				{http.MethodGet, "/attestation/status"},
+				{http.MethodPost, "/machine/:id/attestation/job"},
+				{http.MethodGet, "/machine/:id/attestation/status"},
+			} {
+				assertRouteExists(t, got, route.method, attestationPath+route.path)
+			}
 			credentialRotationPath := "/org/:orgName/" + cfg.GetAPIName() + "/credential/rotation"
 			assertRouteExists(t, got, http.MethodPost, credentialRotationPath)
 			assertRouteExists(t, got, http.MethodGet, credentialRotationPath)
@@ -374,6 +395,7 @@ func TestNewAPIRoutes(t *testing.T) {
 			domainPath := "/org/:orgName/" + cfg.GetAPIName() + "/domain/nvlink"
 			assertRouteExists(t, got, http.MethodGet, domainPath)
 			assertRouteExists(t, got, http.MethodGet, domainPath+"/:id")
+			assertRouteExists(t, got, http.MethodDelete, domainPath+"/:id")
 			assertRouteBefore(t, got, http.MethodPatch, domainPath+"/power", http.MethodGet, domainPath+"/:id")
 			assertRouteBefore(t, got, http.MethodPatch, domainPath+"/firmware", http.MethodGet, domainPath+"/:id")
 			assertRouteExists(t, got, http.MethodPatch, domainPath+"/power")

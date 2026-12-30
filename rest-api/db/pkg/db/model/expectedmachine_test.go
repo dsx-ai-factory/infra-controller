@@ -32,6 +32,7 @@ func TestExpectedMachine_FromProto(t *testing.T) {
 		BmcMacAddress:            "aa:bb",
 		ChassisSerialNumber:      "old-serial",
 		BmcIpAddress:             cutil.GetPtr("10.0.0.2"),
+		BmcIpAllocation:          cutil.GetPtr(ExpectedMachineBmcIPAllocationFixed),
 		RackID:                   cutil.GetPtr("old-rack"),
 		Name:                     cutil.GetPtr("old-name"),
 		Description:              cutil.GetPtr("old-description"),
@@ -66,6 +67,7 @@ func TestExpectedMachine_FromProto(t *testing.T) {
 				BmcMacAddress:            "aa:bb:cc:dd:ee:ff",
 				ChassisSerialNumber:      "serial-1",
 				BmcIpAddress:             cutil.GetPtr("10.0.0.1"),
+				BmcIpAllocation:          corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_UNSPECIFIED.Enum(),
 				RackId:                   &corev1.RackId{Id: "rack-1"},
 				SkuId:                    cutil.GetPtr("sku-1"),
 				ServerName:               cutil.GetPtr("server-1"),
@@ -99,6 +101,7 @@ func TestExpectedMachine_FromProto(t *testing.T) {
 				BmcMacAddress:            "aa:bb:cc:dd:ee:ff",
 				ChassisSerialNumber:      "serial-1",
 				BmcIpAddress:             cutil.GetPtr("10.0.0.1"),
+				BmcIpAllocation:          cutil.GetPtr(ExpectedMachineBmcIPAllocationAuto),
 				RackID:                   cutil.GetPtr("rack-1"),
 				Name:                     cutil.GetPtr("component-1"),
 				Description:              cutil.GetPtr("primary"),
@@ -2318,7 +2321,7 @@ func TestExpectedMachineSQLDAO_UpdateMultiple(t *testing.T) {
 }
 
 // TestExpectedMachineSQLDAO_UpdateMultiple_BmcIpAddress guards against a BMC
-// address supplied for one row clearing an address omitted by another row.
+// address or allocation policy supplied for one row clearing the value omitted by another.
 func TestExpectedMachineSQLDAO_UpdateMultiple_BmcIpAddress(t *testing.T) {
 	ctx := context.Background()
 	dbSession := testInitDB(t)
@@ -2343,6 +2346,7 @@ func TestExpectedMachineSQLDAO_UpdateMultiple_BmcIpAddress(t *testing.T) {
 		BmcMacAddress:       "00:1B:44:11:3A:F4",
 		ChassisSerialNumber: "CHASSIS-BMC-IP-A",
 		BmcIpAddress:        &originalUpdatedIP,
+		BmcIpAllocation:     cutil.GetPtr(ExpectedMachineBmcIPAllocationFixed),
 		Name:                &originalUpdatedName,
 		CreatedBy:           user.ID,
 	})
@@ -2353,6 +2357,7 @@ func TestExpectedMachineSQLDAO_UpdateMultiple_BmcIpAddress(t *testing.T) {
 		BmcMacAddress:       "00:1B:44:11:3A:F5",
 		ChassisSerialNumber: "CHASSIS-BMC-IP-B",
 		BmcIpAddress:        &originalPreservedIP,
+		BmcIpAllocation:     cutil.GetPtr(ExpectedMachineBmcIPAllocationFixed),
 		Name:                &originalPreservedName,
 		CreatedBy:           user.ID,
 	})
@@ -2362,6 +2367,7 @@ func TestExpectedMachineSQLDAO_UpdateMultiple_BmcIpAddress(t *testing.T) {
 		{
 			ExpectedMachineID: emUpdated.ID,
 			BmcIpAddress:      &updatedIP,
+			BmcIpAllocation:   cutil.GetPtr(ExpectedMachineBmcIPAllocationAuto),
 			Name:              &updatedIPName,
 		},
 		{
@@ -2372,14 +2378,20 @@ func TestExpectedMachineSQLDAO_UpdateMultiple_BmcIpAddress(t *testing.T) {
 	require.NoError(t, err)
 	if assert.Len(t, got, 2) {
 		assert.Equal(t, &updatedIP, got[0].BmcIpAddress)
+		assert.Equal(t, cutil.GetPtr(ExpectedMachineBmcIPAllocationAuto), got[0].BmcIpAllocation)
 		assert.Equal(t, &updatedIPName, got[0].Name)
 		assert.Equal(t, &originalPreservedIP, got[1].BmcIpAddress)
+		assert.Equal(t, cutil.GetPtr(ExpectedMachineBmcIPAllocationFixed), got[1].BmcIpAllocation)
 		assert.Equal(t, &preservedIPName, got[1].Name)
 	}
 
+	updated, err := emsd.Get(ctx, nil, emUpdated.ID, nil, false)
+	require.NoError(t, err)
+	assert.Equal(t, cutil.GetPtr(ExpectedMachineBmcIPAllocationAuto), updated.BmcIpAllocation)
 	stored, err := emsd.Get(ctx, nil, emPreserved.ID, nil, false)
 	require.NoError(t, err)
 	assert.Equal(t, &originalPreservedIP, stored.BmcIpAddress)
+	assert.Equal(t, cutil.GetPtr(ExpectedMachineBmcIPAllocationFixed), stored.BmcIpAllocation)
 	assert.Equal(t, &preservedIPName, stored.Name)
 }
 
@@ -2597,6 +2609,29 @@ func TestExpectedMachineDpuPolicy_ProtoConversions(t *testing.T) {
 		assert.Equal(t, ExpectedMachineDpuPolicy(""), got)
 		assert.Equal(t, corev1.DpuMode_DPU_MODE_UNSPECIFIED, ExpectedMachineDpuPolicy("bogus").ToProto())
 	})
+}
+
+// The scalar BMC enum includes Auto, which has no counterpart in the
+// interface policy enum. An explicitly supplied Unspecified also means Auto.
+func TestExpectedMachineBmcIPAllocation_ProtoConversions(t *testing.T) {
+	tests := []struct {
+		policy ExpectedMachineBmcIPAllocation
+		wire   corev1.BmcIpAllocationType
+	}{
+		{ExpectedMachineBmcIPAllocationAuto, corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_AUTO},
+		{ExpectedMachineBmcIPAllocationDynamic, corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_DYNAMIC},
+		{ExpectedMachineBmcIPAllocationFixed, corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_FIXED},
+		{ExpectedMachineBmcIPAllocationRetained, corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_RETAINED},
+		{ExpectedMachineBmcIPAllocationPreserved, corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_PRESERVED},
+	}
+	for _, tc := range tests {
+		t.Run(string(tc.policy), func(t *testing.T) {
+			var got ExpectedMachineBmcIPAllocation
+			got.FromProto(tc.wire)
+			assert.Equal(t, tc.policy, got)
+			assert.Equal(t, tc.wire.Enum(), tc.policy.ToProto())
+		})
+	}
 }
 
 func TestExpectedMachineCreateInput_ToExpectedMachine(t *testing.T) {

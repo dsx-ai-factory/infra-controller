@@ -38,7 +38,6 @@ use common::api_fixtures::instance::{
     single_interface_network_config_with_vpc_prefix,
 };
 use common::api_fixtures::tenant::create_fixture_tenant;
-use common::api_fixtures::tpm_attestation::{CA_CERT_SERIALIZED, EK_CERT_SERIALIZED};
 use common::api_fixtures::{
     TestEnvOverrides, create_managed_host, create_managed_host_with_config, create_test_env,
     create_test_env_with_overrides, get_config, inject_machine_measurements,
@@ -93,6 +92,7 @@ use crate::test_support::fixture_config::{FixtureDefault as _, ManagedHostConfig
 use crate::test_support::network_segment::{
     FIXTURE_TENANT_NETWORK_SEGMENT_GATEWAYS, FIXTURE_TENANT_ORG_ID, create_tenant_network_segment,
 };
+use crate::test_support::tpm::TEST_TPM;
 use crate::tests::common;
 use crate::tests::common::api_fixtures::instance::single_interface_network_config_with_vfs;
 use crate::tests::common::api_fixtures::rpc_instance::RpcInstance;
@@ -375,7 +375,7 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
         .id;
     // add CA cert to pass attestation process
     let add_ca_request = tonic::Request::new(TpmCaCert {
-        ca_cert: CA_CERT_SERIALIZED.to_vec(),
+        ca_cert: TEST_TPM.ca_cert().to_vec(),
     });
 
     let inserted_cert = env
@@ -385,7 +385,7 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
         .expect("Failed to add CA cert")
         .into_inner();
 
-    let mh = create_managed_host_with_ek(&env, &EK_CERT_SERIALIZED).await;
+    let mh = create_managed_host_with_ek(&env, TEST_TPM.ek_cert()).await;
 
     let mut txn = env.db_txn().await;
     //let dpu_loopback_ip = dpu::loopback_ip(&mut txn, &dpu_machine_id).await;
@@ -693,7 +693,7 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
 
     // now re-add the ca cert
     let add_ca_request = tonic::Request::new(TpmCaCert {
-        ca_cert: CA_CERT_SERIALIZED.to_vec(),
+        ca_cert: TEST_TPM.ca_cert().to_vec(),
     });
 
     env.api

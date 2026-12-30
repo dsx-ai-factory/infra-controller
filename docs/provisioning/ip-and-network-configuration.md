@@ -61,14 +61,17 @@ For per-pool sizing formulas (servers, DPUs, VPCs, instance types), see [Network
 
 ### 1.1 Loopback Address Pools
 
-NICo defines two named loopback pools in the `[pools.<name>]` section of `siteConfig`:
+NICo defines two named loopback pools using `[pools.<name>]` tables. Prefer the
+file selected by `initial_objects_file`; legacy tables in `siteConfig` remain
+accepted with deprecation warnings. See [Resource Pool Backends](../configuration/resource-pool-backends.md)
+for configuration sources and Helm mounts.
 
 | Pool name | Allocation unit | Required | Purpose |
 |---|---|---|---|
 | `lo-ip` | One IP per managed DPU | Yes | DPU loopback advertised over BGP; VTEP address for the VXLAN underlay; BGP peer identifier |
 | `vpc-dpu-lo` | One IP per (VPC, DPU) pair | When `fnn.use_vpc_vrf_loopback` is enabled | Loopback in the VPC’s VRF for Admin, tenant, and active Service VPC interfaces. See [allocation and retention](../manuals/networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips) |
 
-Define each pool with either a `prefix` or one or more `ranges`. Providing both, or neither, prevents the API server from starting.
+When defining new inventory, supply either a `prefix` or one or more `ranges`. An empty ranges list counts as absent. See [definition validation](../manuals/networking/ip_resource_pools.md#pool-definition-structure) for existing-pool behavior.
 
 ```toml
 [pools.lo-ip]
@@ -82,7 +85,7 @@ ranges = [
 ]
 ```
 
-For pool semantics, runtime inspection (`admin-cli resource-pool list`), and the `grow` operation, see [IP Resource Pools](../manuals/networking/ip_resource_pools.md).
+For pool semantics, runtime inspection (`nico-admin-cli resource-pool list`), and the `grow` operation, see [IP Resource Pools](../manuals/networking/ip_resource_pools.md).
 
 > **Note:** Tenant workload IPs (the addresses an instance sees on its NICs) are not managed through these pools.
 
@@ -682,7 +685,7 @@ Use the following records for the hostnames queried by your deployed components:
 | Hostname | Port | Resolves to | Purpose | Configurable at runtime? |
 |---|---|---|---|---|
 | `carbide-api.forge` (default) or `nico-api.nico` (rebranded image) | 443 | `nico-api` external LoadBalancer VIP | NICo gRPC API | Partly - there is no `NICO_API_URL` setting. Stock DPU agents use `carbide-api.forge` unless the interface is on the static-assignments segment and `external_api_url` is set; see [DNS Service Endpoints](../configuration/dns-service-endpoints.md) |
-| `carbide-pxe.forge` (stock) or `nico-pxe.nico` (rebranded image) | 80 | `nico-pxe` LoadBalancer VIP | iPXE scripts, cloud-init, internal APT, and the legacy bootstrap-CA endpoint | The DNS record remains fixed for general consumers. Stock DPU agents resolve `carbide-pxe.forge` at startup and stop if it does not resolve. DPF can separately configure bootstrap CA acquisition through a complete URL override or mounted Secret or ConfigMap. Non-DPF boot instructions include `pxe_uri`. Other consumers retain the compatibility hostname. |
+| `carbide-pxe.forge` (stock) or `nico-pxe.nico` (rebranded image) | 80 | `nico-pxe` LoadBalancer VIP | iPXE scripts, cloud-init, internal APT, and the legacy bootstrap-CA endpoint | The DNS record remains fixed for general consumers. Stock DPU agents still start if the lookup fails. See [DNS Service Endpoints](../configuration/dns-service-endpoints.md) for DHCP address requirements and retry behavior. DPF can separately configure bootstrap CA acquisition through a complete URL override or mounted Secret or ConfigMap. Non-DPF boot instructions include `pxe_uri`. Other consumers retain the compatibility hostname. |
 | `carbide-static-pxe.forge` (stock fallback) | 80 | `nico-pxe` VIP in the reference Helm deployment, or a site-specific asset server | Full Scout filesystem and update checks | **Yes, at boot.** Refer to [Scout Static Boot Asset Server](../configuration/dns-service-endpoints.md#nico-static-pxenico---static-boot-asset-server) for full-image and update URL selection. |
 | `carbide-ntp.forge` | 123 | Reachable `nico-ntp` VIPs or site NTP servers (A for IPv4, AAAA for IPv6) | Per-family NTP fallback for DPU-local DHCP when that family has no valid `siteConfig.ntp_servers` entry | Configure DNS records for the hostname compiled into the agent. When `siteConfig.ntp_servers` has no IPv6 address, an AAAA record enables DPU-local DHCPv6 to advertise NTP in option 56. Refer to [NTP Service](../configuration/dns-service-endpoints.md#carbide-ntpforge--nico-ntpnico---ntp-service). |
 | `unbound.nico` | 53 | `unbound` LoadBalancer VIP | Recursive DNS resolver | Yes — the resolver address itself is distributed via DHCP option 6 |
@@ -950,7 +953,7 @@ When every item is checked, proceed to [Ingesting Hosts](ingesting-hosts.md).
 
 - [Network Prerequisites](../getting-started/prerequisites/network.md) — VNI/ASN/IPv4 sizing, BGP/EVPN, route targets, switch configuration.
 - [BMC and Out-of-Band Setup](../getting-started/prerequisites/bmc-oob-setup.md) — physical management networks, DHCP relay setup, BMC credentials.
-- [IP Resource Pools](../manuals/networking/ip_resource_pools.md) — `lo-ip` / `vpc-dpu-lo` semantics, sizing, `admin-cli resource-pool grow`.
+- [IP Resource Pools](../manuals/networking/ip_resource_pools.md) — `lo-ip` / `vpc-dpu-lo` semantics, sizing, `nico-admin-cli resource-pool grow`.
 - [Quick Start Guide](../getting-started/quick-start.md) — the install flow that consumes the configuration described here.
 - [Reference Installation](../getting-started/installation-options/reference-install.md) — pointers to the manual, manifest-level install and troubleshooting references.
 - [Ingesting Hosts](ingesting-hosts.md) — `expected_machines.json` schema and upload commands.

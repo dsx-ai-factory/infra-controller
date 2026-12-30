@@ -14,7 +14,7 @@ Use this guidance when building or converting `infra-controller` REST API endpoi
 - Site workflow/activity: `InvokeCoreGRPC` and `InvokeCoreGRPCOnSite`.
 - Site Core invocation: `CoreGrpcClient.InvokeJSON`.
 - Temporal transport payload: protojson, so non-secret request fields and responses remain readable in Temporal UI.
-- Secret transport payload: selected top-level protojson fields are redacted from `RequestJSON` and carried separately in `EncryptedSecrets`. `grpcproxy.RedactSecrets` / `grpcproxy.MergeSecrets` do the splitting and are shared with the Flow proxy.
+- Secret transport payload: selected top-level protojson fields are redacted from `RequestJSON` and carried separately in `EncryptedSecrets`. `grpcproxy.RedactSecrets` / `grpcproxy.MergeSecrets` do the splitting and are shared with the Flow proxy. Response fields named through `common.ExecuteCoreGRPCWithResponseSecrets` are redacted from `ResponseJSON` by the site, which stores their ciphertext inside `ResponseJSON` under `grpcproxy.EncryptedSecretsKey`.
 - Final site-to-Core call: normal binary gRPC. The JSON step is only the generic Temporal payload representation.
 
 ## Before Coding

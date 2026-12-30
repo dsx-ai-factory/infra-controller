@@ -741,6 +741,11 @@ func TestValidateMissingFlagValues(t *testing.T) {
 			args:      []string{"resource", "list", "--status", "--output=json"},
 			wantError: "flag needs an argument: -status",
 		},
+		{
+			name:      "built-in help is not a flag value",
+			args:      []string{"resource", "list", "--status", "--help"},
+			wantError: "flag needs an argument: -status",
+		},
 		// Equals syntax makes a leading-dash value unambiguous.
 		{
 			name: "explicit leading-dash value",
@@ -1103,6 +1108,18 @@ func TestBuildActionCommand_BodyPropertyFlags(t *testing.T) {
 }
 
 func TestBuildRequestBody(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "resource ID list", run: testBuildRequestBodyResourceIDs},
+		{name: "VPC Prefix selectors", run: testBuildRequestBodyVpcPrefixSelectors},
+	} {
+		t.Run(test.name, test.run)
+	}
+}
+
+func testBuildRequestBodyResourceIDs(t *testing.T) {
 	var body []byte
 	app := &cli.App{
 		Flags: []cli.Flag{
@@ -1142,7 +1159,7 @@ func TestBuildRequestBody(t *testing.T) {
 	assert.JSONEq(t, `{"resourceIds":["resource-1"]}`, string(body))
 }
 
-func TestBuildRequestBody_VpcPrefixSelectors(t *testing.T) {
+func testBuildRequestBodyVpcPrefixSelectors(t *testing.T) {
 	tests := []struct {
 		name string
 		args []string
@@ -1745,6 +1762,15 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		path                  []string
 		wantInventoryOverride bool
 	}{
+		{name: "attestation profile create", path: []string{"attestation", "profile", "create"}},
+		{name: "attestation profile get", path: []string{"attestation", "profile", "get"}},
+		{name: "attestation profile update", path: []string{"attestation", "profile", "update"}},
+		{name: "attestation profile delete", path: []string{"attestation", "profile", "delete"}},
+		{name: "attestation coverage get", path: []string{"attestation", "coverage", "get"}},
+		{name: "attestation job get", path: []string{"attestation", "job", "get"}},
+		{name: "attestation job action", path: []string{"attestation", "job", "action"}},
+		{name: "machine attestation status", path: []string{"machine", "attestation", "status"}},
+		{name: "machine attestation trigger", path: []string{"machine", "attestation", "trigger"}},
 		{name: "tray factory reset", path: []string{"tray", "factory-reset"}},
 		{name: "domain factory reset", path: []string{"domain", "nvlink", "factory-reset"}},
 		{name: "site routing profile definition detail", path: []string{"site", "routing-profile-definition", "get"}},
@@ -1760,6 +1786,7 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		{name: "DNS Domain delete", path: []string{"dns-domain", "delete"}},
 		{name: "NVLink Domain list", path: []string{"domain", "list"}},
 		{name: "NVLink Domain get", path: []string{"domain", "get"}},
+		{name: "NVLink Domain delete", path: []string{"domain", "delete"}},
 		{name: "tenant current", path: []string{"tenant", "current"}},
 		{name: "infrastructure provider current", path: []string{"infrastructure-provider", "current"}},
 		{name: "service account current", path: []string{"service-account", "current"}},
@@ -2527,6 +2554,7 @@ func TestNewApp(t *testing.T) {
 		{name: "VPC routing profile commands", run: testNewApp_VpcRoutingProfileCommands},
 		{name: "VPC prefix create selectors", run: testNewApp_VpcPrefixCreateSelectors},
 		{name: "VPC prefix selector validation", run: testNewApp_VpcPrefixCreateSelectorValidation},
+		{name: "tenant IP Block operations", run: testNewAppTenantIPBlocks},
 		{name: "DPU extension service create", run: testNewApp_DpuExtensionServiceCreate_DoesNotPanic},
 		// Exercise service VPC JSON bodies through the public generated commands.
 		{name: "DPU extension service interface bodies", run: testNewApp_DpuExtensionServiceServiceVpcInterfaces},
@@ -2546,6 +2574,7 @@ func TestNewApp(t *testing.T) {
 		{name: "tray credential object flags", run: testNewAppTrayCredentialObjectFlags},
 		{name: "tray power credential data file", run: testNewAppTrayPowerCredentialDataFile},
 		{name: "firmware commands", run: testNewAppFirmwareCommands},
+		{name: "attestation list pagination flags", run: testNewAppAttestationListPaginationFlags},
 		{
 			name: "array enum values in help",
 			run:  testNewAppArrayEnumHelp,
@@ -2677,6 +2706,48 @@ func sortStrings(s []string) {
 		for j := i; j > 0 && s[j-1] > s[j]; j-- {
 			s[j-1], s[j] = s[j], s[j-1]
 		}
+	}
+}
+
+func testNewAppAttestationListPaginationFlags(t *testing.T) {
+	tests := []struct {
+		name          string
+		path          []string
+		wantAll       bool
+		wantPageToken bool
+	}{
+		{name: "profile list is numbered", path: []string{"attestation", "profile", "list"}, wantAll: true, wantPageToken: false},
+		{name: "job list is cursor paged", path: []string{"attestation", "job", "list"}, wantAll: false, wantPageToken: true},
+		{name: "status list is cursor paged", path: []string{"attestation", "status", "list"}, wantAll: false, wantPageToken: true},
+	}
+
+	app, err := NewApp(openapi.Spec)
+	require.NoError(t, err)
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			children := app.Commands
+			var command *cli.Command
+			for _, segment := range tc.path {
+				command = nil
+				for _, candidate := range children {
+					if candidate.HasName(segment) {
+						command = candidate
+						break
+					}
+				}
+				require.NotNilf(t, command, "missing command segment %q in %v", segment, tc.path)
+				children = command.Subcommands
+			}
+			require.NotNil(t, command.Action, "leaf command must be executable")
+
+			flags := make(map[string]bool, len(command.Flags))
+			for _, f := range command.Flags {
+				flags[f.Names()[0]] = true
+			}
+			assert.Equal(t, tc.wantAll, flags["all"])
+			assert.Equal(t, tc.wantPageToken, flags["page-token"])
+		})
 	}
 }
 

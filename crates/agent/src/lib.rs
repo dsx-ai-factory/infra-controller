@@ -49,6 +49,7 @@ pub mod dpu;
 mod acl_rules;
 pub mod agent_platform;
 mod astra_weave;
+pub use astra_weave::AstraReconcileError;
 mod astra_xplane;
 mod command_line;
 pub mod containerd;
@@ -1067,6 +1068,10 @@ pub fn pretty_cmd(c: &Command) -> String {
         output.push_str(&argument.to_string_lossy());
     }
     output
+}
+
+fn command_timeout_message(command: &Command) -> String {
+    format!("timeout while running command: {:?}", pretty_cmd(command))
 }
 
 // fill_fake_dpu_info will take a pre-populated DiscoveryInfo

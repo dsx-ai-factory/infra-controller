@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
+use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
 use model::machine::{BomValidating, MachineValidatingState, ValidationState};
 use rpc::forge;
 use tokio::time::timeout;
@@ -701,7 +702,19 @@ async fn idle_preflight_yields_to_queued_dpu_reprovision(pool: sqlx::PgPool) {
             .is_some()
     );
     assert_ne!(dpu.status.last_reboot_requested, before_restart);
-    assert_eq!(saved_baseline(&env, id).await, pending);
+    // The DPU start owns the slot. It discards pre-restart NIC qualification
+    // so the later handoff requires fresh Scout inventory.
+    assert_eq!(
+        saved_baseline(&env, id).await,
+        NicFirmwareBaseline {
+            idle_update: Some(NicFirmwareIdleUpdate::Started),
+            initial_preparation: Some(InitialNicFirmwareStage::Requalifying {
+                cards: Vec::new(),
+                submitted: Vec::new(),
+            }),
+            ..pending
+        }
+    );
 }
 
 /// A held DPU row defers both a new handout and an in-flight status reply.

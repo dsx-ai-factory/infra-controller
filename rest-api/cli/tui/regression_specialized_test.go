@@ -23,11 +23,11 @@ import (
 )
 
 func TestSession_fetchTenantIPBlocks(t *testing.T) {
-	providerRequests := 0
+	var providerRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v2/org/acme/nico/infrastructure-provider/current":
-			providerRequests++
+			providerRequests.Add(1)
 			_, _ = io.WriteString(w, `{"id":"provider-a"}`)
 		case "/v2/org/acme/nico/tenant/current":
 			_, _ = io.WriteString(w, `{"id":"tenant-a"}`)
@@ -56,7 +56,7 @@ func TestSession_fetchTenantIPBlocks(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, "tenant-a", tenantID)
-	assert.Equal(t, 1, providerRequests)
+	assert.EqualValues(t, 1, providerRequests.Load())
 	require.Len(t, items, 4)
 	assert.Empty(t, items[0].Extra["tenantId"])
 	assert.Equal(t, "tenant-b", items[1].Extra["tenantId"])
@@ -67,10 +67,12 @@ func TestSession_fetchTenantIPBlocks(t *testing.T) {
 	require.Len(t, subnetItems, 1)
 	assert.Equal(t, "tenant-id", subnetItems[0].ID)
 
-	selectItems := buildIPBlockSelectItems(items, tenantID)
-	require.Len(t, selectItems, 2)
+	selectItems := buildIPBlockSelectItems(items, "site-a", tenantID)
+	require.Len(t, selectItems, 3)
 	assert.Equal(t, "tenant-id", selectItems[0].ID)
-	assert.Equal(t, ipBlockManualEntrySentinel, selectItems[1].ID)
+	assert.Equal(t, "private-root", selectItems[1].ID)
+	assert.Equal(t, "false", selectItems[1].Extra[ipBlockManagedField])
+	assert.Equal(t, ipBlockManualEntrySentinel, selectItems[2].ID)
 }
 
 type specializedRequestSnapshot struct {

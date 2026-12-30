@@ -115,7 +115,6 @@ impl TestActor {
             )));
         }
         use ResourceResetType::*;
-        crate::validate_power_reset(self.power_state, reset_type)?;
         match reset_type {
             On | ForceOn | GracefulRestart | ForceRestart | PushPowerButton | Pause | Resume => {
                 self.publish(PowerState::On);

@@ -85,7 +85,10 @@ fn provisioning_mock(dpu_ready: Arc<AtomicBool>) -> MockDpfOperations {
     provisioning_mock_with_dpu_count(dpu_ready, 1)
 }
 
-fn provisioning_mock_with_dpu_count(
+/// Mock DPF registration and phase observations for the requested number of DPUs.
+/// `dpu_count` is the number of devices in the host snapshot; `dpu_ready`
+/// lets the test complete provisioning after observing the waiting state.
+pub(in crate::tests) fn provisioning_mock_with_dpu_count(
     dpu_ready: Arc<AtomicBool>,
     dpu_count: usize,
 ) -> MockDpfOperations {

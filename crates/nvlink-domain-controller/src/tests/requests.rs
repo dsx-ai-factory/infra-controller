@@ -334,3 +334,26 @@ async fn deletion_from_ready_ends_the_pending_request(pool: PgPool) {
         );
     }
 }
+
+/// Every member rack is maintained with the profile of the Domain's member
+/// rack at the lowest rack group index, whatever the other racks name.
+#[carbide_macros::sqlx_test]
+async fn domain_profile_comes_from_the_first_member_rack(pool: PgPool) {
+    // Members list rack-b (index 1) before rack-a (index 0).
+    let domain = fixture(&pool, vec![member(1, 1), member(0, 1)]).await;
+    let mut services = test_services(pool.clone());
+    services.rack_profiles = Arc::new(RackProfileConfig {
+        rack_profiles: [("profile".to_string(), RackProfile::default())].into(),
+    });
+    for (profile_rack, found) in [("rack-a", true), ("rack-b", false)] {
+        sqlx::query("UPDATE racks SET rack_profile_id = CASE WHEN id=$1 THEN 'profile' END")
+            .bind(profile_rack)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let profile = crate::firmware::domain_profile(&domain, &services)
+            .await
+            .unwrap();
+        assert_eq!(profile.is_some(), found, "profile on {profile_rack}");
+    }
+}

@@ -27,13 +27,14 @@ mod waiting_for_ready;
 use carbide_dpf::{DpuPhase, DpuPhaseObservation, DpuServiceVersion};
 use carbide_machine_controller::dpf::MockDpfOperations;
 use model::machine::ManagedHostState;
+pub(super) use reprovisioning::provisioning_mock_with_dpu_count;
 
 use crate::tests::common::api_fixtures::TestEnv;
 use crate::tests::common::api_fixtures::test_managed_host::TestManagedHost;
 
 // The DPF suites all want the same starting point: DPF on, with a BF3 BFB URL to hand out.
 // Each of the four files below had grown its own byte-identical copy of this.
-fn dpf_config() -> crate::cfg::file::DpfConfig {
+pub(super) fn dpf_config() -> crate::cfg::file::DpfConfig {
     crate::cfg::file::DpfConfig {
         enabled: true,
         deployments: crate::cfg::file::DpfDeploymentsConfig {

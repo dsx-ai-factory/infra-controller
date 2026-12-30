@@ -26,8 +26,11 @@ use carbide_libmlx_model::firmware::{
 use carbide_utils::config::as_duration;
 use chrono::Duration;
 use duration_str::deserialize_duration_chrono;
+use model::hardware_info::DmiData;
 use model::machine::HostMachine;
-use model::machine::nic_firmware::initial::NicFirmwarePreparationTarget;
+use model::machine::nic_firmware::initial::{
+    NicFirmwarePreparationTarget, NicFirmwareQualificationError,
+};
 use model::machine::nic_firmware::{NicFirmwareActivation, NicFirmwareExecutionOptions};
 use serde::{Deserialize, Serialize};
 
@@ -153,38 +156,69 @@ pub struct FirmwareGlobal {
 impl FirmwareGlobal {
     /// Before starting a write, exclude selected cards managed by legacy SuperNIC
     /// firmware profiles. Only cards that need a write require a qualified platform.
+    ///
+    /// # Arguments
+    /// * `host` - Current host inventory supplying the DMI vendor and product.
+    /// * `selected` - All selected firmware, including cards already current.
+    /// * `changes` - Selected targets that need a write with shared execution options.
+    /// * `legacy_pairs` - Firmware part numbers and PSIDs owned by the legacy updater.
     pub fn initial_nic_firmware_options<'a>(
         &self,
         host: &HostMachine,
         selected: impl IntoIterator<Item = &'a FirmwareSpec>,
         changes: &[NicFirmwarePreparationTarget],
         legacy_pairs: &[(String, String)],
-    ) -> Result<Option<NicFirmwareExecutionOptions>, &'static str> {
-        if changes.is_empty() {
+    ) -> Result<Option<NicFirmwareExecutionOptions>, NicFirmwareQualificationError> {
+        let Some(first) = changes.first() else {
             return Ok(None);
-        }
+        };
         if selected.into_iter().any(|firmware| {
             legacy_pairs
                 .iter()
                 .any(|(part, psid)| part == &firmware.part_number && psid == &firmware.psid)
         }) {
-            return Err("selected card also has a legacy SuperNIC firmware profile");
+            return Err(NicFirmwareQualificationError::Policy(
+                "selected card also has a legacy SuperNIC firmware profile",
+            ));
         }
         let dmi = host
             .status
             .hardware_info
             .as_ref()
-            .and_then(|info| info.dmi_data.as_ref())
-            .ok_or("waiting for the host DMI identity for NIC firmware qualification")?;
-        self.nic_firmware_execution_options(
-            &dmi.sys_vendor,
-            &dmi.product_name,
-            changes.iter().map(|target| {
-                let firmware = &target.resolution.entry.firmware;
-                (firmware.part_number.as_str(), firmware.psid.as_str())
-            }),
-        )
-        .map(Some)
+            .and_then(|info| info.dmi_data.as_ref());
+        let cards = changes.iter().map(|target| {
+            let firmware = &target.resolution.entry.firmware;
+            (firmware.part_number.as_str(), firmware.psid.as_str())
+        });
+        let Some(identified) = dmi
+            .filter(|dmi| !dmi.sys_vendor.trim().is_empty() && !dmi.product_name.trim().is_empty())
+        else {
+            // Wait only if filling the missing DMI fields could qualify all
+            // requested writes on the same configured platform.
+            let first = &first.resolution.entry.firmware;
+            let possible = self.nic_firmware_platforms.iter().any(|entry| {
+                entry.part_number == first.part_number
+                    && entry.psid == first.psid
+                    && entry.may_match_dmi(dmi)
+                    && self
+                        .nic_firmware_execution_options(
+                            &entry.sys_vendor,
+                            &entry.product_name,
+                            cards.clone(),
+                        )
+                        .is_ok()
+            });
+            return Err(if possible {
+                NicFirmwareQualificationError::MissingDmi
+            } else {
+                NicFirmwareQualificationError::Policy(
+                    "selected NIC firmware is not qualified for this platform",
+                )
+            });
+        };
+        self.nic_firmware_execution_options(&identified.sys_vendor, &identified.product_name, cards)
+            .map(Some)
+            .map_err(NicFirmwareQualificationError::Policy)
     }
 
     /// Choose the qualified execution options for all cards that need a flash.
@@ -266,6 +300,14 @@ pub struct NicFirmwarePlatform {
 }
 
 impl NicFirmwarePlatform {
+    /// Missing DMI fields leave a platform possible. Every reported field must match.
+    fn may_match_dmi(&self, dmi: Option<&DmiData>) -> bool {
+        dmi.is_none_or(|dmi| {
+            (dmi.sys_vendor.trim().is_empty() || self.sys_vendor == dmi.sys_vendor)
+                && (dmi.product_name.trim().is_empty() || self.product_name == dmi.product_name)
+        })
+    }
+
     fn identity(&self) -> [&str; 4] {
         [
             &self.sys_vendor,
@@ -399,7 +441,18 @@ mod tests {
         use carbide_test_support::scenarios;
         use model::test_support::{machine_snapshot, nic_firmware};
 
-        let host = machine_snapshot::host_machine().into();
+        let mut host: HostMachine = machine_snapshot::host_machine().into();
+        // An incomplete DMI record can arrive before the platform is identified.
+        let dmi = host
+            .status
+            .hardware_info
+            .as_mut()
+            .unwrap()
+            .dmi_data
+            .as_mut()
+            .unwrap();
+        dmi.sys_vendor = "known vendor".into();
+        dmi.product_name.clear();
         let target = nic_firmware::target();
         let firmware = &target.resolution.entry.firmware;
         let legacy = vec![(firmware.part_number.clone(), firmware.psid.clone())];
@@ -409,8 +462,20 @@ mod tests {
             resolution: target.resolution.clone(),
             lockdown: None,
         };
-        let global = FirmwareGlobal::default();
-        let check = |needs_write| {
+        let check = |(needs_write, legacy_owner, vendor): (bool, bool, Option<&str>)| {
+            let global = FirmwareGlobal {
+                nic_firmware_platforms: vendor
+                    .into_iter()
+                    .map(|vendor| NicFirmwarePlatform {
+                        sys_vendor: vendor.into(),
+                        product_name: "qualified product".into(),
+                        part_number: firmware.part_number.clone(),
+                        psid: firmware.psid.clone(),
+                        options: nic_firmware::operation().options,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
             global.initial_nic_firmware_options(
                 &host,
                 [firmware],
@@ -419,16 +484,28 @@ mod tests {
                 } else {
                     &[]
                 },
-                &legacy,
+                if legacy_owner { &legacy } else { &[] },
             )
         };
         scenarios!(check:
             // No write needs qualification or exclusive firmware ownership.
-            "already current" { false => Yields(None) }
-            // The read-only exception must not authorize a competing write.
-            "write required" {
-                true => FailsWith("selected card also has a legacy SuperNIC firmware profile")
+            "already current" { (false, true, None) => Yields(None) }
+            // The legacy owner rules out this write even before Scout identifies the host.
+            "legacy owns write" {
+                (true, true, None) => FailsWith(NicFirmwareQualificationError::Policy(
+                    "selected card also has a legacy SuperNIC firmware profile"
+                ))
             }
+            // The product could still identify the qualified platform.
+            "product not reported" { (true, false, Some("known vendor")) => FailsWith(NicFirmwareQualificationError::MissingDmi) }
+            // A later report cannot qualify a known vendor mismatch.
+            "known vendor excluded" { (true, false, Some("other vendor")) => FailsWith(
+                NicFirmwareQualificationError::Policy("selected NIC firmware is not qualified for this platform")
+            ) }
+            // Clearing the last platform while DPU maintenance runs rules out every write.
+            "platforms removed" { (true, false, None) => FailsWith(
+                NicFirmwareQualificationError::Policy("selected NIC firmware is not qualified for this platform")
+            ) }
         );
     }
 

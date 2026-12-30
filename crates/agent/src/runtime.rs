@@ -79,7 +79,7 @@ pub trait AgentPlatform: Send {
     async fn apply_astra_attachments(
         &mut self,
         _config: &forge::AstraConfig,
-    ) -> Option<eyre::Result<forge::AstraConfigStatus>> {
+    ) -> Option<Result<forge::AstraConfigStatus, crate::AstraReconcileError>> {
         None
     }
 
@@ -165,6 +165,7 @@ pub(super) struct NetworkUpdate {
     pub(super) applied: bool,
     pub(super) check_ipv6_unicast: bool,
     pub(super) dhcp_server_update: Option<eyre::Result<()>>,
+    pub(super) astra_result: Option<eyre::Result<()>>,
 }
 
 pub(super) async fn reconcile_network(
@@ -284,7 +285,7 @@ pub(super) async fn reconcile_network(
     update.dhcp_server_update = Some(dhcp_result.map(|_| ()));
 
     if let Some(result) = astra_config_status {
-        set_astra_config_status(conf.astra_config.as_ref(), result, status);
+        update.astra_result = set_astra_config_status(conf.astra_config.as_ref(), result, status);
     }
 
     platform.update_interface_state(&plan, update.applied).await;
@@ -399,6 +400,9 @@ impl AgentService<'_> {
                 } else {
                     NetworkUpdate::default()
                 };
+                if let Some(Err(error)) = &update.astra_result {
+                    tracing::info!(%error, "Astra attachment reconciliation has not converged");
+                }
                 observation.healthy = platform.observe(&conf, instance, &update, status).await;
                 observation.has_changed_configs = update.has_changed_configs;
                 observation.missing_config = false;

@@ -1124,6 +1124,11 @@ impl InternalRBACRules {
             vec![ForgeAdminCLI, SiteAgent],
         );
         x.perm(
+            "SetNVLinkLogicalPartitionMulticastGroupsLimit",
+            vec![ForgeAdminCLI],
+        );
+        x.perm("RecreateNVLinkPartition", vec![ForgeAdminCLI]);
+        x.perm(
             "GetMachinePositionInfo",
             vec![ForgeAdminCLI, SiteAgent, Flow],
         );
@@ -1847,6 +1852,34 @@ mod rbac_rule_tests {
                 scenario: method,
                 input: method,
                 expect: [true, true, false, false],
+            }),
+            |method| {
+                principals.each_ref().map(|principal| {
+                    InternalRBACRules::allowed_from_static(method, std::slice::from_ref(principal))
+                })
+            },
+        );
+    }
+
+    /// Only the admin CLI can change a partition's multicast groups limit or have a
+    /// partition recreated; the site agent, which acts for tenants, cannot.
+    #[test]
+    fn nvlink_multicast_admin_rpcs_allow_only_admin_cli() {
+        use carbide_test_support::{Check, check_values};
+
+        let principals = [
+            Principal::ExternalUser(ExternalUserInfo::new(None, "nico-admin-cli".into(), None)),
+            Principal::SpiffeServiceIdentifier("elektra-site-agent".into()),
+        ];
+        check_values(
+            [
+                "SetNVLinkLogicalPartitionMulticastGroupsLimit",
+                "RecreateNVLinkPartition",
+            ]
+            .map(|method| Check {
+                scenario: method,
+                input: method,
+                expect: [true, false],
             }),
             |method| {
                 principals.each_ref().map(|principal| {

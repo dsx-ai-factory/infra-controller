@@ -15,6 +15,10 @@
  * limitations under the License.
  */
 
+// Checking Send for the future returned by TestSiteExplorer::run_single_iteration
+// exceeds the default recursion limit on nightly Rust (rust-lang/rust#159228).
+#![recursion_limit = "256"]
+
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -35,8 +39,7 @@ use carbide_uuid::machine::MachineType;
 use chrono::Utc;
 use component_manager::MachineInfoProvider;
 use config::SiteExplorerConfig;
-use db::explored_endpoints::EndpointReportNotCurrent;
-use db::{self, ConditionalWrite, DatabaseError, TransactionVending as _, machine};
+use db::{self, DatabaseError, TransactionVending as _, machine};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{StreamExt, TryFutureExt};
 use itertools::Itertools;
@@ -63,24 +66,29 @@ mod endpoint_explorer;
 pub use endpoint_explorer::{AuthenticatedBmc, EndpointExplorer, PreparedPowerControl};
 mod endpoint_exploration_service;
 use endpoint_exploration_service::EndpointExplorationTaskResult;
+mod exploration_result_store;
+mod exploration_results;
 pub use endpoint_exploration_service::{
     EndpointExplorationService, EndpointExplorationServiceError,
 };
+use exploration_result_store::ExplorationResultStore;
+use exploration_results::ExplorationResults;
 mod credentials;
-pub use credentials::{
-    EndpointCredentials, PlannedBmcRootCredentials, SiteWideBmcPassword, SiteWideBmcPasswordLoader,
-};
+use credentials::{CredentialTarget, SiteWideBmcPassword};
 mod endpoint_lock;
 mod metrics;
 pub mod suppression;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub use metrics::{SiteExplorationMetrics, site_explorer_latency_histogram_view};
+mod bmc_credential_reconciler;
+pub use bmc_credential_reconciler::BmcCredentialReconciler;
 mod bmc_endpoint_explorer;
 mod redfish;
-pub use bmc_endpoint_explorer::{
-    AuthenticatedBmcClient, BmcEndpointExplorer, DpfBmcRecoveryDrainCheck,
-};
+pub use bmc_endpoint_explorer::{AuthenticatedBmcClient, BmcEndpointExplorer};
+mod dpf_bmc_credential_recovery;
+use dpf_bmc_credential_recovery::DpfBmcCredentialRecovery;
+pub use dpf_bmc_credential_recovery::DpfBmcRecoveryDrainCheck;
 pub use redfish::{BmcAccess, EstablishedBmc, ProxiedPools, lockdown_report};
 mod boot_interfaces;
 mod host_interfaces;
@@ -169,15 +177,12 @@ fn should_scan_underlay_interface_for_redfish(
 }
 
 /// Build an endpoint explorer over the authenticated BMC client supplied by
-/// the application composition root. Events use `instrumentation`; retain its provider
-/// while the explorer runs.
+/// the application composition root.
 pub fn new_bmc_explorer(
     bmc_client: Arc<AuthenticatedBmcClient>,
     config: &SiteExplorerConfig,
-    database_connection: PgPool,
-    instrumentation: carbide_instrument::Instrumentation,
 ) -> Arc<BmcEndpointExplorer> {
-    BmcEndpointExplorer::new(bmc_client, Some(database_connection), instrumentation)
+    BmcEndpointExplorer::new(bmc_client)
         .with_drive_firmware(config.explore_drive_firmware)
         .with_host_serial_rules(config.host_serial_rules.clone())
         .into()
@@ -288,12 +293,19 @@ fn rms_location_value(value: Option<u32>) -> Result<Option<i32>, u32> {
         .transpose()
 }
 
+#[derive(Clone, Copy)]
 pub struct Endpoint<'a> {
     target: SocketAddr,
     iface: &'a MachineInterfaceSnapshot,
     last_explored: Option<&'a ExploredEndpoint>,
     pub(crate) expected: Option<&'a ExpectedEntity>,
     pause_ingestion_and_poweron: bool,
+}
+
+enum EndpointAction<'a> {
+    DpfRecovery(CredentialTarget<'a>),
+    CredentialSetup(CredentialTarget<'a>),
+    Explore,
 }
 
 /// Probe and host-check parallelism: `concurrent_explorations`, at least 1 so
@@ -424,11 +436,13 @@ pub struct SiteExplorer {
     database_connection: PgPool,
     config: SiteExplorerConfig,
     metric_holder: Arc<metrics::MetricHolder>,
-    endpoint_explorer: Arc<dyn EndpointExplorer>,
+    dpf_recovery: DpfBmcCredentialRecovery,
+    bmc_credential_reconciler: Arc<BmcCredentialReconciler>,
     /// Authenticated BMC client for remediation (reset, power, NIC mode, etc.),
     /// supplied independently so BMC operations don't route through the explorer.
     bmc_client: Arc<dyn AuthenticatedBmc>,
     endpoint_exploration_service: Arc<EndpointExplorationService>,
+    exploration_result_store: ExplorationResultStore,
     work_lock_manager_handle: WorkLockManagerHandle,
     inventory_creator: InventoryCreator,
     host_reconciler: HostReconciler,
@@ -469,6 +483,7 @@ impl SiteExplorer {
         explorer_config: SiteExplorerConfig,
         meter: opentelemetry::metrics::Meter,
         endpoint_exploration_service: Arc<EndpointExplorationService>,
+        bmc_credential_reconciler: Arc<BmcCredentialReconciler>,
         bmc_client: Arc<dyn AuthenticatedBmc>,
         resource_pool_registry: ResourcePoolRegistry,
         common_pools: Arc<CommonPools>,
@@ -481,10 +496,13 @@ impl SiteExplorer {
     ) -> Self {
         let metric_holder = Arc::new(metrics::MetricHolder::new(meter, &explorer_config));
         let rack_profiles = Arc::new(rack_profiles);
-        let endpoint_explorer = endpoint_exploration_service.endpoint_explorer();
 
         SiteExplorer {
             instrumentation: instrumentation.clone(),
+            exploration_result_store: ExplorationResultStore::new(
+                database_connection.clone(),
+                instrumentation.clone(),
+            ),
             expected_interface_reconciler: ExpectedInterfaceReconciler::new(
                 database_connection.clone(),
                 explorer_config.retained_boot_interface_window,
@@ -518,12 +536,26 @@ impl SiteExplorer {
             database_connection,
             config: explorer_config,
             metric_holder,
-            endpoint_explorer,
+            dpf_recovery: DpfBmcCredentialRecovery::default(),
+            bmc_credential_reconciler,
             bmc_client,
             endpoint_exploration_service,
             work_lock_manager_handle,
             boot_order_tracker: BootOrderTracker::default(),
             recent_bmc_resets: RecentBmcResets::default(),
+        }
+    }
+
+    /// Enable periodic credential recovery once DPF confirms that a force-deleted
+    /// DPU has drained. Without this check, pending records still block exploration.
+    pub fn with_dpf_recovery(
+        self,
+        bmc_client: Arc<AuthenticatedBmcClient>,
+        check: Box<DpfBmcRecoveryDrainCheck>,
+    ) -> Self {
+        Self {
+            dpf_recovery: DpfBmcCredentialRecovery::new(bmc_client, check),
+            ..self
         }
     }
 
@@ -1045,14 +1077,6 @@ impl SiteExplorer {
         metrics: &mut SiteExplorationMetrics,
     ) -> SiteExplorerResult<SiteIdentifiedHosts> {
         let suppressions = self.acknowledge_site_explorer_suppressions().await?;
-        let sitewide_bmc_password = self
-            .endpoint_explorer
-            .load_sitewide_bmc_password()
-            .await
-            .map_err(|err| SiteExplorerError::EndpointExplorationError {
-                action: "load_sitewide_bmc_password",
-                err,
-            })?;
 
         let update_explored_endpoints_start = Instant::now();
         let expected_load_start = Instant::now();
@@ -1121,7 +1145,6 @@ impl SiteExplorer {
                 exploration_candidates,
                 metrics,
                 &suppressions,
-                &sitewide_bmc_password,
             )
             .await?;
         let ExploredThisRun {
@@ -1829,6 +1852,37 @@ impl SiteExplorer {
         )
     }
 
+    async fn pending_dpf_macs(
+        &self,
+        planned_macs: &[MacAddress],
+        concurrency: usize,
+    ) -> HashSet<MacAddress> {
+        if planned_macs.is_empty() {
+            return HashSet::new();
+        }
+        match db::dpf_bmc_rotation::pending_macs(&self.database_connection, planned_macs).await {
+            Ok(macs) => return macs.into_iter().collect(),
+            Err(error) => tracing::warn!(
+                %error,
+                "Failed to load pending DPF recoveries in bulk, checking individual BMCs"
+            ),
+        }
+
+        // Only a confirmed absence permits a probe. Recovery rechecks ownership
+        // under the endpoint guard and reports persistent read failures there.
+        futures_util::stream::iter(planned_macs.iter().copied())
+            .map(|mac| async move {
+                match db::dpf_bmc_rotation::get(&self.database_connection, mac).await {
+                    Ok(None) => None,
+                    Ok(Some(_)) | Err(_) => Some(mac),
+                }
+            })
+            .buffer_unordered(concurrency)
+            .filter_map(std::future::ready)
+            .collect()
+            .await
+    }
+
     /// Returns the addresses probed and the reports refreshed in this run.
     async fn update_explored_endpoints<'a>(
         &self,
@@ -1837,7 +1891,6 @@ impl SiteExplorer {
         candidates: Vec<Candidate<'a>>,
         metrics: &mut SiteExplorationMetrics,
         suppressions: &SiteExplorerSuppressions,
-        sitewide_bmc_password: &SiteWideBmcPassword,
     ) -> SiteExplorerResult<ExploredThisRun> {
         let plan_start = Instant::now();
         let plan =
@@ -1882,32 +1935,118 @@ impl SiteExplorer {
             .map(|endpoint| endpoint.iface.mac_address)
             .unique()
             .collect::<Vec<_>>();
-        let root_credentials = futures_util::stream::iter(planned_macs)
+        let pending_dpf = self.pending_dpf_macs(&planned_macs, concurrency).await;
+        // Recovery uses the credentials saved by DPF. Keep the normal site-wide
+        // check for empty plans and for passes with any non-recovery work.
+        let sitewide = if !planned_macs.is_empty() && pending_dpf.len() == planned_macs.len() {
+            None
+        } else {
+            Some(
+                self.bmc_credential_reconciler
+                    .load_sitewide_bmc_password()
+                    .await
+                    .map_err(|err| SiteExplorerError::EndpointExplorationError {
+                        action: "load_sitewide_bmc_password",
+                        err,
+                    }),
+            )
+        };
+        let sitewide_bmc_password = match sitewide {
+            Some(Ok(ref password)) => Some(password),
+            Some(Err(error)) if pending_dpf.is_empty() => return Err(error),
+            Some(Err(_)) => {
+                explore_endpoint_data.retain(|e| pending_dpf.contains(&e.iface.mac_address));
+                None
+            }
+            None => None,
+        };
+        let preload_macs = if sitewide_bmc_password.is_some() {
+            planned_macs.as_slice()
+        } else {
+            &[]
+        };
+        let root_credentials = futures_util::stream::iter(preload_macs.iter().copied())
             .map(|mac| async move {
-                let credentials = self.endpoint_explorer.load_bmc_root_credentials(mac).await;
-                (mac, PlannedBmcRootCredentials::from_pointee(credentials))
+                let credentials = self
+                    .endpoint_exploration_service
+                    .load_bmc_root_credentials(mac)
+                    .await;
+                (mac, credentials)
             })
             .buffer_unordered(concurrency)
             .collect::<HashMap<_, _>>()
             .await;
+        let mut recoveries = self
+            .dpf_recovery
+            .select_targets(&explore_endpoint_data, &pending_dpf);
+        let needs_setup = |mac: &MacAddress| {
+            !pending_dpf.contains(mac)
+                && matches!(
+                    root_credentials[mac],
+                    Err(EndpointExplorationError::MissingCredentials { .. })
+                )
+        };
+        let candidates = explore_endpoint_data
+            .iter()
+            .copied()
+            .filter(|endpoint| needs_setup(&endpoint.iface.mac_address))
+            .collect::<Vec<_>>();
+        let mut setups = if candidates.is_empty() {
+            HashMap::new()
+        } else {
+            self.bmc_credential_reconciler.reconcile(candidates)
+        };
         metrics.record_phase_latency("update_explored_endpoints_plan", plan_start.elapsed());
 
         let concurrency_limiter = tokio::sync::Semaphore::new(concurrency);
 
         let probe_start = Instant::now();
-        // Drain all probes before persisting the batch.
+        // Submit one credential operation at the MAC's first plan position, even when round-robin
+        // selected a later alias. All other addresses for that MAC skip probing.
         let mut exploration_results = explore_endpoint_data
             .into_iter()
-            .map(|endpoint| {
-                let credentials = &root_credentials[&endpoint.iface.mac_address];
-                self.endpoint_exploration_service
-                    .probe_endpoint(
-                        endpoint,
-                        &concurrency_limiter,
-                        credentials,
-                        sitewide_bmc_password,
-                    )
-                    .in_current_span()
+            .filter_map(|endpoint| {
+                let mac = endpoint.iface.mac_address;
+                let credentials = root_credentials.get(&mac);
+                let action = if pending_dpf.contains(&mac) {
+                    EndpointAction::DpfRecovery(recoveries.remove(&mac)?)
+                } else if needs_setup(&mac) {
+                    EndpointAction::CredentialSetup(setups.remove(&mac)?)
+                } else {
+                    EndpointAction::Explore
+                };
+                let limiter = &concurrency_limiter;
+                let task = async move {
+                    match action {
+                        EndpointAction::DpfRecovery(target) => {
+                            self.dpf_recovery
+                                .recover_endpoint(
+                                    target,
+                                    &self.database_connection,
+                                    &self.work_lock_manager_handle,
+                                    &self.endpoint_exploration_service,
+                                    limiter,
+                                )
+                                .await
+                        }
+                        EndpointAction::CredentialSetup(target) => {
+                            self.bmc_credential_reconciler
+                                .reconcile_endpoint(
+                                    target,
+                                    sitewide_bmc_password?,
+                                    &self.endpoint_exploration_service,
+                                    limiter,
+                                )
+                                .await
+                        }
+                        EndpointAction::Explore => {
+                            self.endpoint_exploration_service
+                                .probe_endpoint(endpoint, limiter, credentials?)
+                                .await
+                        }
+                    }
+                };
+                Some(task.in_current_span())
             })
             .collect::<FuturesUnordered<_>>()
             .filter_map(std::future::ready)
@@ -1916,13 +2055,6 @@ impl SiteExplorer {
         // Any transaction touching multiple explored_endpoints needs to sort them the same way to
         // avoid deadlocks: sort by IP.
         exploration_results.sort_by_key(|result| result.endpoint.target.ip());
-        let probed_endpoints: HashSet<IpAddr> = exploration_results
-            .iter()
-            .map(|result| result.endpoint.target.ip())
-            .collect();
-        // An endpoint counts as refreshed once the database accepts its
-        // report, so a report rejected as stale is not trusted later.
-        let mut refreshed_endpoints = HashSet::new();
         metrics.record_phase_latency("update_explored_endpoints_probe", probe_start.elapsed());
         for probe in &exploration_results {
             metrics
@@ -1945,32 +2077,18 @@ impl SiteExplorer {
             }
         }
 
-        // All subtasks finished. We now update the database
+        let results = ExplorationResults::new(exploration_results);
         let persist_start = Instant::now();
-        metrics.record_update_explored_endpoints_count("insert_endpoint_attempts", 0);
-        metrics.record_update_explored_endpoints_count("endpoint_report_update_attempts", 0);
-        metrics.record_update_explored_endpoints_count("endpoint_error_update_attempts", 0);
-        metrics.record_update_explored_endpoints_count("firmware_version_update_attempts", 0);
+        metrics.record_exploration_write_stats(Default::default());
         metrics.record_update_explored_endpoints_count("redfish_remediation_candidates", 0);
-        // Commit the whole batch before dispatching remediation. A later write
-        // failure must roll back earlier reports and request clearing, since it
-        // also discards the remediation collected for them.
-        let mut txn = self.txn_begin().await?;
-
-        let mut redfish_errors = Vec::new();
-        let mut insert_endpoint_attempts = 0;
-        let mut endpoint_report_update_attempts = 0;
-        let mut endpoint_error_update_attempts = 0;
-        let mut firmware_version_update_attempts = 0;
-
-        for EndpointExplorationTaskResult {
-            endpoint, result, ..
-        } in exploration_results
-        {
-            let address = endpoint.target.ip();
+        let (applied, stats) = self
+            .exploration_result_store
+            .persist(results.writes(index))
+            .await;
+        // Database failures retain metrics for attempts reached before the rollback.
+        for attempt in results.iter().take(stats.attempted) {
             metrics.endpoint_explorations += 1;
-            let mut redfish_error = None;
-            match &result {
+            match &attempt.result {
                 Ok(report) => {
                     metrics.endpoint_explorations_success += 1;
                     metrics
@@ -1983,191 +2101,32 @@ impl SiteExplorer {
                         .endpoint_explorations_failures_by_type
                         .entry(exploration_error_to_metric_label(&failure.error))
                         .or_default() += 1;
-                    if failure.error.is_redfish() {
-                        redfish_error = Some(failure.error.clone());
-                    }
                 }
-            }
-
-            // Keep topology writes ahead of endpoint writes to match machine deletion's
-            // lock order. A savepoint lets a rejected report undo only its own topology.
-            let mut txn = db::Transaction::begin_inner(txn.as_pgconn()).await?;
-
-            // Update possible stale machine versions
-            // Configured firmware versions remain the preferred source. Hosts
-            // without firmware-management configuration, such as Lenovo GB300
-            // RMS systems, can use versions observed directly from Redfish.
-            if let Ok(report) = &result
-                && let Some((bmc_version, bios_version)) = topology_firmware_versions(report)
-            {
-                let machine_id = match report.machine_id.as_ref().copied() {
-                    Some(machine_id) => Some(machine_id),
-                    None => db::machine::find_id_by_bmc_ip(&mut txn, &address).await?,
-                };
-
-                if let Some(machine_id) = machine_id {
-                    db::machine_topology::update_firmware_version_by_machine_id(
-                        &mut txn,
-                        &machine_id,
-                        bmc_version,
-                        bios_version,
-                    )
-                    .await?;
-                    firmware_version_update_attempts += 1;
-                }
-            }
-
-            match endpoint.last_explored {
-                Some(explored) => {
-                    let old_version = explored.report_version;
-                    let old_report = &explored.report;
-                    match &result {
-                        Ok(report) => {
-                            if old_report.endpoint_type == EndpointType::Unknown {
-                                tracing::info!(
-                                    bmc_ip_address = %address,
-                                    exploration_report = ?report,
-                                    "Initial exploration of endpoint"
-                                );
-                            }
-                            let report_write = db::explored_endpoints::try_update(
-                                address,
-                                old_version,
-                                report,
-                                false,
-                                &mut txn,
-                            )
-                            .await?;
-                            endpoint_report_update_attempts += 1;
-                            match report_write {
-                                ConditionalWrite::Applied(()) => {
-                                    attester_inventory::record(
-                                        report,
-                                        &mut txn,
-                                        &self.instrumentation,
-                                    )
-                                    .await?;
-                                    refreshed_endpoints.insert(address);
-                                }
-                                ConditionalWrite::NotApplied(EndpointReportNotCurrent) => {
-                                    // Undo topology changes from the rejected report.
-                                    txn.rollback().await?;
-                                    continue;
-                                }
-                            }
-                        }
-                        Err(failure) => {
-                            // If an endpoint can not be explored we don't delete the known information, since it's
-                            // still helpful. The failure might just be intermittent.
-                            let error_write =
-                                db::explored_endpoints::try_update_last_exploration_error(
-                                    address,
-                                    old_version,
-                                    &failure.error,
-                                    failure.latency,
-                                    &mut txn,
-                                )
-                                .await?;
-                            match error_write {
-                                ConditionalWrite::Applied(()) => {}
-                                ConditionalWrite::NotApplied(EndpointReportNotCurrent) => {
-                                    // The endpoint disappeared or its report changed
-                                    // while we were probing. Don't remediate an error
-                                    // the database didn't accept.
-                                    redfish_error = None;
-                                }
-                            }
-                            endpoint_error_update_attempts += 1;
-                        }
-                    }
-                }
-                None => {
-                    let should_pause_ingestion_and_poweron =
-                        pause_ingestion_and_poweron(index.expected(), &endpoint.iface.mac_address);
-                    let has_fresh_inventory = result.is_ok();
-                    let report = result.unwrap_or_else(EndpointExplorationReport::from);
-                    if has_fresh_inventory {
-                        tracing::info!(
-                            bmc_ip_address = %address,
-                            exploration_report = ?report,
-                            "Initial exploration of endpoint"
-                        );
-                    }
-                    db::explored_endpoints::insert(
-                        address,
-                        &report,
-                        should_pause_ingestion_and_poweron,
-                        &mut txn,
-                    )
-                    .await?;
-                    insert_endpoint_attempts += 1;
-                    if has_fresh_inventory {
-                        attester_inventory::record(&report, &mut txn, &self.instrumentation)
-                            .await?;
-                        refreshed_endpoints.insert(address);
-                    }
-
-                    let power_shelf_manual_ingestion = endpoint
-                        .expected
-                        .is_some_and(|v| matches!(v, ExpectedEntity::PowerShelf(_)));
-
-                    if power_shelf_manual_ingestion
-                        || db::machine_interface::is_bmc_ingested(txn.as_pgconn(), address).await?
-                    {
-                        // Power shelves use manual setup, and ingested devices must not
-                        // repeat preingestion when an endpoint is rediscovered. Keep this in the
-                        // insert branch so refreshes preserve explicit preingestion retries.
-                        db::explored_endpoints::set_preingestion_complete(address, &mut txn).await?
-                    }
-                }
-            }
-
-            txn.commit().await?;
-
-            // We wait until the end to add it to redfish_errors so we can move endpoint safely
-            if let Some(e) = redfish_error {
-                redfish_errors.push((e, endpoint));
             }
         }
-
-        txn.commit().await?;
-        let explored_this_run = ExploredThisRun {
-            endpoints: probed_endpoints,
-            refreshed: refreshed_endpoints,
-        };
+        let applied = applied?;
+        let explored_this_run = results.explored_this_run(&applied);
         metrics.record_phase_latency("update_explored_endpoints_persist", persist_start.elapsed());
-        metrics.record_update_explored_endpoints_count(
-            "insert_endpoint_attempts",
-            insert_endpoint_attempts,
-        );
-        metrics.record_update_explored_endpoints_count(
-            "endpoint_report_update_attempts",
-            endpoint_report_update_attempts,
-        );
-        metrics.record_update_explored_endpoints_count(
-            "endpoint_error_update_attempts",
-            endpoint_error_update_attempts,
-        );
-        metrics.record_update_explored_endpoints_count(
-            "firmware_version_update_attempts",
-            firmware_version_update_attempts,
-        );
+        metrics.record_exploration_write_stats(stats);
         metrics.record_update_explored_endpoints_count(
             "redfish_remediation_candidates",
-            redfish_errors.len(),
+            results.redfish_errors(&applied).count(),
         );
-
-        // We handle redfish errors after committing the transaction, to avoid holding the
-        // transaction while issuing expensive redfish calls.
+        // Remediation remains synchronous and only runs after the whole batch commits.
         let remediate_start = Instant::now();
-        for (e, endpoint) in redfish_errors {
-            self.handle_redfish_error(&endpoint, metrics, &e).await;
+        for (error, endpoint) in results.redfish_errors(&applied) {
+            self.handle_redfish_error(&endpoint, metrics, error).await;
         }
         metrics.record_phase_latency(
             "update_explored_endpoints_remediate",
             remediate_start.elapsed(),
         );
 
+        // Report the original loading failure only after persisting the
+        // recovery results from a mixed plan.
+        if let Some(Err(error)) = sitewide {
+            return Err(error);
+        }
         Ok(explored_this_run)
     }
 

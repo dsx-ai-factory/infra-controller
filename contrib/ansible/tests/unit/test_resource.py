@@ -4,7 +4,7 @@
 import sys
 import os
 import pytest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..', 'plugins'))
 
@@ -1012,6 +1012,131 @@ class TestCrudResourceOneOfAlternatives:
         client.create.assert_not_called()
 
 
+class TestAttestationProfileCrud:
+    """Profile tasks address hardware_class and must send siteId on item calls."""
+
+    CONFIG = _make_config(
+        resource_path='/v2/org/{org}/nico/attestation/profile',
+        resource_item_path='/v2/org/{org}/nico/attestation/profile/{hardwareClass}',
+        id_param='hardwareClass',
+        name_field=None,
+        create_schema_fields=['site_id', 'hardware_class', 'selection'],
+        update_schema_fields=['site_id', 'selection', 'version', 'acknowledge_fallback_impact'],
+        required_create_fields=['site_id', 'hardware_class', 'selection'],
+        required_patch_fields=['site_id', 'selection', 'version'],
+        patch_control_fields=['acknowledge_fallback_impact'],
+        item_query_fields=['site_id'],
+        delete_query_fields=['site_id'],
+        required_delete_fields=['site_id'],
+        version_field='version',
+        has_get_by_id=True,
+        no_wait=True,
+    )
+
+    def _params(self, **extra):
+        params = dict(
+            id=None,
+            site_id='site-1',
+            hardware_class='nvidia_gb200',
+            selection={'mode': 'All'},
+            version='V1',
+            state='present',
+            wait=False,
+        )
+        params.update(extra)
+        return params
+
+    def _existing(self):
+        return {
+            'hardwareClass': 'nvidia_gb200',
+            'version': 'V1',
+            'selection': {'mode': 'All', 'componentIds': []},
+        }
+
+    @patch('module_utils.resource.NicoClient')
+    def test_create_is_idempotent(self, MockClient):
+        module = make_module(**self._params())
+        client = MockClient.return_value
+        client.org = 'test-org'
+        client.get.return_value = None
+        client.create.return_value = self._existing()
+
+        CrudResource(module, self.CONFIG).run()
+
+        client.create.assert_called_once()
+        get_path = client.get.call_args[0][0]
+        assert get_path.startswith(
+            '/v2/org/test-org/nico/attestation/profile/nvidia_gb200?',
+        )
+        assert 'siteId=site-1' in get_path
+
+        client.get.return_value = self._existing()
+        module.exit_json.reset_mock()
+        client.create.reset_mock()
+        CrudResource(module, self.CONFIG).run()
+
+        client.create.assert_not_called()
+        client.update.assert_not_called()
+        assert module.exit_json.call_args[1]['changed'] is False
+
+    @pytest.mark.parametrize('acknowledge', [None, False, True])
+    @patch('module_utils.resource.NicoClient')
+    def test_unchanged_selection_does_not_patch(self, MockClient, acknowledge):
+        module = make_module(**self._params(
+            hardware_class='any', selection={'mode': 'None'},
+            acknowledge_fallback_impact=acknowledge,
+        ))
+        client = MockClient.return_value
+        client.org = 'test-org'
+        client.get.return_value = dict(
+            self._existing(), hardwareClass='any', selection={'mode': 'None', 'componentIds': []},
+        )
+
+        CrudResource(module, self.CONFIG).run()
+
+        client.update.assert_not_called()
+        assert module.exit_json.call_args[1]['changed'] is False
+
+    @patch('module_utils.resource.NicoClient')
+    def test_selection_update_sends_required_fields(self, MockClient):
+        module = make_module(**self._params(
+            hardware_class='any', selection={'mode': 'None'},
+            acknowledge_fallback_impact=True, version=None,
+        ))
+        client = MockClient.return_value
+        client.org = 'test-org'
+        client.get.return_value = dict(self._existing(), hardwareClass='any')
+        client.update.return_value = dict(client.get.return_value, selection={'mode': 'None', 'componentIds': []})
+
+        CrudResource(module, self.CONFIG).run()
+
+        path, body = client.update.call_args[0]
+        assert '/attestation/profile/any' in path
+        assert body['siteId'] == 'site-1'
+        assert body['selection'] == {'mode': 'None'}
+        assert body['version'] == 'V1'
+        assert body['acknowledgeFallbackImpact'] is True
+        assert module.exit_json.call_args[1]['changed'] is True
+
+    @patch('module_utils.resource.NicoClient')
+    def test_delete_uses_hardware_class_and_site(self, MockClient):
+        module = make_module(**self._params(state='absent', wait=True))
+        client = MockClient.return_value
+        client.org = 'test-org'
+        client.get.side_effect = [self._existing(), None]
+        client.delete.return_value = (None, 204)
+
+        CrudResource(module, self.CONFIG).run()
+
+        path = client.delete.call_args[0][0]
+        assert path.startswith(
+            '/v2/org/test-org/nico/attestation/profile/nvidia_gb200?',
+        )
+        assert 'siteId=site-1' in path
+        assert client.get.call_args_list == [call(path), call(path)]
+        assert module.exit_json.call_args[1]['changed'] is True
+
+
 class TestInfoResource:
     @patch('module_utils.resource.NicoClient')
     def test_get_by_id(self, MockClient):
@@ -1058,6 +1183,37 @@ class TestInfoResource:
         assert len(call_kwargs['resources']) == 2
         # Keys should be snake_case
         assert call_kwargs['resources'][0]['site_id'] == 'site-1'
+
+    @patch('module_utils.resource.NicoClient')
+    def test_object_list_is_one_get(self, MockClient):
+        """A cursor page is one GET. list_all would add pageNumber and 400."""
+        config = {
+            'resource_path': '/v2/org/{org}/nico/attestation/job',
+            'filter_fields': ['site_id', 'status', 'page_size', 'page_token', 'order_by'],
+            'list_is_object': True,
+        }
+        module = make_module(
+            site_id='site-1', status='Passed', page_size=10,
+            page_token='abc+1', order_by='JOB_ID_ASC', id=None,
+        )
+        client = MockClient.return_value
+        client.org = 'test-org'
+        client.get.return_value = {'jobs': [], 'nextPageToken': 'next'}
+
+        InfoResource(module, config).run()
+
+        client.list_all.assert_not_called()
+        path = client.get.call_args[0][0]
+        assert path.startswith('/v2/org/test-org/nico/attestation/job?')
+        assert 'pageNumber' not in path
+        assert 'siteId=site-1' in path
+        assert 'status=Passed' in path
+        assert 'pageSize=10' in path
+        assert 'pageToken=abc%2B1' in path
+        assert 'orderBy=JOB_ID_ASC' in path
+        result = module.exit_json.call_args[1]['resource']
+        assert result['next_page_token'] == 'next'
+        assert result['jobs'] == []
 
     @patch('module_utils.resource.NicoClient')
     def test_get_not_found(self, MockClient):

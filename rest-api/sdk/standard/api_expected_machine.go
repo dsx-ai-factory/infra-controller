@@ -1635,6 +1635,12 @@ ReplaceAllExpectedMachine Replace all Expected Machines
 
 Replace the complete Expected Machine set for one Site. On success, entries omitted from the request are deleted, and entries in the request are created with new REST IDs. The `expectedMachines` array may be empty to clear the Site's set.
 
+To reuse Site inventory, wait for inventory synchronization after the last write and collect every page for the same `siteId`. Keep each machine's synchronized `bmcIpAllocation` and `bmcIpAddress`. An export cannot reproduce a Site policy that REST does not recognize.
+
+GET omits `defaultBmcUsername` and `defaultBmcPassword`. Supply any BMC credential defaults you want to keep from a protected source. REST replacement resets Core's `default_pause_ingestion_and_poweron` to false. Use Core for replacement if any machine must keep that pause enabled.
+
+Submit the complete set in one request of at most 100 machines. For larger sets, use incremental changes. Splitting the set across replacement requests deletes the machines omitted from each request.
+
 For a BMC MAC retained in the replacement set, stored DPU loopbacks are preserved unless its `interfaces` include a `DpuLoopback` declaration (including one whose omitted role is preserved), or its `replaceDpuLoopbacks` is true. Either case replaces the complete loopback subset. Physical interfaces are always replaced; omitted or empty `interfaces` clears the physical subset.
 
 Every entry must use the top-level `siteId`. BMC MAC addresses and chassis serial numbers must be unique within the replacement set. Referenced SKUs must exist at the Site.

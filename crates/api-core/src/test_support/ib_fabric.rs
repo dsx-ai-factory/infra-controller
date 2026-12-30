@@ -45,6 +45,7 @@ pub fn ib_fabric_test_manager(
                 Default::default()
             },
             auth_modes: Default::default(),
+            request_timeouts: Default::default(),
             manager_type: if ib_config.enabled {
                 IBFabricManagerType::Mock
             } else {

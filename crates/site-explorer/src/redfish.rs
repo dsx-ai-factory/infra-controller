@@ -381,6 +381,20 @@ impl RedfishClient {
         .map_err(map_platform_error)
     }
 
+    /// Drops the service roots cached for `bmc_ip_address` by every pool.
+    pub(super) fn forget_service_roots(&self, bmc_ip_address: SocketAddr) {
+        self.nv_redfish_client_pool
+            .invalidate_service_roots_for_bmc(bmc_ip_address);
+        if let Some(proxied) = &self.proxied {
+            proxied
+                .nv_redfish
+                .invalidate_service_roots_for_bmc(bmc_ip_address);
+        }
+        if let Some(driver_connector) = &self.driver_connector {
+            driver_connector.invalidate_bmc(bmc_ip_address);
+        }
+    }
+
     /// Picks the nv-redfish pool and credentials for one report fetch.
     ///
     /// Established with `[bmc_proxy]` enabled: the proxied pool with no
@@ -933,19 +947,6 @@ impl RedfishClient {
             .await
             .map(drop)
             .map_err(map_platform_error)
-    }
-
-    /// The manufacturer of the BMC's first chassis that reports one, read
-    /// with `credentials`.
-    pub(super) async fn probe_vendor_name_from_chassis(
-        &self,
-        bmc_ip_address: SocketAddr,
-        credentials: Credentials,
-    ) -> Result<String, EndpointExplorationError> {
-        let root = self
-            .service_root(bmc_ip_address, BmcAccess::Direct(credentials))
-            .await?;
-        chassis_manufacturer(&root).await
     }
 }
 

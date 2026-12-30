@@ -7,7 +7,7 @@ API contracts and examples, see the [Event Rules Usage Guide](event-rules-guide.
 ## Scope and invariants
 
 Each supported event type needs to register an immutable built-in fallback
-event rule. Currently, Flow supports only one event type:
+event rule. The registered event type is
 `hardware.leak.detected`. Its built-in rule force-powers-off components that
 the leakage target resolver considers affected.
 
@@ -24,8 +24,9 @@ The subsystem provides these invariants:
 - All attempts for the same action use the same idempotency key, allowing the
   downstream service to recognize duplicate requests after a retry or reclaim.
 
-The gRPC API manages rules and bindings. Events and action executions are
-internal durable records; the v1 API does not expose query methods for them.
+The Flow gRPC API manages policies and explicit scope bindings. Operational
+handling and event-triggered Task reads project the durable records without
+exposing individual action execution attempts.
 
 ## Components
 
@@ -178,23 +179,87 @@ actions. An action has an optional condition and exactly one typed
 specification: `submit_task`, `send_alert`, or `noop`.
 
 Built-in rules are defined by code, always enabled, and immutable. Persisted
-rules are created disabled so clients can finish their configuration before
-making them effective.
+rules are created through `CreateEventRule` with an atomically validated initial
+enabled state and complete action conditions. Creation defaults to disabled when
+that field is omitted. Upgrade every serving Flow
+instance before callers rely on these fields: older servers can accept creation
+while ignoring the state or resource-kind conditions. See the
+[creation deployment requirement](event-rules-guide.md#deployment-order-for-policy-creation).
+An enabled policy without a binding does not participate in selection.
+Flow supports description updates through `UpdateEventRule`
+for bound or unbound policies. Policy UUIDs, names, event types, and actions are
+immutable; behavioral changes require a new rule and replacement bindings.
+`EnableEventRule` and `DisableEventRule` remain supported. See the
+[upgrade impact for rule updates](event-rules-guide.md#upgrade-impact-for-rule-updates)
+for the intentional v1 rejection of earlier rename and action-edit requests.
 
-A binding associates a persisted rule with a site or rack selection scope.
+Action writes use schema v2 even without new condition fields, including policy
+snapshots captured by background processing. Before starting an upgraded writer,
+stop all v1-only policy and snapshot readers and follow the
+[action-v2 rollout prerequisite](event-rules-guide.md#action-v2-rollout-prerequisite).
+
+`ListEventRules` combines optional event-type, enabled-state, exact-name, and
+binding-presence selectors before counting and paginating. Persisted matches
+precede built-ins; each group is ordered by ascending UUID. Deploy updated Flow
+before callers rely on name or bound selectors, because older servers can ignore
+those fields and return a broader result. See the
+[listing deployment requirement](event-rules-guide.md#deployment-order-for-policy-listing).
+
+A binding associates a persisted rule with a site or rack selection scope. Each
+binding stores a positive 64-bit revision allocated by one database sequence
+shared by all bindings. Replacement and recreation allocate new revisions;
+conditional mutations compare the caller's observed revision atomically with the
+write. See the [binding revision contract](event-rules-guide.md#binding-revisions-and-retries)
+for gRPC preconditions and retry semantics.
+`DeleteEventRuleBinding` requires a positive observed revision; a changed revision
+is rejected without mutation. An optional policy UUID adds a policy check. This
+replaces earlier unconditional deletion; deploy upgraded Flow before callers
+rely on the precondition, as older servers can ignore it. See the
+[binding-deletion deployment requirement](event-rules-guide.md#deployment-order-for-binding-deletion).
+
 The binding stores the rule event type as part of its lookup key. A composite
 foreign key ensures that the binding type matches the referenced rule. Partial
 unique indexes permit only one site binding per event type and one rack binding
 per event type and rack.
 
-The store prevents one rule from mixing site and rack bindings. A rule may be
-site-wide or reused by several racks, but it cannot do both.
+`ReplaceEventRuleBinding` atomically replaces an existing slot at its positive,
+matching revision and permits sharing a policy
+across Site and Rack scopes. Its slot lock coordinates with other binding
+writers, while parent-rule locks serialize assignment with policy deletion.
+`DeleteEventRule` rejects remaining bindings regardless of enabled state, without
+changing the policy or its assignments. Its check and deletion are atomic with
+binding writes. Deploy upgraded Flow before callers that require this guarantee;
+older servers still cascade-delete policies and bindings. See the
+[deletion deployment requirement](event-rules-guide.md#deployment-order-for-policy-deletion).
+`CreateEventRuleBinding` also permits sharing a policy
+across Site and Rack scopes, but requires an empty slot and rejects occupied
+slots even when they already reference the requested policy, returning
+`AlreadyExists`. A missing destination policy returns `InvalidArgument`. Creation
+can verify an optional event type against the policy before writing; omission
+continues to derive it from the policy. These two gRPC error codes deliberately
+replace the earlier `FailedPrecondition` and `NotFound` results; callers that
+rely on the new codes or verification require upgraded Flow. See the
+[creation and replacement contract](event-rules-guide.md#binding-creation-and-replacement-callers).
+
+Both creation and replacement return the binding directly. Replacement requires
+a revision and cannot create an empty slot; assigning the same policy with a
+matching revision is a no-op. Binding collection filters combine event type,
+policy UUID, scope type, and external Rack ID; all are optional. Flow resolves
+the external ID to its canonical UUID before querying the store.
+Disabled policies' assignments remain visible. Stores order
+by scope, canonical Rack UUID, event type, and binding UUID before pagination.
 
 ### Events and executions
 
 The durable event identity is `(source_name, source_key)`. An event records its
 canonical resource, selected rule UUID, effective-policy snapshot, observation
-count, and timestamps.
+count, and timestamps. The nullable `first_observed_at` captures the source timestamp
+from the first accepted observation independently of store-owned `created_at`
+and `last_observed_at`. Repeated observations preserve `first_observed_at`; older
+records and sources without a timestamp leave it null. The nullable `rack_id`
+captures the source Rack at planning time, so handling and Task queries remain
+stable after a component moves. Older records retain null Rack context; reads
+do not reconstruct it from current inventory.
 
 Each applicable action produces one execution keyed by `(event_id,
 action_name)`. The execution stores an immutable typed plan alongside mutable
@@ -278,7 +343,8 @@ hardcoded strategies:
 
 | Strategy | Component event | Rack event |
 |---|---|---|
-| `COMPONENT` | Selects only the component that produced the event. | Rejected because the event does not identify one component. |
+| `SOURCE` | Selects the component that produced the event. | Selects the event rack, then materializes every component known in that rack. |
+| `COMPONENT` | Selects the component that produced the event. | Returns a terminal target-resolution error before committing the event plan. |
 | `RACK` | Selects the component's owning rack, then materializes every component currently known in that rack. | Selects the event rack, then materializes every component currently known in that rack. |
 | `AFFECTED_COMPONENTS` | Uses the resolver selected for the event type. The generic resolver selects only the event component. | Uses the resolver selected for the event type. The generic resolver selects the event rack and materializes every component currently known in it. |
 
@@ -289,9 +355,13 @@ For each task action, Flow chooses exactly one resolver in this order:
    the strategy.
 
 An event-specific registration changes only that event type and strategy; all
-other event types continue to use the generic resolver. Currently, the only
-event-specific registration is `hardware.leak.detected` with
-`AFFECTED_COMPONENTS`.
+other event types continue to use the generic resolver. The leakage integration
+registers an event-specific resolver for `hardware.leak.detected` with
+`AFFECTED_COMPONENTS`. See [source strategy compatibility](event-rules-guide.md#source-strategy-compatibility)
+for distinct Component and Source wire values, persisted tokens, and reader
+upgrade requirements. Both strategies are supported for new and existing
+policies. Component retains its original rejection of Rack sources; a
+resource-kind condition can instead exclude an action before resolution.
 
 ### Leakage affected components
 
@@ -473,11 +543,21 @@ Event uniqueness prevents separate plans for one occurrence. Row locks and
 claim tokens prevent schedulers from owning the same attempt and reject stale
 completion writes.
 
-Rule mutations use last-write-wins semantics without etag or revision
-preconditions. Enabling validates a loaded snapshot and atomically changes the
-latest row, but a concurrent valid definition update can win before or after
-it. This management-plane contract does not weaken immutable plans and fenced
-execution after an event is committed.
+Mutable rule updates use last-write-wins semantics for each supplied field,
+without etag or revision preconditions. `RuleStore.Update` accepts optional
+description and enabled fields, requires at least one, and can update both
+atomically. Omitted fields remain unchanged; an empty description clears it.
+The stores lock the row, apply only supplied changes, and return that transaction's
+snapshot. A no-op preserves `updated_at`; an actual change advances it once.
+Enabling validates runtime compatibility in the manager before the write;
+description-only updates and disabling do not require that validation. Names,
+event types, actions, and bindings are preserved by this update path.
+
+`UpdateEventRule` accepts only description edits. An omitted or unchanged legacy
+metadata name is allowed; renames and action replacement return `InvalidArgument`.
+Each binding replacement remains atomic for its selection slot. Captured
+policies, immutable plans, and fenced execution remain unchanged after an event
+is committed.
 
 ## Extension points
 

@@ -39,9 +39,19 @@ pub struct TestHarnessBuilder {
     pub(crate) test_meter: Option<TestMeter>,
     pub(crate) api_builder_fn: Option<ApiBuilderFn>,
     pub(crate) pools: Option<HashMap<String, ResourcePoolDef>>,
+    pub(crate) sitewide_bmc_credentials: bool,
 }
 
 impl TestHarnessBuilder {
+    /// Seed a missing site-wide BMC root credential at version 0 during build.
+    /// Existing credentials and other rotation targets are preserved.
+    pub fn with_sitewide_bmc_credentials(self) -> Self {
+        Self {
+            sitewide_bmc_credentials: true,
+            ..self
+        }
+    }
+
     pub fn with_resource_pools(self, pools: HashMap<String, ResourcePoolDef>) -> Self {
         Self {
             pools: Some(pools),
@@ -65,6 +75,9 @@ impl TestHarnessBuilder {
             Some(f) => Self::build_api(self.pools, self.db_pool, &test_meter, f).await,
             None => Self::build_api(self.pools, self.db_pool, &test_meter, |b| b).await,
         };
+        if self.sitewide_bmc_credentials {
+            api.seed_sitewide_bmc_credentials().await;
+        }
 
         TestHarness {
             api: api.into(),

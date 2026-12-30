@@ -40,6 +40,7 @@ impl TestEnv {
         let redfish_sim = Arc::new(RedfishSim::default());
         let redfish_pool = Arc::clone(&redfish_sim);
         let test_harness = TestHarness::builder(pool)
+            .with_sitewide_bmc_credentials()
             .with_api_builder_fn(move |builder| builder.with_redfish_pool(redfish_pool))
             .with_resource_pools(
                 ResourcePoolBuilder::default()

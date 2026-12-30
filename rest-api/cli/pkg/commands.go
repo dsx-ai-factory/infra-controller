@@ -84,6 +84,7 @@ type bodyField struct {
 	schema     *Schema
 	wrapInList bool
 	itemType   SchemaType
+	allowEmpty bool
 }
 
 var exactlyOneBodyFieldsByOperation = map[string][]string{
@@ -152,6 +153,7 @@ type GeneratedCommandInfo struct {
 type commandBuildOptions struct {
 	clientFactory func(*cli.Context) (*Client, error)
 	record        func(GeneratedCommandInfo)
+	onResponse    func([]byte) error
 }
 
 // reservedBodyFlagNames are flag names owned by the CLI wrapper. Body
@@ -220,6 +222,18 @@ var commandPathAliases = map[string][]string{
 // old top-level resource and the synthetic path under the new tag both need to
 // disappear, or when related operations need one reviewed group.
 var commandPathReplacements = map[string][]string{
+	"create-attestation-job-action":         {"attestation", "job", "action"},
+	"create-attestation-profile":            {"attestation", "profile", "create"},
+	"delete-attestation-profile":            {"attestation", "profile", "delete"},
+	"get-all-attestation-job":               {"attestation", "job", "list"},
+	"get-all-attestation-profile":           {"attestation", "profile", "list"},
+	"get-all-machine-attestation-status":    {"attestation", "status", "list"},
+	"get-attestation-coverage":              {"attestation", "coverage", "get"},
+	"get-attestation-job":                   {"attestation", "job", "get"},
+	"get-attestation-profile":               {"attestation", "profile", "get"},
+	"get-machine-attestation-status":        {"machine", "attestation", "status"},
+	"trigger-machine-attestation":           {"machine", "attestation", "trigger"},
+	"update-attestation-profile":            {"attestation", "profile", "update"},
 	"factory-reset-tray":                    {"tray", "factory-reset"},
 	"factory-reset-nvlink-domain":           {"domain", "nvlink", "factory-reset"},
 	"get-tenant-routing-profile":            {"tenant", "routing-profile", "get"},
@@ -288,11 +302,19 @@ func GeneratedCommandInfos(spec *Spec) []GeneratedCommandInfo {
 // This keeps alternate interfaces on the generated CLI's flag, request-body,
 // pagination, output, and error behavior while reusing their active client.
 func RunGeneratedCommand(spec *Spec, client *Client, name string, args []string) error {
+	return RunGeneratedCommandWithResponseHandler(spec, client, name, args, nil)
+}
+
+// RunGeneratedCommandWithResponseHandler invokes onResponse after an accepted
+// HTTP response, before formatting it. Interactive callers can invalidate cached
+// inventory even when response validation or output fails after a successful write.
+func RunGeneratedCommandWithResponseHandler(spec *Spec, client *Client, name string, args []string, onResponse func([]byte) error) error {
 	if client == nil {
 		return fmt.Errorf("generated command client is required")
 	}
 
 	commands := buildCommands(spec, commandBuildOptions{
+		onResponse: onResponse,
 		clientFactory: func(*cli.Context) (*Client, error) {
 			return client, nil
 		},
@@ -337,7 +359,7 @@ func validateMissingFlagValues(args []string, commands []*cli.Command) error {
 	}
 
 	valueFlags := make(map[string]bool)
-	knownFlags := make(map[string]bool)
+	knownFlags := map[string]bool{"help": true, "h": true}
 	for _, commandFlag := range command.Flags {
 		takesValue := false
 		documentedFlag, ok := commandFlag.(cli.DocGenerationFlag)
@@ -684,6 +706,11 @@ func isListAction(action string) bool {
 	return action == "list" || strings.HasPrefix(action, "list-")
 }
 
+// isPageTokenParameter identifies the query parameter of a cursor-paged list.
+func isPageTokenParameter(p Parameter) bool {
+	return p.In == "query" && p.Name == "pageToken"
+}
+
 var defaultTableRelationsByOperation = map[string][]string{
 	vpcPeeringListOperationID: {"Vpc1", "Vpc2"},
 }
@@ -710,8 +737,13 @@ func buildActionCommandWithOptions(spec *Spec, ro resolvedOp, subResource string
 		},
 	}
 
+	allParams := ro.parameters()
+
+	// --all walks numbered pages; a cursor-paged list (one declaring
+	// pageToken) is paged manually with --page-token and --page-size instead.
 	isList := isListAction(ro.action)
-	if isList {
+	fetchAll := isList && !slices.ContainsFunc(allParams, isPageTokenParameter)
+	if fetchAll {
 		flags = append(flags, &cli.BoolFlag{
 			Name:  "all",
 			Usage: "Fetch all pages of results",
@@ -720,8 +752,6 @@ func buildActionCommandWithOptions(spec *Spec, ro resolvedOp, subResource string
 
 	var argParams []string
 	var queryParameters []GeneratedCommandQueryParameter
-
-	allParams := ro.parameters()
 
 	for _, p := range allParams {
 		if p.Name == "org" {
@@ -821,7 +851,11 @@ func buildActionCommandWithOptions(spec *Spec, ro resolvedOp, subResource string
 					schema:     resolved,
 					wrapInList: wrapInList,
 					itemType:   itemType,
+					allowEmpty: ro.op.OperationID == "update-ipblock" && name == "description",
 				})
+				if ro.op.OperationID == "update-ipblock" && name == "description" {
+					usage += " (an empty string clears the description)"
+				}
 				flags = append(flags, schemaToFlag(flagName, usage, resolved))
 			}
 		}
@@ -906,13 +940,19 @@ func buildActionCommandWithOptions(spec *Spec, ro resolvedOp, subResource string
 				}
 			}
 
-			if isList && c.Bool("all") {
+			if fetchAll && c.Bool("all") {
 				return fetchAllPages(client, ro.method, ro.path, pathParams, queryParams, c.String("output"), ro.op.OperationID)
 			}
 
 			respBody, respHeaders, err := ro.executeWithQueryValues(client, pathParams, queryParams, body)
 			if err != nil {
 				return err
+			}
+			if options.onResponse != nil {
+				err = options.onResponse(respBody)
+				if err != nil {
+					return err
+				}
 			}
 
 			printPaginationSummary(respHeaders)
@@ -1259,7 +1299,8 @@ func buildRequestBody(c *cli.Context, bodyFields []bodyField) ([]byte, error) {
 	obj := make(map[string]interface{})
 	for _, bf := range bodyFields {
 		v := c.String(bf.flagName)
-		if v == "" {
+		// Only fields with an explicit clearing contract send an empty flag.
+		if v == "" && (!bf.allowEmpty || !c.IsSet(bf.flagName)) {
 			continue
 		}
 		valueType := bf.schema.Type

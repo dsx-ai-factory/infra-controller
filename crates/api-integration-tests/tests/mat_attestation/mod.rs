@@ -15,8 +15,6 @@
  * limitations under the License.
  */
 
-use std::sync::Arc;
-
 use api_test_helper::utils::{LOCALHOST_CERTS, TestApiServerArgs};
 use api_test_helper::{IntegrationTestEnvironment, utils};
 use bmc_mock::mac_address_pool::{MacAddressPool, PoolConfig};
@@ -37,7 +35,7 @@ use rpc::protos::measured_boot::{
     ShowMeasurementReportsForMachineRequest,
 };
 use tokio_util::sync::CancellationToken;
-use tpm_mock::{EndorsementKey, LabCa};
+use tpm_mock::{LabCa, Tpm};
 
 /// With attestation disabled, a TPM-equipped host receives a machine certificate
 /// without creating a measurement report.
@@ -144,7 +142,7 @@ struct MatDiscovery {
     client: ApiClient,
     host: MachineInfo,
     machine_interface_id: MachineInterfaceId,
-    ek: Arc<EndorsementKey>,
+    tpm: Tpm,
     ca_cert: Vec<u8>,
 }
 
@@ -153,7 +151,7 @@ impl MatDiscovery {
         Ok(MockDiscoveryData {
             machine_interface_id: self.machine_interface_id,
             tpm_ek_certificate: None,
-            tpm: Some(BootTpm::new(Arc::clone(&self.ek), measurement)?),
+            tpm: Some(BootTpm::new(&self.tpm, measurement)?),
         })
     }
 }
@@ -247,7 +245,7 @@ async fn prepare_mat(env: &IntegrationTestEnvironment) -> Result<MatDiscovery> {
         .await?;
     let host = HostMachineInfo::new(hw_type, vec![dpu.clone()], &mut mac_pool, pool_config);
     let ca = LabCa::generate()?;
-    let ek = Arc::new(ca.issue_ek(&host.bmc_mac_address.to_string())?);
+    let tpm = Tpm::new(ca.issue_ek(&host.bmc_mac_address.to_string())?);
     // DPU discovery creates the predicted host and its admin interface.
     client
         .discover_machine(
@@ -269,7 +267,7 @@ async fn prepare_mat(env: &IntegrationTestEnvironment) -> Result<MatDiscovery> {
         client,
         host: MachineInfo::Host(host),
         machine_interface_id: host_interface.id,
-        ek,
+        tpm,
         ca_cert: ca.certificate_der().to_vec(),
     })
 }

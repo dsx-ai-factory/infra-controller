@@ -13,6 +13,7 @@ import (
 
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
+	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	cdbu "github.com/NVIDIA/infra-controller/rest-api/db/pkg/util"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	sc "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/client/site"
@@ -571,7 +572,7 @@ func TestManageInstanceType_UpdateInstanceTypesInDB(t *testing.T) {
 				require.NotNil(t, it, fmt.Sprintf("InstanceType %s (%s) should exist", instanceType.Name, instanceType.ID))
 
 				if tt.expectCapabilitiesMatch {
-					cloudCaps, tot, err := macCapDAO.GetAll(ctx, nil, nil, []uuid.UUID{instanceType.ID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+					cloudCaps, tot, err := macCapDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{InstanceTypeIDs: []uuid.UUID{instanceType.ID}}, paginator.PageInput{}, nil)
 					assert.Nil(t, err, err)
 
 					slices.SortFunc(cloudCaps, func(a, b cdbm.MachineCapability) int {

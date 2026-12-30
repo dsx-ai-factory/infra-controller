@@ -1461,9 +1461,10 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 				name:            "create supplied Core fields",
 				linkedMachineID: &machine.ID,
 				reported: &corev1.ExpectedMachine{
-					BmcIpAddress: cutil.GetPtr("192.0.2.10"),
-					RackId:       &corev1.RackId{Id: "initial-rack"},
-					ServerName:   cutil.GetPtr("initial-server"),
+					BmcIpAddress:    cutil.GetPtr("192.0.2.10"),
+					BmcIpAllocation: corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_FIXED.Enum(),
+					RackId:          &corev1.RackId{Id: "initial-rack"},
+					ServerName:      cutil.GetPtr("initial-server"),
 					Metadata: &corev1.Metadata{
 						Name:        "initial-name",
 						Description: "initial-description",
@@ -1481,6 +1482,7 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 				want: cdbm.ExpectedMachine{
 					Interfaces:               []cdbm.ExpectedMachineInterface{},
 					BmcIpAddress:             cutil.GetPtr("192.0.2.10"),
+					BmcIpAllocation:          cutil.GetPtr(cdbm.ExpectedMachineBmcIPAllocationFixed),
 					RackID:                   cutil.GetPtr("initial-rack"),
 					Name:                     cutil.GetPtr("initial-name"),
 					Description:              cutil.GetPtr("initial-description"),
@@ -1521,6 +1523,31 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 			{"DPU policy", func(reported *corev1.ExpectedMachine, want *cdbm.ExpectedMachine) {
 				reported.DpuMode = cutil.GetPtr(corev1.DpuMode_NIC_MODE)
 				want.DpuPolicy = cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyNic)
+			}},
+			// A future policy without an address must not invalidate the
+			// stored Fixed assignment or hide the server rename.
+			{"server name with an unrecognized BMC allocation", func(reported *corev1.ExpectedMachine, want *cdbm.ExpectedMachine) {
+				reported.BmcIpAllocation = corev1.BmcIpAllocationType(99).Enum()
+				reported.BmcIpAddress = nil
+				reported.ServerName = cutil.GetPtr("renamed-server")
+				want.ServerName = cutil.GetPtr("renamed-server")
+			}},
+			// Dropping the explicit Fixed policy does not remove the BMC address.
+			{"BMC allocation to inferred", func(reported *corev1.ExpectedMachine, want *cdbm.ExpectedMachine) {
+				reported.BmcIpAllocation = nil
+				reported.BmcIpAddress = want.BmcIpAddress
+				want.BmcIpAllocation = nil
+			}},
+			{"BMC allocation to explicit Dynamic", func(reported *corev1.ExpectedMachine, want *cdbm.ExpectedMachine) {
+				reported.BmcIpAllocation = corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_DYNAMIC.Enum()
+				reported.BmcIpAddress = nil
+				want.BmcIpAllocation = cutil.GetPtr(cdbm.ExpectedMachineBmcIPAllocationDynamic)
+				want.BmcIpAddress = nil
+			}},
+			// The allocation policy alone must be enough to trigger a write.
+			{"BMC allocation from Dynamic to Preserved", func(reported *corev1.ExpectedMachine, want *cdbm.ExpectedMachine) {
+				reported.BmcIpAllocation = corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_PRESERVED.Enum()
+				want.BmcIpAllocation = cutil.GetPtr(cdbm.ExpectedMachineBmcIPAllocationPreserved)
 			}},
 			{"DPF setting", func(reported *corev1.ExpectedMachine, want *cdbm.ExpectedMachine) {
 				reported.IsDpfEnabled = cutil.GetPtr(false)
@@ -1571,6 +1598,7 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 		preserved.want.DpuPolicy = cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyInherit)
 		preserved.linkedMachineID = nil
 		preserved.want.BmcIpAddress = nil
+		preserved.want.BmcIpAllocation = nil
 		preserved.prepare = func(t *testing.T) {
 			_, err := emDAO.Update(ctx, nil, cdbm.ExpectedMachineUpdateInput{
 				ExpectedMachineID: id,
@@ -1906,6 +1934,7 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 				BmcMacAddress:       "00:11:22:33:66:04",
 				ChassisSerialNumber: "BMC-IP-SN-4",
 				BmcIpAddress:        &originalBmcIP,
+				BmcIpAllocation:     cutil.GetPtr(cdbm.ExpectedMachineBmcIPAllocationFixed),
 				Name:                &preservedName,
 				CreatedBy:           ipu.ID,
 			})
@@ -1914,8 +1943,8 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 			sku := cwu.TestBuildSku(t, dbSession, uuid.NewString(), st)
 			_, err = dbSession.DB.ExecContext(ctx, `CREATE FUNCTION fail_expected_machine_sku_update() RETURNS trigger LANGUAGE plpgsql AS $$
 			BEGIN
-				IF OLD.bmc_ip_address IS NOT NULL THEN
-					RAISE EXCEPTION 'BMC IP was not cleared';
+				IF OLD.bmc_ip_address IS NOT NULL OR OLD.bmc_ip_allocation IS NOT NULL THEN
+					RAISE EXCEPTION 'BMC address and policy were not cleared';
 				END IF;
 				RAISE EXCEPTION 'injected failure after BMC IP clear';
 			END $$`)

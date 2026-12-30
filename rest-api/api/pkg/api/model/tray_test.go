@@ -122,7 +122,6 @@ func TestNewAPITray(t *testing.T) {
 					},
 				},
 				RackId:              &flowv1.UUID{Id: "flow-rack-uuid"},
-				NvlDomainId:         &flowv1.UUID{Id: domainID},
 				NvlDomainExternalId: &domainID,
 			},
 			want: &APITray{

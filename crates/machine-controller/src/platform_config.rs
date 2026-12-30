@@ -66,12 +66,18 @@ impl PlatformConfig {
         if family == IpAddressFamily::Ipv6 && !bmc.bios()?.supports_ipv6_http_boot() {
             return Err(PlatformError::Unsupported);
         }
-        let (bios_profile, manager_profile) =
-            legacy::profiles(site_config, bmc.endpoint().identity());
+        let identity = bmc.endpoint().identity();
+        let profile_type = site_config.selected_profile;
         Ok(Self {
             family,
-            bios_profile,
-            manager_profile,
+            bios_profile: BiosSettings {
+                attributes: site_config.bios_profiles.attributes(identity, profile_type),
+            },
+            manager_profile: ManagerSettings {
+                attributes: site_config
+                    .oem_manager_profiles
+                    .attributes(identity, profile_type),
+            },
             boot_interface: boot_interface.map(BootInterfaceSelector::from),
         })
     }

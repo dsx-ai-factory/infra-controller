@@ -1184,6 +1184,20 @@ pub async fn pool_has_rows(conn: impl DbReader<'_>, name: &str) -> Result<bool, 
     Ok(exists)
 }
 
+/// Check for native values or a stored seed when classifying an unbound pool.
+pub async fn has_values_or_definition(
+    conn: impl DbReader<'_>,
+    name: &str,
+) -> Result<bool, DatabaseError> {
+    let query = "SELECT EXISTS(SELECT 1 FROM resource_pool WHERE name = $1)
+                     OR EXISTS(SELECT 1 FROM resource_pool_def WHERE name = $1)";
+    sqlx::query_scalar(query)
+        .bind(name)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))
+}
+
 /// Reconcile declared pool definitions against what was previously seeded.
 /// Each declared pool is classified by its saved snapshot and whether it has
 /// inventory rows or a provider binding. Either makes the pool present below.
@@ -1694,6 +1708,17 @@ fn expand_int_range(start_s: &str, end_s: &str) -> Result<Vec<i64>, eyre::Report
     Ok((start..end).collect())
 }
 
+/// Construct an Ethernet handle using the same descriptor type checked at first binding.
+fn ethernet_pool<T>(name: &str) -> eyre::Result<Arc<ResourcePool<T>>>
+where
+    T: ToString + FromStr + Send + Sync + 'static,
+    T::Err: std::error::Error,
+{
+    let value_type = resource_pool::common::ethernet_pool_value_type(name)
+        .ok_or_else(|| eyre::eyre!("unknown built-in resource pool {name:?}"))?;
+    Ok(Arc::new(ResourcePool::new(name.to_owned(), value_type)))
+}
+
 /// Build shared pool handles after checking mandatory pool readiness. Integrated
 /// or unbound pools need free local values; remote pools need an accepted definition.
 pub async fn create_common_pools<DB>(
@@ -1703,43 +1728,9 @@ pub async fn create_common_pools<DB>(
 where
     for<'db> &'db mut DB: DbReader<'db>,
 {
-    let mut pool_names = Vec::new();
-
-    let pool_loopback_ip: Arc<ResourcePool<IpAddr>> =
-        Arc::new(ResourcePool::new(LOOPBACK_IP.to_string(), ValueType::Ipv4));
-    pool_names.push(pool_loopback_ip.name().to_string());
-    let pool_loopback_ip_v6: Arc<ResourcePool<Ipv6Addr>> = Arc::new(ResourcePool::new(
-        LOOPBACK_IP_V6.to_string(),
-        ValueType::Ipv6,
-    ));
-    let pool_vlan_id: Arc<ResourcePool<i16>> =
-        Arc::new(ResourcePool::new(VLANID.to_string(), ValueType::Integer));
-    pool_names.push(pool_vlan_id.name().to_string());
-    let pool_vni: Arc<ResourcePool<i32>> =
-        Arc::new(ResourcePool::new(VNI.to_string(), ValueType::Integer));
-    pool_names.push(pool_vni.name().to_string());
-    let pool_vpc_vni: Arc<ResourcePool<i32>> =
-        Arc::new(ResourcePool::new(VPC_VNI.to_string(), ValueType::Integer));
-    pool_names.push(pool_vpc_vni.name().to_string());
-    let pool_fnn_asn: Arc<ResourcePool<u32>> =
-        Arc::new(ResourcePool::new(FNN_ASN.to_string(), ValueType::Integer));
-
-    let pool_dpa_vni: Arc<ResourcePool<i32>> =
-        Arc::new(ResourcePool::new(DPA_VNI.to_string(), ValueType::Integer));
-
-    let pool_vpc_dpu_loopback_ip: Arc<ResourcePool<IpAddr>> = Arc::new(ResourcePool::new(
-        VPC_DPU_LOOPBACK.to_string(),
-        ValueType::Ipv4,
-    ));
-
-    let pool_external_vpc_vni: Arc<ResourcePool<i32>> = Arc::new(ResourcePool::new(
-        EXTERNAL_VPC_VNI.to_string(),
-        ValueType::Integer,
-    ));
-
     // Mandatory pools need local capacity when Integrated or unbound, and an
     // accepted provider definition when remote.
-    for name in &pool_names {
+    for name in [LOOPBACK_IP, VLANID, VNI, VPC_VNI] {
         match binding::load(&mut *conn, name).await? {
             Some(binding) if binding.backend_kind.uses_provider() => {
                 // Local inventory cannot establish remote readiness. Provider
@@ -1779,15 +1770,15 @@ where
 
     Ok(Arc::new(CommonPools {
         ethernet: EthernetPools {
-            pool_loopback_ip,
-            pool_loopback_ip_v6,
-            pool_vlan_id,
-            pool_vni,
-            pool_vpc_vni,
-            pool_external_vpc_vni,
-            pool_dpa_vni,
-            pool_fnn_asn,
-            pool_vpc_dpu_loopback_ip,
+            pool_loopback_ip: ethernet_pool(LOOPBACK_IP)?,
+            pool_loopback_ip_v6: ethernet_pool(LOOPBACK_IP_V6)?,
+            pool_vlan_id: ethernet_pool(VLANID)?,
+            pool_vni: ethernet_pool(VNI)?,
+            pool_vpc_vni: ethernet_pool(VPC_VNI)?,
+            pool_external_vpc_vni: ethernet_pool(EXTERNAL_VPC_VNI)?,
+            pool_dpa_vni: ethernet_pool(DPA_VNI)?,
+            pool_fnn_asn: ethernet_pool(FNN_ASN)?,
+            pool_vpc_dpu_loopback_ip: ethernet_pool(VPC_DPU_LOOPBACK)?,
         },
         infiniband: IbPools { pkey_pools },
     }))

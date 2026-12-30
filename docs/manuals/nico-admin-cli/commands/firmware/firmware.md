@@ -26,6 +26,7 @@ Print help
 
 | Subcommand | Description |
 |---|---|
+| [`baseline`](./firmware-baseline.md) | Manage firmware baselines |
 | [`nic`](./firmware-nic.md) | Manage NIC firmware |
 | [`show`](./firmware-show.md) | Show available firmware |
 

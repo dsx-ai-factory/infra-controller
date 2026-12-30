@@ -89,41 +89,36 @@ impl Display for MachineArchitecture {
     }
 }
 
-///
-/// Convert a string of the form A:B:C:D... to Self
+fn split_exact_fields<const N: usize>(input: &str, separator: char) -> Option<[&str; N]> {
+    let mut parts = input.split(separator);
+    let mut fields = [""; N];
+    for field in &mut fields {
+        *field = parts.next()?;
+    }
+    parts.next().is_none().then_some(fields)
+}
+
+/// A colon selects the five-field firmware form, with the ID first and architecture third.
+/// The OS form has an ID and architecture separated by one literal space. Empty fields count.
+/// Known bare client IDs select a fixed architecture. Other unrecognized input is kept in
+/// the fallback ID.
 impl FromStr for VendorClass {
     type Err = VendorClassParseError;
 
     fn from_str(vendor_class: &str) -> Result<Self, Self::Err> {
+        let fields = if vendor_class.contains(':') {
+            split_exact_fields(vendor_class, ':').map(|[id, _, arch, _, _]| [id, arch])
+        } else {
+            split_exact_fields(vendor_class, ' ')
+        };
+        if let Some([id, arch]) = fields {
+            return Ok(Self {
+                id: id.to_owned(),
+                arch: arch.parse()?,
+            });
+        }
+
         match vendor_class {
-            // this is the UEFI version
-            colon if colon.contains(':') => {
-                let parts: Vec<&str> = vendor_class.split(':').collect();
-                match parts.len() {
-                    5 => Ok(VendorClass {
-                        id: parts[0].to_string(),
-                        arch: parts[2].parse()?,
-                    }),
-                    _ => Ok(VendorClass {
-                        id: format!("unknown: '{colon}'"),
-                        arch: MachineArchitecture::Unknown,
-                    }),
-                }
-            }
-            // This is the OS (bluefield so far, maybe host OS's too)
-            space if space.contains(' ') => {
-                let parts: Vec<&str> = vendor_class.split(' ').collect();
-                match parts.len() {
-                    2 => Ok(VendorClass {
-                        id: parts[0].to_string(),
-                        arch: parts[1].parse()?,
-                    }),
-                    _ => Ok(VendorClass {
-                        id: format!("unknown: '{space}'"),
-                        arch: MachineArchitecture::Unknown,
-                    }),
-                }
-            }
             // BF2Client is older BF2 cards, PXEClient without colon is iPxe response
             vc @ ("NVIDIA/BF/OOB" | "BF2Client" | "PXEClient" | "NVIDIA/BF/BMC") => {
                 Ok(VendorClass {
@@ -183,10 +178,8 @@ mod tests {
         }
     }
 
-    /// Both DHCP frontends use the same parse result: `id` is returned in
-    /// option 60, `arch` selects the boot file, and `is_netboot` gates that
-    /// selection. Keep the recognized and malformed spellings here so the
-    /// frontends only need tests for their own protocol boundaries.
+    /// DHCPv4 replies use a nonempty ID for option 60. Architecture and netboot
+    /// status determine the default boot file. Both frontends use this parser.
     #[test]
     fn parses_vendor_classes() {
         check_cases(
@@ -255,8 +248,8 @@ mod tests {
                     )),
                 },
                 Case {
-                    scenario: "x64 HTTPClient netboot",
-                    input: "HTTPClient:Arch:00016:UNDI:003001",
+                    scenario: "five colon fields take precedence over a space",
+                    input: "HTTPClient::00016::003001 aarch64",
                     expect: Yields(ParsedVendorClass::new(
                         "HTTPClient",
                         MachineArchitecture::EfiX64,
@@ -291,19 +284,64 @@ mod tests {
                     )),
                 },
                 Case {
-                    scenario: "malformed colon form",
-                    input: "PXEClient:Arch:00007",
+                    scenario: "one missing colon field",
+                    input: "PXEClient:Arch:00007:UNDI",
                     expect: Yields(ParsedVendorClass::new(
-                        "unknown: 'PXEClient:Arch:00007'",
+                        "unknown: 'PXEClient:Arch:00007:UNDI'",
                         MachineArchitecture::Unknown,
                         false,
                     )),
                 },
                 Case {
-                    scenario: "malformed space form",
+                    scenario: "extra colon field prevents a space-form fallback",
+                    input: "HTTPClient:Arch:00016:UNDI:003001: aarch64",
+                    expect: Yields(ParsedVendorClass::new(
+                        "unknown: 'HTTPClient:Arch:00016:UNDI:003001: aarch64'",
+                        MachineArchitecture::Unknown,
+                        false,
+                    )),
+                },
+                Case {
+                    scenario: "extra literal space",
+                    input: "nvidia  aarch64",
+                    expect: Yields(ParsedVendorClass::new(
+                        "unknown: 'nvidia  aarch64'",
+                        MachineArchitecture::Unknown,
+                        false,
+                    )),
+                },
+                Case {
+                    scenario: "extra nonempty space field",
                     input: "nvidia bluefield dpu",
                     expect: Yields(ParsedVendorClass::new(
                         "unknown: 'nvidia bluefield dpu'",
+                        MachineArchitecture::Unknown,
+                        false,
+                    )),
+                },
+                Case {
+                    scenario: "empty ID before an architecture",
+                    input: " 00007",
+                    expect: Yields(ParsedVendorClass::new(
+                        "",
+                        MachineArchitecture::EfiX64,
+                        false,
+                    )),
+                },
+                Case {
+                    scenario: "empty architecture after HTTPClient",
+                    input: "HTTPClient ",
+                    expect: Yields(ParsedVendorClass::new(
+                        "HTTPClient",
+                        MachineArchitecture::Unknown,
+                        true,
+                    )),
+                },
+                Case {
+                    scenario: "tab is part of the original input",
+                    input: "\tnvidia",
+                    expect: Yields(ParsedVendorClass::new(
+                        "unknown: '\tnvidia'",
                         MachineArchitecture::Unknown,
                         false,
                     )),

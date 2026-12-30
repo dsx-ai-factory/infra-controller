@@ -362,13 +362,16 @@ async fn invoke_power_operation(
         .await
     {
         Ok(results) => {
-            let result = results.into_iter().next().unwrap_or(SwitchComponentResult {
-                bmc_mac: endpoint.bmc_mac,
-                success: false,
-                error: Some(ComponentManagerError::Internal(
-                    "component manager returned no result".into(),
-                )),
-            });
+            let result = results
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| SwitchComponentResult {
+                    bmc_mac: endpoint.bmc_mac,
+                    success: false,
+                    error: Some(ComponentManagerError::Internal(
+                        "component manager returned no result".into(),
+                    )),
+                });
 
             if result.success {
                 tracing::info!(

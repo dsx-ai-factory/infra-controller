@@ -17,12 +17,10 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
 
 use carbide_instrument::testing::capture_logs_on_current_thread;
 use carbide_site_explorer::config::SiteExplorerConfig;
-use carbide_site_explorer::test_support::{MockEndpointExplorer, TestSiteExplorer};
-use carbide_site_explorer::{EndpointExplorationService, SiteExplorer};
+use carbide_site_explorer::test_support::TestSiteExplorer;
 use carbide_test_harness::network::segment::TestNetworkSegment;
 use carbide_test_harness::prelude::*;
 use db::TransactionVending as _;
@@ -45,7 +43,10 @@ pub(super) struct Env {
 
 impl Env {
     pub(super) async fn new(pool: PgPool) -> Self {
-        let test_harness = TestHarness::builder(pool.clone()).build().await;
+        let test_harness = TestHarness::builder(pool.clone())
+            .with_sitewide_bmc_credentials()
+            .build()
+            .await;
         let domain = test_harness.test_domain().await;
         let nc = test_harness.network_controller();
         let underlay_segment = nc.create_underlay_segment(&domain).await;
@@ -64,7 +65,7 @@ impl Env {
         &self,
         explorer_config: SiteExplorerConfig,
     ) -> TestSiteExplorer {
-        test_site_explorer(&self.test_harness, explorer_config)
+        self.test_harness.test_site_explorer(explorer_config)
     }
 
     /// Exercise endpoint protection after the caller has ingested a switch or shelf.
@@ -186,29 +187,7 @@ pub(super) fn test_site_explorer(
     test_harness: &TestHarness,
     explorer_config: SiteExplorerConfig,
 ) -> TestSiteExplorer {
-    let endpoint_explorer = Arc::new(MockEndpointExplorer::default());
-    let api = test_harness.api();
-    let endpoint_exploration_service = Arc::new(EndpointExplorationService::new(
-        api.database_connection.clone(),
-        endpoint_explorer.clone(),
-        Arc::new(api.runtime_config.get_firmware_config()),
-    ));
-    let site_explorer = SiteExplorer::new(
-        api.database_connection.clone(),
-        explorer_config,
-        test_harness.test_meter.meter(),
-        endpoint_exploration_service,
-        endpoint_explorer.clone(),
-        Default::default(),
-        api.common_pools().clone(),
-        api.work_lock_manager_handle(),
-        api.runtime_config.rack_profiles.clone(),
-        None,
-        api.credential_manager().clone(),
-        false,
-        api.instrumentation().clone(),
-    );
-    TestSiteExplorer::new(site_explorer, endpoint_explorer)
+    test_harness.test_site_explorer(explorer_config)
 }
 
 /// An expected switch record whose BMC and NVOS MAC addresses and serial are

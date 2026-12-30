@@ -23,8 +23,10 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/grpcproxy"
+	cloudutils "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 	"github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/grpc/client"
+	"github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/util"
 )
 
 func TestInvokeGRPCProxyOnSite(t *testing.T) {
@@ -51,7 +53,7 @@ func TestInvokeGRPCProxyOnSite(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := invokeGRPCProxyOnSite(context.Background(), grpcproxy.Core, "InvokeCoreGRPCOnSite",
-				proxyErrorInvoker{err: tc.err}, "", grpcproxy.Request{FullMethod: "/forge.Forge/FutureMethod", RequestJSON: []byte(`{}`)})
+				proxyStubInvoker{err: tc.err}, "", grpcproxy.Request{FullMethod: "/forge.Forge/FutureMethod", RequestJSON: []byte(`{}`)})
 			require.Error(t, err)
 
 			// REST receives a deserialized Temporal error, not the original sentinel.
@@ -61,6 +63,69 @@ func TestInvokeGRPCProxyOnSite(t *testing.T) {
 			require.ErrorAs(t, decoded, &applicationErr)
 			assert.Equal(t, tc.errType, applicationErr.Type())
 			assert.Equal(t, tc.nonRetryable, applicationErr.NonRetryable())
+		})
+	}
+
+	responseCases := []struct {
+		name           string
+		backendResp    string
+		wantRedacted   string
+		wantCiphertext bool
+		requestSecrets []byte
+		wantErr        bool
+	}{
+		{
+			name:           "named response field reaches Temporal only as ciphertext the cloud can merge back",
+			backendResp:    `{"vendor":"Nvidia","components":[{"url":"https://firmware.example.invalid/fw.bin?sig=synthetic-secret"}]}`,
+			wantRedacted:   `{"vendor":"Nvidia","components":"[REDACTED]"}`,
+			wantCiphertext: true,
+		},
+		{
+			name:         "response without the named field is returned unchanged",
+			backendResp:  `{"vendor":"Nvidia"}`,
+			wantRedacted: `{"vendor":"Nvidia"}`,
+		},
+		{name: "response that is not a JSON object fails the activity", backendResp: `[]`, wantErr: true},
+		{name: "undecryptable request secrets fail the activity", backendResp: `{}`, requestSecrets: []byte("not ciphertext from this site"), wantErr: true},
+	}
+	for _, tc := range responseCases {
+		t.Run(tc.name, func(t *testing.T) {
+			const secretKey = "site-1"
+
+			resp, err := invokeGRPCProxyOnSite(context.Background(), grpcproxy.Core, "InvokeCoreGRPCOnSite",
+				proxyStubInvoker{resp: []byte(tc.backendResp)}, secretKey,
+				grpcproxy.Request{FullMethod: "/forge.Forge/UpsertHostFirmwareConfig", RequestJSON: []byte(`{}`), EncryptedSecrets: tc.requestSecrets, ResponseSecretFields: []string{"components"}})
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+
+			converter := util.NewTemporalDataConverter()
+			payloads, err := converter.ToPayloads(resp)
+			require.NoError(t, err)
+			assert.NotContains(t, payloads.String(), "synthetic-secret")
+
+			// A workflow worker that predates response redaction decodes the
+			// activity result into this shape before returning it to the cloud.
+			var forwarded struct {
+				ResponseJSON json.RawMessage `json:"responseJson,omitempty"`
+			}
+			require.NoError(t, converter.FromPayloads(payloads, &forwarded))
+
+			redacted, ciphertext, err := grpcproxy.DetachEncryptedSecrets(forwarded.ResponseJSON)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.wantRedacted, string(redacted))
+			require.Equal(t, tc.wantCiphertext, len(ciphertext) > 0)
+
+			var secretsJSON []byte
+			if tc.wantCiphertext {
+				secretsJSON, err = cloudutils.TryDecryptData(ciphertext, secretKey)
+				require.NoError(t, err)
+			}
+			merged, err := grpcproxy.MergeSecrets(redacted, secretsJSON)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.backendResp, string(merged))
 		})
 	}
 
@@ -105,7 +170,7 @@ func TestInvokeGRPCProxyOnSite(t *testing.T) {
 					ctx = trace.ContextWithSpanContext(ctx, tc.spanContext)
 				}
 				_, err := invokeGRPCProxyOnSite(ctx, grpcproxy.Core, activityName,
-					proxyErrorInvoker{err: tc.backendErr}, "", grpcproxy.Request{FullMethod: method})
+					proxyStubInvoker{err: tc.backendErr}, "", grpcproxy.Request{FullMethod: method})
 				return err
 			}
 			var suite testsuite.WorkflowTestSuite
@@ -145,12 +210,13 @@ func TestInvokeGRPCProxyOnSite(t *testing.T) {
 	}
 }
 
-// proxyErrorInvoker supplies a local proxy failure without calling a backend.
-type proxyErrorInvoker struct {
-	err error
+// proxyStubInvoker supplies a backend response or failure without calling a backend.
+type proxyStubInvoker struct {
+	resp []byte
+	err  error
 }
 
-// InvokeJSON returns the failure configured by the test.
-func (p proxyErrorInvoker) InvokeJSON(context.Context, string, []byte) ([]byte, error) {
-	return nil, p.err
+// InvokeJSON returns the response or failure configured by the test.
+func (p proxyStubInvoker) InvokeJSON(context.Context, string, []byte) ([]byte, error) {
+	return p.resp, p.err
 }

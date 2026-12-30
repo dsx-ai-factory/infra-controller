@@ -346,7 +346,8 @@ message Allocation {
   // Required mode of that value; exact allocation preserves its partition.
   AssignmentMode assignment_mode = 4;
   // Optional VPC routing policy, fixed together with the VNI for this assignment.
-  // Omission preserves existing NICo policy. Non-VPC consumers reject its presence.
+  // Core consumers require omission; they reject every present policy, including
+  // an empty one. The field remains part of immutable provider assignment replay.
   RouteTargetPolicy route_target_policy = 5;
 }
 
@@ -492,9 +493,9 @@ message PoolStats {
   uint64 non_auto_assign_free = 6;
 }
 
-// `RouteTargetPolicy` adds provider routing policy to a VPC's VNI assignment.
-// RTs are shared routing labels, not exclusively allocated pool values. NICo
-// checks operator opt-in, effective imports/exports, and peer safety at admission.
+// `RouteTargetPolicy` retains optional policy metadata in provider assignments.
+// Core rejects any present policy; these wire fields do not enable routing
+// configuration through an allocator. RTs are labels, not allocated pool values.
 // Duplicate RTs are allowed and add no routing membership. Replays retain every
 // list's original entries and order as part of the immutable assignment.
 message RouteTargetPolicy {
@@ -505,17 +506,18 @@ message RouteTargetPolicy {
   // Absent preserves exports; present empty adds none. Required in replace mode.
   RouteTargets exports = 3;
   // Export RTs that identify only this VPC within the routing domain for peering.
-  // Empty means the provider supplies no peer identity. NICo checks these against
-  // the effective exports before admitting peering; every entry must belong to
-  // those exports. Shared tags are not identities. Duplicates add no membership.
+  // Empty means no peer identity. Core does not admit this policy or use these
+  // labels to authorize peering.
+  // Shared tags are not identities. Duplicates add no membership.
   repeated RouteTarget peer_identity = 4;
 }
 
-// `RouteTargetMode` controls NICo's generated own import and export RTs.
+// `RouteTargetMode` encodes the policy's requested treatment of generated RTs.
+// Neither mode enables policy application in Core.
 enum RouteTargetMode {
   // Keep generated RTs and append each present provider list.
   ROUTE_TARGET_MODE_PRESERVE_GENERATED = 0;
-  // Suppress generated RTs with explicit NICo opt-in; retain configured additions.
+  // Request replacement of generated RTs; Core does not implement this request.
   ROUTE_TARGET_MODE_REPLACE_GENERATED = 1;
 }
 
@@ -527,7 +529,7 @@ message RouteTargets {
 
 // `RouteTarget` uses the same ASN and local identifier fields as NICo's public API.
 message RouteTarget {
-  // Autonomous system number; NICo validates the supported RT encoding at admission.
+  // Autonomous system number in the protocol's supported RT encoding.
   uint32 asn = 1;
   // Local identifier, named `vni` to match NICo's existing RouteTarget model.
   uint32 vni = 2;

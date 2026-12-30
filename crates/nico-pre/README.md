@@ -220,8 +220,11 @@ command's own arguments (without `-W`), so OpenSSH decides the user and the host
 they cannot be told, which includes a command written with shell syntax (a variable, quotes, a
 substitution, a glob, `~`) that a shell would read differently. A `ProxyCommand` that is a proxy
 program known to ask no password of its own (`tsh`, `nc`, `ncat`, `netcat`, `socat`, `corkscrew`,
-`connect`) is passed; any other program, and any wrapper such as `env ssh` or `sudo ssh`, is
-refused, since it may run `ssh` itself. Two
+`connect`) is passed, unless it is told to start a program: a `socat` address of type `EXEC`,
+`SYSTEM` or `SHELL`, or an `ncat` option `-e`, `-c`, `--exec`, `--sh-exec` or `--lua-exec`. `nc`
+and `netcat` may be any of several programs that read their options differently, so any option of
+theirs that holds `e` or `c` is refused. Such a command, any other program, and any wrapper such
+as `env ssh` or `sudo ssh`, is refused, since it may run `ssh` itself. Two
 hosts whose names make the same `NICO_PRE_SSH_PASSWORD_` variable do not share its password: the
 first gets it, and the second is told and asked.
 
@@ -404,7 +407,8 @@ Not checked:
 - The path from the DHCP server back to a segment's gateway: `stage.dhcp.relay-path` sends
   nothing back to its sender. It also needs the gateway to forward a request that arrives as a
   routed packet; a relay configured per VLAN listens on its VLAN interface, not on the interfaces
-  where routed traffic arrives, and then the result is not validated. That path can be checked only
+  where routed traffic arrives. Such a relay cannot pass this check, whatever the state of the
+  path, so the warning may be a false negative. That path can be checked only
   from a host in the segment.
 
 ## The stage checklist: checks from the staging host
@@ -420,9 +424,14 @@ scope runs it, and `--scope core-installed` includes it with the two checks that
 `managedHostBmc` segment, with a vendor class that is not valid UTF-8 so that nothing is
 allocated; a new log line in the `nico-dhcp` pod shows that the gateway forwarded it to the DHCP
 server. It tests a contract: the gateway of each managed-host segment is reachable from the host
-`nico-pre` runs on and forwards a DHCP request that arrives as a routed packet to the DHCP
-server. A gateway whose packet leaves no line is reported as not validated, a warning: a gateway
-that does not forward routed requests and a broken path from it to the server look the same.
+`nico-pre` runs on, acts on a routed DHCP request addressed to it and forwards it to the DHCP
+server with the segment's gateway as the relay address. A relay that acts only on requests arriving
+on its VLAN interface cannot pass, whatever the state of the path. A pass is a positive validation:
+every gateway forwarded the request and the forward path to a NICo DHCP pod works. It does not
+show which destination address the relay used or verify the relay address. A gateway whose packet
+leaves no line is reported as not validated, a warning that may be a false negative, not a site
+failure: the gateway may not act on routed requests, or its path to the DHCP server is broken,
+and the check cannot tell which.
 Nothing is sent back, so the check does not show the path from the server to the gateway. This
 host needs `python3`, and a controller a kubeconfig.
 

@@ -81,6 +81,7 @@ use crate::tests::mlx_device_report::{
 };
 
 mod idle_allocation;
+mod idle_dpu_maintenance;
 mod idle_dpu_restart;
 mod idle_lifecycle;
 mod idle_power;
@@ -89,6 +90,9 @@ mod idle_preparation;
 mod idle_requests;
 mod initial_preparation;
 mod release;
+
+pub(super) use idle_dpu_maintenance::select_outdated_nics;
+pub(super) use idle_preflight::idle_config;
 
 fn authenticated<T>(message: T, machine_id: MachineId) -> Request<T> {
     let mut request = Request::new(message);

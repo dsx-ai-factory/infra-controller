@@ -535,7 +535,7 @@ fn check(sd: &SiteDef, scope: &Scope, runner: &Runner) -> eyre::Result<Outcome> 
                     .find(|(n, _)| *n == label)
                     .map(|(_, b)| parse_dig(b))
             };
-            let a = section(i.to_string()).unwrap_or(Reply::Other("no output".to_string()));
+            let a = section(i.to_string()).unwrap_or_else(|| Reply::Other("no output".to_string()));
             let reply = if q.reverse {
                 a
             } else {

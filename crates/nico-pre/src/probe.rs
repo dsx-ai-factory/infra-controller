@@ -271,6 +271,186 @@ const NON_AUTHENTICATING_PROXIES: &[&str] = &[
     "connect",
 ];
 
+/// The `socat` address types that start a program (socat 1.8; 1.7 has `EXEC` and `SYSTEM`).
+const SOCAT_PROGRAM_ADDRESSES: &[&str] = &["exec", "system", "shell"];
+
+/// The `socat` options whose value is the next word when nothing is attached (socat 1.8.1.3): a
+/// log name, a log or record file, a lock file, a size, a timeout or a signal set, never an
+/// address.
+const SOCAT_VALUE_OPTIONS: &[&str] =
+    &["-lp", "-lf", "-r", "-R", "-L", "-W", "-b", "-t", "-T", "-S"];
+
+/// The long options of `ncat` that start a program, `--lua-exec-internal` (not in its help)
+/// included; GNU netcat's `--exec` is among them.
+const NETCAT_PROGRAM_OPTIONS: &[&str] = &["exec", "sh-exec", "lua-exec", "lua-exec-internal"];
+
+/// The long options of `ncat` that take a value (ncat 7.99, its unlisted ones included): without
+/// `=`, the next word is that value, whatever it starts with.
+const NETCAT_VALUE_OPTIONS: &[&str] = &[
+    "exec",
+    "sh-exec",
+    "lua-exec",
+    "lua-exec-internal",
+    "nsock-engine",
+    "max-conns",
+    "delay",
+    "output",
+    "hex-dump",
+    "idle-timeout",
+    "source-port",
+    "source",
+    "wait",
+    "proxy",
+    "proxy-type",
+    "proxy-auth",
+    "proxy-dns",
+    "allow",
+    "allowfile",
+    "deny",
+    "denyfile",
+    "ssl-cert",
+    "ssl-key",
+    "ssl-trustfile",
+    "ssl-ciphers",
+    "ssl-servername",
+    "ssl-alpn",
+];
+
+/// The long options of `ncat` that take no value (ncat 7.99; `vsock` where it is built).
+const NETCAT_FLAG_OPTIONS: &[&str] = &[
+    "append-output",
+    "broker",
+    "chat",
+    "crlf",
+    "help",
+    "keep-open",
+    "listen",
+    "no-shutdown",
+    "nodns",
+    "recv-only",
+    "sctp",
+    "send-only",
+    "ssl",
+    "ssl-verify",
+    "talk",
+    "telnet",
+    "test",
+    "udp",
+    "unixsock",
+    "verbose",
+    "version",
+    "vsock",
+];
+
+/// Whether `ncat` reads the word after the long option `--name` as its value: `name` is a value
+/// option, or an abbreviation that only value options start with (ncat takes it as one of them, or
+/// refuses it as ambiguous and runs nothing). An exact flag (`--ssl`), an abbreviation a flag also
+/// starts with, and a name not known take no word, so the next word is still read.
+fn netcat_takes_value(name: &str) -> bool {
+    if NETCAT_FLAG_OPTIONS.contains(&name) {
+        return false;
+    }
+    let starts = |options: &[&str]| options.iter().any(|o| o.starts_with(name));
+    !name.is_empty() && starts(NETCAT_VALUE_OPTIONS) && !starts(NETCAT_FLAG_OPTIONS)
+}
+
+/// The short options of `ncat` that take a value (ncat 7.99; netcat-traditional's are the same
+/// letters where it has them): the rest of the word, or the next word when nothing follows.
+const NETCAT_VALUE_LETTERS: &str = "GgimopqswxX";
+
+/// The short options of `ncat`, netcat-traditional and OpenBSD `nc` that take no value, so a
+/// letter after them in one word (`-ve`) is an option of its own.
+const NETCAT_FLAGS: &str = "46bCDdFhklNnrStUuvz";
+
+/// Whether the arguments of a `ProxyCommand` whose program is a known proxy make it start another
+/// program, which could be an `ssh` that asks for a password: a `socat` address (or either half
+/// of a `!!` dual address) of a type that starts one, or an `ncat` exec option (`-e`, `-c`,
+/// `--exec`, `--sh-exec`, `--lua-exec`, `--lua-exec-internal`, with the value attached or not, a
+/// short one after flags that take no value, a long one by any prefix `getopt_long` accepts). The
+/// words are read as `getopt` reads them: the value of an option that takes one, by its full
+/// name or an abbreviation, is skipped even when it starts with `-` (`-o -events.log`,
+/// `--out --`). A word is skipped only after an option known to take one, so an option not known
+/// leaves the next word to be read, and a `--` does not end the reading: a word after it is a
+/// host or a port, never an option that starts a program.
+fn proxy_starts_program(program: &str, command: &str) -> bool {
+    let mut args = command.split_whitespace().skip(1);
+    match program {
+        "socat" => {
+            // The options come before the first address; the value of one that takes the next
+            // word (`-lp system`) is not an address. Every other word is read as one.
+            let mut words = args;
+            let mut options = true;
+            while let Some(word) = words.next() {
+                if options && SOCAT_VALUE_OPTIONS.contains(&word) {
+                    words.next();
+                    continue;
+                }
+                if word == "-" || !word.starts_with('-') {
+                    options = false;
+                }
+                let starts_program = word.split("!!").any(|address| {
+                    let keyword = address.split([':', ',']).next().unwrap_or("");
+                    SOCAT_PROGRAM_ADDRESSES
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(keyword))
+                });
+                if starts_program {
+                    return true;
+                }
+            }
+            false
+        }
+        // `nc` and `netcat` may be any of ncat, netcat-traditional, GNU netcat and OpenBSD `nc`,
+        // which read their options differently (`-x` takes a value in one and not in another), so
+        // no word is taken for a value: every option word is read, and one that holds `e` or `c`
+        // anywhere is refused. OpenBSD `nc -c` (TLS) is refused with them.
+        "nc" | "netcat" => args.any(|word| {
+            if let Some(long) = word.strip_prefix("--") {
+                let name = long.split('=').next().unwrap_or("");
+                !name.is_empty() && NETCAT_PROGRAM_OPTIONS.iter().any(|o| o.starts_with(name))
+            } else {
+                word.strip_prefix('-')
+                    .is_some_and(|cluster| cluster.contains(['e', 'c']))
+            }
+        }),
+        "ncat" => {
+            let mut words = args;
+            while let Some(word) = words.next() {
+                if let Some(long) = word.strip_prefix("--") {
+                    let (name, attached) = long
+                        .split_once('=')
+                        .map_or((long, false), |(n, _)| (n, true));
+                    if !name.is_empty()
+                        && NETCAT_PROGRAM_OPTIONS.iter().any(|o| o.starts_with(name))
+                    {
+                        return true;
+                    }
+                    if !attached && netcat_takes_value(name) {
+                        words.next();
+                    }
+                } else if let Some(cluster) = word.strip_prefix('-') {
+                    for (at, c) in cluster.char_indices() {
+                        if c == 'e' || c == 'c' {
+                            return true;
+                        }
+                        if NETCAT_FLAGS.contains(c) {
+                            continue;
+                        }
+                        // A value, attached or the next word; an option not known ends the
+                        // word, and the next one is still read.
+                        if NETCAT_VALUE_LETTERS.contains(c) && at + 1 == cluster.len() {
+                            words.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// The arguments of an `ssh` command line (a `ProxyCommand`) without `-W` and its value, for
 /// `ssh -G` to resolve: the user and the host the command logs in as are then what OpenSSH makes
 /// of them, with its own rules for `-l`, `-o User=` and a `user@` on the host, and not a copy of
@@ -1076,7 +1256,8 @@ impl Runner {
     /// read hop by hop: one that is `ssh` to the destination's host is refused.
     fn jump_shares_login(&self, destination: &str, login: &str) -> bool {
         // A `ProxyCommand` is read by what it is. One that is `ssh` is resolved below. One that is
-        // a proxy program known to ask no password of its own (`tsh`, `nc`, ...) is passed. Any
+        // a proxy program known to ask no password of its own (`tsh`, `nc`, ...) is passed,
+        // unless it is told to start a program (an exec mode of `socat` or `ncat`). Any
         // other, a wrapper (`env ssh`, `sudo ssh`, `timeout 5 ssh`) or a program not known, is not
         // told apart and is refused, as is one written with shell syntax.
         if let Some(command) = self.ssh_resolved_value(destination, "proxycommand ")
@@ -1095,6 +1276,11 @@ impl Runner {
                 return true;
             }
             if program != "ssh" && !NON_AUTHENTICATING_PROXIES.contains(&program) {
+                return true;
+            }
+            // A known proxy told to start a program (`socat - EXEC:ssh`, `ncat -e ssh`) is not
+            // only carrying bytes: what it starts is not read, and is refused.
+            if proxy_starts_program(program, &command) {
                 return true;
             }
             if program == "ssh" {
@@ -3538,6 +3724,110 @@ exit 0; }}; exit 255"#
             assert_eq!(
                 runner.jump_shares_login("control22", login),
                 shares,
+                "{command}"
+            );
+        }
+    }
+
+    /// A known proxy program told to start another program (an exec mode of `socat` or `ncat`,
+    /// which `nc` and `netcat` may be) is refused, since that program may be an `ssh` that asks for
+    /// a password; the same program only carrying bytes is passed.
+    #[test]
+    fn a_proxy_command_that_starts_a_program_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let login = "nicouser@control22.example";
+        for (command, refused) in [
+            // socat: each address type that starts a program, in any case, with options, and as
+            // either half of a dual address.
+            ("socat - EXEC:/usr/bin/ssh", true),
+            ("socat - exec:ssh", true),
+            ("socat - EXEC:/usr/bin/ssh,pty,setsid,ctty", true),
+            ("socat STDIO SYSTEM:ssh", true),
+            ("socat - SHELL:ssh", true),
+            ("socat -!!EXEC:/usr/bin/ssh TCP:%h:%p", true),
+            ("socat TCP:%h:%p!!system:ssh -", true),
+            ("socat - TCP:%h:%p", false),
+            ("socat STDIO TCP4:%h:%p,connect-timeout=5", false),
+            ("socat - PROXY:proxy.example:%h:%p,proxyport=3128", false),
+            ("socat -d -d - OPENSSL:%h:%p,verify=1", false),
+            // The value of a socat option is not an address, and does not hide one after it.
+            ("socat -lp system - TCP:%h:%p", false),
+            ("socat -r shell -R exec - TCP:%h:%p", false),
+            ("socat -lp system - SYSTEM:ssh", true),
+            ("socat -t 5 - EXEC:/usr/bin/ssh", true),
+            // ncat: each exec option, short with its value apart or attached, after flags that
+            // take none, and long with its value apart, after `=`, or by a prefix.
+            ("ncat -e /usr/bin/ssh %h %p", true),
+            ("ncat -e/usr/bin/ssh %h %p", true),
+            ("ncat -ve /usr/bin/ssh %h %p", true),
+            ("ncat -c ssh %h %p", true),
+            ("ncat -nvc ssh %h %p", true),
+            ("ncat --exec /usr/bin/ssh %h %p", true),
+            ("ncat --exec=/usr/bin/ssh %h %p", true),
+            ("ncat --exe /usr/bin/ssh %h %p", true),
+            ("ncat --sh-exec ssh %h %p", true),
+            ("ncat --lua-exec /tmp/x.lua %h %p", true),
+            ("ncat %h %p -e /usr/bin/ssh", true),
+            ("ncat --lua-exec-internal /tmp/x.lua %h %p", true),
+            ("nc --lua-exec-int /tmp/x.lua %h %p", true),
+            ("netcat --lua-exec-internal=/tmp/x.lua %h %p", true),
+            // A value is skipped whatever it starts with, and a `--` that is a value does not
+            // end the options.
+            ("ncat -o -- -e /usr/bin/ssh %h %p", true),
+            ("ncat --output -- -e /usr/bin/ssh %h %p", true),
+            ("ncat -x -- -c ssh %h %p", true),
+            ("ncat --hex-dump -- --exec /usr/bin/ssh %h %p", true),
+            ("ncat -o -events.log %h %p", false),
+            ("ncat --output -events.log %h %p", false),
+            ("ncat -x -cap.hex %h %p", false),
+            ("ncat --hex-dump -cap.hex %h %p", false),
+            ("ncat -- %h %p", false),
+            // An abbreviation of an option that takes a value takes it too; a flag, or one a flag
+            // also starts with, does not, and the next word is read.
+            ("ncat --out -- -e /tmp/proxy %h %p", true),
+            ("ncat --hex-d -- --exec /tmp/proxy %h %p", true),
+            ("nc --prox -- -c ssh %h %p", true),
+            ("ncat --ssl -e /usr/bin/ssh %h %p", true),
+            ("ncat --ssl-v -e /usr/bin/ssh %h %p", true),
+            ("ncat --unknown -e /usr/bin/ssh %h %p", true),
+            ("ncat --out -events.log %h %p", false),
+            ("ncat --prox proxy.example:3128 %h %p", false),
+            ("ncat --ssl %h %p", false),
+            ("ncat %h %p", false),
+            ("ncat -v -4 -w 5 %h %p", false),
+            (
+                "ncat --proxy proxy.example:3128 --proxy-type http %h %p",
+                false,
+            ),
+            // A letter after an option that takes a value is part of that value.
+            ("ncat -w5e %h %p", false),
+            (
+                "ncat --proxy-type=socks5 --proxy proxy.example %h %p",
+                false,
+            ),
+            // nc and netcat may be ncat, netcat-traditional, GNU netcat or OpenBSD nc: an option
+            // word that holds `e` or `c` is refused, and no word is taken for a value.
+            ("nc -e /usr/bin/ssh %h %p", true),
+            ("nc -x -e /tmp/proxy %h %p", true),
+            ("nc -xe/tmp/proxy %h %p", true),
+            ("nc -Te/tmp/proxy %h %p", true),
+            ("netcat -o -- --exec=/tmp/proxy %h %p", true),
+            ("nc -x proxy.example:3128 -X connect %h %p", false),
+            ("nc -w 5 -v %h %p", false),
+            ("netcat -c ssh %h %p", true),
+            ("nc %h %p", false),
+            ("nc -X connect -x proxy.example:3128 %h %p", false),
+        ] {
+            let ssh = fake_ssh(
+                dir.path(),
+                &format!(
+                    "[ \"$1\" = -G ] && {{ echo 'user nicouser'; echo 'hostname control22.example'; echo 'proxycommand {command}'; exit 0; }}; exit 255"
+                ),
+            );
+            let runner = Runner::default().with_ssh_program(ssh);
+            assert_eq!(
+                runner.jump_shares_login("control22", login),
+                refused,
                 "{command}"
             );
         }

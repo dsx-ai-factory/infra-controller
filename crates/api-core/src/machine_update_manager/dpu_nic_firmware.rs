@@ -169,6 +169,16 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
             }
 
             let mut txn = super::update_transaction(pool, work_lock).await?;
+            // A manual DPU window can acquire its NIC reservation while we
+            // check compatibility. Count each host once, including our starts.
+            let reserved =
+                super::newly_reserved_idle_hosts(&mut txn, updating_host_machines).await?;
+            if reserved.union(&updates_started).count() >= available_updates as usize {
+                break;
+            }
+            if reserved.contains(&host_machine_id) {
+                continue;
+            }
             match dpu_machine_update::trigger_reprovisioning_for_managed_host(
                 &mut txn,
                 &machine_updates,

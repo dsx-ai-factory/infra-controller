@@ -313,7 +313,7 @@ def analyze_resource(tag, group, spec):
     Keys: ``has_create``, ``has_update``, ``has_delete``, ``has_list``,
     ``has_get``, ``has_get_by_id``, ``create_method``, ``update_method``,
     ``create_schema``, ``update_schema``, ``delete_schema``,
-    ``response_schema``, ``create_response_schema``, ``update_response_schema``,
+    ``response_schema``, ``list_response_schema``, ``create_response_schema``, ``update_response_schema``,
     ``delete_response_schema``, ``path_parameters``, ``list_query_params``,
     ``item_query_params``, ``delete_query_params``, ``collection_path``,
     ``item_path``, ``id_param``, ``description``, ``get_summary``.
@@ -342,6 +342,7 @@ def analyze_resource(tag, group, spec):
         'update_description': '',
         'delete_schema': None,
         'response_schema': None,
+        'list_response_schema': None,
         'list_query_params': [],
         'item_query_params': [],
         'delete_query_params': [],
@@ -393,6 +394,7 @@ def analyze_resource(tag, group, spec):
 
             if method == 'GET':
                 resource_info['has_list'] = True
+                resource_info['list_response_schema'] = _extract_success_response_schema(operation, spec)
                 for param in operation.get('parameters', []):
                     if param.get('in') == 'query' and param.get('name') not in (
                         'pageNumber', 'pageSize', 'orderBy', 'includeRelation',

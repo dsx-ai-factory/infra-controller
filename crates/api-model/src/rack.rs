@@ -537,9 +537,7 @@ pub enum RackErrorRecoveryPolicy {
 ///
 /// ```text
 /// Created -> Discovering -> Ready
-///                ^            |  ^
-///                |            |  |
-///                +-- topology_changed
+///                             |  ^
 ///                             v  |
 ///                            Error
 /// ```
@@ -1022,19 +1020,13 @@ pub struct RackConfig {
     #[serde(default)]
     pub reprovision_requested: bool,
 
-    /// When set, the Ready state handler will transition back to Discovering
-    /// because a tray was replaced (rack topology change).
-    #[serde(default)]
-    pub topology_changed: bool,
-
     /// Retired: on-demand maintenance requests go to the rack's NVLink Domain.
     /// The rack controller clears a value left by a retired workflow.
     #[serde(default)]
     pub maintenance_requested: Option<MaintenanceScope>,
 
-    /// Operator request to terminate the active rack maintenance cycle. The rack
-    /// state controller consumes this flag, performs device cleanup, and
-    /// transitions the rack to [`RackState::Error`].
+    /// Retired: termination is requested on the rack's NVLink Domain. The rack
+    /// controller consumes a value left by a retired workflow.
     #[serde(default)]
     pub maintenance_termination_requested: bool,
 }

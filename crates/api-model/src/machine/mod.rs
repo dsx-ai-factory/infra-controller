@@ -71,10 +71,11 @@ use crate::predicted_machine_interface::PredictedMachineInterface;
 use crate::state_history::StateHistoryRecord;
 
 // Rack-scoped probes excluded from host health aggregation.
-static RACK_ONLY_PROBES: LazyLock<[health_report::HealthProbeId; 2]> = LazyLock::new(|| {
+static RACK_ONLY_PROBES: LazyLock<[health_report::HealthProbeId; 3]> = LazyLock::new(|| {
     [
         health_report::HealthProbeId::missing_rack_component(),
         health_report::HealthProbeId::rack_firmware_mismatch(),
+        health_report::HealthProbeId::nvlink_domain_firmware_mismatch(),
     ]
 });
 
@@ -1085,6 +1086,18 @@ pub type PredictedHostMachine = Machine<PredictedHostMachineId>;
 pub type HostMachine = Machine<HostMachineId>;
 /// A machine with an ID known to be a stable host (fm100h ID).
 pub type StableHostMachine = Machine<StableHostMachineId>;
+
+impl DpuMachine {
+    /// NIC firmware version from DPU discovery or live component verification during a combined update.
+    pub fn reported_nic_firmware_version(&self) -> Option<&str> {
+        self.status
+            .hardware_info
+            .as_ref()?
+            .dpu_info
+            .as_ref()
+            .map(|dpu| dpu.firmware_version.as_str())
+    }
+}
 
 /// A machine is a standalone system that performs network booting via normal DHCP processes.
 #[derive(Debug, Clone)]
@@ -3154,6 +3167,10 @@ pub enum FactoryResetBmcState {
 /// Struct to store information if Reprovision is requested.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReprovisionRequest {
+    /// Initial install route for a request that reserved the host for NIC maintenance.
+    /// A retry must use this route even if site configuration or hardware has changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combined_route: Option<ReprovisionState>,
     pub requested_at: DateTime<Utc>,
     pub initiator: String,
     // Deprecated: Not used anymore. Now fw update is tried in every reprovision request.
@@ -5170,6 +5187,7 @@ mod tests {
                     .last_mut()
                     .expect("fixture has two DPUs");
                 dpu.reprovision_requested = Some(ReprovisionRequest {
+                    combined_route: None,
                     requested_at: DateTime::<Utc>::UNIX_EPOCH,
                     initiator: "test".to_string(),
                     update_firmware: false,
@@ -5497,6 +5515,7 @@ mod tests {
                     .part_number = input.part_number.to_string();
                 dpu.reprovision_requested =
                     input.reprovision_requested.then(|| ReprovisionRequest {
+                        combined_route: None,
                         requested_at: DateTime::<Utc>::UNIX_EPOCH,
                         initiator: "test".to_string(),
                         update_firmware: false,
@@ -6117,6 +6136,11 @@ mod tests {
                 target: Some("switch".to_string()),
                 ..alert_with_classifications(vec![HealthAlertClassification::hardware()])
             };
+            let domain_firmware = health_report::HealthProbeAlert {
+                id: HealthProbeId::nvlink_domain_firmware_mismatch(),
+                target: Some("nvlink-domain/domain-a".to_string()),
+                ..alert_with_classifications(vec![HealthAlertClassification::hardware()])
+            };
             let other = health_report::HealthProbeAlert {
                 id: "RackLeak".parse().unwrap(),
                 ..alert_with_classifications(vec![HealthAlertClassification::prevent_allocations()])
@@ -6126,8 +6150,12 @@ mod tests {
                 target: Some("compute/BMC".to_string()),
                 ..alert_with_classifications(vec![HealthAlertClassification::hardware()])
             };
-            let mut report =
-                health_report_with_alerts(vec![missing.clone(), firmware.clone(), other.clone()]);
+            let mut report = health_report_with_alerts(vec![
+                missing.clone(),
+                firmware.clone(),
+                domain_firmware.clone(),
+                other.clone(),
+            ]);
             report.successes.push(HealthProbeSuccess {
                 id: "RackProbe".parse().unwrap(),
                 target: None,
@@ -6146,6 +6174,10 @@ mod tests {
             assert!(!host.aggregate_health.alerts.contains(&missing), "{mode:?}");
             assert!(
                 !host.aggregate_health.alerts.contains(&firmware),
+                "{mode:?}"
+            );
+            assert!(
+                !host.aggregate_health.alerts.contains(&domain_firmware),
                 "{mode:?}"
             );
             assert!(host.aggregate_health.alerts.contains(&other), "{mode:?}");

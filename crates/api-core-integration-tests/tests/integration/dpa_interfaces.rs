@@ -24,7 +24,10 @@ use rpc::forge::{
 use rpc::forge_agent_control_response::{self as fac, Action};
 
 async fn init(pool: PgPool) -> (TestHarness, TestManagedHost) {
-    let env = TestHarness::builder(pool).build().await;
+    let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = env.test_domain().await;
     let network_controller = env.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
@@ -103,7 +106,10 @@ async fn dpa_api_test_cases(pool: PgPool) -> Result<(), Box<dyn std::error::Erro
 async fn find_machines_includes_spectrum_x_capabilities(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = TestHarness::builder(pool).build().await;
+    let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = env.test_domain().await;
     let network_controller = env.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;

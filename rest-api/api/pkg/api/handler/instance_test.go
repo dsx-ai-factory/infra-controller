@@ -412,6 +412,27 @@ func testInstanceBuildMachineInstanceType(t *testing.T, dbSession *cdb.Session, 
 	return mit
 }
 
+// testInstanceBuildNVLinkInstanceType builds an Instance Type with a single GPU Capability of the given count and
+// device type, and reserves one Instance per Machine in the Allocation. One Machine is built with buildMachine for
+// each given Machine GPU device type, gets 4 GPUs of that device type, and is assigned to the Instance Type.
+// Returns the Instance Type and each Machine's expected NVLink GPU count by Machine ID.
+func testInstanceBuildNVLinkInstanceType(t *testing.T, dbSession *cdb.Session, ip *cdbm.InfrastructureProvider, site *cdbm.Site, al *cdbm.Allocation, user *cdbm.User, name string, gpuCount *int, gpuDeviceType *cdbm.MachineCapabilityDeviceType, buildMachine func() *cdbm.Machine, machineGPUDeviceTypes ...*cdbm.MachineCapabilityDeviceType) (*cdbm.InstanceType, map[string]int) {
+	it := testInstanceBuildInstanceType(t, dbSession, ip, name, site, cdbm.InstanceStatusReady)
+	common.TestBuildMachineCapability(t, dbSession, nil, &it.ID, cdbm.MachineCapabilityTypeGPU, "NVIDIA GB200", nil, nil, cutil.GetPtr("NVIDIA"), gpuCount, gpuDeviceType, nil)
+	testInstanceSiteBuildAllocationContraints(t, dbSession, al, cdbm.AllocationResourceTypeInstanceType, it.ID, cdbm.AllocationConstraintTypeReserved, len(machineGPUDeviceTypes), user)
+	machineNvlGPUs := map[string]int{}
+	for _, machineGPUDeviceType := range machineGPUDeviceTypes {
+		mc := buildMachine()
+		common.TestBuildMachineCapability(t, dbSession, &mc.ID, nil, cdbm.MachineCapabilityTypeGPU, "NVIDIA GB200", nil, nil, cutil.GetPtr("NVIDIA"), cutil.GetPtr(4), machineGPUDeviceType, nil)
+		testInstanceBuildMachineInstanceType(t, dbSession, mc, it)
+		machineNvlGPUs[mc.ID] = 0
+		if *machineGPUDeviceType == cdbm.MachineCapabilityDeviceTypeNVLink {
+			machineNvlGPUs[mc.ID] = 4
+		}
+	}
+	return it, machineNvlGPUs
+}
+
 func testInstanceBuildMachine(t *testing.T, dbSession *cdb.Session, ip uuid.UUID, site uuid.UUID, isassigned *bool, controllerMachineType *string) *cdbm.Machine {
 	return testInstanceBuildMachineWithID(t, dbSession, ip, site, isassigned, controllerMachineType, "fm"+uuid.NewString())
 }
@@ -2032,6 +2053,150 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 			},
 			wantErr:            false,
 			verifyChildSpanner: true,
+		},
+		{
+			name:   "test Instance create API endpoint assigns Machine NVLink GPUs to the VPC default NVLink Logical Partition when Instance Type NVLink GPU has no count",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceCreateRequest{
+					Name:              "test-instance-nvlink-uncounted-default",
+					TenantID:          tn1.ID.String(),
+					VpcID:             vpc1.ID.String(),
+					OperatingSystemID: cutil.GetPtr(os1.ID.String()),
+					IpxeScript:        cutil.GetPtr(common.DefaultIpxeScript),
+					Interfaces:        []model.APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(subnet1.ID.String())}},
+				},
+				prepareReq: func(t *testing.T, req *model.APIInstanceCreateRequest) {
+					nvlDeviceType := cutil.GetPtr(cdbm.MachineCapabilityDeviceTypeNVLink)
+					al := testInstanceSiteBuildAllocation(t, dbSession, st1, tn1, "test-allocation-nvlink-uncounted", ipu)
+					buildMachine := func() *cdbm.Machine {
+						return testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+					}
+					ist, machineNvlGPUs := testInstanceBuildNVLinkInstanceType(t, dbSession, ip, st1, al, ipu, "ist-nvlink-uncounted", nil, nvlDeviceType, buildMachine, nvlDeviceType)
+					for machineID := range machineNvlGPUs {
+						testInstanceBuildMachineInterface(t, dbSession, subnet1.ID, machineID)
+					}
+					req.InstanceTypeID = cutil.GetPtr(ist.ID.String())
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+			checkResponse: func(t *testing.T, response *model.APIInstance) {
+				want := []string{}
+				for deviceInstance := range 4 {
+					want = append(want, fmt.Sprintf("%s/%d", nvllpDefault.ID, deviceInstance))
+				}
+				got := []string{}
+				for _, nvlifc := range response.NVLinkInterfaces {
+					got = append(got, fmt.Sprintf("%s/%d", nvlifc.NVLinkLogicalPartitionID, nvlifc.DeviceInstance))
+				}
+				assert.ElementsMatch(t, want, got)
+			},
+		},
+		{
+			name:   "test Instance create API endpoint assigns all Machine NVLink GPUs to the VPC default NVLink Logical Partition when Instance Type counts fewer NVLink GPUs",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceCreateRequest{
+					Name:              "test-instance-nvlink-undercounted-default",
+					TenantID:          tn1.ID.String(),
+					VpcID:             vpc1.ID.String(),
+					OperatingSystemID: cutil.GetPtr(os1.ID.String()),
+					IpxeScript:        cutil.GetPtr(common.DefaultIpxeScript),
+					Interfaces:        []model.APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(subnet1.ID.String())}},
+				},
+				prepareReq: func(t *testing.T, req *model.APIInstanceCreateRequest) {
+					// The Instance Type only counts 2 of the Machine's 4 NVLink GPUs
+					nvlDeviceType := cutil.GetPtr(cdbm.MachineCapabilityDeviceTypeNVLink)
+					al := testInstanceSiteBuildAllocation(t, dbSession, st1, tn1, "test-allocation-nvlink-undercounted", ipu)
+					buildMachine := func() *cdbm.Machine {
+						return testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+					}
+					ist, machineNvlGPUs := testInstanceBuildNVLinkInstanceType(t, dbSession, ip, st1, al, ipu, "ist-nvlink-undercounted", cutil.GetPtr(2), nvlDeviceType, buildMachine, nvlDeviceType)
+					for machineID := range machineNvlGPUs {
+						testInstanceBuildMachineInterface(t, dbSession, subnet1.ID, machineID)
+					}
+					req.InstanceTypeID = cutil.GetPtr(ist.ID.String())
+				},
+				reqOrg:   tnOrg,
+				reqUser:  tnu1,
+				respCode: http.StatusCreated,
+			},
+			checkResponse: func(t *testing.T, response *model.APIInstance) {
+				want := []string{}
+				for deviceInstance := range 4 {
+					want = append(want, fmt.Sprintf("%s/%d", nvllpDefault.ID, deviceInstance))
+				}
+				got := []string{}
+				for _, nvlifc := range response.NVLinkInterfaces {
+					got = append(got, fmt.Sprintf("%s/%d", nvlifc.NVLinkLogicalPartitionID, nvlifc.DeviceInstance))
+				}
+				assert.ElementsMatch(t, want, got)
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects explicit NVLink Interfaces when Instance Type NVLink GPU has no count and no Machine is targeted",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceCreateRequest{
+					Name:              "test-instance-nvlink-uncounted-explicit",
+					TenantID:          tn1.ID.String(),
+					VpcID:             vpc1.ID.String(),
+					OperatingSystemID: cutil.GetPtr(os1.ID.String()),
+					IpxeScript:        cutil.GetPtr(common.DefaultIpxeScript),
+					Interfaces:        []model.APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(subnet1.ID.String())}},
+					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{
+						{DeviceInstance: 0, NVLinkLogicalPartitionID: nvllpDefault.ID.String()},
+					},
+				},
+				prepareReq: func(t *testing.T, req *model.APIInstanceCreateRequest) {
+					// The selected Machine has NVLink GPUs, but the Instance Type doesn't guarantee them
+					nvlDeviceType := cutil.GetPtr(cdbm.MachineCapabilityDeviceTypeNVLink)
+					al := testInstanceSiteBuildAllocation(t, dbSession, st1, tn1, "test-allocation-nvlink-uncounted-explicit", ipu)
+					buildMachine := func() *cdbm.Machine {
+						return testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+					}
+					ist, machineNvlGPUs := testInstanceBuildNVLinkInstanceType(t, dbSession, ip, st1, al, ipu, "ist-nvlink-uncounted-explicit", nil, nvlDeviceType, buildMachine, nvlDeviceType)
+					for machineID := range machineNvlGPUs {
+						testInstanceBuildMachineInterface(t, dbSession, subnet1.ID, machineID)
+					}
+					req.InstanceTypeID = cutil.GetPtr(ist.ID.String())
+				},
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: "NVLink Interfaces can only be specified if Instance Type or targeted Machine has a non-zero count of NVLink GPUs",
+			},
+		},
+		{
+			name:   "test Instance create API endpoint rejects explicit NVLink Interfaces when targeted Machine has no NVLink GPUs",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData: &model.APIInstanceCreateRequest{
+					Name:       "test-instance-nvlink-targeted-no-gpus",
+					TenantID:   tn1.ID.String(),
+					VpcID:      vpc2.ID.String(),
+					UserData:   cutil.GetPtr(""),
+					IpxeScript: cutil.GetPtr(common.DefaultIpxeScript),
+					Interfaces: []model.APIInterfaceCreateOrUpdateRequest{{SubnetID: cutil.GetPtr(subnet2.ID.String())}},
+					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{
+						{DeviceInstance: 0, NVLinkLogicalPartitionID: nvllp1.ID.String()},
+					},
+					PhoneHomeEnabled: cutil.GetPtr(false),
+				},
+				prepareReq: func(t *testing.T, req *model.APIInstanceCreateRequest) {
+					// Neither the Machine nor its Instance Type has NVLink GPU Capabilities
+					mc := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+					testInstanceBuildMachineInstanceType(t, dbSession, mc, istbyid)
+					testInstanceBuildMachineInterface(t, dbSession, subnet2.ID, mc.ID)
+					req.MachineID = cutil.GetPtr(mc.ID)
+				},
+				reqOrg:      tnOrg,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: "NVLink Interfaces can only be specified if Instance Type or targeted Machine has a non-zero count of NVLink GPUs",
+			},
 		},
 		{
 			name: "test Instance create API endpoint failure, machine DB status not Ready but controller Ready without allowUnhealthyMachine",
@@ -5307,6 +5472,35 @@ func TestHasCurrentNVLinkBindings(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, hasCurrentNVLinkBindings(tt.rows))
+		})
+	}
+}
+
+func TestDefaultNVLinkInterfaces(t *testing.T) {
+	partition := uuid.New()
+	gb200 := cdbm.MachineCapability{Name: "NVIDIA GB200", Count: cutil.GetPtr(2)}
+	gb300 := cdbm.MachineCapability{Name: "NVIDIA GB300", Count: cutil.GetPtr(1)}
+	uncounted := cdbm.MachineCapability{Name: "NVIDIA GB200"}
+	tests := []struct {
+		name    string
+		nvlCaps []cdbm.MachineCapability
+		want    []string
+	}{
+		{name: "capability without a count", nvlCaps: []cdbm.MachineCapability{uncounted}},
+		{
+			name:    "GPU indices continue across capabilities",
+			nvlCaps: []cdbm.MachineCapability{gb200, uncounted, gb300},
+			want:    []string{"NVIDIA GB200/0", "NVIDIA GB200/1", "NVIDIA GB300/2"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []string
+			for _, nvlifc := range defaultNVLinkInterfaces(tt.nvlCaps, partition) {
+				assert.Equal(t, partition, nvlifc.NVLinkLogicalPartitionID)
+				got = append(got, fmt.Sprintf("%s/%d", *nvlifc.Device, nvlifc.DeviceInstance))
+			}
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
@@ -9611,6 +9805,33 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 						input.Count = nvlinkGPUCapability.Count
 						_, err := dao.Update(ctx, nil, input)
 						require.NoError(t, err)
+					})
+				},
+				afterHandle: assertDefaultBindingsUnchanged,
+			},
+		},
+		{
+			name:   "validate NVLink assignments against the Machine's GPU count when the Instance Type declares more NVLink GPUs",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:     &model.APIInstanceUpdateRequest{IpxeScript: os2.IpxeScript, NVLinkInterfaces: existingNVLinkBindings[:2]},
+				reqInstance: defaultInstance.ID.String(),
+				reqOrg:      tnOrg1,
+				reqUser:     tnu1,
+				respCode:    http.StatusBadRequest,
+				respMessage: cutil.GetPtr("number of NVLink Interfaces (2) exceeds the number of available GPU indexes (1)"),
+				beforeHandle: func(t *testing.T) {
+					dao := cdbm.NewMachineCapabilityDAO(dbSession)
+					// The Instance Type declares 4 NVLink GPUs, but the Instance's Machine only has 1
+					itNvlCap := common.TestBuildMachineCapability(t, dbSession, nil, &ist4.ID, cdbm.MachineCapabilityTypeGPU, "NVIDIA GB200", nil, nil, cutil.GetPtr("NVIDIA"), cutil.GetPtr(4), cutil.GetPtr(cdbm.MachineCapabilityDeviceTypeNVLink), nil)
+					input := cdbm.MachineCapabilityUpdateInput{ID: nvlinkGPUCapability.ID, Count: cutil.GetPtr(1)}
+					_, err := dao.Update(ctx, nil, input)
+					require.NoError(t, err)
+					t.Cleanup(func() {
+						input.Count = nvlinkGPUCapability.Count
+						_, err := dao.Update(ctx, nil, input)
+						require.NoError(t, err)
+						require.NoError(t, dao.DeleteByID(ctx, nil, itNvlCap.ID, true))
 					})
 				},
 				afterHandle: assertDefaultBindingsUnchanged,

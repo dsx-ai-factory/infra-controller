@@ -1030,21 +1030,16 @@ pub(crate) async fn explore(
         .map(Into::into);
 
     let report = api
-        .endpoint_explorer
-        .explore_endpoint(
+        .endpoint_exploration_service
+        .explore_manual_endpoint(
             bmc_addr,
             &machine_interface,
             expected.as_ref(),
             None,
             boot_interface.as_ref(),
-            IpAddressFamily::Ipv4,
-            carbide_site_explorer::EndpointCredentials {
-                planned_root: None,
-                load_sitewide: Box::new(|| api.endpoint_explorer.load_sitewide_bmc_password()),
-            },
         )
         .await
-        .map_err(|e| CarbideError::internal(e.to_string()))?;
+        .map_err(CarbideError::from)?;
 
     Ok(tonic::Response::new(report.into()))
 }

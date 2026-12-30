@@ -16,8 +16,28 @@
  */
 
 //! PostgreSQL coordination helpers for database and downstream tests.
+//!
+//! Poll with a separate [`PgPoolReader`](crate::db_read::PgPoolReader) or a
+//! connection outside a transaction. PostgreSQL can reuse a transaction's
+//! earlier view of the active queries even after a new waiter appears.
+//! The wait helpers make up to 300 observations, sleeping 100 ms after each
+//! miss. They panic if none qualifies; time spent querying is additional.
+//!
+//! A test holding a lock can use the same observer to wait for its workers:
+//!
+//! ```rust,no_run
+//! use db::db_read::AsDbReader;
+//! use db::test_support::postgres::{wait_for_blocked_queries, wait_for_blocked_query};
+//!
+//! async fn observe_workers(observer: &mut impl AsDbReader, blocker_pid: i32) -> (i32, usize) {
+//!     let update = "UPDATE machines";
+//!     let first_pid = wait_for_blocked_query(observer, blocker_pid, update).await;
+//!     let count = wait_for_blocked_queries(observer, blocker_pid, update, 2).await;
+//!     (first_pid, count)
+//! }
+//! ```
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 
 /// Backend PIDs of the sessions in a lock wait behind `blocker_pid` whose
 /// query contains `query_fragment`, lowest first. The fragment match is
@@ -48,17 +68,14 @@ async fn blocked_query_pids(
 /// Waits until at least `expected` sessions are in a lock wait behind
 /// `blocker_pid` on a query containing `query_fragment` and returns their
 /// backend PIDs, lowest first.
-async fn wait_for_blocked_query_pids<DB>(
-    conn: &mut DB,
+async fn wait_for_blocked_query_pids(
+    conn: &mut impl AsDbReader,
     blocker_pid: i32,
     query_fragment: &str,
     expected: usize,
-) -> Vec<i32>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Vec<i32> {
     for _ in 0..300 {
-        let blocked = blocked_query_pids(&mut *conn, blocker_pid, query_fragment).await;
+        let blocked = blocked_query_pids(conn.as_db_reader(), blocker_pid, query_fragment).await;
         if blocked.len() >= expected {
             return blocked;
         }
@@ -71,30 +88,25 @@ where
 }
 
 /// Waits for a query containing `query_fragment` to enter a lock wait behind
-/// `blocker_pid` and returns the blocked PostgreSQL backend PID.
-pub async fn wait_for_blocked_query<DB>(
+/// `blocker_pid`. Returns the lowest matching backend PID in that observation.
+/// Use a separate observer outside a transaction.
+pub async fn wait_for_blocked_query<DB: AsDbReader>(
     conn: &mut DB,
     blocker_pid: i32,
     query_fragment: &str,
-) -> i32
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> i32 {
     wait_for_blocked_query_pids(conn, blocker_pid, query_fragment, 1).await[0]
 }
 
 /// Waits until at least `expected` sessions are in a lock wait behind
-/// `blocker_pid` on a query containing `query_fragment` and returns how many
-/// are.
-pub async fn wait_for_blocked_queries<DB>(
+/// `blocker_pid` on a query containing `query_fragment`. Returns the number
+/// observed, which can exceed `expected`. Use a separate observer outside a transaction.
+pub async fn wait_for_blocked_queries<DB: AsDbReader>(
     conn: &mut DB,
     blocker_pid: i32,
     query_fragment: &str,
     expected: usize,
-) -> usize
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> usize {
     wait_for_blocked_query_pids(conn, blocker_pid, query_fragment, expected)
         .await
         .len()

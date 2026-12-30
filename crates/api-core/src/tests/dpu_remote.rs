@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exercise DPU pool callers below the production remote-selection gate.
+//! DPU resource allocation and recovery against a gRPC provider.
 
 use std::collections::HashSet;
 use std::future::{Future, poll_fn};
@@ -1923,6 +1923,8 @@ async fn owning_site_explorer(
     }
     txn.commit().await?;
     fixture.env.endpoint_explorer.insert_endpoints(endpoints);
+    // Remote-pool setup replaces the API, so seed its current credential store.
+    fixture.env.api.seed_sitewide_bmc_credentials().await;
     Ok(SiteExplorer::new(
         fixture.env.pool.clone(),
         SiteExplorerConfig {
@@ -1933,6 +1935,7 @@ async fn owning_site_explorer(
         },
         fixture.env.test_meter.meter(),
         fixture.env.api.endpoint_exploration_service.clone(),
+        fixture.env.api.test_bmc_credential_reconciler(),
         fixture.env.api.bmc_client.clone(),
         fixture.env.api.resource_pool_registry.clone(),
         fixture.env.common_pools.clone(),

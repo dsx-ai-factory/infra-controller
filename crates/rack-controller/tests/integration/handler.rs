@@ -29,7 +29,8 @@ use carbide_uuid::rack::{RackId, RackProfileId};
 use carbide_uuid::switch::SwitchId;
 use db::db_read::DbReader;
 use db::{
-    ObjectColumnFilter, TransactionVending as _, expected_rack as db_expected_rack, rack as db_rack,
+    ObjectColumnFilter, TransactionVending as _, expected_rack as db_expected_rack,
+    machine_interface_address, rack as db_rack,
 };
 use health_report::HealthAlertClassification;
 use model::expected_machine::ExpectedMachineData;
@@ -252,6 +253,7 @@ async fn test_rack_firmware_health_lifecycle(
         TestEnvOverrides::with_config(config_with_rack_profiles()),
     )
     .await;
+    env.api.seed_sitewide_bmc_credentials().await;
     let (rack_id, host_a, host_b) = create_two_compute_rack(&env, &pool).await?;
     let addresses = [
         host_a.host_snapshot.status.bmc_info.ip.unwrap(),
@@ -334,6 +336,42 @@ async fn test_rack_firmware_health_lifecycle(
         .await?;
         assert!(matches!(result, db::ConditionalWrite::Applied(())));
         drop(connection);
+        if expected_components == 0 {
+            // The reports agree, but the rack cannot use host B's report until its BMC address returns.
+            let previous = get_db_rack(&pool, &rack_id).await;
+            let address = addresses[1];
+            let mut txn = pool.txn_begin().await?;
+            let interface = machine_interface_address::find_by_address(txn.as_mut(), address)
+                .await?
+                .expect("host B's BMC address must have an owner");
+            assert!(
+                machine_interface_address::delete_by_interface_and_address(
+                    txn.as_mut(),
+                    interface.id,
+                    address,
+                    interface.allocation_type,
+                )
+                .await?
+            );
+            txn.commit().await?;
+            let members = db::machine::find_host_bmc_ips_by_rack(&pool, &rack_id).await?;
+            assert!(members.contains(&(host_b.host_snapshot.id.try_into()?, None)));
+
+            run_rack_handler_and_apply_writes(&env, &pool, &rack_id, RackState::Created).await?;
+            let retained = get_db_rack(&pool, &rack_id).await;
+            assert_eq!(
+                retained.health_reports.merges["rack-firmware"].alerts,
+                previous.health_reports.merges["rack-firmware"].alerts,
+            );
+
+            machine_interface_address::insert(
+                pool.acquire().await?.as_mut(),
+                interface.id,
+                address,
+                interface.allocation_type,
+            )
+            .await?;
+        }
         run_rack_handler_and_apply_writes(&env, &pool, &rack_id, RackState::Created).await?;
         let rack = get_db_rack(&env.pool, &rack_id).await;
         if expected_components > 0 {
@@ -636,6 +674,7 @@ async fn test_missing_compute_component_health_tracks_host_inventory(
     );
     let env =
         create_test_env_with_overrides(pool.clone(), TestEnvOverrides::with_config(config)).await;
+    env.api.seed_sitewide_bmc_credentials().await;
     let rack_id = new_rack_id();
     db_rack::create(
         pool.acquire().await?.as_mut(),
@@ -705,6 +744,7 @@ async fn test_missing_component_health_is_persisted_only_on_rack(
         TestEnvOverrides::with_config(config_with_switch_profile()),
     )
     .await;
+    env.api.seed_sitewide_bmc_credentials().await;
     let rack_id = new_rack_id();
     db_rack::create(
         pool.acquire().await?.as_mut(),
@@ -1149,6 +1189,7 @@ async fn test_discovery_ignores_compute_and_power_shelf_counts(
         TestEnvOverrides::with_config(config_with_rack_profiles()),
     )
     .await;
+    env.api.seed_sitewide_bmc_credentials().await;
     let rack_id = new_rack_id();
     db_rack::create(
         pool.acquire().await?.as_mut(),
@@ -1377,66 +1418,6 @@ async fn test_ready_with_no_labels_stays_ready(
         "Ready with no labels should wait or do nothing, got {:?}",
         std::mem::discriminant(&outcome)
     );
-
-    Ok(())
-}
-
-/// test_ready_topology_changed_transitions_to_discovering verifies that
-/// Ready with topology_changed=true transitions back to Discovering.
-#[sqlx_test]
-async fn test_ready_topology_changed_transitions_to_discovering(
-    pool: sqlx::PgPool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let env = create_test_env_with_overrides(pool.clone(), TestEnvOverrides::default()).await;
-
-    let rack_id = new_rack_id();
-    let mut txn = pool.acquire().await?;
-    db_rack::create(
-        &mut txn,
-        &rack_id,
-        Some(&RackProfileId::new("Empty")),
-        &RackConfig::default(),
-        None,
-    )
-    .await?;
-
-    let cfg = RackConfig {
-        topology_changed: true,
-        ..Default::default()
-    };
-    db_rack::update(&mut txn, &rack_id, &cfg).await?;
-
-    let mut rack = get_db_rack(&env.pool, &rack_id).await;
-
-    let handler_instance = RackStateHandler::default();
-    let mut services = env.rack_state_handler_services();
-    let mut metrics = RackMetrics::default();
-    let mut db_writes = DbWriteBatch::default();
-    let mut ctx = StateHandlerContext::<RackStateHandlerContextObjects> {
-        deadline: tokio::time::Instant::now()
-            + state_controller::config::IterationConfig::default().max_object_handling_time,
-        services: &mut services,
-        metrics: &mut metrics,
-        pending_db_writes: &mut db_writes,
-    };
-
-    let outcome = handler_instance
-        .handle_object_state(&rack_id, &mut rack, &RackState::Ready, &mut ctx)
-        .await?;
-
-    match outcome {
-        StateHandlerOutcome::Transition { next_state, .. } => {
-            assert!(
-                matches!(next_state, RackState::Discovering),
-                "Ready with topology_changed should transition to Discovering, got {:?}",
-                next_state
-            );
-        }
-        other => panic!(
-            "Expected Transition to Discovering, got {:?}",
-            std::mem::discriminant(&other)
-        ),
-    }
 
     Ok(())
 }
@@ -1735,6 +1716,7 @@ async fn test_component_error_refreshes_machine_failures(
         TestEnvOverrides::with_config(config_with_rack_profiles()),
     )
     .await;
+    env.api.seed_sitewide_bmc_credentials().await;
     let (rack_id, host_a, host_b) = create_two_compute_rack(&env, &pool).await?;
     crate::fixtures::rack::set_rack_controller_state(
         pool.acquire().await?.as_mut(),
@@ -1821,6 +1803,7 @@ async fn test_component_error_recovers_with_assigned_machine(
         .count = 1;
     let env =
         create_test_env_with_overrides(pool.clone(), TestEnvOverrides::with_config(config)).await;
+    env.api.seed_sitewide_bmc_credentials().await;
     let rack_id = new_rack_id();
     db_rack::create(
         pool.acquire().await?.as_mut(),

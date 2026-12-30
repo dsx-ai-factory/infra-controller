@@ -163,6 +163,14 @@ The profiles are deliberately fixed to the capabilities each peer needs:
 `spiffe://<global.spiffe.trustDomain>/<release namespace>/sa/nico-nmxc`, for
 example `spiffe://nico.local/nico-system/sa/nico-nmxc`.
 
+`nico-api.managedDomain` (default `true`, the same as the binary default)
+renders the top-level `managed_domain` into the base configuration; a value in
+the site configuration takes precedence. nico-api then creates a default NVLink
+Domain for each expected rack group without one once every Compute and Switch
+member has a position. Set it to `false` before replacing a default Domain with
+custom ones. See
+[Managed Domain creation](../crates/api-core/src/cfg/README.md#managed-domain-creation).
+
 NVLink partitioning is off by default. Set `nico-api.nvlink.enabled` to render
 `nvlink_config.enabled` into the base configuration; a value in the site
 configuration takes precedence. On a rack with running instances, enabling it
@@ -715,9 +723,11 @@ helm plugin install https://github.com/helm-unittest/helm-unittest.git
 
 # Build dependencies for standalone charts from the source checkout
 helm dependency build helm/charts/nico-api --skip-refresh
+helm dependency build helm/charts/nico-dns --skip-refresh
 helm dependency build helm/charts/nico-hardware-health --skip-refresh
 helm dependency build helm/charts/nico-pxe --skip-refresh
 helm dependency build helm/charts/nico-ssh-console-rs --skip-refresh
+helm dependency build helm/charts/unbound --skip-refresh
 
 # Run all tests
 helm unittest helm --with-subchart
@@ -750,6 +760,23 @@ Do not edit lockfiles by hand. Changes to template contents keep lockfiles uncha
 rerun the dependency build commands above to refresh standalone dependency
 archives. CI uses the committed lockfiles with `helm dependency build`.
 Generated dependency archives (`*.tgz`) are gitignored.
+
+### Shared templates
+
+`helm/charts/nico-helm-common` holds templates that more than one Core chart uses:
+
+- `nico-helm-common.fdLimitWrapper`: file descriptor limit startup script.
+- `nico.containerImage`: image from `repository` and `tag`, or from `image`.
+- `nico.sharedIpAnnotations`: annotations that let external Services share an IP.
+- `nico-helm-common.name`, `nico-helm-common.namespace`, `nico-helm-common.chart`,
+  `nico-helm-common.labels` and `nico-helm-common.selectorLabels`: resource
+  names, namespace override and standard labels.
+
+Edit these templates in the library, not in a consuming chart.
+A chart that starts using the library declares it in `Chart.yaml` with
+`repository: "file://../nico-helm-common"` and commits the generated `Chart.lock`.
+Add the chart to the dependency build commands above and to the
+`Build standalone Core chart dependencies` step in `.github/workflows/ci.yaml`.
 
 ### PXE runtime regression (manual developer test)
 

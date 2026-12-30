@@ -50,6 +50,16 @@ impl ServiceRootIdentity {
             oem_keys,
         }
     }
+
+    /// The vendor the root names: its `Vendor`, or the first `Oem` key when
+    /// `Vendor` is empty, as some BMCs (such as the Supermicro SYS-121H-TNR) do.
+    pub fn named_vendor(&self) -> Option<&str> {
+        self.vendor
+            .iter()
+            .chain(&self.oem_keys)
+            .map(String::as_str)
+            .find(|vendor| !vendor.trim().is_empty())
+    }
 }
 
 /// Identity evidence for the selected Redfish Manager resource.
@@ -122,6 +132,33 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A service root names its vendor in `Vendor`, or in an `Oem` key when it
+    /// leaves `Vendor` empty; a root with neither names none.
+    #[test]
+    fn service_root_names_its_vendor_or_an_oem_key() {
+        let root = |vendor: Option<&str>, oem_keys: &[&str]| ServiceRootIdentity {
+            vendor: vendor.map(str::to_string),
+            product: None,
+            oem_keys: oem_keys.iter().map(|key| key.to_string()).collect(),
+        };
+        for (scenario, root, expected) in [
+            ("a vendor", root(Some("Acme"), &["Ami"]), Some("Acme")),
+            (
+                "only an Oem key",
+                root(None, &["Supermicro"]),
+                Some("Supermicro"),
+            ),
+            (
+                "a blank vendor and an Oem key",
+                root(Some(" "), &["Supermicro"]),
+                Some("Supermicro"),
+            ),
+            ("neither", root(Some(""), &[]), None),
+        ] {
+            assert_eq!(root.named_vendor(), expected, "{scenario}");
+        }
+    }
 
     #[test]
     fn identity_preserves_structured_evidence_and_defaults_missing_sections() {

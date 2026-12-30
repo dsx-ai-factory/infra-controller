@@ -22,7 +22,9 @@ use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use carbide_hw_identification::bluefield_bmc::{self, is_dpu_product_chassis_id};
+use carbide_hw_identification::bluefield_bmc::{
+    self, BmcInventory, ChassisInventory, is_dpu_product_chassis_id,
+};
 use carbide_hw_identification::host_serial::is_compute_tray_assembly;
 use carbide_network::BaseMac;
 use carbide_utils::arch::CpuArchitecture;
@@ -662,7 +664,8 @@ pub struct HostPrimaryInterfaceSelection {
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum PreingestionState {
     Initial,
-    /// Check firmware prerequisites after switch password and TLS setup.
+    /// Check firmware prerequisites after switch password and TLS setup. A
+    /// switch whose rack profile has a firmware object starts its updates here.
     CheckFirmware,
     RecheckVersions,
     ScriptRunning,
@@ -755,6 +758,11 @@ pub enum PreingestionState {
     /// Replace switch TLS certificates after NVOS password rotation and before firmware work.
     SwitchCertificateRotation {
         rotation_state: SwitchCertificateRotationState,
+    },
+    /// Update switch firmware and NVOS after `CheckFirmware` submits the
+    /// firmware object, in the order switch reprovisioning applies them.
+    SwitchFirmwareUpdate {
+        update_state: SwitchFirmwareUpdateState,
     },
     UpgradeFirmwareWait {
         task_id: String,
@@ -869,6 +877,38 @@ pub enum SwitchCertificateRotationState {
     /// Install new certificates after mTLS removal completes.
     /// `None` submits the operation; `Some` polls the saved job.
     ConfigureCertificate { job_id: Option<String> },
+}
+
+/// Durable progress of switch firmware and NVOS updates before ingestion.
+///
+/// Each state polls its saved RMS job when `job_id` is `Some`. The firmware
+/// object and NVOS image are saved as submitted before dispatch, so finding
+/// one submitted without a job ID means RMS may have accepted a job that was
+/// never saved; preingestion fails rather than risk a duplicate update.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SwitchFirmwareUpdateState {
+    /// Apply the rack profile's firmware object (BMC, CPLD and BIOS).
+    /// `CheckFirmware` saves this state with `job_id: None` just before it
+    /// submits.
+    FirmwareObject { job_id: Option<String> },
+    /// Install the NVOS system image selected from the same firmware object.
+    /// `backend_job_submitted` is saved just before submission; without it,
+    /// `job_id: None` means the image has not been submitted.
+    Nvos {
+        job_id: Option<String>,
+        backend_job_submitted: bool,
+    },
+    /// Verify, or restore, the rotated NVOS password once the NVOS image job
+    /// ends. An install can reset the password even when RMS reports the job
+    /// as failed, including a job RMS lost, so recovery runs either way.
+    /// `nvos_failure` holds the image job's failure, which fails preingestion
+    /// once recovery finishes. `job_id: None` submits; resubmitting the same
+    /// password is safe.
+    PasswordRecovery {
+        job_id: Option<String>,
+        nvos_failure: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1284,17 +1324,22 @@ impl EndpointExplorationReport {
     }
 
     /// Return `DpuModel` if the explored endpoint is a DPU.
-    /// Return `Unknown` if no DPU generation is recognized or recognized generations conflict.
+    /// Use the first matching part-number rule for the primary system or product chassis
+    /// only when no model is recognized.
+    /// Return `Unknown` if recognized models conflict or no rule matches.
     pub fn identify_dpu(&self) -> Option<DpuModel> {
         self.is_dpu().then(|| {
-            bluefield_bmc::identify_generation(
-                self.service_root
+            BmcInventory {
+                service_root_product: self
+                    .service_root
                     .as_ref()
                     .and_then(|root| root.product.as_deref()),
-                self.chassis
-                    .iter()
-                    .filter_map(|chassis| Some((chassis.id.as_str(), chassis.model.as_deref()?))),
-            )
+                system_part_number: self
+                    .primary_system()
+                    .and_then(|system| system.part_number.as_deref()),
+                chassis: self.chassis.as_slice(),
+            }
+            .identify()
             .map(DpuModel::from_generation)
             .unwrap_or(DpuModel::Unknown)
         })
@@ -1734,12 +1779,12 @@ pub enum EndpointExplorationError {
     /// This field just exists here until site-explorer updates existing records
     #[error("endpoint is not a BMC with redfish support at the specified URI")]
     MissingRedfish { uri: Option<String> },
-    /// The BMC's Redfish ServiceRoot (`/redfish/v1`) did not yield a vendor we
-    /// recognize. `observed` is the raw vendor string we read from the root —
-    /// the `Vendor` field, falling back to the first `Oem` key. `None` means the
-    /// BMC reported neither, which is commonly transient while the BMC is still
-    /// initializing/syncing (exploration will retry). `Some(value)` means the BMC
-    /// reported a vendor we don't support yet — `value` is what it sent.
+    /// The BMC's Redfish ServiceRoot (`/redfish/v1`) named no vendor in its
+    /// `Vendor` field or an `Oem` key, which is commonly transient while the BMC
+    /// is still initializing/syncing (exploration will retry). Site explorer
+    /// records `observed` as `None`; `Some(value)` appears only in errors
+    /// persisted by releases that rejected vendors they did not support, and
+    /// holds the vendor the BMC sent.
     #[error(
         "BMC ServiceRoot (/redfish/v1) did not report a recognized vendor (observed vendor/oem = {observed:?}); an empty value usually means the BMC is still initializing and exploration will retry"
     )]
@@ -2150,6 +2195,16 @@ pub struct Chassis {
     pub topology_id: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_id: Option<i32>,
+}
+
+impl<'a> From<&'a Chassis> for ChassisInventory<'a> {
+    fn from(chassis: &'a Chassis) -> Self {
+        Self {
+            id: chassis.id.as_str(),
+            model: chassis.model.as_deref(),
+            part_number: chassis.part_number.as_deref(),
+        }
+    }
 }
 
 impl Chassis {
@@ -3634,6 +3689,68 @@ mod tests {
                 ("BlueField_0", Some("B4240V"), "N/A") => Some(DpuModel::BlueField4),
                 ("Bluefield", Some("B4240"), "BlueField-3 DPU") => Some(DpuModel::Unknown),
                 ("System", Some("BlueField-4"), "BlueField-3 DPU") => None,
+            }
+        );
+    }
+
+    #[test]
+    fn identify_dpu_part_number_fallback_without_os_preserves_reported_model() {
+        // The fields reported in issue #10701; neither Product nor Card1 was supplied.
+        let mut report = EndpointExplorationReport {
+            systems: vec![ComputerSystem {
+                id: "Bluefield".into(),
+                model: Some("N/A".into()),
+                part_number: Some("900-9D3B6-00CV-AA0".into()),
+                ..Default::default()
+            }],
+            chassis: vec![Chassis {
+                id: "Bluefield_BMC".into(),
+                model: Some("Nvidia-BMCMezz".into()),
+                part_number: Some("900-9D3B6-00CV-AA0".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(report.identify_dpu(), Some(DpuModel::BlueField3));
+        assert_eq!(report.model().as_deref(), Some("N/A"));
+
+        report.systems[0].model = None;
+        assert_eq!(report.identify_dpu(), Some(DpuModel::BlueField3));
+        assert_eq!(report.model().as_deref(), Some("bluefield3"));
+    }
+
+    #[test]
+    fn identify_dpu_part_number_fallback_uses_only_primary_system_and_product_chassis() {
+        value_scenarios!(
+            run = |(system_id, system_part, chassis_id): (&str, Option<&str>, Option<&str>)| {
+                let report = EndpointExplorationReport {
+                    systems: vec![ComputerSystem {
+                        id: system_id.into(),
+                        part_number: system_part.map(str::to_string),
+                        ..Default::default()
+                    }, ComputerSystem {
+                        id: "Bluefield".into(),
+                        part_number: Some("MBF2H536C-CECOT".into()),
+                        ..Default::default()
+                    }],
+                    chassis: chassis_id.into_iter().map(|id| Chassis {
+                        id: id.into(),
+                        model: None,
+                        part_number: Some("900-9D3B6-00CV-AA0".into()),
+                        ..Default::default()
+                    }).collect(),
+                    ..Default::default()
+                };
+                report.identify_dpu()
+            };
+            "saved part numbers work without any chassis model" {
+                ("Bluefield", Some("900-9D3B6-00CV-AA0"), None) => Some(DpuModel::BlueField3),
+                ("Bluefield", None, Some("Bluefield_BMC")) => Some(DpuModel::BlueField3),
+            }
+            "component inventory cannot identify the primary system" {
+                ("Bluefield", None, None) => Some(DpuModel::Unknown),
+                ("System", Some("900-9D3B6-00CV-AA0"), Some("Card1")) => None,
             }
         );
     }

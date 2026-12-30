@@ -40,7 +40,7 @@ type Rack struct {
 	OperationStatus *string `json:"operationStatus,omitempty"`
 	// Explanation of operationStatus. Null when the upstream Flow server does not provide tray counts. Available on both list and detail responses, independently of includeComponents. This is an inventory snapshot, not a guarantee that an operation is permitted.
 	OperationStatusDetails NullableRackOperationStatusDetails `json:"operationStatusDetails,omitempty"`
-	// Domain external IDs (rack group IDs) containing this Rack. Empty when no rack-group Domain is assigned.
+	// IDs of the NVLink Domains with a discovered member in this Rack, in ascending order. Empty when no Domain has a discovered member here or when Domain membership is unavailable.
 	NvLinkDomainIds []string `json:"nvLinkDomainIds,omitempty"`
 	// Physical or logical location of the Rack
 	Location *RackLocation `json:"location,omitempty"`

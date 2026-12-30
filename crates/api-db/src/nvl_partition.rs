@@ -168,17 +168,3 @@ pub async fn final_delete_many(
         .await
         .map_err(|e| DatabaseError::new(query, e))
 }
-
-pub async fn final_delete(
-    partition_id: NvLinkPartitionId,
-    txn: &mut PgConnection,
-) -> Result<NvLinkPartitionId, DatabaseError> {
-    let query = "DELETE FROM nvlink_partitions WHERE id=$1::uuid RETURNING id";
-    let partition: NvLinkPartitionId = sqlx::query_as(query)
-        .bind(partition_id)
-        .fetch_one(txn)
-        .await
-        .map_err(|e| DatabaseError::new(query, e))?;
-
-    Ok(partition)
-}

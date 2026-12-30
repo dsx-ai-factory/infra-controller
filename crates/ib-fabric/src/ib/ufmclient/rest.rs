@@ -72,8 +72,6 @@ impl From<hyper::Error> for RestError {
     }
 }
 
-const REST_TIME_OUT: Duration = Duration::from_secs(10);
-
 #[derive(Clone, Debug)]
 pub(super) enum RestScheme {
     Http,
@@ -105,6 +103,8 @@ pub(super) struct RestClientConfig {
     pub(super) scheme: RestScheme,
     pub(super) auth: AuthMethod,
     pub(super) base_path: String,
+    /// Limit for each connect, read, and write of a request.
+    pub(super) timeout: Duration,
 }
 
 pub(super) struct RestClient {
@@ -145,9 +145,9 @@ impl RestClient {
             .map_err(|_| RestError::InvalidConfig("invalid rest address".to_string()))?;
 
         let mut http_connector = TimeoutConnector::new(HttpConnector::new());
-        http_connector.set_connect_timeout(Some(REST_TIME_OUT));
-        http_connector.set_read_timeout(Some(REST_TIME_OUT));
-        http_connector.set_write_timeout(Some(REST_TIME_OUT));
+        http_connector.set_connect_timeout(Some(conf.timeout));
+        http_connector.set_read_timeout(Some(conf.timeout));
+        http_connector.set_write_timeout(Some(conf.timeout));
 
         let config = if let Some(auto_cert) = auto_cert {
             // Get CA root
@@ -269,9 +269,9 @@ impl RestClient {
                 .enable_http2()
                 .build(),
         );
-        https_connector.set_connect_timeout(Some(REST_TIME_OUT));
-        https_connector.set_read_timeout(Some(REST_TIME_OUT));
-        https_connector.set_write_timeout(Some(REST_TIME_OUT));
+        https_connector.set_connect_timeout(Some(conf.timeout));
+        https_connector.set_read_timeout(Some(conf.timeout));
+        https_connector.set_write_timeout(Some(conf.timeout));
 
         Ok(Self {
             base_url,
@@ -426,4 +426,114 @@ fn rustls_client_builder() -> ConfigBuilder<ClientConfig, WantsVerifier> {
         // unwrap safety: the error only comes if the configured protocol versions are
         // invalid, which should never happen with the safe defaults.
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use carbide_test_support::Outcome::*;
+    use carbide_test_support::{Case, check_cases_async};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    use super::*;
+
+    /// Starts a server that reads one request, then answers it after `delay`, or closes the
+    /// connection without an answer when `delay` is `None`. The handle ends with the server, and a
+    /// failed check in it is an error.
+    async fn test_server(delay: Option<Duration>) -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept request");
+            let mut request = [0u8; 4096];
+            let read = stream.read(&mut request).await.expect("read request");
+            assert!(read > 0, "client sent an empty request");
+            let Some(delay) = delay else {
+                return;
+            };
+            tokio::time::sleep(delay).await;
+            // The client may already have timed out and closed the connection,
+            // so a failed write is expected in that case.
+            if let Err(error) = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n[]")
+                .await
+            {
+                tracing::debug!(%error, "test server could not write its delayed response");
+            }
+        });
+        (addr, server)
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum RequestOutcome {
+        Answered,
+        /// The connection failed because the configured timeout elapsed.
+        TimedOut,
+        /// The connection failed for another reason.
+        OtherConnectionError,
+    }
+
+    /// Verifies that a request fails with a timeout once the server takes longer than the
+    /// configured timeout, succeeds when the server answers within it, and that a connection
+    /// that fails for another reason is not taken for a timeout.
+    #[tokio::test]
+    async fn rest_client_applies_configured_timeout() {
+        check_cases_async(
+            [
+                // A response slower than the timeout must fail the request with a timeout.
+                Case {
+                    scenario: "server slower than the timeout",
+                    input: (Duration::from_millis(100), Some(Duration::from_millis(500))),
+                    expect: Yields(RequestOutcome::TimedOut),
+                },
+                // A response within the timeout must still succeed.
+                Case {
+                    scenario: "server within the timeout",
+                    input: (Duration::from_secs(2), Some(Duration::from_millis(100))),
+                    expect: Yields(RequestOutcome::Answered),
+                },
+                // A connection closed without an answer fails, but not as a timeout.
+                Case {
+                    scenario: "server closes without answering",
+                    input: (Duration::from_secs(2), None),
+                    expect: Yields(RequestOutcome::OtherConnectionError),
+                },
+            ],
+            |(timeout, delay)| async move {
+                let (addr, server) = test_server(delay).await;
+                let client = RestClient::new(&RestClientConfig {
+                    address: addr.ip().to_string(),
+                    port: Some(addr.port()),
+                    scheme: RestScheme::Http,
+                    auth: AuthMethod::Token("token".to_string()),
+                    base_path: "/ufmRestV3".to_string(),
+                    timeout,
+                })
+                .map_err(|error| error.to_string())?;
+
+                let outcome = match client.get_raw("/resources/ports").await {
+                    Ok(_) => RequestOutcome::Answered,
+                    // hyper-timeout reports an elapsed timer as an `io::Error` of kind
+                    // `TimedOut`, which the error's debug form names.
+                    Err(RestError::HttpConnectionError(message))
+                        if message.contains("TimedOut") =>
+                    {
+                        RequestOutcome::TimedOut
+                    }
+                    Err(RestError::HttpConnectionError(_)) => RequestOutcome::OtherConnectionError,
+                    Err(error) => return Err(error.to_string()),
+                };
+                server
+                    .await
+                    .map_err(|error| format!("test server failed: {error}"))?;
+                Ok(outcome)
+            },
+        )
+        .await;
+    }
 }

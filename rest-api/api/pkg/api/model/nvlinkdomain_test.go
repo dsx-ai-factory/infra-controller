@@ -6,11 +6,13 @@ package model
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	flowv1 "github.com/NVIDIA/infra-controller/rest-api/proto/flow/gen/v1"
 )
@@ -54,13 +56,12 @@ func TestAPINVLinkDomain_FromProto(t *testing.T) {
 				r.Topology = &tc.topology
 			}
 			d := &APINVLinkDomain{}
-			d.FromProto(r, true)
+			d.FromProto(r)
 			assert.Equal(t, "group-01", d.ID)
 			assert.Equal(t, d.ID, d.RackGroupID)
 			assert.Equal(t, r.NmxcClusterId, d.NMXCClusterID)
 			assert.Equal(t, tc.domainName, d.Name)
 			assert.Equal(t, "Ready", d.OperationStatus)
-			assert.NotNil(t, d.Components)
 			if tc.topology == "" {
 				assert.Nil(t, d.Topology)
 			} else {
@@ -69,28 +70,74 @@ func TestAPINVLinkDomain_FromProto(t *testing.T) {
 			}
 			data, err := json.Marshal(d)
 			require.NoError(t, err)
-			assert.Contains(t, string(data), `"components":[]`)
+			assert.Contains(t, string(data), `"members":[]`)
 			assert.Contains(t, string(data), `"topology":`)
 			if tc.domainName == "" {
 				assert.Contains(t, string(data), `"name":""`)
 			}
 		})
 	}
+	t.Run("Core state", func(t *testing.T) {
+		deletedAt := time.Date(2026, time.December, 13, 9, 0, 0, 0, time.UTC)
+		for _, tc := range []struct {
+			name     string
+			domain   *flowv1.NVLinkDomain
+			wantJSON []string
+		}{
+			{
+				name: "deleting",
+				domain: &flowv1.NVLinkDomain{
+					LifecycleState:      new("error"),
+					LifecycleError:      new("cause"),
+					DeletionRequestedAt: timestamppb.New(deletedAt),
+				},
+				wantJSON: []string{
+					`"lifecycleState":"error"`,
+					`"lifecycleError":"cause"`,
+					`"deletionRequestedAt":"2026-12-13T09:00:00Z"`,
+				},
+			},
+			{
+				name:   "absent values stay present",
+				domain: &flowv1.NVLinkDomain{},
+				wantJSON: []string{
+					`"lifecycleState":null`,
+					`"lifecycleError":null`,
+					`"deletionRequestedAt":null`,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				data, err := json.Marshal(NewAPINVLinkDomain(tc.domain))
+				require.NoError(t, err)
+				for _, want := range tc.wantJSON {
+					assert.Contains(t, string(data), want)
+				}
+			})
+		}
+	})
 }
 
 func TestNewAPINVLinkDomain(t *testing.T) {
 	for _, tc := range []struct {
-		name              string
-		domain            *flowv1.NVLinkDomain
-		includeComponents bool
-		wantJSON          string
+		name     string
+		domain   *flowv1.NVLinkDomain
+		wantJSON string
 	}{
 		{name: "nil domain"},
-		{name: "not requested", domain: &flowv1.NVLinkDomain{Components: []*flowv1.Component{{}}}, wantJSON: `"components":null`},
-		{name: "requested empty", domain: &flowv1.NVLinkDomain{}, includeComponents: true, wantJSON: `"components":[]`},
+		{
+			name: "members with and without a discovered tray",
+			domain: &flowv1.NVLinkDomain{Members: []*flowv1.NVLinkDomainMember{
+				{RackIndex: 0, SlotIndex: 1, ComponentType: "Compute", ComponentId: new("host-1")},
+				{RackIndex: 0, SlotIndex: 2, ComponentType: "Compute"},
+			}},
+			wantJSON: `"members":[` +
+				`{"rackIndex":0,"slotIndex":1,"componentType":"Compute","componentId":"host-1"},` +
+				`{"rackIndex":0,"slotIndex":2,"componentType":"Compute","componentId":null}]`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := NewAPINVLinkDomain(tc.domain, tc.includeComponents)
+			got := NewAPINVLinkDomain(tc.domain)
 			if tc.domain == nil {
 				assert.Nil(t, got)
 				return

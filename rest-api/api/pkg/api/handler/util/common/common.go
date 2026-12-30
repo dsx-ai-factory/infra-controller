@@ -368,7 +368,10 @@ func GetUnallocatedMachineForInstanceType(ctx context.Context, logger zerolog.Lo
 		for i, mc := range machines {
 			machineIDs[i] = mc.ID
 		}
-		allIbCaps, _, capErr := mcCapDAO.GetAll(ctx, tx, machineIDs, nil, cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand), nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+		allIbCaps, _, capErr := mcCapDAO.GetAll(ctx, tx, cdbm.MachineCapabilityFilterInput{
+			MachineIDs:     machineIDs,
+			CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeInfiniBand),
+		}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 		if capErr != nil {
 			logger.Error().Err(capErr).Msg("failed to retrieve Machine InfiniBand Capabilities from DB")
 			return nil, capErr
@@ -1050,7 +1053,7 @@ func MatchInstanceTypeCapabilitiesForMachines(ctx context.Context, logger zerolo
 	mcDAO := cdbm.NewMachineCapabilityDAO(dbSession)
 
 	// Get existing Machine Capability records for this InstanceType
-	instmcs, total, err := mcDAO.GetAll(ctx, nil, nil, []uuid.UUID{instanceTypeID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+	instmcs, total, err := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{InstanceTypeIDs: []uuid.UUID{instanceTypeID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to retrieve Machine Capabilities for Instance Type from DB")
 		return false, nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machine Capabilities for Instance Type, DB error", nil)
@@ -1063,7 +1066,7 @@ func MatchInstanceTypeCapabilitiesForMachines(ctx context.Context, logger zerolo
 	}
 
 	// Get Machine Capabilities for Machines
-	mmcs, mtotal, serr := mcDAO.GetAll(ctx, nil, machineIds, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, cutil.GetPtr(cdbp.TotalLimit), nil)
+	mmcs, mtotal, serr := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{MachineIDs: machineIds}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if serr != nil {
 		logger.Error().Err(serr).Msg("failed to retrieve Machine Capabilities for Machine from DB")
 		return false, nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Machine Capabilities for Machine, DB error", nil)

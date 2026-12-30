@@ -29,18 +29,42 @@ use crate::json::JsonExt;
 use crate::redfish::schema::message::Message;
 use crate::redfish::schema::resource::Health;
 use crate::redfish::schema::task::{Payload, Task, TaskState as RedfishTaskState};
+use crate::redfish::schema::task_service::TaskService;
 use crate::redfish::update_service::simple_update_target;
 use crate::redfish::{Collection, ModelExt};
 use crate::state::update::tasks::{FirmwareComponent, FirmwareTask, TaskState};
-use crate::{Callbacks, http};
+use crate::{Callbacks, http, redfish};
 
 const TASKS_PATH: &str = "/redfish/v1/TaskService/Tasks";
 
+pub(crate) fn resource<'a>() -> redfish::Resource<'a> {
+    redfish::Resource {
+        odata_id: Cow::Borrowed("/redfish/v1/TaskService"),
+        odata_type: Cow::Borrowed(TaskService::ODATA_TYPE),
+        id: Cow::Borrowed("TaskService"),
+        name: Cow::Borrowed("Task Service"),
+    }
+}
+
 pub(crate) fn add_routes<C: Callbacks>(r: Router<BmcState<C>>) -> Router<BmcState<C>> {
-    r.route(TASKS_PATH, get(get_tasks::<C>)).route(
-        "/redfish/v1/TaskService/Tasks/{task_id}",
-        get(get_task::<C>),
+    r.route(&resource().odata_id, get(get_task_service))
+        .route(TASKS_PATH, get(get_tasks::<C>))
+        .route(
+            "/redfish/v1/TaskService/Tasks/{task_id}",
+            get(get_task::<C>),
+        )
+}
+
+async fn get_task_service() -> Response {
+    let resource = resource();
+    TaskService::new(
+        resource.odata_id.as_ref(),
+        resource.id.as_ref(),
+        resource.name.as_ref(),
     )
+    .tasks(TASKS_PATH)
+    .into_json()
+    .into_ok_response()
 }
 
 async fn get_tasks<C: Callbacks>(State(state): State<BmcState<C>>) -> Response {

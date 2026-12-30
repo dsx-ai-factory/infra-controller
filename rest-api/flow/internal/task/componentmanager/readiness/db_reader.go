@@ -46,6 +46,7 @@ func (r *DBReader) GetStatusesByExternalIDs(ctx context.Context, externalIDs []s
 		Model((*row)(nil)).
 		Column("external_id", "status").
 		Where("external_id IN (?)", bun.In(externalIDs)).
+		Where("deleted_at IS NULL").
 		Scan(ctx, &rows)
 	if err != nil {
 		return nil, fmt.Errorf("select component statuses: %w", err)

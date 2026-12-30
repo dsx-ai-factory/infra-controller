@@ -180,7 +180,7 @@ message naming the RPC, as it would be on the instance.
 | `BatchGetNodeDeviceInfo`, `BatchGetScaleUpFabricServiceStatus`, `BatchGetPowerState`, `BatchSetPowerState` | Node batch: nodes are grouped by the owner of their `rack_id`, each group is sent to its instance concurrently, and the per-node results and stats are merged back in request order (by node id while the ids in a group are distinct, by position otherwise). A node whose rack nobody owns or whose owner was dropped is a per-node failure saying so and is never sent anywhere. An instance that fails the call fails only its own nodes. The request is forwarded unchanged, so each instance validates it: a request every instance refuses as `INVALID_ARGUMENT` is `INVALID_ARGUMENT` naming one instance, as on the instance, and when only some instances refuse it their nodes fail in place |
 | `ConfigureSwitchCertificate`, `UpdateSwitchSystemPassword`, `BatchResetSwitchFactoryDefault`, `ApplyFirmwareObject`, `ApplySwitchSystemImage` | Node batch with jobs: split and merged like the batches above, with the per-instance parent jobs folded into one gateway job id and the per-node `jobs[]` ids of the certificate, firmware, and NVOS image RPCs rewritten to gateway ids. `ApplyFirmwareObject` and `ApplySwitchSystemImage` report `object_id` and `image_filename` from the first successful part. The chart gives every instance the same firmware catalogue, so an object resolves alike on every part. A request every instance refuses, such as an empty password or a `config_json` that is not a JSON object, is `INVALID_ARGUMENT` as above |
 | `ListFirmwareObjects` | Catalogue union: there is no rack to route by, so every instance of the source set is asked concurrently and the answer is the union of their `objects`, deduplicated by `id` in first-seen order over the instances sorted by name. An instance that fails is left out and logged at debug. `UNAVAILABLE` only when no instance answered |
-| `GetJobStatus`, `GetConfigureSwitchCertificateJobStatus`, `GetFirmwareJobStatus`, `GetSwitchSystemImageJobStatus` | By job id, resolved through the job table below. A single-instance id is forwarded and structured job ids in the response are rewritten. `GetFirmwareJobStatus` and `GetSwitchSystemImageJobStatus` also rewrite the id in a matching `job <id> not found` error message. For a known `GetConfigureSwitchCertificateJobStatus` mapping, `response.job_id` is a gateway id, but backend `error_message` text is unchanged and may retain a forgotten backend job's id. Aggregate certificate errors join that unchanged per-instance text. An aggregate polls every part and reports the worst, least advanced state with the per-instance error messages joined, and no `rack_id` or `node_id` of its own. An empty id is `INVALID_ARGUMENT` (`job_id is required`), as on the instance. An id absent from the gateway job table is answered locally. `GetJobStatus` returns `NOT_FOUND` with `job <id> not found`. `GetConfigureSwitchCertificateJobStatus`, `GetFirmwareJobStatus` and `GetSwitchSystemImageJobStatus` return `RETURN_CODE_FAILURE` with `error_message` `job <id> not found` and echo the requested id |
+| `GetJobStatus`, `GetConfigureSwitchCertificateJobStatus`, `GetSwitchSystemImageJobStatus` | By job id, resolved through the job table below. A single-instance id is forwarded and structured job ids in the response are rewritten. `GetSwitchSystemImageJobStatus` also rewrites the id in a matching `job <id> not found` error message. For a known `GetConfigureSwitchCertificateJobStatus` mapping, `response.job_id` is a gateway id, but backend `error_message` text is unchanged and may retain a forgotten backend job's id. Aggregate certificate errors join that unchanged per-instance text. An aggregate polls every part and reports the worst, least advanced state with the per-instance error messages joined, and no `rack_id` or `node_id` of its own. An empty id is `INVALID_ARGUMENT` (`job_id is required`), as on the instance. An id absent from the gateway job table is answered locally. `GetJobStatus` returns `NOT_FOUND` with `job <id> not found`. `GetConfigureSwitchCertificateJobStatus` and `GetSwitchSystemImageJobStatus` return `RETURN_CODE_FAILURE` with `error_message` `job <id> not found` and echo the requested id |
 
 Structured job ids in a response are gateway ids (`gw-<process token>-<n>`)
 mapping to `(instance, instance job id)` in `rms_jobs.rs`, per-node ids
@@ -208,9 +208,9 @@ The same applies to the gateway RMS job table. An id neither issued nor
 polled for `rms.job_retention` (24 hours by default) is forgotten, and a
 restart forgets every id at once.
 For an id absent from that table, `GetJobStatus` returns `NOT_FOUND` with
-`job <id> not found`. `GetConfigureSwitchCertificateJobStatus`,
-`GetFirmwareJobStatus` and `GetSwitchSystemImageJobStatus` return
-`RETURN_CODE_FAILURE` with `job <id> not found` and echo the requested id.
+`job <id> not found`. `GetConfigureSwitchCertificateJobStatus` and
+`GetSwitchSystemImageJobStatus` return `RETURN_CODE_FAILURE` with
+`job <id> not found` and echo the requested id.
 The gateway does not infer completion from a missing local mapping. Jobs
 whose mappings remain are forwarded to their instances. A gateway restart
 does not clear the per-instance job records.
@@ -339,7 +339,7 @@ that instance's parent with its child reported under a gateway id,
 `ListFirmwareObjects` over two instances configured with different catalogues
 returns their union with each id once, a firmware apply hands out gateway ids
 for the parent and every node and a node's job polls to completion through
-`GetFirmwareJobStatus` with the gateway id echoed, an id the gateway never
+`GetJobStatus` with the gateway id echoed, and a switch image apply reports its
+node's job through `GetSwitchSystemImageJobStatus`, where an id the gateway never
 issued and a job the restarted instance has forgotten are both answered
-`RETURN_CODE_FAILURE` naming the gateway id, and a switch image apply reports its node's
-job through `GetSwitchSystemImageJobStatus`.
+`RETURN_CODE_FAILURE` naming the gateway id.

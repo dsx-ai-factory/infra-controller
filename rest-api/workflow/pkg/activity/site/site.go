@@ -390,7 +390,7 @@ func (mst ManageSite) DeleteSiteComponentsFromDB(ctx context.Context, siteID uui
 		}
 
 		// Get Machine Capability records from the db
-		mcbs, _, serr := mcDAO.GetAll(ctx, nil, []string{machineID}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, ccu.GetPtr(cdbp.TotalLimit), nil)
+		mcbs, _, serr := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{MachineIDs: []string{machineID}}, cdbp.PageInput{Limit: ccu.GetPtr(cdbp.TotalLimit)}, nil)
 		if serr != nil {
 			logger.Error().Err(serr).Msg("error retrieving MachineCapabilities for Site's machine from DB")
 			return serr
