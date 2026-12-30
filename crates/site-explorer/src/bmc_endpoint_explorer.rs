@@ -18,8 +18,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use bmc_backend::redfish_vendor;
-use bmc_platform::{LockdownDesiredState, NicMode, PowerState, ResetType};
+use bmc_platform::{LockdownDesiredState, NicMode, PowerState, ResetType, ServiceRootIdentity};
 use bmc_runtime::DriverConnector;
 use carbide_hw_identification::host_serial::HostSerialRules;
 use carbide_ipmi::IPMITool;
@@ -28,7 +27,6 @@ use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::libredfish::DirectRedfishPool;
 use carbide_redfish::nv_redfish::NvRedfishClientPool;
 use carbide_secrets::credentials::{CredentialManager, Credentials};
-use libredfish::model::service_root::RedfishVendor;
 use mac_address::MacAddress;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
@@ -142,72 +140,35 @@ impl BmcEndpointExplorer {
 }
 
 impl AuthenticatedBmcClient {
-    /// The BMC's vendor and the `Product` its service root reports, from one
-    /// unauthenticated read of the root.
-    pub(super) async fn resolve_redfish_vendor(
+    /// The BMC's service root, from one unauthenticated read, once it names a
+    /// vendor; a root that names none fails with `MissingVendor`.
+    ///
+    /// Lite-On and Delta power shelves omit ServiceRoot vendor details, so an
+    /// expected power shelf is not read (`None`); the credentialed steps that
+    /// follow report whether it is reachable.
+    pub(super) async fn resolve_service_root(
         &self,
         bmc_ip_address: SocketAddr,
-        power_shelf_credentials: Option<Credentials>,
-    ) -> Result<(RedfishVendor, Option<String>), EndpointExplorationError> {
-        let (product, service_root_error) = match self
+        expected: Option<&ExpectedEntity>,
+    ) -> Result<Option<ServiceRootIdentity>, EndpointExplorationError> {
+        if matches!(expected, Some(ExpectedEntity::PowerShelf(_))) {
+            return Ok(None);
+        }
+        let error = match self
             .redfish_client
             .anonymous_service_root(bmc_ip_address)
             .await
         {
-            Ok(root) => match redfish_vendor(&root) {
-                Ok(vendor) => return Ok((vendor, root.product)),
-                Err(observed) => (
-                    root.product,
-                    EndpointExplorationError::MissingVendor { observed },
-                ),
-            },
-            Err(error) => (None, error),
+            Ok(root) if root.named_vendor().is_some() => return Ok(Some(root)),
+            Ok(_) => EndpointExplorationError::MissingVendor { observed: None },
+            Err(error) => error,
         };
-
-        // Lite-On and Delta power shelves omit ServiceRoot vendor details, so
-        // their Chassis manufacturer is the authoritative fallback. Other
-        // endpoint kinds should not need this workaround.
-        let Some(credentials) = power_shelf_credentials else {
-            tracing::error!(
-                %bmc_ip_address,
-                error = %service_root_error,
-                "Failed to probe Redfish service root endpoint"
-            );
-            return Err(service_root_error);
-        };
-
-        let chassis_vendor = match self
-            .redfish_client
-            .probe_vendor_name_from_chassis(bmc_ip_address, credentials)
-            .await
-        {
-            Ok(vendor) => vendor,
-            Err(fallback_error) => {
-                tracing::error!(
-                    %bmc_ip_address,
-                    error = %service_root_error,
-                    fallback_error = %fallback_error,
-                    "Failed to probe Redfish service root endpoint"
-                );
-                return Err(service_root_error);
-            }
-        };
-
-        let chassis_vendor_lc = chassis_vendor.to_lowercase();
-        let vendor = if chassis_vendor_lc.contains("lite-on") {
-            RedfishVendor::LiteOnPowerShelf
-        } else if chassis_vendor_lc.contains("delta") {
-            RedfishVendor::DeltaPowerShelf
-        } else {
-            tracing::error!(
-                %bmc_ip_address,
-                error = %service_root_error,
-                observed_chassis_vendor = %chassis_vendor,
-                "Failed to probe Redfish service root endpoint"
-            );
-            return Err(service_root_error);
-        };
-        Ok((vendor, product))
+        tracing::error!(
+            %bmc_ip_address,
+            %error,
+            "Failed to probe Redfish service root endpoint"
+        );
+        Err(error)
     }
 }
 
@@ -339,26 +300,18 @@ impl EndpointExplorer for BmcEndpointExplorer {
         }
 
         let bmc_mac_address = interface.mac_address;
-        let power_shelf_credentials = match expected {
-            Some(ExpectedEntity::PowerShelf(shelf)) => Some(match &credentials {
-                Ok(credentials) => (*credentials).clone(),
-                Err(_) => {
-                    Credentials::new(shelf.bmc_username.as_str(), shelf.bmc_password.as_str())
-                }
-            }),
-            _ => None,
-        };
-        let (vendor, _) = self
+        if let Some(root) = self
             .bmc_client
-            .resolve_redfish_vendor(bmc_ip_address, power_shelf_credentials)
-            .await?;
-
-        tracing::debug!(
-            target: "carbide_diagnostics::bmc_redfish_supported",
-            %bmc_ip_address,
-            %vendor,
-            "BMC supports Redfish"
-        );
+            .resolve_service_root(bmc_ip_address, expected)
+            .await?
+        {
+            tracing::debug!(
+                target: "carbide_diagnostics::bmc_redfish_supported",
+                %bmc_ip_address,
+                vendor = root.named_vendor(),
+                "BMC supports Redfish"
+            );
+        }
 
         match self
             .generate_exploration_report(
@@ -1064,7 +1017,7 @@ mod tests {
 
     use arc_swap::ArcSwap;
     use axum::Router;
-    use bmc_mock::test_support::{delta_powershelf_router, nvidia_gh200_swapped_managers_router};
+    use bmc_mock::test_support::nvidia_gh200_swapped_managers_router;
     use bmc_mock::{CombinedServer, ListenerOrAddress};
     use carbide_instrument::testing::{MetricsCapture, capture_logs_async};
     use carbide_redfish::libredfish::test_support::{RedfishSim, RedfishSimAuthAttempt};
@@ -1238,7 +1191,6 @@ mod tests {
                 .ingest_bmc_credentials(
                     "127.0.0.1:443".parse().unwrap(),
                     mac,
-                    RedfishVendor::LiteOnPowerShelf,
                     None,
                     Some(&expected),
                     &SiteWideBmcPassword {
@@ -1280,47 +1232,24 @@ mod tests {
         }
     }
 
+    /// A root that names no vendor fails once, at error level, unless the
+    /// endpoint is an expected power shelf, whose root is not read.
     #[tokio::test]
-    async fn successful_power_shelf_vendor_fallback_does_not_log_service_root_failure() {
-        let (server, _) = bmc_mock::test_support::serve_https(
-            "power-shelf-vendor-fallback",
-            delta_powershelf_router(),
-        );
+    async fn root_without_a_vendor_fails_unless_it_is_an_expected_power_shelf() {
         let sim = Arc::new(RedfishSim::default());
-        sim.set_service_root_vendor(Some("Unrecognized Vendor".to_string()));
-        let explorer = explorer_with_redfish_sim(sim, Arc::default());
-        let bmc_ip_address = server.address;
-        let (result, logs) = capture_logs_async(explorer.bmc_client.resolve_redfish_vendor(
-            bmc_ip_address,
-            Some(Credentials::new("root", "factory_password")),
-        ))
-        .await;
-
-        assert_eq!(result.unwrap().0, RedfishVendor::DeltaPowerShelf);
-        assert!(logs.iter().all(|log| {
-            log.message != "Failed to probe Redfish service root endpoint"
-                && log.message != "BMC ServiceRoot did not report a recognized vendor"
-        }));
-    }
-
-    #[tokio::test]
-    async fn terminal_service_root_failure_is_logged_once() {
-        let sim = Arc::new(RedfishSim::default());
-        sim.set_service_root_vendor(Some("Unrecognized Vendor".to_string()));
+        sim.set_service_root_vendor(Some(String::new()));
         let explorer = explorer_with_redfish_sim(sim, Arc::default());
         let bmc_ip_address: SocketAddr = "127.0.0.1:443".parse().unwrap();
+
         let (result, logs) = capture_logs_async(
             explorer
                 .bmc_client
-                .resolve_redfish_vendor(bmc_ip_address, None),
+                .resolve_service_root(bmc_ip_address, None),
         )
         .await;
-
         assert!(matches!(
             result,
-            Err(EndpointExplorationError::MissingVendor {
-                observed: Some(observed)
-            }) if observed == "Unrecognized Vendor"
+            Err(EndpointExplorationError::MissingVendor { observed: None })
         ));
         let failures = logs
             .iter()
@@ -1328,6 +1257,19 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].level, tracing::Level::ERROR);
+
+        let shelf = ExpectedEntity::PowerShelf(ExpectedPowerShelf::default());
+        let (result, logs) = capture_logs_async(
+            explorer
+                .bmc_client
+                .resolve_service_root(bmc_ip_address, Some(&shelf)),
+        )
+        .await;
+        assert_eq!(result.unwrap(), None);
+        assert!(
+            logs.iter()
+                .all(|log| log.message != "Failed to probe Redfish service root endpoint")
+        );
     }
 
     async fn explore_router_in_default_mode(
@@ -1955,8 +1897,11 @@ mod tests {
             .ingest_bmc_credentials(
                 fixture.bmc_ip_address,
                 fixture.interface.mac_address,
-                RedfishVendor::NvidiaDpu,
-                Some(fixture.product),
+                Some(&ServiceRootIdentity {
+                    vendor: Some("Nvidia".to_string()),
+                    product: Some(fixture.product.to_string()),
+                    oem_keys: Vec::new(),
+                }),
                 None,
                 &password,
             )
