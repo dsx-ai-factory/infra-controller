@@ -89,7 +89,7 @@ The Domain resolves each declared position against actual inventory by rack and 
 Each maintenance step reads the Domain's `maintenance_requested` scope. Ingestion has no request and uses the default scope: every Domain member and every activity except `PowerSequence`. A requested scope behaves as follows.
 
 - **Activities:** An empty activity list selects firmware upgrade, NVOS update, and NMX-C configuration. `PowerSequence` runs only when selected explicitly. Selected activities always run in firmware upgrade, NVOS update, power sequence, NMX-C configuration order.
-- **Devices:** When `machine_ids`, `switch_ids`, and `power_shelf_ids` are all empty, firmware and NVOS cover every declared compute and switch member in every member rack of the Domain. Otherwise they cover only the listed devices, which all belong to the rack the request was made through (`requested_rack_id`).
+- **Devices:** When `machine_ids`, `switch_ids`, and `power_shelf_ids` are all empty, firmware and NVOS cover every declared compute and switch member in every member rack of the Domain. Otherwise they cover only the listed devices, which all belong to the racks the request was made through (`requested_rack_ids`). Requests persisted with the earlier single `requested_rack_id` are read as one rack.
 - **Power shelves:** Firmware covers the power shelves of a member rack only when that rack also has a compute or switch target. A full scope includes every shelf in such a rack; a device scope includes only listed shelves.
 
 ### Maintenance sub-states
@@ -348,7 +348,7 @@ A complete `configFiles.nicoApiConfig` override takes precedence over this chart
 
 ## Rack Status Projection
 
-Component Manager firmware status reads (`GetComponentFirmwareStatus` and `GetComponentFirmwareDetails`) report each rack with its Domain's maintenance. For a rack that exactly one Domain declares positions in, the rack's reported state is the Domain's state, and its firmware and NVOS jobs are the Domain's jobs for that rack. The Domain's pending request is reported on a rack only when it applies to that rack: a full scope applies to every member rack, and a device scope only to its `requested_rack_id`. A rack in no Domain, or in several, reports no pending request.
+Component Manager firmware status reads (`GetComponentFirmwareStatus` and `GetComponentFirmwareDetails`) report each rack with its Domain's maintenance. For a rack that exactly one Domain declares positions in, the rack's reported state is the Domain's state, and its firmware and NVOS jobs are the Domain's jobs for that rack. The Domain's pending request is reported on a rack only when it applies to that rack: a full scope applies to every member rack, and a device scope only to its `requested_rack_ids`. A rack in no Domain, or in several, reports no pending request.
 
 ## Implementation
 

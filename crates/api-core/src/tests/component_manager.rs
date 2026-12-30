@@ -668,7 +668,7 @@ async fn set_domain_request(
     mut scope: model::rack::MaintenanceScope,
 ) -> Result<(), db::DatabaseError> {
     let mut domain = load_rack_domain(txn, rack_id).await?;
-    scope.requested_rack_id = Some(rack_id.clone());
+    scope.requested_rack_ids = vec![rack_id.clone()];
     domain.config.maintenance_requested = Some(scope);
     db::nvlink_domain::lifecycle::update_config(txn, &domain.domain.id, &domain.config).await
 }

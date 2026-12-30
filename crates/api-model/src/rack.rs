@@ -951,11 +951,35 @@ pub struct MaintenanceScope {
     /// this request's result from a leftover of the previous one.
     #[serde(default)]
     pub requested_at: Option<DateTime<Utc>>,
-    /// Rack the request was made through, stamped by the server on acceptance.
-    /// Selected devices always belong to it, so a scope that is not full-rack
-    /// applies only to this rack of its NVLink Domain.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requested_rack_id: Option<RackId>,
+    /// Racks the selected devices belong to, stamped by the server on
+    /// acceptance. A scope that is not full-rack applies only to these racks
+    /// of its NVLink Domain. Requests persisted with the earlier single
+    /// `requested_rack_id` key are read as one rack.
+    #[serde(
+        default,
+        alias = "requested_rack_id",
+        deserialize_with = "deserialize_requested_rack_ids",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub requested_rack_ids: Vec<RackId>,
+}
+
+fn deserialize_requested_rack_ids<'de, D>(deserializer: D) -> Result<Vec<RackId>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(RackId),
+        Many(Vec<RackId>),
+    }
+
+    Ok(match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(OneOrMany::One(rack_id)) => vec![rack_id],
+        Some(OneOrMany::Many(rack_ids)) => rack_ids,
+    })
 }
 
 impl MaintenanceScope {
@@ -966,10 +990,10 @@ impl MaintenanceScope {
     }
 
     /// Whether this request applies to `rack_id`: a full-rack request covers
-    /// every rack of the Domain, any other covers only the rack it was made
-    /// through.
+    /// every rack of the Domain, any other covers only the racks its devices
+    /// belong to.
     pub fn applies_to_rack(&self, rack_id: &RackId) -> bool {
-        self.is_full_rack() || self.requested_rack_id.as_ref() == Some(rack_id)
+        self.is_full_rack() || self.requested_rack_ids.contains(rack_id)
     }
 
     /// Selects an activity; PowerSequence requires explicit membership even
@@ -986,7 +1010,7 @@ impl MaintenanceScope {
     /// flight (`Busy`).
     ///
     /// This deliberately ignores [`Self::requested_at`] and
-    /// [`Self::requested_rack_id`]. They are stamped on acceptance, so the
+    /// [`Self::requested_rack_ids`]. They are stamped on acceptance, so the
     /// pending scope always carries them and an incoming scope never does;
     /// comparing them would make every resubmission look like a different
     /// request and turn an idempotent retry into a spurious `Busy`.
@@ -997,7 +1021,7 @@ impl MaintenanceScope {
             power_shelf_ids,
             activities,
             requested_at: _,
-            requested_rack_id: _,
+            requested_rack_ids: _,
             action_id: _,
         } = self;
         *machine_ids == other.machine_ids
@@ -1123,7 +1147,7 @@ mod tests {
                     .parse()
                     .unwrap(),
             ],
-            requested_rack_id: Some(rack_a.clone()),
+            requested_rack_ids: vec![rack_a.clone()],
             ..Default::default()
         };
         value_scenarios!(
@@ -1131,14 +1155,35 @@ mod tests {
             "a full-rack request covers every rack of the Domain" {
                 (MaintenanceScope::default(), &rack_b) => true,
             }
-            "a device request covers the rack it was made through" {
+            "a device request covers the racks of its devices" {
                 (gpu_on_a.clone(), &rack_a) => true,
             }
             "a device request does not cover the other racks" {
                 (gpu_on_a.clone(), &rack_b) => false,
             }
             "a device request without a requested rack covers none" {
-                (MaintenanceScope { requested_rack_id: None, ..gpu_on_a }, &rack_a) => false,
+                (MaintenanceScope { requested_rack_ids: vec![], ..gpu_on_a }, &rack_a) => false,
+            }
+        );
+    }
+
+    #[test]
+    fn maintenance_scope_reads_legacy_single_requested_rack() {
+        carbide_test_support::value_scenarios!(
+            run = |json: &str| {
+                serde_json::from_str::<MaintenanceScope>(json)
+                    .unwrap()
+                    .requested_rack_ids
+            };
+            "a request persisted before multi-rack requests names one rack" {
+                r#"{"requested_rack_id":"rack-a"}"# => vec![RackId::new("rack-a")],
+            }
+            "a multi-rack request names every rack" {
+                r#"{"requested_rack_ids":["rack-a","rack-b"]}"# =>
+                    vec![RackId::new("rack-a"), RackId::new("rack-b")],
+            }
+            "a full-rack request names none" {
+                "{}" => Vec::<RackId>::new(),
             }
         );
     }

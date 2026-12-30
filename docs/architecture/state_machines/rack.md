@@ -14,7 +14,7 @@ The maintenance request carries an optional **`MaintenanceScope`** that specifie
 | Machines only | `[id1, id2]` | *(empty)* | *(empty)* | Only the specified machines are reprovisioned and firmware-upgraded. Switch steps and power shelves are skipped. |
 | Mixed | `[id1]` | `[sid1]` | *(empty)* | Only the listed machines and switches are maintained; power shelves are skipped. |
 
-When no device IDs are specified (all three lists empty), the scope is **full**. Because maintenance runs on the Domain, a full request made through one rack of a multi-rack Domain maintains every member rack. Listed devices must belong to the rack named in the request, and a device-scoped request applies only to that rack (`requested_rack_id`).
+When no device IDs are specified (all three lists empty), the scope is **full**. Because maintenance runs on the Domain, a full request made through one rack of a multi-rack Domain maintains every member rack. Listed devices must belong to the rack named in the request, and a device-scoped request applies only to that rack (`requested_rack_ids`). Component Manager firmware updates (`UpdateComponentFirmware`) whose devices span several member racks of one Domain are submitted as one request covering those racks; devices in racks of different Domains are rejected together, and nothing is scheduled.
 
 Power shelves are not Domain members. Firmware covers the power shelves of a member rack only when that rack also has a compute or switch target, so a request that lists only power shelves updates none.
 
@@ -68,7 +68,7 @@ Caller ──▶ OnDemandRackMaintenance(rack_id, scope)
 1. The caller invokes the `OnDemandRackMaintenance` gRPC method with a `rack_id` and an optional scope. The handler rejects an unknown rack, invalid activities, malformed device IDs, and device IDs that do not belong to the rack.
 1. It locks the rack and resolves the single NVLink Domain that declares positions in it, then locks the Domain.
 1. If the Domain already holds the same request (same devices and activities), the call succeeds without change. A different pending request is rejected. Otherwise the Domain must be `Ready` or `Error`, and none of its member racks may be declared by another Domain.
-1. It stamps the scope with `requested_at` and `requested_rack_id`, writes it to the Domain's `maintenance_requested`, and clears the Domain's per-rack firmware jobs when firmware upgrade is selected. It clears the per-rack NVOS jobs when the scope covers switches and selects firmware upgrade or NVOS update. When a token must be stored, it also sets `maintenance_credentials_pending`.
+1. It stamps the scope with `requested_at` and `requested_rack_ids`, writes it to the Domain's `maintenance_requested`, and clears the Domain's per-rack firmware jobs when firmware upgrade is selected. It clears the per-rack NVOS jobs when the scope covers switches and selects firmware upgrade or NVOS update. When a token must be stored, it also sets `maintenance_credentials_pending`.
 1. After the transaction commits, it stores the access token for each member rack and then clears `maintenance_credentials_pending`.
 1. On the next iteration, the Domain's `Ready` or `Error` handler enters `Maintenance` at `FirmwareUpgrade(Start)`. Device requests carry the initiator `nvlink-domain-{id}`.
 1. After maintenance completes, the Domain returns to `Ready`. No validation runs.
@@ -143,19 +143,19 @@ The `UpdateComponentFirmware` gRPC endpoint provides a higher-level interface fo
 
 1. **Group by rack** — device targets are grouped by their rack.
 1. **Resolve the source** — for device targets, an empty `target_version` is replaced by the rack profile's `firmware_object`; this requires all targets to be in one rack. Otherwise `target_version` must be valid SOT JSON.
-1. **Build a maintenance request per rack** — each request carries the rack's device IDs (none for a `Racks` target, which requests full scope) and a `FirmwareUpgrade` activity carrying the SOT JSON as `firmware_version`. For switches, the NVOS component is requested as an `NvosUpdate` activity with the same JSON; the `FirmwareUpgrade` activity is omitted when NVOS is the only selected component.
-1. **Delegate** — calls `OnDemandRackMaintenance` for each rack, which writes the request to the rack's NVLink Domain.
-1. **Return results** — each device's `ComponentResult` reports whether its rack's request was scheduled.
+1. **Build the maintenance request** — device targets from every rack form one request listing each rack's device IDs; a `Racks` target builds one full-scope request per rack. Each request carries a `FirmwareUpgrade` activity carrying the SOT JSON as `firmware_version`. For switches, the NVOS component is requested as an `NvosUpdate` activity with the same JSON; the `FirmwareUpgrade` activity is omitted when NVOS is the only selected component.
+1. **Delegate** — device targets are written as one request to the NVLink Domain that owns all of their racks. Racks in different Domains are rejected together, and nothing is scheduled. Each rack of a `Racks` target is submitted as an `OnDemandRackMaintenance` call, so racks of one Domain resolve to the same full-scope request.
+1. **Return results** — each device's `ComponentResult` reports whether the request was scheduled.
 
 ```text
 ┌──────────────┐      ┌──────────────────────┐      ┌──────────────────────┐
-│ Caller       │─────▶│ UpdateComponent      │─────▶│ OnDemandRack         │
-│              │      │ Firmware (gRPC)      │      │ Maintenance (gRPC)   │
+│ Caller       │─────▶│ UpdateComponent      │─────▶│ Rack maintenance     │
+│              │      │ Firmware (gRPC)      │      │ request              │
 └──────────────┘      └──────────┬───────────┘      └──────────┬───────────┘
                                  │                             │
                       ┌──────────▼───────────┐      ┌──────────▼───────────┐
-                      │ Group devices by     │      │ Write request to the │
-                      │ rack_id              │      │ rack's NVLink Domain │
+                      │ Group devices by     │      │ Write one request to │
+                      │ rack_id              │      │ the racks' Domain    │
                       └──────────────────────┘      └──────────┬───────────┘
                                                                │
                                                     ┌──────────▼───────────┐
@@ -170,7 +170,7 @@ The `UpdateComponentFirmware` gRPC endpoint provides a higher-level interface fo
 
 1. The caller sends `UpdateComponentFirmware` with `ComputeTrays { machine_ids: [machine-001, machine-002] }` and the SOT JSON object encoded in `target_version`.
 1. Both machines are found in `rack_id = rack-42`.
-1. `OnDemandRackMaintenance` is called with `rack_id = rack-42`, `machine_ids = [machine-001, machine-002]`, and a `FirmwareUpgradeActivity` carrying that same JSON in `firmware_version`.
+1. One maintenance request is written to the Domain containing `rack-42` with `machine_ids = [machine-001, machine-002]` and a `FirmwareUpgrade` activity carrying that same JSON in `firmware_version`. Had the machines been in two member racks of that Domain, the same single request would list both racks.
 1. The Domain containing `rack-42` runs the firmware upgrade for those machines, using the supplied JSON rather than looking up a firmware record ID.
 
 ## Preconditions
