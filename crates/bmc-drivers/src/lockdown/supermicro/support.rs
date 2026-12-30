@@ -64,16 +64,17 @@ async fn sys_lockdown_control<B: Bmc>(cx: &OpCx<'_, B>) -> Result<SysLockdown<B>
 }
 
 /// Finds every control a lockdown change of `scope` writes, failing with
-/// `Unsupported` when one is missing; returns whether `SysLockdown` is on.
+/// `Unsupported` when one is missing; returns whether `SysLockdown` is on,
+/// `None` when it is unreported or outside `scope`.
 pub(super) async fn find_controls<B: Bmc>(
     cx: &OpCx<'_, B>,
     scope: LockdownScope,
     enabled: bool,
-) -> Result<bool, PlatformError> {
-    let switch_on = if sys_lockdown_scope(scope)? {
-        sys_lockdown_control(cx).await?.sys_lockdown_enabled() == Some(true)
+) -> Result<Option<bool>, PlatformError> {
+    let switch = if sys_lockdown_scope(scope)? {
+        sys_lockdown_control(cx).await?.sys_lockdown_enabled()
     } else {
-        false
+        None
     };
     if matches!(scope, LockdownScope::Host | LockdownScope::All) {
         if !cx.has_quirk(Quirk::SupermicroMgxC2) {
@@ -83,7 +84,7 @@ pub(super) async fn find_controls<B: Bmc>(
             cx.host_interfaces().await?;
         }
     }
-    Ok(switch_on)
+    Ok(switch)
 }
 
 pub(super) async fn set_sys_lockdown<B: Bmc>(
