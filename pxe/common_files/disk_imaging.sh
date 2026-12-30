@@ -1406,16 +1406,18 @@ function add_testing_user() {
 }
 
 function modify_grub_template() {
-	local consoles="console=tty0 console=$serial_port,115200" effective
+	local consoles="console=tty0 console=$serial_port,115200" effective grub_file
 
-	if [ ! -f "/mnt/etc/default/grub" ]; then
+	# Resolve symlinks inside the guest, not against the imager's own files.
+	grub_file="/mnt$(guest_realpath /etc/default/grub)" || return 1
+	if [ ! -f "$grub_file" ]; then
 		return 0
 	fi
 	# The template is a shell script, so append to it and let update-grub evaluate
 	# the image's settings first. "export" hides the line from tools that rewrite
 	# ^GRUB_CMDLINE_LINUX=, and a plain quoted value survives unanchored sed edits.
 	# Consoles go first: arguments after "--" go to init.
-	cat >> /mnt/etc/default/grub <<-EOF || return 1
+	cat >> "$grub_file" <<-EOF || return 1
 
 		# Added by NICo to select the serial console. Remove to manage it yourself.
 		nico_args=\$(printf ' %s' "\$GRUB_CMDLINE_LINUX" | sed -E 's/("[^"]*")|[[:space:]]console=[^[:space:]]*/\1/g') || exit 1
@@ -1423,9 +1425,12 @@ function modify_grub_template() {
 		GRUB_SERIAL_COMMAND="serial --speed=115200 --unit=$serial_port_num --word=8 --parity=no --stop=1"
 		GRUB_TERMINAL=serial
 	EOF
-	# Catch a template that cannot be sourced or that ends before setting nico_args.
+	# Catch a template that cannot be sourced or that ends before setting nico_args,
+	# or an Ubuntu grub.d file that replaces the arguments.
 	# No "sh -e": the template may read /boot, /proc or /sys, not mounted yet.
-	effective=$(chroot /mnt /bin/sh -c '. /etc/default/grub >&2; printf %s "${nico_args+$GRUB_CMDLINE_LINUX}"')
+	effective=$(chroot /mnt /bin/sh -c '. /etc/default/grub >&2
+		for f in /etc/default/grub.d/*.cfg; do [ ! -e "$f" ] || . "$f" >&2; done
+		printf %s "${nico_args+$GRUB_CMDLINE_LINUX}"')
 	if [[ "$effective " != "$consoles"[[:space:]]* ]]; then
 		echo "Guest /etc/default/grub does not apply the serial console settings" | tee "$log_output" >&2
 		return 1

@@ -1948,7 +1948,7 @@ echo "modify_grub_template: keeps the effective kernel arguments and replaces co
 	grub_root="$temp_dir/grub-root"
 	grub_file="$grub_root/etc/default/grub"
 	mkdir -p "$grub_root/etc/default"
-	grub_function=$(declare -f modify_grub_template)
+	grub_function=$(declare -f guest_realpath modify_grub_template)
 	eval "${grub_function//\/mnt/$grub_root}"
 	serial_port=ttyS0
 	serial_port_num=0
@@ -1985,6 +1985,32 @@ echo "modify_grub_template: keeps the effective kernel arguments and replaces co
 		printf '%b' "$template" >"$grub_file"
 		! modify_grub_template 2>/dev/null || fail "accepted [$template] without the NICo settings"
 	done
+	mkdir "$grub_file.d"
+	while IFS='|' read -r result drop_in; do
+		printf 'GRUB_CMDLINE_LINUX="quiet"\n' >"$grub_file"
+		printf '%s\n' "$drop_in" >"$grub_file.d/50-test.cfg"
+		status=accepted
+		modify_grub_template 2>/dev/null || status=rejected
+		assert_eq "grub.d file [$drop_in]" "$result" "$status"
+	done <<-'CASES'
+	accepted|GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=ttyS0" GRUB_TERMINAL=console
+	accepted|GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX iommu=pt"
+	rejected|GRUB_CMDLINE_LINUX="iommu=pt"
+	CASES
+	rm -r "$grub_file.d"
+	# An absolute link names a guest file. Outside the guest it does not exist.
+	printf 'GRUB_CMDLINE_LINUX="quiet"\n' >"$grub_root/etc/grub.real"
+	ln -sf /etc/grub.real "$grub_file"
+	(
+		chroot() { shift; "${@//\/etc\/default\/grub/$grub_root/etc/grub.real}"; }
+		serial_port=ttyS1
+		serial_port_num=1
+		modify_grub_template
+	) || fail "rejected a symlinked template"
+	assert_eq "symlinked template on ttyS1" \
+		"console=tty0 console=ttyS1,115200 quiet|serial --speed=115200 --unit=1 --word=8 --parity=no --stop=1|serial" \
+		"$(sh -c '. "$1"; printf "%s|%s|%s" "$GRUB_CMDLINE_LINUX" "$GRUB_SERIAL_COMMAND" "$GRUB_TERMINAL"' sh "$grub_root/etc/grub.real" | tr -s ' ')"
+	rm "$grub_file"
 	printf 'GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200 quiet"\n' >"$grub_file"
 	cat() { return 1; }
 	! modify_grub_template || fail "ignored a failed append"
