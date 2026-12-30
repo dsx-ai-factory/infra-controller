@@ -4,6 +4,7 @@
 package dao
 
 import (
+	"encoding/json"
 	"fmt"
 
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
@@ -23,6 +24,12 @@ func EventTo(event *eventrule.Event) (*dbmodel.Event, error) {
 		return nil, fmt.Errorf("encode effective policy: %w", err)
 	}
 
+	var payload *json.RawMessage
+	if len(event.Payload) > 0 {
+		captured := append(json.RawMessage(nil), event.Payload...)
+		payload = &captured
+	}
+
 	return &dbmodel.Event{
 		ID:              event.ID,
 		SourceName:      event.Key.SourceName,
@@ -34,6 +41,7 @@ func EventTo(event *eventrule.Event) (*dbmodel.Event, error) {
 		AppliedRuleID:   event.AppliedRuleID,
 		EffectivePolicy: policy,
 		Summary:         event.Summary,
+		Payload:         payload,
 		FirstObservedAt: cutil.GetPtrIfNotZero(event.FirstObservedAt),
 		Observations:    event.Observations,
 		CreatedAt:       event.CreatedAt,
@@ -67,6 +75,10 @@ func EventFrom(persisted *dbmodel.Event) (*eventrule.Event, error) {
 		Observations:    persisted.Observations,
 		CreatedAt:       timeFromPersistence(persisted.CreatedAt),
 		LastObservedAt:  timeFromPersistence(persisted.LastObservedAt),
+	}
+
+	if persisted.Payload != nil {
+		event.Payload = append(json.RawMessage(nil), (*persisted.Payload)...)
 	}
 
 	if persisted.RackID != nil {

@@ -4,6 +4,7 @@
 package eventrule
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,8 +31,12 @@ type HandlingExecution struct {
 
 // Handling is one application of an event rule and its associated work.
 type Handling struct {
-	AppliedRuleID   uuid.UUID
-	ID              uuid.UUID
+	AppliedRuleID uuid.UUID
+	ID            uuid.UUID
+	// Key retains collector identity independently of current inventory names.
+	Key EventKey
+	// Payload is the first accepted source snapshot, or nil when unavailable.
+	Payload         json.RawMessage
 	EventType       Type
 	EventSummary    string
 	FirstObservedAt time.Time

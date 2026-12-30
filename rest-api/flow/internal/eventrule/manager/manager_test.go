@@ -185,6 +185,7 @@ func TestManager_Update(t *testing.T) {
 		update              eventrule.RuleUpdate
 		unsupportedExecutor bool
 		legacyWindow        bool
+		legacySeverity      bool
 		wantErr             error
 	}{
 		{name: "enable", update: eventrule.RuleUpdate{Enabled: new(true)}},
@@ -199,6 +200,7 @@ func TestManager_Update(t *testing.T) {
 		{name: "enable requires runtime validation", unsupportedExecutor: true, update: eventrule.RuleUpdate{Enabled: new(true)}, wantErr: eventrule.ErrInvalidRuleInput},
 		{name: "description skips runtime validation", unsupportedExecutor: true, update: eventrule.RuleUpdate{Description: new("updated description")}},
 		{name: "enable preserves stored partial window", legacyWindow: true, update: eventrule.RuleUpdate{Enabled: new(true)}},
+		{name: "enable preserves stored unmatched severity", legacySeverity: true, update: eventrule.RuleUpdate{Enabled: new(true)}},
 		{name: "disable preserves stored partial window", legacyWindow: true, initialEnabled: true, update: eventrule.RuleUpdate{Enabled: new(false)}},
 		{name: "description preserves stored partial window", legacyWindow: true, update: eventrule.RuleUpdate{Description: new("updated description")}},
 	} {
@@ -218,6 +220,9 @@ func TestManager_Update(t *testing.T) {
 					Operation:      &operations.FirmwareControlTaskInfo{Operation: operations.FirmwareOperationUpgrade, StartTime: 123},
 					TargetStrategy: eventrule.TargetStrategyRack, ConflictStrategy: eventrule.ConflictStrategyQueue,
 				}}
+			}
+			if test.legacySeverity {
+				action.Condition.Severities = []eventrule.Severity{eventrule.SeverityWarning}
 			}
 			rule, err := config.Store.Create(t.Context(), &eventrule.Rule{
 				ID: uuid.New(), Origin: eventrule.RuleOriginPersisted, Name: "test rule", Description: description,
@@ -825,6 +830,9 @@ func TestManager_Create(t *testing.T) {
 		description    string
 		invalidActions bool
 		partialWindow  bool
+		severities     []eventrule.Severity
+		eventType      eventrule.Type
+		wantErr        string
 		bad            bool
 		strategy       eventrule.TargetStrategy
 	}{
@@ -833,7 +841,9 @@ func TestManager_Create(t *testing.T) {
 		{name: "Component strategy is supported for new policies", enabled: true, strategy: eventrule.TargetStrategyComponent},
 		{name: "invalid enabled policy persists nothing", enabled: true, invalidActions: true, bad: true},
 		{name: "NUL description persists nothing", description: "A \x00", bad: true},
-		{name: "partial firmware window persists nothing", enabled: true, partialWindow: true, bad: true},
+		{name: "partial firmware window persists nothing", enabled: true, partialWindow: true, bad: true, wantErr: "actions[1] firmware control: start time and end time must be supplied together"},
+		{name: "impossible severity persists nothing even when disabled", severities: []eventrule.Severity{eventrule.SeverityWarning}, bad: true, wantErr: `actions[0] condition.severities[0]: severity "warning" cannot match event type "hardware.leak.detected"; expected "critical"`},
+		{name: "unsupported event type is rejected before validator dispatch", eventType: "unsupported.event", bad: true, wantErr: `unsupported event type "unsupported.event"`},
 		{name: "description above REST limit persists unchanged", enabled: true, description: strings.Repeat("d", flowvalidation.MaxEventRuleDescriptionBytes+1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -843,6 +853,10 @@ func TestManager_Create(t *testing.T) {
 			input := testRuleCreate(leakage.TypeHardwareLeakDetected, "Initial state")
 			input.Enabled = tc.enabled
 			input.Metadata.Description = tc.description
+			input.Policy.Actions[0].Condition.Severities = tc.severities
+			if tc.eventType != "" {
+				input.EventType = tc.eventType
+			}
 			if tc.strategy != "" {
 				input.Policy.Actions = []eventrule.Action{{Name: "shutdown", Spec: &eventrule.SubmitTask{
 					Operation:        &operations.PowerControlTaskInfo{Operation: operations.PowerOperationForcePowerOff},
@@ -862,11 +876,15 @@ func TestManager_Create(t *testing.T) {
 			rule, err := manager.Create(t.Context(), input)
 			if tc.bad {
 				require.ErrorIs(t, err, eventrule.ErrInvalidRuleInput)
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+				}
 				require.Nil(t, rule)
 				page, listErr := config.Store.List(t.Context(), eventrule.RuleListRequest{Limit: 10})
 				require.NoError(t, listErr)
 				require.Zero(t, page.Total)
 				input.Metadata.Description = "corrected description"
+				input.EventType = leakage.TypeHardwareLeakDetected
 				input.Policy = testRuleCreate(input.EventType, input.Metadata.Name).Policy
 				retried, retryErr := manager.Create(t.Context(), input)
 				require.NoError(t, retryErr)

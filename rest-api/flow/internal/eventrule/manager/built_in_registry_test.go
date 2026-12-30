@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestBuiltInRegistryRejectsInvalidAndDuplicateRules(t *testing.T) {
+func TestBuiltInRegistry_addRule(t *testing.T) {
 	valid := testRule(uuid.New(), "test.event")
 	duplicateID := testRule(valid.ID, "other.event")
 	duplicateType := testRule(uuid.New(), valid.EventType)
@@ -26,6 +26,7 @@ func TestBuiltInRegistryRejectsInvalidAndDuplicateRules(t *testing.T) {
 		rules   []*eventrule.Rule
 		wantErr string
 	}{
+		"nil rule":             {rules: []*eventrule.Rule{nil}, wantErr: "event rule is nil"},
 		"invalid origin":       {rules: []*eventrule.Rule{persisted}, wantErr: "origin must be"},
 		"invalid policy":       {rules: []*eventrule.Rule{invalid}, wantErr: "actions are required"},
 		"duplicate id":         {rules: []*eventrule.Rule{valid, duplicateID}, wantErr: "duplicate id"},
@@ -36,6 +37,48 @@ func TestBuiltInRegistryRejectsInvalidAndDuplicateRules(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, err := testBuiltInRegistry(test.rules...)
 			require.ErrorContains(t, err, test.wantErr)
+		})
+	}
+
+	t.Run("missing action validator", func(t *testing.T) {
+		registry, err := testBuiltInRegistry()
+		require.NoError(t, err)
+		err = registry.addRule(valid, nil)
+		require.ErrorContains(t, err, "action validator is required")
+		require.False(t, registry.supportsEventType(valid.EventType))
+	})
+}
+
+func TestBuiltInRegistry_validateAction(t *testing.T) {
+	registry, err := testBuiltInRegistry()
+	require.NoError(t, err)
+	firstError := errors.New("first event requires a shutdown action")
+	secondError := errors.New("second event rejects this action")
+	err = registry.addRule(testRule(uuid.New(), "first.event"), func(action eventrule.Action) error {
+		if action.Name != "shutdown" {
+			return firstError
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	err = registry.addRule(testRule(uuid.New(), "second.event"), func(eventrule.Action) error {
+		return secondError
+	})
+	require.NoError(t, err)
+
+	for _, test := range []struct {
+		name      string
+		eventType eventrule.Type
+		action    eventrule.Action
+		wantErr   error
+	}{
+		{name: "accepts matching action", eventType: "first.event", action: eventrule.Action{Name: "shutdown"}},
+		{name: "passes fields beyond conditions", eventType: "first.event", action: eventrule.Action{Name: "record"}, wantErr: firstError},
+		{name: "dispatches by event type", eventType: "second.event", action: eventrule.Action{Name: "shutdown"}, wantErr: secondError},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := registry.validateAction(test.eventType, test.action)
+			require.ErrorIs(t, err, test.wantErr)
 		})
 	}
 }
@@ -125,12 +168,14 @@ func TestBuiltInRegistry_List(t *testing.T) {
 
 func testBuiltInRegistry(rules ...*eventrule.Rule) (*builtInRegistry, error) {
 	registry := &builtInRegistry{
-		byID:        make(map[uuid.UUID]eventrule.Rule, len(rules)),
-		byEventType: make(map[eventrule.Type]uuid.UUID, len(rules)),
+		byID:             make(map[uuid.UUID]eventrule.Rule, len(rules)),
+		byEventType:      make(map[eventrule.Type]uuid.UUID, len(rules)),
+		actionValidators: make(map[eventrule.Type]func(eventrule.Action) error, len(rules)),
 	}
 
 	for _, rule := range rules {
-		if err := registry.addRule(rule); err != nil {
+		err := registry.addRule(rule, func(eventrule.Action) error { return nil })
+		if err != nil {
 			return nil, err
 		}
 	}

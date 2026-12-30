@@ -3116,6 +3116,17 @@ message EventHandling {
     string message = 12;
     // Original event-policy UUID; independent of Task operation-rule UUIDs.
     UUID applied_rule_id = 13;
+    // Stable collector name captured with the source event. Together with
+    // source_key, identifies the event across repeated observations.
+    string source_name = 14;
+    // Opaque collector-provided event key, scoped by source_name.
+    string source_key = 15;
+    // Source-owned public payload captured when the event was first accepted,
+    // encoded as JSON text. Duplicate observations never
+    // replace it. Absent for events without a captured payload, including
+    // records created before payload persistence was introduced. The schema is
+    // defined by the event type and source; this is not a live source lookup.
+    optional string payload_json = 16;
 }
 
 message ListEventHandlingsResponse {

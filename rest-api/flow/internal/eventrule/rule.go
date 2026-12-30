@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	flowvalidation "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/validation"
 	"github.com/google/uuid"
 )
@@ -100,8 +99,8 @@ type RuleCreate struct {
 	Policy    Policy
 }
 
-// Validate checks new policy definitions. Stored rules use Rule.Validate so
-// legacy firmware windows remain readable and mutable fields can still change.
+// Validate checks the structure of a new rule. The manager validates
+// event-specific action semantics and operation submission requirements.
 func (c RuleCreate) Validate() error {
 	err := flowvalidation.ValidateText(c.Metadata.Description)
 	if err != nil {
@@ -118,34 +117,7 @@ func (c RuleCreate) Validate() error {
 		return fmt.Errorf("actions are required")
 	}
 
-	err = c.Policy.Validate()
-	if err != nil {
-		return err
-	}
-	// Enforce complete windows only for new definitions, not when decoding
-	// existing policies or capturing their actions in handling snapshots.
-	for i, action := range c.Policy.Actions {
-		submit, ok := action.Spec.(*SubmitTask)
-		if !ok {
-			continue
-		}
-		firmware, ok := submit.Operation.(*operations.FirmwareControlTaskInfo)
-		if !ok {
-			continue
-		}
-		var start, end *time.Time
-		if firmware.StartTime != 0 {
-			start = new(time.Unix(firmware.StartTime, 0))
-		}
-		if firmware.EndTime != 0 {
-			end = new(time.Unix(firmware.EndTime, 0))
-		}
-		err = flowvalidation.ValidateUnixSecondTimeWindow(start, end)
-		if err != nil {
-			return fmt.Errorf("actions[%d] firmware control: %w", i, err)
-		}
-	}
-	return nil
+	return c.Policy.Validate()
 }
 
 // Validate checks rule metadata.

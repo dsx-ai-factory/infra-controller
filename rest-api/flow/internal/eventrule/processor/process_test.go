@@ -45,7 +45,7 @@ func TestProcessorProcessPersistsAtomicPlan(t *testing.T) {
 
 	envelope := runtimeEnvelope(rackID)
 	envelope.Severity = eventrule.SeverityInfo
-	envelope.Payload = []byte(`{"secret":"must-not-be-persisted"}`)
+	envelope.Payload = []byte(`{"context":"captured source data"}`)
 
 	require.NoError(t, processor.Process(context.Background(), envelope))
 
@@ -53,6 +53,7 @@ func TestProcessorProcessPersistsAtomicPlan(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, events, 1)
 	require.Equal(t, envelope.Key, events[0].Key)
+	require.JSONEq(t, string(envelope.Payload), string(events[0].Payload))
 	require.Equal(t, eventrule.ResourceIdentity{Kind: eventrule.ResourceKindRack, ID: rackID}, events[0].Resource)
 	require.Equal(t, rule.ID, events[0].AppliedRuleID)
 	require.Equal(t, rackID, events[0].RackID)

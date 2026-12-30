@@ -17,13 +17,17 @@ import (
 // context to implement the shared store interfaces, although this in-memory
 // implementation does not use it; persisted stores need it for their I/O.
 type builtInRegistry struct {
-	byID        map[uuid.UUID]eventrule.Rule
-	byEventType map[eventrule.Type]uuid.UUID
+	byID             map[uuid.UUID]eventrule.Rule
+	byEventType      map[eventrule.Type]uuid.UUID
+	actionValidators map[eventrule.Type]func(eventrule.Action) error
 }
 
-func (r *builtInRegistry) addRule(rule *eventrule.Rule) error {
+func (r *builtInRegistry) addRule(rule *eventrule.Rule, validateAction func(eventrule.Action) error) error {
 	if rule == nil {
 		return fmt.Errorf("register built-in rule: event rule is nil")
+	}
+	if validateAction == nil {
+		return fmt.Errorf("register built-in rule %s: action validator is required", rule.ID)
 	}
 
 	if rule.Origin != eventrule.RuleOriginBuiltIn {
@@ -44,8 +48,15 @@ func (r *builtInRegistry) addRule(rule *eventrule.Rule) error {
 
 	r.byID[rule.ID] = rule.Clone()
 	r.byEventType[rule.EventType] = rule.ID
+	r.actionValidators[rule.EventType] = validateAction
 
 	return nil
+}
+
+// validateAction dispatches event-specific checks for a registered event type.
+// The manager verifies support before validating policy semantics.
+func (r *builtInRegistry) validateAction(eventType eventrule.Type, action eventrule.Action) error {
+	return r.actionValidators[eventType](action)
 }
 
 // GetByID returns a built-in rule by stable UUID.

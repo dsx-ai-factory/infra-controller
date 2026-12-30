@@ -160,8 +160,9 @@ func TestPostgresStore_ListEventHandlings(t *testing.T) {
 		deferredExecutionID, deferredEventID, shutdownPolicy.Actions[0].Name, handledAt, handledAt, retryAt)
 	require.NoError(t, err)
 
+	capturedPayload := json.RawMessage(`{"value":42}`)
 	detectedAt := handledAt.Add(-time.Minute)
-	_, err = session.DB.ExecContext(ctx, "UPDATE events SET first_observed_at = ? WHERE id = ?", detectedAt, latestEventID)
+	_, err = session.DB.ExecContext(ctx, "UPDATE events SET first_observed_at = ?, payload = ? WHERE id = ?", detectedAt, string(capturedPayload), latestEventID)
 	require.NoError(t, err)
 	store := NewPostgres(session)
 	latestTime := handledAt.Add(time.Minute)
@@ -391,6 +392,12 @@ func TestPostgresStore_ListEventHandlings(t *testing.T) {
 				return
 			}
 			require.Len(t, got, 1)
+			test.want.Key = eventrule.EventKey{SourceName: "test", SourceKey: test.want.ID.String()}
+			if test.want.ID == latestEventID {
+				require.JSONEq(t, string(capturedPayload), string(got[0].Payload))
+				// JSONB can normalize object formatting without changing its contents.
+				test.want.Payload = got[0].Payload
+			}
 			require.Equal(t, test.want, got[0])
 		})
 	}

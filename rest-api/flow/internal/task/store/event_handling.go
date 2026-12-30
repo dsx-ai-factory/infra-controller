@@ -24,6 +24,9 @@ type eventHandlingRow struct {
 	ID              uuid.UUID              `bun:"id"`
 	EventType       eventrule.Type         `bun:"event_type"`
 	EventSummary    string                 `bun:"summary"`
+	SourceName      string                 `bun:"source_name"`
+	SourceKey       string                 `bun:"source_key"`
+	Payload         *json.RawMessage       `bun:"payload"`
 	FirstObservedAt *time.Time             `bun:"first_observed_at"`
 	EffectivePolicy json.RawMessage        `bun:"effective_policy"`
 	ResourceID      string                 `bun:"resource_id"`
@@ -65,6 +68,7 @@ func (s *PostgresStore) ListEventHandlings(ctx context.Context, filter eventrule
 			ColumnExpr("e.event_type").
 			ColumnExpr("e.applied_rule_id").
 			ColumnExpr("e.summary").
+			ColumnExpr("e.source_name, e.source_key, e.payload").
 			ColumnExpr("e.first_observed_at").
 			ColumnExpr("e.effective_policy").
 			ColumnExpr("COALESCE(c.external_id, r.external_id, '') AS resource_id").
@@ -100,6 +104,7 @@ func (s *PostgresStore) ListEventHandlings(ctx context.Context, filter eventrule
 				AppliedRuleID: row.AppliedRuleID,
 				EventType:     row.EventType,
 				EventSummary:  row.EventSummary,
+				Key:           eventrule.EventKey{SourceName: row.SourceName, SourceKey: row.SourceKey},
 				AppliedPolicy: policy,
 				ResourceID:    row.ResourceID,
 				ResourceType:  row.ResourceType,
@@ -107,6 +112,9 @@ func (s *PostgresStore) ListEventHandlings(ctx context.Context, filter eventrule
 				Tasks:         make([]eventrule.HandlingTask, 0),
 				HandledAt:     row.HandledAt.UTC(),
 			})
+			if row.Payload != nil {
+				handlings[len(handlings)-1].Payload = *row.Payload
+			}
 			if row.FirstObservedAt != nil {
 				handlings[len(handlings)-1].FirstObservedAt = row.FirstObservedAt.UTC()
 			}

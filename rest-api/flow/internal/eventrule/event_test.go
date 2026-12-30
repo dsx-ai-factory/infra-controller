@@ -15,17 +15,31 @@ import (
 )
 
 func TestNewEvent(t *testing.T) {
-	now := time.Date(2026, 8, 21, 12, 0, 0, 0, time.UTC)
-	definition := validEventDefinition()
-
-	event, err := NewEvent(definition, now)
-
-	require.NoError(t, err)
-	require.NotEqual(t, uuid.Nil, event.ID)
-	require.Equal(t, 1, event.Observations)
-	require.Equal(t, now, event.CreatedAt)
-	require.Equal(t, now, event.LastObservedAt)
-	require.NoError(t, event.Validate())
+	for _, test := range []struct {
+		name    string
+		payload json.RawMessage
+	}{
+		{name: "without payload"},
+		{name: "captured payload", payload: json.RawMessage(`{"value":42}`)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Date(2026, 8, 21, 12, 0, 0, 0, time.UTC)
+			definition := validEventDefinition()
+			definition.Payload = test.payload
+			event, err := NewEvent(definition, now)
+			require.NoError(t, err)
+			require.NotEqual(t, uuid.Nil, event.ID)
+			require.Equal(t, 1, event.Observations)
+			require.Equal(t, now, event.CreatedAt)
+			require.Equal(t, now, event.LastObservedAt)
+			require.Equal(t, definition.Payload, event.Payload)
+			require.NoError(t, event.Validate())
+			if len(definition.Payload) > 0 {
+				definition.Payload[2] = 'x'
+				require.NotEqual(t, definition.Payload, event.Payload, "the stored snapshot owns its payload bytes")
+			}
+		})
+	}
 }
 
 func TestEventValidateDefinition(t *testing.T) {
@@ -44,6 +58,10 @@ func TestEventValidateDefinition(t *testing.T) {
 		"missing applied rule": {
 			mutate:  func(event *Event) { event.AppliedRuleID = uuid.Nil },
 			wantErr: "applied event rule id is required",
+		},
+		"invalid payload at persistence boundary": {
+			mutate:  func(event *Event) { event.Payload = json.RawMessage(`{`) },
+			wantErr: "payload must be valid JSON",
 		},
 		"empty summary": {
 			mutate:  func(event *Event) { event.Summary = "" },
@@ -141,49 +159,29 @@ func TestEventKey_Validate(t *testing.T) {
 	}
 }
 
-func TestEnvelopeValidatePayload(t *testing.T) {
-	tests := map[string]struct {
+func TestEnvelope_Validate(t *testing.T) {
+	for _, test := range []struct {
+		name    string
 		payload json.RawMessage
 		wantErr string
 	}{
-		"valid payload": {
-			payload: json.RawMessage(`{"value":42}`),
-		},
-		"invalid payload": {
-			payload: json.RawMessage(`{"value":`),
-			wantErr: "payload must be valid JSON",
-		},
-	}
-
-	for name, test := range tests {
-		t.Run(name, func(t *testing.T) {
-			envelope := Envelope{
-				Key:      EventKey{SourceName: "test", SourceKey: "event-1"},
-				Type:     "test.event",
-				Resource: Resource{Kind: ResourceKindRack},
-				Payload:  test.payload,
-			}
-
+		{name: "absent payload and unspecified severity"},
+		{name: "object payload", payload: json.RawMessage(` {"value":42} `)},
+		{name: "JSON null", payload: json.RawMessage(` null `)},
+		{name: "invalid JSON", payload: json.RawMessage(`{"value":`), wantErr: "payload must be valid JSON"},
+		{name: "array payload", payload: json.RawMessage(`[]`)},
+		{name: "scalar payload", payload: json.RawMessage(`42`)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			envelope := Envelope{Key: EventKey{SourceName: "test", SourceKey: "event-1"}, Type: "test.event", Resource: Resource{Kind: ResourceKindRack}, Payload: test.payload}
 			err := envelope.Validate()
-
 			if test.wantErr != "" {
 				require.ErrorContains(t, err, test.wantErr)
-			} else {
-				require.NoError(t, err)
+				return
 			}
+			require.NoError(t, err)
 		})
 	}
-}
-
-func TestEnvelopeAllowsUnspecifiedSeverity(t *testing.T) {
-	envelope := Envelope{
-		Key:      EventKey{SourceName: "test", SourceKey: "event-1"},
-		Type:     "test.event",
-		Severity: SeverityUnspecified,
-		Resource: Resource{Kind: ResourceKindRack},
-	}
-
-	require.NoError(t, envelope.Validate())
 }
 
 func TestEnvelope_Clone(t *testing.T) {

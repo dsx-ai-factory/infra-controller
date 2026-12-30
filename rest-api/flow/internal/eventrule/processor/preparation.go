@@ -76,6 +76,7 @@ func (p *Processor) prepare(
 		RackID:          resource.RackID,
 		AppliedRuleID:   rule.ID,
 		FirstObservedAt: envelope.ObservedAt,
+		Payload:         envelope.Payload,
 		EffectivePolicy: eventrule.Policy{
 			Actions: applicable,
 		},
