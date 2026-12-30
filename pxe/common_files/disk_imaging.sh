@@ -1431,7 +1431,9 @@ function modify_grub_template() {
 	effective=$(chroot /mnt /bin/sh -c '. /etc/default/grub >&2
 		for f in /etc/default/grub.d/*.cfg; do [ ! -e "$f" ] || . "$f" >&2; done
 		printf %s "${nico_args+$GRUB_CMDLINE_LINUX}"')
-	if [[ "$effective " != "$consoles"[[:space:]]* ]]; then
+	# A grub.d file may add arguments first, but after "--" they go to init.
+	effective=" $effective "
+	if [[ "${effective%%[[:space:]]--[[:space:]]*} " != *[[:space:]]"$consoles"[[:space:]]* ]]; then
 		echo "Guest /etc/default/grub does not apply the serial console settings" | tee "$log_output" >&2
 		return 1
 	fi

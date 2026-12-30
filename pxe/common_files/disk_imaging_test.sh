@@ -1995,7 +1995,9 @@ echo "modify_grub_template: keeps the effective kernel arguments and replaces co
 	done <<-'CASES'
 	accepted|GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=ttyS0" GRUB_TERMINAL=console
 	accepted|GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX iommu=pt"
+	accepted|GRUB_CMDLINE_LINUX="audit=1 $GRUB_CMDLINE_LINUX -- debug"
 	rejected|GRUB_CMDLINE_LINUX="iommu=pt"
+	rejected|GRUB_CMDLINE_LINUX="audit=1 -- $GRUB_CMDLINE_LINUX"
 	CASES
 	rm -r "$grub_file.d"
 	# An absolute link names a guest file. Outside the guest it does not exist.
