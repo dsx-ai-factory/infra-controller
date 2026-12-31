@@ -76,10 +76,31 @@ impl TestTpm {
         self.tpm.begin_attestation("firmware", pcr_count).unwrap()
     }
 
-    /// Produce a valid starting point for quote verification and rejection tests.
+    /// Sign a quote with the nonce derived from its activated credential.
     #[cfg(feature = "linux-build")]
     pub fn signed_quote(&self, pcr_count: u8) -> TestQuote {
+        self.with_signed_quote(pcr_count, |quote, _| quote)
+    }
+
+    /// Sign a challenge-bound quote and a quote using the legacy qualification
+    /// with the same activated credential and AK.
+    #[cfg(feature = "linux-build")]
+    pub fn signed_quote_with_legacy_nonce(&self, pcr_count: u8) -> (TestQuote, tpm_mock::Quote) {
+        self.with_signed_quote(pcr_count, |quote, activated| {
+            // Scout used this fixed qualification before deriving a nonce from the credential.
+            let legacy_quote = activated.quote(&[0xff; 16]).unwrap();
+            (quote, legacy_quote)
+        })
+    }
+
+    #[cfg(feature = "linux-build")]
+    fn with_signed_quote<T>(
+        &self,
+        pcr_count: u8,
+        finish: impl FnOnce(TestQuote, &mut tpm_mock::ActivatedAttestation<'_>) -> T,
+    ) -> T {
         use model::hardware_info::TpmEkCertificate;
+        use sha2::{Digest, Sha256};
 
         use crate::attestation::linux_build::do_compare_pub_key_against_cert;
 
@@ -98,11 +119,15 @@ impl TestTpm {
         let ak_pub = attestation.ak_public().to_vec();
         let mut activated = attestation.activate(&blob, &seed).unwrap();
         assert_eq!(activated.credential(), &secret);
-        TestQuote {
+        // Derive the nonce independently so a change to Core's quote_nonce cannot
+        // silently change both sides of the verification tests.
+        let nonce = Sha256::digest(activated.credential());
+        let signed_quote = TestQuote {
             ak_pub,
             credential: activated.credential().to_vec(),
-            quote: activated.quote(b"test quote").unwrap(),
-        }
+            quote: activated.quote(&nonce).unwrap(),
+        };
+        finish(signed_quote, &mut activated)
     }
 }
 

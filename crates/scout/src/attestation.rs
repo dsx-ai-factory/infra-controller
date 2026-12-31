@@ -21,6 +21,7 @@ use std::str::FromStr;
 use std::vec::Vec;
 
 use ::rpc::machine_discovery::TpmDescription;
+use ::rpc::measured_boot::quote_nonce;
 use ::rpc::{forge as rpc, machine_discovery as rpc_md};
 use carbide_uuid::machine::MachineId;
 use tss_esapi::abstraction::{ak, ek};
@@ -95,7 +96,6 @@ pub(super) fn activate_credential(
     ek_handle: &KeyHandle,
     ak_handle: &KeyHandle,
 ) -> Result<Digest, Box<dyn std::error::Error>> {
-    // use activate credential to obtain the credential (nonce)
     let cred_blob = IdObject::try_from(cred_blob_serialized)?;
     let encr_secret = EncryptedSecret::try_from(encr_secret_serialized)?;
 
@@ -220,6 +220,7 @@ fn probe_sample_pcr_value(
 pub(super) fn get_pcr_quote(
     ctx: &mut Context,
     ak_handle: &KeyHandle,
+    credential: &Digest,
 ) -> Result<(Attest, Signature, Vec<Digest>), Box<dyn std::error::Error>> {
     // it used to be that PCR values would only be in SHA256, this can now
     // be in SHA384 also. We figure out which ones those are by probing them.
@@ -268,21 +269,19 @@ pub(super) fn get_pcr_quote(
         )
         .build()?;
 
-    // this apparently means "no qualifying data" - whatever that is ...
-    let qualifying_data = vec![0xff; 16];
+    let qualifying_data = Data::try_from(quote_nonce(credential.value()).to_vec())?;
 
     ctx.set_sessions((ak_auth_session_option, None, None));
     // get the quote and the signature
     let (attest, signature) = ctx.quote(
         *ak_handle,
-        Data::try_from(qualifying_data)?,
+        qualifying_data,
         SignatureScheme::RsaPss {
             hash_scheme: HashScheme::new(HashingAlgorithm::Sha256),
         },
         selection_list.clone(),
     )?;
 
-    tracing::debug!(?attest, "Obtained attestation");
     tracing::debug!(?signature, "Obtained signature");
 
     //verify_signature(ctx, &attest, &signature, &ak_handle);

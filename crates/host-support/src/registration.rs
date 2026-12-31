@@ -177,13 +177,8 @@ impl<'a, 'c> RegistrationClient<'a, 'c> {
         // Create a new connection off of the CarbideTlsClient.
         let mut connection = self.connect("attest_quote").await?;
 
-        // Create a new request with the provided AttestQuoteRequest.
-        let request = tonic::Request::new(quote.clone());
-        tracing::debug!(?request, "attest_quote request");
-
-        // And now attempt to send the request.
         Ok(connection
-            .attest_quote(request)
+            .attest_quote(tonic::Request::new(quote.clone()))
             .await
             .inspect_err(|err| tracing::error!(error = %err, "Error attempting to attest_quote"))?
             .into_inner())

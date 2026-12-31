@@ -147,12 +147,7 @@ async fn check_certificate_decision(
     let id = create_quote_machine(&mut txn).await?;
     let request = store_quote(&mut txn, id, TEST_TPM.signed_quote(PCR_COUNT)).await?;
     if approve_report {
-        let values = [PcrRegisterValue {
-            pcr_register: 0,
-            sha_any: HEXLOWER.encode(&request.pcr_values[0]),
-        }];
-        let report = db::measured_boot::report::new(&mut txn, id, &values).await?;
-        db::measured_boot::report::create_active_bundle(&mut txn, &report, &None).await?;
+        approve_quote_pcr0(&mut txn, id, &request.pcr_values[0]).await?;
     }
     txn.commit().await?;
 
@@ -164,6 +159,20 @@ async fn check_certificate_decision(
     let expect_certificate = !attestation_enabled || approve_report;
     assert_eq!(response.success, expect_certificate);
     assert_eq!(response.machine_certificate.is_some(), expect_certificate);
+    Ok(())
+}
+
+async fn approve_quote_pcr0(
+    txn: &mut db::Transaction<'_>,
+    id: MachineId,
+    pcr0: &[u8],
+) -> eyre::Result<()> {
+    let values = [PcrRegisterValue {
+        pcr_register: 0,
+        sha_any: HEXLOWER.encode(pcr0),
+    }];
+    let report = db::measured_boot::report::new(txn, id, &values).await?;
+    db::measured_boot::report::create_active_bundle(txn, &report, &None).await?;
     Ok(())
 }
 
@@ -224,6 +233,91 @@ async fn store_quote(
         machine_id: Some(id),
         event_log: None,
     })
+}
+
+#[sqlx_test]
+async fn quote_nonce_binds_the_single_use_challenge(pool: PgPool) -> eyre::Result<()> {
+    let env = attestation_env(pool, true).await;
+    let (test_quote, legacy_quote) = TEST_TPM.signed_quote_with_legacy_nonce(PCR_COUNT);
+    let mut other_credential = test_quote.credential.clone();
+    other_credential[0] ^= 1;
+
+    let mut setup = env.db_txn().await;
+    let id = create_quote_machine(&mut setup).await?;
+    // Both challenges use the same AK, so signature verification succeeds with either one.
+    secret_ak_pub::insert(setup.as_mut(), &other_credential, &test_quote.ak_pub).await?;
+    let request = store_quote(&mut setup, id, test_quote).await?;
+    approve_quote_pcr0(&mut setup, id, &request.pcr_values[0]).await?;
+    setup.commit().await?;
+
+    let legacy_request = AttestQuoteRequest {
+        attestation: legacy_quote.message.into(),
+        signature: legacy_quote.signature.into(),
+        credential: request.credential.clone(),
+        pcr_values: legacy_quote.pcrs.into_iter().map(Vec::from).collect(),
+        machine_id: Some(id),
+        event_log: None,
+    };
+    let request_for_other_challenge = AttestQuoteRequest {
+        credential: other_credential.clone(),
+        ..request.clone()
+    };
+    for (scenario, quote) in [
+        ("legacy nonce", legacy_request),
+        ("nonce for another challenge", request_for_other_challenge),
+    ] {
+        let error = env
+            .api()
+            .attest_quote(Request::new(quote))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Internal, "{scenario}");
+        assert_eq!(
+            error.message(),
+            "attest quote error: TPM quote nonce does not match the attestation challenge",
+            "{scenario}"
+        );
+    }
+
+    let mut observer = env.db_txn().await;
+    assert_eq!(
+        db::measured_boot::report::get_all_for_machine_id(&mut observer, id)
+            .await?
+            .len(),
+        1,
+        "only the seeded PCR0 report should exist"
+    );
+    assert!(
+        secret_ak_pub::get_by_secret(&mut observer, &other_credential)
+            .await?
+            .is_some()
+    );
+    observer.rollback().await?;
+
+    let response = env
+        .api()
+        .attest_quote(Request::new(request.clone()))
+        .await?
+        .into_inner();
+    assert!(response.success);
+    assert!(response.machine_certificate.is_some());
+    assert_quote_failure(
+        &env,
+        request,
+        "no attestation key found for the provided credential",
+    )
+    .await;
+
+    let mut observer = env.db_txn().await;
+    assert_eq!(
+        db::measured_boot::report::get_all_for_machine_id(&mut observer, id)
+            .await?
+            .len(),
+        2,
+        "the seeded report and one full quote report should exist"
+    );
+    observer.rollback().await?;
+    Ok(())
 }
 
 #[sqlx_test]

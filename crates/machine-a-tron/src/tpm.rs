@@ -21,6 +21,7 @@ use carbide_uuid::machine::MachineId;
 use eyre::Result;
 use rpc::forge::{AttestKeyBindChallenge, AttestQuoteRequest};
 use rpc::machine_discovery::{AttestKeyInfo, TpmDescription};
+use rpc::measured_boot::quote_nonce;
 use serde::{Deserialize, Serialize};
 use tpm_mock::{AttestationContext, CertificateDer, LabCa, PrivatePkcs8KeyDer, Tpm};
 use zeroize::ZeroizeOnDrop;
@@ -233,8 +234,8 @@ impl BootTpm {
         let mut activated = self
             .0
             .activate(&challenge.cred_blob, &challenge.encrypted_secret)?;
-        // Scout currently uses sixteen 0xff bytes of qualification in its TPM quote.
-        let quote = activated.quote(&[0xff; 16])?;
+        let qualifying_data = quote_nonce(activated.credential());
+        let quote = activated.quote(&qualifying_data)?;
         let credential = activated.credential().to_vec();
         drop(activated);
 

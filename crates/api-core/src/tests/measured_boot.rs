@@ -26,7 +26,7 @@ pub(in crate::tests) mod tests {
 
     use crate::CarbideError::{AttestBindKeyError, AttestQuoteError};
     use crate::attestation::linux_build::do_compare_pub_key_against_cert;
-    use crate::attestation::{verify_pcr_hash, verify_signature};
+    use crate::attestation::{parse_attestation, verify_pcr_hash, verify_signature};
     use crate::test_support::tpm::{OTHER_TPM, TEST_TPM, TestQuote};
 
     fn ek_certificate() -> TpmEkCertificate {
@@ -243,17 +243,19 @@ pub(in crate::tests) mod tests {
     #[test]
     fn test_verify_pcr_hash_attest_not_match_returns_false() {
         let TestQuote { quote, .. } = TEST_TPM.signed_quote(2);
+        let attest = parse_attestation(quote.message.as_ref()).unwrap();
         let mut pcr_values = quote.pcrs.into_iter().map(Vec::from).collect::<Vec<_>>();
         pcr_values[0][0] ^= 1;
 
-        assert!(!verify_pcr_hash(quote.message.as_ref(), &pcr_values).unwrap());
+        assert!(!verify_pcr_hash(&attest, &pcr_values).unwrap());
     }
 
     #[test]
     fn test_verify_pcr_hash_success_returns_true() {
         let TestQuote { quote, .. } = TEST_TPM.signed_quote(2);
+        let attest = parse_attestation(quote.message.as_ref()).unwrap();
         let pcr_values = quote.pcrs.into_iter().map(Vec::from).collect::<Vec<_>>();
 
-        assert!(verify_pcr_hash(quote.message.as_ref(), &pcr_values).unwrap());
+        assert!(verify_pcr_hash(&attest, &pcr_values).unwrap());
     }
 }

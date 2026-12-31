@@ -34,18 +34,15 @@ use temp_dir::TempDir;
 use crate::attestation::get_ek_cert_by_machine_id;
 use crate::{CarbideError, CarbideResult};
 
-/// VerifyQuoteState is a simple enum used to track
-/// the state of a verify_quote call, specifically as
-/// it relates to verifying the signature and PCR hash.
-/// It is used for appropriate logging and error handling.
-enum VerifyQuoteState {
-    Success,
-    SignatureInvalid,
-    VerifyHashNoMatch,
-    CompleteFailure,
+/// Results of the TPM quote signature, PCR hash and nonce checks.
+#[derive(Clone, Copy)]
+pub(crate) struct QuoteVerification {
+    pub(crate) signature_valid: bool,
+    pub(crate) pcr_hash_matches: bool,
+    pub(crate) nonce_matches: bool,
 }
 
-/// Which check (or both) of a measured-boot quote failed verification.
+/// Which check of a measured-boot quote failed verification.
 /// `VerificationError` covers a quote whose checks could not even run --
 /// malformed AK, signature, or attestation bytes, or an unsupported
 /// signature type.
@@ -54,14 +51,13 @@ pub(crate) enum MeasuredBootVerificationFailureCause {
     SignatureInvalid,
     HashMismatch,
     SignatureAndHashMismatch,
+    NonceMismatch,
     VerificationError,
 }
 
-/// A measured-boot quote failed verification: the PCR signature, the PCR
-/// hash, or both did not check out -- or the checks themselves errored --
-/// and the attestation was rejected. The full TPM event log rides the log
-/// line as context, as these warn lines always included it; `error` holds
-/// the underlying reason when the checks errored.
+/// A measured-boot quote failed a signature, PCR hash or nonce check.
+/// The TPM event log provides context. `error` holds the underlying reason
+/// when verification could not complete.
 #[derive(carbide_instrument::Event)]
 #[event(
     event_name = "measured_boot_verification_failed",
@@ -81,61 +77,39 @@ pub(crate) struct MeasuredBootVerificationFailed {
     pub(crate) error: String,
 }
 
-impl VerifyQuoteState {
-    fn from_results(signature_valid: bool, pcr_hash_matches: bool) -> Self {
-        match (signature_valid, pcr_hash_matches) {
-            (true, true) => Self::Success,
-            (false, true) => Self::SignatureInvalid,
-            (true, false) => Self::VerifyHashNoMatch,
-            (false, false) => Self::CompleteFailure,
-        }
-    }
-}
-
-/// verify_quote_state takes the input signature validity,
-/// PCR hash matching result, and a reference to the event
-/// log, and will check to see if things are good (or if an
-/// error needs to be returned + the event log dumped to log).
-pub(crate) fn verify_quote_state(
-    instrumentation: &carbide_instrument::Instrumentation,
-    signature_valid: bool,
-    pcr_hash_matches: bool,
-    event_log: &Option<Vec<u8>>,
-) -> Result<(), CarbideError> {
-    let quote_state = VerifyQuoteState::from_results(signature_valid, pcr_hash_matches);
-    match quote_state {
-        VerifyQuoteState::Success => Ok(()),
-        VerifyQuoteState::SignatureInvalid => {
-            instrumentation.emit(MeasuredBootVerificationFailed {
-                cause: MeasuredBootVerificationFailureCause::SignatureInvalid,
-                event_log: event_log_to_string(event_log),
-                error: String::new(),
-            });
-            Err(CarbideError::AttestQuoteError(
-                "PCR signature invalid (see logs for full event log)".to_string(),
-            ))
-        }
-        VerifyQuoteState::VerifyHashNoMatch => {
-            instrumentation.emit(MeasuredBootVerificationFailed {
-                cause: MeasuredBootVerificationFailureCause::HashMismatch,
-                event_log: event_log_to_string(event_log),
-                error: String::new(),
-            });
-            Err(CarbideError::AttestQuoteError(
-                "PCR hash does not match (see logs for full event log)".to_string(),
-            ))
-        }
-        VerifyQuoteState::CompleteFailure => {
-            instrumentation.emit(MeasuredBootVerificationFailed {
-                cause: MeasuredBootVerificationFailureCause::SignatureAndHashMismatch,
-                event_log: event_log_to_string(event_log),
-                error: String::new(),
-            });
-            Err(CarbideError::AttestQuoteError(
-                "PCR signature invalid and PCR hash mismatch (see logs for full event log)"
-                    .to_string(),
-            ))
-        }
+impl QuoteVerification {
+    /// Accept a quote only when its signature, PCR hash and nonce are valid.
+    /// Signature and PCR failures take precedence over a nonce mismatch.
+    pub(crate) fn verify(
+        self,
+        instrumentation: &carbide_instrument::Instrumentation,
+        event_log: &Option<Vec<u8>>,
+    ) -> Result<(), CarbideError> {
+        let (cause, message) = match (self.signature_valid, self.pcr_hash_matches) {
+            (true, true) if self.nonce_matches => return Ok(()),
+            (true, true) => (
+                MeasuredBootVerificationFailureCause::NonceMismatch,
+                "TPM quote nonce does not match the attestation challenge",
+            ),
+            (false, true) => (
+                MeasuredBootVerificationFailureCause::SignatureInvalid,
+                "PCR signature invalid (see logs for full event log)",
+            ),
+            (true, false) => (
+                MeasuredBootVerificationFailureCause::HashMismatch,
+                "PCR hash does not match (see logs for full event log)",
+            ),
+            (false, false) => (
+                MeasuredBootVerificationFailureCause::SignatureAndHashMismatch,
+                "PCR signature invalid and PCR hash mismatch (see logs for full event log)",
+            ),
+        };
+        instrumentation.emit(MeasuredBootVerificationFailed {
+            cause,
+            event_log: event_log_to_string(event_log),
+            error: String::new(),
+        });
+        Err(CarbideError::AttestQuoteError(message.to_string()))
     }
 }
 
@@ -252,22 +226,8 @@ pub(crate) fn verify_signature(
     }
 }
 
-#[cfg_attr(not(feature = "linux-build"), allow(unused_variables))]
-pub(crate) fn verify_pcr_hash(attestation: &[u8], pcr_values: &[Vec<u8>]) -> CarbideResult<bool> {
-    #[cfg(feature = "linux-build")]
-    {
-        use tss_esapi::structures::Attest;
-        use tss_esapi::traits::UnMarshall;
-        let attest = Attest::unmarshall(attestation).map_err(|e| {
-            CarbideError::AttestQuoteError(format!("could not unmarshall attest struct: {e}"))
-        })?;
-        linux_build::verify_pcr_hash(&attest, pcr_values)
-    }
-    #[cfg(not(feature = "linux-build"))]
-    {
-        Err(attestation_unsupported_error())
-    }
-}
+#[cfg(feature = "linux-build")]
+pub(crate) use linux_build::{parse_attestation, verify_pcr_hash};
 
 fn extract_cred_secret(creds: &[u8]) -> CarbideResult<(Vec<u8>, Vec<u8>)> {
     let magic_header_offset: usize = 8; // 4 bytes for magic number and 4 bytes for version
@@ -389,7 +349,13 @@ pub(crate) mod linux_build {
 
     const RSA_PUBKEY_EXPONENT: u32 = 65537u32;
 
-    pub(super) fn verify_pcr_hash(attest: &Attest, pcr_values: &[Vec<u8>]) -> CarbideResult<bool> {
+    pub(crate) fn parse_attestation(attestation: &[u8]) -> CarbideResult<Attest> {
+        Attest::unmarshall(attestation).map_err(|e| {
+            CarbideError::AttestQuoteError(format!("could not unmarshall attest struct: {e}"))
+        })
+    }
+
+    pub(crate) fn verify_pcr_hash(attest: &Attest, pcr_values: &[Vec<u8>]) -> CarbideResult<bool> {
         let attest_digest = match attest.attested() {
             AttestInfo::Quote { info } => info.pcr_digest(),
             _other => {
@@ -554,10 +520,34 @@ mod tests {
         let instrumentation = carbide_instrument::Instrumentation::new(test_meter.meter());
         let metrics = MetricsCapture::for_registry(test_meter.registry());
         let logs = capture_logs(|| {
-            assert!(verify_quote_state(&instrumentation, true, true, &event_log).is_ok());
-            assert!(verify_quote_state(&instrumentation, false, true, &event_log).is_err());
-            assert!(verify_quote_state(&instrumentation, true, false, &event_log).is_err());
-            assert!(verify_quote_state(&instrumentation, false, false, &event_log).is_err());
+            let valid = QuoteVerification {
+                signature_valid: true,
+                pcr_hash_matches: true,
+                nonce_matches: true,
+            };
+            assert!(valid.verify(&instrumentation, &event_log).is_ok());
+            let nonce_mismatch = QuoteVerification {
+                nonce_matches: false,
+                ..valid
+            };
+            for verification in [
+                QuoteVerification {
+                    signature_valid: false,
+                    ..nonce_mismatch
+                },
+                QuoteVerification {
+                    pcr_hash_matches: false,
+                    ..nonce_mismatch
+                },
+                QuoteVerification {
+                    signature_valid: false,
+                    pcr_hash_matches: false,
+                    ..nonce_mismatch
+                },
+                nonce_mismatch,
+            ] {
+                assert!(verification.verify(&instrumentation, &event_log).is_err());
+            }
             instrumentation.emit(MeasuredBootVerificationFailed {
                 cause: MeasuredBootVerificationFailureCause::VerificationError,
                 event_log: event_log_to_string(&event_log),
@@ -565,7 +555,7 @@ mod tests {
             });
         });
 
-        assert_eq!(logs.len(), 4, "the success case must not log");
+        assert_eq!(logs.len(), 5, "the success case must not log");
         let field = |log: &carbide_instrument::testing::CapturedLog, name: &str| {
             log.fields
                 .iter()
@@ -576,8 +566,9 @@ mod tests {
             (&logs[0], "signature_invalid", ""),
             (&logs[1], "hash_mismatch", ""),
             (&logs[2], "signature_and_hash_mismatch", ""),
+            (&logs[3], "nonce_mismatch", ""),
             (
-                &logs[3],
+                &logs[4],
                 "verification_error",
                 "PCR signature verification failed: bad AK",
             ),

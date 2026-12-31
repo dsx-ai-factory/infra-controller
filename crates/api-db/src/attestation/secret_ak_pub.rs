@@ -59,12 +59,14 @@ pub async fn delete(txn: &mut PgConnection, secret: &Vec<u8>) -> DatabaseResult<
         .map_err(|e| DatabaseError::query(&query, e))
 }
 
+/// Returns the matching challenge if it is at most one hour old.
 pub async fn get_by_secret(
     conn: impl DbReader<'_>,
     secret: &Vec<u8>,
 ) -> DatabaseResult<Option<SecretAkPub>> {
     let query = format!(
-        "SELECT {} FROM attestation_secret_ak_pub WHERE secret = ($1)",
+        "SELECT {} FROM attestation_secret_ak_pub
+         WHERE secret = ($1) AND created_at >= statement_timestamp() - INTERVAL '1 hour'",
         SecretAkPub::db_table_columns(),
     );
 
@@ -73,4 +75,38 @@ pub async fn get_by_secret(
         .fetch_optional(conn)
         .await
         .map_err(|e| DatabaseError::query(&query, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{get_by_secret, insert};
+
+    #[crate::sqlx_test]
+    async fn attestation_challenge_expires_without_another_insert(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut conn = pool.acquire().await?;
+        let secret = vec![0x20; 32];
+        let ak_pub = vec![0x30, 0x81, 0xfe];
+        insert(&mut conn, &secret, &ak_pub).await?;
+
+        for (age_minutes, available) in [(59, true), (61, false)] {
+            let update = sqlx::query(
+                "UPDATE attestation_secret_ak_pub
+                 SET created_at = statement_timestamp() - make_interval(mins => $2)
+                 WHERE secret = $1",
+            )
+            .bind(secret.as_slice())
+            .bind(age_minutes)
+            .execute(&mut *conn)
+            .await?;
+            assert_eq!(update.rows_affected(), 1);
+            assert_eq!(
+                get_by_secret(&mut *conn, &secret).await?.is_some(),
+                available,
+                "unexpected availability for a {age_minutes}-minute-old challenge"
+            );
+        }
+        Ok(())
+    }
 }

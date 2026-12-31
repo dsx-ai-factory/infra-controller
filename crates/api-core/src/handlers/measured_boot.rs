@@ -44,7 +44,7 @@ pub(super) async fn create_attest_key_bind_challenge(
         .into());
     }
 
-    // generate a secret/credential
+    // A fresh credential for every discovery also supplies the nonce for TPM2_Quote.
     let secret_bytes: [u8; 32] = rand::random();
 
     let (cli_cred_blob, cli_secret) =

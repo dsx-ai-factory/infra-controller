@@ -814,7 +814,7 @@ pub(crate) async fn attest_quote(
     api: &Api,
     request: Request<rpc::AttestQuoteRequest>,
 ) -> std::result::Result<Response<rpc::AttestQuoteResponse>, Status> {
-    log_request_data(&request);
+    crate::api::log_request_data_redacted("TPM quote and credential redacted");
 
     let mut request = request.into_inner();
 
@@ -825,22 +825,16 @@ pub(crate) async fn attest_quote(
 
     let mut txn = api.txn_begin().await?;
 
-    let ak_pub_bytes =
-        match db::attestation::secret_ak_pub::get_by_secret(&mut txn, &request.credential).await? {
-            Some(entry) => entry.ak_pub,
-            None => {
-                return Err(CarbideError::AttestQuoteError(
-                    "no attestation key found for the provided credential".into(),
-                )
-                .into());
-            }
-        };
+    let challenge = db::attestation::secret_ak_pub::get_by_secret(&mut txn, &request.credential)
+        .await?
+        .ok_or_else(|| {
+            CarbideError::AttestQuoteError(
+                "no attestation key found for the provided credential".into(),
+            )
+        })?;
 
-    // Make sure sure the signature can at least be verified
-    // as valid or invalid. If it can't be verified in any
-    // way at all, return an error.
     let signature_valid = crate::attestation::verify_signature(
-        &ak_pub_bytes,
+        &challenge.ak_pub,
         &request.attestation,
         &request.signature,
     )
@@ -853,36 +847,29 @@ pub(crate) async fn attest_quote(
             });
     })?;
 
-    // Make sure we can verify the the PCR hash one way
-    // or another. If it can't be, return an error.
-    let pcr_hash_matches =
-        crate::attestation::verify_pcr_hash(&request.attestation, &request.pcr_values)
-            .inspect_err(|e| {
-                api.instrumentation
-                    .emit(crate::attestation::MeasuredBootVerificationFailed {
-                    cause:
-                        crate::attestation::MeasuredBootVerificationFailureCause::VerificationError,
-                    event_log: crate::attestation::event_log_to_string(&request.event_log),
-                    error: format!("PCR hash verification failed: {e}"),
-                });
-            })?;
-
-    // And now pass on through the computed signature
-    // validity and PCR hash match to see if execution can
-    // continue (the event log goes with, since it will be
-    // logged in the event of an invalid signature or PCR
-    // hash mismatch).
-    crate::attestation::verify_quote_state(
-        &api.instrumentation,
+    let log_pcr_verification_error = |e: &CarbideError| {
+        api.instrumentation
+            .emit(crate::attestation::MeasuredBootVerificationFailed {
+                cause: crate::attestation::MeasuredBootVerificationFailureCause::VerificationError,
+                event_log: crate::attestation::event_log_to_string(&request.event_log),
+                error: format!("PCR hash verification failed: {e}"),
+            });
+    };
+    let attest = crate::attestation::parse_attestation(&request.attestation)
+        .inspect_err(log_pcr_verification_error)?;
+    let pcr_hash_matches = crate::attestation::verify_pcr_hash(&attest, &request.pcr_values)
+        .inspect_err(log_pcr_verification_error)?;
+    // Use extraData from the same bytes passed to signature verification.
+    let expected_nonce = ::rpc::measured_boot::quote_nonce(&challenge.secret);
+    crate::attestation::QuoteVerification {
         signature_valid,
         pcr_hash_matches,
-        &request.event_log,
-    )?;
+        nonce_matches: attest.extra_data().value() == expected_nonce.as_slice(),
+    }
+    .verify(&api.instrumentation, &request.event_log)?;
 
-    // If we've reached this point, we can now clean up
-    // now ephemeral secret data from the database, and send
-    // off the PCR values as a MeasurementReport.
-    db::attestation::secret_ak_pub::delete(&mut txn, &request.credential).await?;
+    // Consume the challenge in the same transaction as the measurement report.
+    db::attestation::secret_ak_pub::delete(&mut txn, &challenge.secret).await?;
 
     let pcr_values: ::measured_boot::pcr::PcrRegisterValueVec = request
         .pcr_values
