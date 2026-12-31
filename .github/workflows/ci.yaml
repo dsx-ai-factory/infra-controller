@@ -2887,6 +2887,12 @@ jobs:
       - name: Test site-agent Core connection verification
         run: bash helm-prereqs/tests/setup-site-agent-connection_test.sh
 
+      - name: Test supplied site-root bootstrap
+        run: bash helm-prereqs/tests/setup-supplied-site-root_test.sh
+
+      - name: Test clean.sh keeps a supplied site-root
+        run: bash helm-prereqs/tests/clean-site-ca_test.sh
+
       - name: Test Temporal/Keycloak HA Postgres resolution
         run: bash helm-prereqs/tests/preflight-ha-postgres-resolution_test.sh
 

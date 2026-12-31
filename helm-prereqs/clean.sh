@@ -363,7 +363,18 @@ echo "=== [5/8] Deleting namespaces ==="
 # namespace here is created unconditionally by setup.sh, so its name is ours by
 # construction; projectcontour is upstream Contour's default and may hold a
 # controller this install never created.
-_DELETE_NS=(nico-system cert-manager vault external-secrets postgres metallb-system dpf-operator-system)
+_DELETE_NS=(nico-system vault external-secrets postgres metallb-system dpf-operator-system)
+# A Secret site-root that cert-manager did not issue is a supplied CA
+# (certManager.siteRoot.create false): its namespace stays.
+if _site_root="$(kubectl get secret site-root -n cert-manager --ignore-not-found \
+        -o jsonpath='{.metadata.name}/{.metadata.annotations.cert-manager\.io/certificate-name}')" \
+    && [[ "${_site_root}" != "site-root/" ]]; then
+    _DELETE_NS+=(cert-manager)
+else
+    echo "Keeping namespace cert-manager: its Secret site-root is a supplied CA or could not be read"
+    # The copy of the NICo REST CA that gen-site-ca.sh writes there.
+    kubectl delete secret ca-signing-secret -n cert-manager --ignore-not-found 2>/dev/null || true
+fi
 [[ "${_CONTOUR_OWNED}" == "true" ]] && _DELETE_NS+=(projectcontour)
 
 kubectl delete ns "${_DELETE_NS[@]}" \

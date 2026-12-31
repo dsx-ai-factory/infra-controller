@@ -25,7 +25,9 @@ mkdir -p "${TEST_TMP_DIR}/bin"
 # Secret), novault, absent, or error (the query fails); TEST_CERTS is the cert-manager
 # Certificates: vault (Flow's still issued by vault-nico-issuer), none, nocrd
 # (cert-manager not installed), or error; TEST_VAULT_CONFIGMAP says whether
-# vault-cluster-info exists. Every other resource is missing, so the unrelated
+# vault-cluster-info exists; TEST_SITE_ROOT is the site CA Secret: generated
+# (issued by cert-manager, the default), supplied (not issued by cert-manager),
+# or error (the query fails). Every other resource is missing, so the unrelated
 # checks fail and the summary is reached.
 cat > "${TEST_TMP_DIR}/bin/kubectl" <<'FAKE_KUBECTL'
 #!/usr/bin/env bash
@@ -75,6 +77,12 @@ case "$*" in
         printf '1' ;;
     'get namespace vault')
         [[ "${TEST_VAULT}" == partial ]] || exit 1 ;;
+    'get secret site-root -n cert-manager -o jsonpath={.metadata.name}/{.metadata.annotations.cert-manager\.io/certificate-name}')
+        case "${TEST_SITE_ROOT:-generated}" in
+            generated) printf 'site-root/site-root' ;;
+            supplied) printf 'site-root/' ;;
+            error) exit 1 ;;
+        esac ;;
     *'jsonpath={.data.DB_HOST}') printf 'nico-pg-cluster.postgres.svc.cluster.local' ;;
     *'jsonpath={.data.DB_NAME}') printf 'nico_system_nico' ;;
     *) exit 1 ;;
@@ -292,3 +300,19 @@ assert_output 'WARN  vault: running; whether NICo still uses it could not be det
 assert_no_output "${VAULT_UNUSED_WARN}"
 assert_no_output '(--skip-vault was used)'
 assert_called 'get configmap -n nico-system vault-cluster-info -o name'
+
+# selfsigned-bootstrap issues only a generated site-root: a supplied one skips
+# it, and any other state, a failed lookup included, keeps it expected.
+CASE="Supplied site-root"
+export TEST_SITE_ROOT=supplied
+run_health_check absent novault none absent nico-system ""
+assert_output 'SKIP  clusterissuer/selfsigned-bootstrap: supplied site-root'
+assert_no_output 'FAIL  clusterissuer/selfsigned-bootstrap:'
+assert_output 'FAIL  clusterissuer/site-issuer:'
+for TEST_SITE_ROOT in generated error; do
+    CASE="site-root ${TEST_SITE_ROOT}"
+    run_health_check absent novault none absent nico-system ""
+    assert_output 'FAIL  clusterissuer/selfsigned-bootstrap: not Ready'
+    assert_no_output 'clusterissuer/selfsigned-bootstrap: supplied site-root'
+done
+unset TEST_SITE_ROOT
