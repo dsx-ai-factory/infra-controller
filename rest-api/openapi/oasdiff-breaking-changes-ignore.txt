@@ -1235,3 +1235,16 @@ API GET /v2/org/{org}/nico/tray/{id}/firmware the `operations/tasks/items/reques
 API GET /v2/org/{org}/nico/tray/{id}/firmware the `operations/tasks/items/requestedWindowStart` response's property `type/format` changed from `integer, null/int64` to `string, null/date-time` for status `200`
 GET /v2/org/{org}/nico/domain/nvlink removed the required property `items/components` from the response with the `200` status
 GET /v2/org/{org}/nico/domain/nvlink/{id} removed the required property `components` from the response with the `200` status
+
+# Core already requires 4-32 ASCII letters, digits, hyphens, or underscores for
+# supplied Expected Machine chassis serials. REST now rejects invalid values before dispatch.
+POST /v2/org/{org}/nico/expected-machine the `chassisSerialNumber` request property's minLength was increased from `1` to `4`
+POST /v2/org/{org}/nico/expected-machine added the pattern `^[A-Za-z0-9_-]{4,32}$` to the request property `chassisSerialNumber`
+PATCH /v2/org/{org}/nico/expected-machine/{expectedMachineId} the `chassisSerialNumber` request property's minLength was increased from `1` to `4`
+PATCH /v2/org/{org}/nico/expected-machine/{expectedMachineId} added the pattern `^[A-Za-z0-9_-]{4,32}$` to the request property `chassisSerialNumber`
+POST /v2/org/{org}/nico/expected-machine/batch the `items/chassisSerialNumber` request property's minLength was increased from `1` to `4`
+POST /v2/org/{org}/nico/expected-machine/batch added the pattern `^[A-Za-z0-9_-]{4,32}$` to the request property `items/chassisSerialNumber`
+PATCH /v2/org/{org}/nico/expected-machine/batch the `items/chassisSerialNumber` request property's minLength was increased from `1` to `4`
+PATCH /v2/org/{org}/nico/expected-machine/batch added the pattern `^[A-Za-z0-9_-]{4,32}$` to the request property `items/chassisSerialNumber`
+PUT /v2/org/{org}/nico/expected-machine/all the `expectedMachines/items/chassisSerialNumber` request property's minLength was increased from `1` to `4`
+PUT /v2/org/{org}/nico/expected-machine/all added the pattern `^[A-Za-z0-9_-]{4,32}$` to the request property `expectedMachines/items/chassisSerialNumber`

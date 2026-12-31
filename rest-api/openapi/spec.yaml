@@ -39998,8 +39998,9 @@ components:
           description: Password for accessing the Expected Machine's BMC
         chassisSerialNumber:
           type: string
-          minLength: 1
+          minLength: 4
           maxLength: 32
+          pattern: '^[A-Za-z0-9_-]{4,32}$'
           description: Serial number of the Expected Machine's chassis
         fallbackDPUSerialNumbers:
           type:
@@ -40228,8 +40229,9 @@ components:
           type:
             - string
             - 'null'
-          minLength: 1
+          minLength: 4
           maxLength: 32
+          pattern: '^[A-Za-z0-9_-]{4,32}$'
           description: Serial number of the Expected Machine's chassis
         fallbackDPUSerialNumbers:
           type:
