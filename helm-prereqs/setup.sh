@@ -536,11 +536,18 @@ if [[ -z "${_ESO_CHART_VERSION}" ]]; then
     exit 1
 fi
 
+# Lists Helm releases in every status. Helm 3 lists only deployed and failed
+# releases by default, and Helm 4 has no --all flag, so each status is named:
+# both versions accept these flags.
+_helm_list_any_status() {
+    helm list --deployed --failed --pending --superseded --uninstalled --uninstalling "$@"
+}
+
 # Prints the nico-prereqs release manifest, or nothing when the release does
 # not exist. Fails when the release cannot be read or has a pending operation.
 _nico_prereqs_manifest() {
     local _json _status
-    if ! _json=$(helm list -n nico-system --all -o json --filter '^nico-prereqs$'); then
+    if ! _json=$(_helm_list_any_status -n nico-system -o json --filter '^nico-prereqs$'); then
         echo "ERROR: could not list releases in nico-system; fix cluster access and rerun" >&2
         return 1
     fi
@@ -587,7 +594,7 @@ _nico_prereqs_records_eso_v1beta1() {
 
 _reject_unstaged_eso_upgrade() {
     local _helm_out _installed _status _records_rc=0
-    if ! _helm_out=$(helm list -n external-secrets --all -o json --filter '^external-secrets$'); then
+    if ! _helm_out=$(_helm_list_any_status -n external-secrets -o json --filter '^external-secrets$'); then
         echo "ERROR: unable to inspect the external-secrets Helm release; exiting." >&2
         return 1
     fi
