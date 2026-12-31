@@ -227,7 +227,7 @@ Once Keycloak configuration is finalized, the ingress controller for the Keycloa
 |---------------|-------------|---------|
 | `keycloak.enabled` | Enable Keycloak integration | `true` |
 | `keycloak.baseURL` | Internal Keycloak URL (cluster-internal) | `http://keycloak.keycloak.svc.cluster.local:8082` |
-| `keycloak.externalBaseURL` | External Keycloak URL (must match token issuer) | `https://auth.nico.acme.com` |
+| `keycloak.externalBaseURL` | Keycloak base URL used to construct the token issuer; required when Keycloak is enabled, without a trailing `/` | `https://auth.nico.acme.com` |
 | `keycloak.realm` | Keycloak realm name | `nico` |
 | `keycloak.clientID` | OAuth client ID | `nico-cloud` |
 | `keycloak.clientSecretPath` | Path to mounted client secret | `/var/secrets/keycloak/client-secret` |
@@ -273,7 +273,7 @@ keycloak:
 | Field | Important Consideration |
 |-------|-------------------------|
 | `baseURL` | Use cluster-internal URL for API-to-Keycloak communication (avoids external network hops) |
-| `externalBaseURL` | Must match the `iss` claim in JWT tokens exactly |
+| `externalBaseURL` | Set when Keycloak is enabled, without a trailing `/`. The `iss` claim must exactly match `<externalBaseURL>/realms/<realm>`. |
 
 ### Step 3: Mount the Client Secret Volume
 

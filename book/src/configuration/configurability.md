@@ -1198,7 +1198,7 @@ this guide covers only the *site-side* configuration knobs.
 |-----|---------|---------|
 | `nico-rest-api.config.keycloak.enabled` | `true` | Use the bundled dev Keycloak instance. Set `false` for BYO Keycloak / external OIDC. |
 | `nico-rest-api.config.keycloak.baseURL` | `http://keycloak.nico-rest:8082` | Internal Keycloak URL used by `nico-rest-api`. |
-| `nico-rest-api.config.keycloak.externalBaseURL` | `http://keycloak.nico-rest:8082` | Issuer URL embedded in tokens — must match what clients reach. |
+| `nico-rest-api.config.keycloak.externalBaseURL` | `http://keycloak.nico-rest:8082` | Keycloak base URL without a trailing `/`; `<externalBaseURL>/realms/<realm>` must match the token issuer exactly. |
 | `nico-rest-cert-manager.*` | — | Per-component TLS cert SANs and durations. |
 | `nico-rest-workflow.*` | — | Temporal client config, retention windows, task queue tuning. |
 | `nico-rest-site-manager.*` | — | Site-manager service settings (talks to `nico-api` over gRPC/SPIFFE). |
