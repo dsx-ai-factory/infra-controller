@@ -1010,8 +1010,36 @@ mod tests {
         crate::MachineInfo::Dpu(crate::DpuMachineInfo::new(
             HardwareType::DellPowerEdgeR750,
             &mut pool,
-            crate::DpuSettings::default(),
+            crate::DpuSettings {
+                firmware_versions: dpu_firmware("old"),
+                ..Default::default()
+            },
         ))
+    }
+
+    fn dpu_firmware(version: &str) -> crate::DpuFirmwareVersions {
+        crate::DpuFirmwareVersions {
+            bmc: Some(format!("bmc-{version}")),
+            cec: Some(format!("cec-{version}")),
+            nic: Some(format!("nic-{version}")),
+            ..Default::default()
+        }
+    }
+
+    /// The versions NICo checks after a DPU install.
+    async fn assert_dpu_firmware(router: &axum::Router, version: &str) {
+        for (id, component) in [
+            ("BMC_Firmware", "bmc"),
+            ("Bluefield_FW_ERoT", "cec"),
+            ("DPU_NIC", "nic"),
+        ] {
+            let path = software_inventory::firmware_inventory_resource(id).odata_id;
+            assert_eq!(
+                get_json(router, &path).await["Version"],
+                format!("{component}-{version}"),
+                "{id}"
+            );
+        }
     }
 
     fn bluefield3_dpu_bmc() -> (
@@ -1019,7 +1047,7 @@ mod tests {
         crate::bmc_state::BmcState<crate::test_support::TestCallbacks>,
     ) {
         let machine_info = bluefield3_dpu_info();
-        create_test_bmc(
+        let (router, state) = create_test_bmc(
             &machine_info,
             TestBmcConfig::default(),
             "test-dpu".into(),
@@ -1028,7 +1056,14 @@ mod tests {
                 firmware_upgrade_duration: Some(Duration::ZERO),
                 ..Default::default()
             },
-        )
+        );
+        let crate::MachineInfo::Dpu(dpu) = &machine_info else {
+            unreachable!("the helper builds a DPU");
+        };
+        state
+            .update_service_state
+            .set_bfb_firmware(dpu.bfb_firmware(&dpu_firmware("new")));
+        (router, state)
     }
 
     async fn post_bfb(router: &axum::Router) -> (StatusCode, String) {
@@ -1325,6 +1360,7 @@ mod tests {
                 "Completed"
             );
             assert_eq!(fresh.update_service_state.dpu_os_status(), Some(expected));
+            assert_dpu_firmware(&fresh_router, "new").await;
             assert!(
                 fresh
                     .callbacks
@@ -1600,9 +1636,11 @@ mod tests {
                 }
             );
             assert_eq!(get_json(&router, &task_path).await["TaskState"], "Running");
+            assert_dpu_firmware(&router, if round == 0 { "old" } else { "new" }).await;
             state.on_event(&crate::bmc_state::BmcEvent::PowerOn);
             let completed = get_json(&router, &task_path).await;
             assert_eq!(completed["TaskState"], "Completed");
+            assert_dpu_firmware(&router, "new").await;
             assert_eq!(
                 state.update_service_state.dpu_os_status(),
                 Some(DpuOsStatus {

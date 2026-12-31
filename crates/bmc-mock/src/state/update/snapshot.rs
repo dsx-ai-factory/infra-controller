@@ -17,7 +17,7 @@
 
 //! Portable BlueField disk and update task state.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +34,9 @@ pub(crate) struct PersistedDpuUpdate {
     next_task_id: u64,
     os: DpuOs,
     tasks: Vec<PersistedDpuTask>,
+    /// Active firmware versions by inventory ID. Older snapshots have none.
+    #[serde(default)]
+    pub(super) firmware: BTreeMap<String, String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,7 +49,11 @@ struct PersistedDpuTask {
 
 impl PersistedDpuUpdate {
     /// The caller holds the tasks lock while the disk and its tasks are copied.
-    pub(crate) fn capture(tasks: &UpdateTasks, bluefield: &BfbUpdateState) -> Self {
+    pub(crate) fn capture(
+        tasks: &UpdateTasks,
+        bluefield: &BfbUpdateState,
+        firmware: BTreeMap<String, String>,
+    ) -> Self {
         let os = bluefield.os.lock().unwrap();
         let (epoch, next_task_id) = tasks.allocator_position();
         Self {
@@ -62,6 +69,7 @@ impl PersistedDpuUpdate {
                     state: task.state.observed(),
                 })
                 .collect(),
+            firmware,
         }
     }
 
@@ -164,6 +172,7 @@ mod tests {
                     simple_update_body: None,
                 })
                 .collect(),
+            firmware: BTreeMap::new(),
         };
         assert!(saved.validate().is_err());
         saved.tasks.pop();

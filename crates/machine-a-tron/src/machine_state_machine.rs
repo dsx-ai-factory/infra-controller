@@ -42,7 +42,7 @@ use uuid::Uuid;
 
 use crate::api_client::{ClientApiError, DpuNetworkStatusArgs, MockDiscoveryData};
 use crate::bmc_mock_wrapper::{BmcCommand, BmcDhcpRecovery, BmcMockWrapper, BmcMockWrapperHandle};
-use crate::config::{MachineATronContext, MachineConfig};
+use crate::config::{DpuFirmwareVersions, MachineATronContext, MachineConfig};
 use crate::dhcp_wrapper::{
     DhcpRelayError, DhcpRelayResult, DhcpRequestInfo, DhcpRequester, DhcpResponseInfo,
     DpuDhcpRelay, vendor_class,
@@ -799,6 +799,18 @@ impl MachineStateMachine {
                         BmcEvent::BootCompleted => None,
                     };
                     if let Some(bmc_state) = &self.bmc_state {
+                        if matches!(event, BmcEvent::PowerOn)
+                            && let MachineInfo::Dpu(dpu) = &self.machine_info
+                        {
+                            // A BFB lands on a power-on, with the versions the server wants by then.
+                            let desired = DpuFirmwareVersions::default()
+                                .fill_missing_from_desired_firmware(
+                                    &self.app_context.desired_firmware_versions.read().unwrap(),
+                                );
+                            bmc_state
+                                .update_service_state
+                                .set_bfb_firmware(dpu.bfb_firmware(&desired.into()));
+                        }
                         bmc_state.on_event(event);
                         if let Some(command) = completed_command {
                             bmc_state.record_power_command_completed(command);
@@ -1474,6 +1486,19 @@ impl MachineStateMachine {
         }
     }
 
+    /// The machine as discovery reports it. A BFB install changes a DPU's NIC
+    /// firmware, so that version comes from the DPU's BMC.
+    fn discovered_machine_info(&self) -> MachineInfo {
+        let mut machine_info = self.machine_info.clone();
+        if let MachineInfo::Dpu(dpu) = &mut machine_info
+            && let Some(bmc_state) = &self.bmc_state
+            && let Some(version) = bmc_state.update_service_state.firmware_version("DPU_NIC")
+        {
+            dpu.settings.firmware_versions.nic = Some(version);
+        }
+        machine_info
+    }
+
     async fn run_machine_discovery(&self) -> Result<MachineDiscoveryResult, MachineStateError> {
         let Some(machine_interface_id) = self.machine_interface_id else {
             return Err(MachineStateError::MissingInterfaceId);
@@ -1503,7 +1528,7 @@ impl MachineStateMachine {
             .app_context
             .api_client()
             .discover_machine(
-                &self.machine_info,
+                &self.discovered_machine_info(),
                 MockDiscoveryData {
                     machine_interface_id,
                     tpm_ek_certificate,
@@ -2011,7 +2036,13 @@ mod tests {
         let dpu_info = MachineInfo::Dpu(bmc_mock::DpuMachineInfo::new(
             config.hw_type,
             &mut mac_pool,
-            bmc_mock::DpuSettings::default(),
+            bmc_mock::DpuSettings {
+                firmware_versions: bmc_mock::DpuFirmwareVersions {
+                    nic: Some("nic-old".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
         ));
         let (bmc_command_tx, bmc_command_rx) = mpsc::unbounded_channel();
         let mut state_machine = MachineStateMachine::new(
@@ -2198,10 +2229,28 @@ mod tests {
         .unwrap();
         assert_eq!(restart, ResourceResetType::ForceRestart);
         assert_eq!(state_machine.installed_os, OsImage::DpuAgent);
+        let discovered_nic_firmware = |machine: &MachineStateMachine| {
+            crate::discovery_info::for_machine(&machine.discovered_machine_info())
+                .dpu_info
+                .unwrap()
+                .firmware_version
+        };
+        assert_eq!(discovered_nic_firmware(&state_machine), "nic-old");
+        // The server changes its desired versions while the DPU is running.
+        *state_machine
+            .app_context
+            .desired_firmware_versions
+            .write()
+            .unwrap() = vec![rpc::forge::DesiredFirmwareVersionEntry {
+            vendor: "nvidia".into(),
+            model: "BlueField-3".into(),
+            component_versions: [("nic".into(), "nic-new".into())].into(),
+        }];
 
         state_machine.actions = VecDeque::from([FsmAction::BmcEvent(BmcEvent::PowerOn)]);
         assert!(state_machine.process_actions().await.is_none());
         assert_eq!(state_machine.installed_os, OsImage::PreIngestionBfb);
+        assert_eq!(discovered_nic_firmware(&state_machine), "nic-new");
         assert_eq!(
             state_machine
                 .live_state

@@ -30,7 +30,7 @@
 //! and delays its completion until the backend admits the recovery restart.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
@@ -164,6 +164,11 @@ impl UpdateServiceState {
             .write()
             .unwrap()
             .retarget(component_id, desired);
+    }
+
+    /// Set the versions, by inventory ID, that the next landed BFB install activates.
+    pub fn set_bfb_firmware(&self, versions: BTreeMap<String, String>) {
+        self.firmware.write().unwrap().set_bfb(versions);
     }
 
     /// Which host firmware component an inventory id names on this platform.
@@ -328,7 +333,8 @@ impl UpdateServiceState {
     pub(crate) fn persisted_dpu_update(&self) -> Option<PersistedDpuUpdate> {
         let bluefield = self.bluefield()?;
         let tasks = self.tasks.read().unwrap();
-        Some(PersistedDpuUpdate::capture(&tasks, bluefield))
+        let firmware = self.firmware.read().unwrap().active_versions();
+        Some(PersistedDpuUpdate::capture(&tasks, bluefield, firmware))
     }
 
     /// Check whether this instance can restore a structurally validated snapshot.
@@ -354,6 +360,10 @@ impl UpdateServiceState {
         power_off: impl FnOnce() -> bool + Send + 'static,
     ) {
         let bluefield = self.bluefield().expect("validated DPU profile");
+        self.firmware
+            .write()
+            .unwrap()
+            .restore_active_versions(&saved.firmware);
         let pending = saved.restore(&mut self.tasks.write().unwrap(), bluefield);
         if let Some(id) = pending {
             self.schedule_bfb_restart(id, callbacks, power_off);
@@ -485,12 +495,13 @@ impl UpdateServiceState {
         let mut tasks = self.tasks.write().unwrap();
         let mut os = bluefield.os.lock().unwrap();
         if let Some(completed) = os.admit_restart(task_id) {
-            Self::complete_bfb_task(&mut tasks, &completed);
+            self.complete_bfb_task(&mut tasks, &completed);
         }
     }
 
-    // The tasks and disk locks are held until the image and task both commit.
-    fn complete_bfb_task(tasks: &mut UpdateTasks, task_id: &str) {
+    // The tasks and disk locks are held until the image, firmware and task all commit.
+    fn complete_bfb_task(&self, tasks: &mut UpdateTasks, task_id: &str) {
+        self.firmware.write().unwrap().activate_bfb();
         if let Some(task) = tasks.live.get_mut(task_id) {
             task.state = TaskState::Completed;
             tasks.retire(task_id);
@@ -513,7 +524,7 @@ impl UpdateServiceState {
     }
 
     /// The DPU powered on. An install whose restart was issued lands now: the
-    /// image changes, the generation advances and its task completes. Every
+    /// image and firmware change, the generation advances and its task completes. Every
     /// power-on starts a new boot, so `BootProgress` leaves `OSRunning`.
     pub(crate) fn on_dpu_power_on(&self) {
         let Some(bluefield) = self.bluefield() else {
@@ -522,7 +533,7 @@ impl UpdateServiceState {
         let mut tasks = self.tasks.write().unwrap();
         let mut os = bluefield.os.lock().unwrap();
         if let Some(completed) = os.on_power_on() {
-            Self::complete_bfb_task(&mut tasks, &completed);
+            self.complete_bfb_task(&mut tasks, &completed);
         }
     }
 
