@@ -33,29 +33,25 @@ pub enum DpuEnumerationError {
     NoBlueField,
 }
 
-fn get_flint_query() -> Result<String, DpuEnumerationError> {
-    if cfg!(test) {
-        const TEST_DATA: &str = "test/flint_query.txt";
-        return std::fs::read_to_string(TEST_DATA)
-            .map_err(|x| DpuEnumerationError::Read(TEST_DATA, x.to_string()));
-    }
-
-    // Query each mst device on its own and keep only the BlueField ones,
-    // stopping at the first match since the parser below takes the first
-    // occurrence of each field regardless.
-    //
-    // Exiting non-zero when nothing could be queried is what keeps the two
-    // failures apart. `flint` missing, the mst driver not started, and
-    // /dev/mst unreadable all yield no output, and reporting those as "this
-    // host has no BlueField" would send diagnosis after the wrong thing. Only
-    // an empty result from devices that did answer means that.
-    const FLINT_QUERY: &str = r#"
+// Query each mst device on its own and keep only the BlueField ones,
+// stopping at the first match since the parser below takes the first
+// occurrence of each field regardless.
+//
+// OEM cards may leave "BlueField" out of the description, as the HPE B3220
+// does, so the BlueField-3 DPU part number prefix also matches.
+//
+// Exiting non-zero when nothing could be queried is what keeps the two
+// failures apart. `flint` missing, the mst driver not started, and
+// /dev/mst unreadable all yield no output, and reporting those as "this
+// host has no BlueField" would send diagnosis after the wrong thing. Only
+// an empty result from devices that did answer means that.
+const FLINT_QUERY: &str = r#"
 shopt -s nullglob
 queried=0
 for dev in /dev/mst/*_pciconf0; do
     if out=$(flint -d "$dev" q full 2>&1); then
         queried=1
-        if echo "$out" | grep -q "Description:.*BlueField"; then
+        if echo "$out" | grep -qE "Description:.*BlueField|Part Number:[[:space:]]*900-9D3B6"; then
             echo "$out"
             exit 0
         fi
@@ -65,6 +61,14 @@ for dev in /dev/mst/*_pciconf0; do
 done
 [ "$queried" -eq 1 ] || exit 1
 "#;
+
+fn get_flint_query() -> Result<String, DpuEnumerationError> {
+    if cfg!(test) {
+        const TEST_DATA: &str = "test/flint_query.txt";
+        return std::fs::read_to_string(TEST_DATA)
+            .map_err(|x| DpuEnumerationError::Read(TEST_DATA, x.to_string()));
+    }
+
     let output = Cmd::new("bash").args(vec!["-c", FLINT_QUERY]).output()?;
 
     // Devices answered and none of them is a BlueField. Reported here rather
@@ -184,4 +188,59 @@ pub fn get_dpu_info() -> Result<DpuData, DpuEnumerationError> {
         switches: vec![],
     };
     Ok(dpu_info)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use carbide_test_support::{Check, check_values};
+
+    use super::FLINT_QUERY;
+
+    const CONNECTX: &str = "Part Number: MCX755106AS-HEA_Ax\n\
+        Description: NVIDIA ConnectX-7 HHHL Adapter Card; 200GbE / NDR200 IB; Dual-port QSFP112";
+    const NVIDIA_BLUEFIELD: &str = "Part Number: MBF2H536C-CECO_Ax_Bx\n\
+        Description: BlueField-2 P-Series DPU 100GbE Dual-Port QSFP56";
+    const HPE_BLUEFIELD: &str = "Part Number: 900-9D3B6-00CV-AA0_HPE_Ax\n\
+        Description: HPE Data Processing Unit InfiniBand NDR200/Ethernet 200Gb 2-port QSFP112 FHHL B3220 Adapter";
+
+    /// Run the query with a file per device that holds its `flint` output.
+    fn selected(devices: &[&str]) -> String {
+        let mst = tempfile::tempdir().unwrap();
+        for (index, output) in devices.iter().enumerate() {
+            std::fs::write(mst.path().join(format!("mt{index}_pciconf0")), output).unwrap();
+        }
+        let query = FLINT_QUERY.replace("/dev/mst", mst.path().to_str().unwrap());
+        let output = Command::new("bash")
+            .args(["-c", &format!("flint() {{ cat \"$2\"; }}\n{query}")])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn flint_query_selects_the_bluefield() {
+        check_values(
+            [
+                Check {
+                    scenario: "NVIDIA BlueField after a ConnectX NIC",
+                    input: [CONNECTX, NVIDIA_BLUEFIELD].as_slice(),
+                    expect: NVIDIA_BLUEFIELD.to_string(),
+                },
+                Check {
+                    scenario: "HPE BlueField-3 after a ConnectX NIC",
+                    input: [CONNECTX, HPE_BLUEFIELD].as_slice(),
+                    expect: HPE_BLUEFIELD.to_string(),
+                },
+                Check {
+                    scenario: "only a ConnectX NIC",
+                    input: [CONNECTX].as_slice(),
+                    expect: String::new(),
+                },
+            ],
+            selected,
+        );
+    }
 }
