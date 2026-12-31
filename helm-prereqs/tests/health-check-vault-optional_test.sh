@@ -19,7 +19,8 @@ trap 'rm -rf "${TEST_TMP_DIR}"' EXIT
 export TEST_LOG="${TEST_TMP_DIR}/kubectl.log"
 
 mkdir -p "${TEST_TMP_DIR}/bin"
-# TEST_VAULT is installed, partial (namespace only), or absent; TEST_NICO_API is
+# TEST_VAULT is installed, degraded (vault-0 gives no answer, vault-1 is unsealed, vault-2 sealed),
+# partial (namespace only), or absent; TEST_NICO_API is
 # the set of Deployments in the NICo namespace: vault (a renamed Core with the
 # chart's Vault environment), mounted (a Deployment that only mounts a Vault
 # Secret), novault, absent, or error (the query fails); TEST_CERTS is the cert-manager
@@ -67,12 +68,17 @@ case "$*" in
         printf '{"apiVersion":"v1","kind":"List","items":[%s]}\n' "${items}" ;;
     'get statefulset -n vault vault -o name')
         case "${TEST_VAULT}" in
-            installed) printf 'statefulset.apps/vault\n' ;;
+            installed|degraded) printf 'statefulset.apps/vault\n' ;;
             error) echo 'Unable to connect to the server: dial tcp 192.0.2.10:6443: i/o timeout' >&2; exit 1 ;;
             *) echo 'Error from server (NotFound): statefulsets.apps "vault" not found' >&2; exit 1 ;;
         esac ;;
     'get statefulset -n vault vault -o jsonpath={.spec.replicas}'|'get statefulset -n vault vault -o jsonpath={.status.readyReplicas}')
-        printf '1' ;;
+        [[ "${TEST_VAULT}" == degraded ]] && printf '3' || printf '1' ;;
+    'exec -n vault vault-1 -c vault -- vault status -tls-skip-verify -format=json')
+        printf '{"initialized":true,"sealed":false,"ha_enabled":true}' ;;
+    'exec -n vault vault-2 -c vault -- vault status -tls-skip-verify -format=json')
+        printf '{"initialized":true,"sealed":true,"ha_enabled":true}'; exit 2 ;;
+    'exec -n vault vault-2 -c vault -- vault status -address='*) ;;
     'get namespace vault')
         [[ "${TEST_VAULT}" == partial ]] || exit 1 ;;
     *'jsonpath={.data.DB_HOST}') printf 'nico-pg-cluster.postgres.svc.cluster.local' ;;
@@ -178,10 +184,22 @@ assert_output 'FAIL  configmap/vault-cluster-info[NICO_VAULT_PKI_MOUNT]: missing
 assert_no_output '(--skip-vault was used)'
 assert_no_output "${VAULT_UNUSED_WARN}"
 assert_not_called 'get namespace vault'
-assert_called 'exec -n vault vault-0 -c vault -- vault status'
+assert_called 'exec -n vault vault-0 -c vault -- vault status -tls-skip-verify -format=json'
+# No replica answered, so none can query the Service.
+assert_output 'FAIL  vault: no unsealed answer at https://vault.vault.svc.cluster.local:8200'
+assert_not_called 'vault status -address='
 # The Deployments decided; the ConfigMap is not consulted for integration.
 assert_called 'get deployments -n nico-system -o json'
 assert_not_called 'get configmap -n nico-system vault-cluster-info -o name'
+
+CASE="Vault replica 0 unavailable and 2 sealed while 1 serves the Service"
+run_health_check degraded vault none absent nico-system ""
+assert_output 'FAIL  vault-0: not initialized'
+assert_output 'PASS  vault-1: unsealed'
+assert_output 'PASS  vault-2: initialized'
+assert_output 'FAIL  vault-2: sealed'
+assert_output 'PASS  vault: unsealed at https://vault.vault.svc.cluster.local:8200'
+assert_called 'exec -n vault vault-2 -c vault -- vault status -address=https://vault.vault.svc.cluster.local:8200 '
 
 CASE="Vault running after --skip-vault moved NICo off it"
 run_health_check installed novault none absent nico-system ""
