@@ -19,6 +19,7 @@ For local development on macOS, this setup runs the full stack (core+rest) on ma
 >
 > - TPM / attestation features require Linux and a physical TPM — they are disabled in this setup.
 > - `machine-a-tron` relies on Linux-specific features and is unusable on macOS (can build).
+> - DPF (DPU provisioning with the DOCA Platform Framework) is disabled in `nico-api-config.toml` (`[dpf] enabled = false`). It is on by default and needs a Kubernetes cluster, and `nico-api` exits at startup without a kubeconfig.
 
 **Evolution:**<br>
 Having `nico-api` run into a Linux VM alongside with machine-a-tron would provide more value (fully functional core, virtual TPM available).
@@ -53,10 +54,17 @@ The script is fully self-contained and idempotent. On each run it:
    missing or stale (`gen-certs.sh` is idempotent).
 4. Starts a **Postgres** container (`pgdev`) on port **5432** with SSL if not
    already running.
-5. Creates `/opt/nico/firmware` (may prompt for `sudo` once).
-6. Writes a temporary resolved config to `/tmp/nico-api-config-<PID>.toml`
-   with absolute TLS cert paths (the checked-in config uses paths relative to
-   `$CWD`, which would break when launched from an IDE).
+5. Creates the firmware directories (no `sudo`). They default to
+   `~/.nico-localdev/firmware` and `~/.nico-localdev/firmware-download-cache`;
+   override with `NICO_FIRMWARE_DIR` and `NICO_FIRMWARE_CACHE_DIR`. The paths
+   must not contain a single quote or a newline. The script passes them to
+   `nico-api` as `firmware_global.firmware_directory` and
+   `firmware_global.firmware_download_cache_directory` in the generated config.
+6. Writes a temporary resolved config to `nico-api-config.toml` in a new
+   `nico-api-config.XXXXXX` directory under `$TMPDIR` (or `/tmp`). It has
+   absolute TLS cert paths (the checked-in config uses paths relative to
+   `$CWD`, which would break when launched from an IDE) and the firmware paths
+   from step 5.
 7. Runs **database migrations**.
 8. Starts `nico-api` (foreground, `Ctrl-C` to stop).
 
@@ -267,4 +275,4 @@ run --package nico-api --no-default-features -- run
 
 > The config file uses CWD-relative TLS paths. Set the IDE run configuration's
 > **Working Directory** to the repository root, or use the absolute-path temp
-> config that `run-nico-api.sh` writes to `/tmp/nico-api-config-<PID>.toml`.
+> config that `run-nico-api.sh` writes (see step 6 under "Starting NICo API").
