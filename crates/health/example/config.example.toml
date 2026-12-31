@@ -346,6 +346,13 @@ aggregate_detector_ids = ["leakage_aggr"]
 # [collectors.gpu_inventory]
 # interval = "1h"
 
+# Drive health flags failed drives from the shared Redfish entity inventory
+# as informational hardware alerts. It is disabled by default; enabling it
+# requires [sinks.health_report] for alert delivery.
+# The default evaluation interval is 5m (matching entity discovery). Uncomment to enable:
+# [collectors.drive_health]
+# interval = "5m"
+
 [collectors.logs]
 #  "auto": (default)
 #       - spawn SSE per endpoint

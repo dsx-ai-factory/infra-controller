@@ -797,6 +797,7 @@ pub enum ReportSource {
     RackLeakDetection,
     NvueLeakage,
     GpuInventory,
+    DriveHealth,
 }
 
 impl ReportSource {
@@ -810,6 +811,7 @@ impl ReportSource {
             Self::RackLeakDetection => "rack-leak-detection",
             Self::NvueLeakage => "nvue-leakage",
             Self::GpuInventory => "gpu-inventory",
+            Self::DriveHealth => "drive-health",
         }
     }
 }
@@ -825,6 +827,7 @@ pub enum Probe {
 
     NvueLeakage,
     GpuInventory,
+    DriveHealth,
 }
 
 impl Probe {
@@ -838,6 +841,7 @@ impl Probe {
             // Reuse the existing shared "SkuValidation" probe id so OOB GPU-count
             // alerts dedup with the machine-controller's in-band SKU alerts.
             Self::GpuInventory => "SkuValidation",
+            Self::DriveHealth => "DriveHealth",
         }
     }
 }
@@ -1395,6 +1399,10 @@ mod tests {
             "GPU inventory" {
                 ReportSource::GpuInventory => "gpu-inventory",
             }
+
+            "drive health" {
+                ReportSource::DriveHealth => "drive-health",
+            }
         );
     }
 
@@ -1477,6 +1485,13 @@ mod tests {
                 Probe::GpuInventory => ProbeSummary {
                     as_str: "SkuValidation",
                     health_report_id: "SkuValidation".to_string(),
+                },
+            }
+
+            "drive health" {
+                Probe::DriveHealth => ProbeSummary {
+                    as_str: "DriveHealth",
+                    health_report_id: "DriveHealth".to_string(),
                 },
             }
         );
