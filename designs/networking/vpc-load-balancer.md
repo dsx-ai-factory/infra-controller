@@ -455,6 +455,7 @@ A site configures the two placements like this:
 public_ip_placement = "tray"
 gw_max_vpcs_per_dpu = 20
 gw_max_nat_rules_per_dpu = 360
+gw_l3vni_vlans = { start = 1000, end = 1999 }
 gw_standby_prepend = 5   # default
 
 [tray_internet]
@@ -481,6 +482,8 @@ gateway = "198.51.100.0"
 `gw_max_vpcs_per_dpu` is a site setting from 1 to 1000 that bounds the routing instances one GW DPU carries. The default of 20 matches the number of routing instances the DPU software is validated for, and a site whose DPU software is validated for more raises it. When every group has a GW DPU at that number, a create that needs a VPC's first GW slot is refused with `RESOURCE_EXHAUSTED`, and the message says a GW group must be added. When a group has room but one of its GW DPUs has no free slot, the create is refused with `FAILED_PRECONDITION`, "GW DPU fm100ds... has no free internet slot".
 
 `gw_max_nat_rules_per_dpu` bounds the NAT rules one GW DPU carries, as section 3.1 of `vpc-public-ip.md` defines. A NAT gateway with an address counts three rules for each of its source prefixes, one per protocol, on every GW DPU of its group, and a gateway without source prefixes counts each private prefix of the VPC. A create that would take a GW DPU of the VPC's group over the setting is refused with `RESOURCE_EXHAUSTED`, and the message names the GW DPU. The VPC stays on its group.
+
+`gw_l3vni_vlans` is the range from which Core fixes the L3 VNI VLAN of each VPC on a GW DPU, as section 3.1 of the interconnect design ([#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)) describes.
 
 A site grows by adding a group: two more GW DPUs with their slots. Existing VPCs do not move. With groups `a` and `b` of two GW DPUs each and `gw_max_vpcs_per_dpu = 20`, the first VPC that needs GW DPUs goes to `a`, the second to `b`, and so on. The site carries 40 such VPCs, and the create for the 41st is refused until the operator adds group `c`. A site that sets no `group` has one group, `default`, and every GW DPU carries every VPC that uses GW DPUs, up to that number.
 
