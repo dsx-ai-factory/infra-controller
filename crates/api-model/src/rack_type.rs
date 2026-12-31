@@ -466,6 +466,26 @@ impl RackFirmwareObjectConfig {
     const fn default_fetch_timeout() -> std::time::Duration {
         std::time::Duration::from_secs(30)
     }
+
+    /// Returns a copy that is safe to log or show to operators.
+    ///
+    /// The URL loses userinfo, query parameters, and fragments, as in
+    /// [`crate::firmware::loggable_url`]. A URL that function rejects is
+    /// replaced by a fixed placeholder. Fetch the document from the original.
+    pub fn redacted(&self) -> Self {
+        let url = url::Url::parse(&crate::firmware::loggable_url(self.url.as_str()))
+            .unwrap_or_else(|_| {
+                // `loggable_url` marks this case with "<invalid firmware URL>", which is
+                // not a URL and cannot fill the typed `url` field, so use a parseable
+                // placeholder with the same meaning.
+                url::Url::parse("about:invalid-firmware-url")
+                    .expect("the placeholder is a valid URL")
+            });
+        Self {
+            url,
+            ..self.clone()
+        }
+    }
 }
 
 fn deserialize_optional_credential_name<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -534,10 +554,14 @@ pub struct RackProfile {
 /// RackProfileConfig contains all known rack profiles, keyed by profile id.
 /// Loaded from the Carbide configuration file and used to validate that
 /// the correct number of expected devices have been registered for a rack.
+///
+/// The section is a transparent map rather than a flattened field. Figment
+/// keeps the profile key in the path of an unknown-field error only for a map,
+/// and the loader needs that key to apply the unknown-field policy.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct RackProfileConfig {
     /// Map of rack profile id to its profile.
-    #[serde(default, flatten)]
     pub rack_profiles: HashMap<String, RackProfile>,
 }
 
