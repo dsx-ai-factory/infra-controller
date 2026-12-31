@@ -310,8 +310,7 @@ func (nvlisd NVLinkInterfaceSQLDAO) Update(ctx context.Context, tx *db.Tx, input
 }
 
 // UpdateMultiple updates multiple NVLinkInterfaces in a single batch operation.
-// Unconditional updates use an UPDATE and a SELECT and should be called within a transaction.
-// A conditional single-row update returns ErrDoesNotExist when there is no matching live row.
+// A conditional single-entry update returns ErrDoesNotExist when no live entry matches.
 func (nvlisd NVLinkInterfaceSQLDAO) UpdateMultiple(ctx context.Context, tx *db.Tx, inputs []NVLinkInterfaceUpdateInput) (_ []NVLinkInterface, retErr error) {
 	if len(inputs) > db.MaxBatchItems {
 		return nil, fmt.Errorf("batch size %d exceeds maximum allowed %d", len(inputs), db.MaxBatchItems)
@@ -324,9 +323,19 @@ func (nvlisd NVLinkInterfaceSQLDAO) UpdateMultiple(ctx context.Context, tx *db.T
 		return []NVLinkInterface{}, nil
 	}
 
-	nvlIfcs := make([]*NVLinkInterface, 0, len(inputs))
-	ids := make([]uuid.UUID, 0, len(inputs))
-	columnsSet := make(map[string]bool)
+	nvlIfcs := make([]NVLinkInterface, len(inputs))
+	var (
+		hasNVLinkDomainID bool
+		hasDevice         bool
+		hasDeviceInstance bool
+		hasGpuGUID        bool
+		hasStatus         bool
+	)
+
+	var idToIndex map[uuid.UUID]int
+	if len(inputs) > 1 {
+		idToIndex = make(map[uuid.UUID]int, len(inputs))
+	}
 
 	traceItems := len(inputs)
 	if traceItems > db.MaxBatchItemsToTrace {
@@ -338,93 +347,100 @@ func (nvlisd NVLinkInterfaceSQLDAO) UpdateMultiple(ctx context.Context, tx *db.T
 		if input.ExpectedStatus != nil && len(inputs) != 1 {
 			return nil, fmt.Errorf("expected status is only supported for a single NVLink Interface update")
 		}
-		nvli := &NVLinkInterface{
-			ID: input.NVLinkInterfaceID,
+		if idToIndex != nil {
+			_, exists := idToIndex[input.NVLinkInterfaceID]
+			if exists {
+				return nil, fmt.Errorf("duplicate NVLink Interface ID: %s", input.NVLinkInterfaceID)
+			}
+			idToIndex[input.NVLinkInterfaceID] = idx
 		}
-		columns := []string{}
+
+		nvli := &nvlIfcs[idx]
+		nvli.ID = input.NVLinkInterfaceID
+
 		addTrace := idx < traceItems
-		prefix := fmt.Sprintf("items.%d.", idx)
+		var prefix string
+		if addTrace {
+			prefix = fmt.Sprintf("items.%d.", idx)
+		}
 
 		if input.NVLinkDomainID != nil {
 			nvli.NVLinkDomainID = input.NVLinkDomainID
-			columns = append(columns, "nvlink_domain_id")
+			hasNVLinkDomainID = true
 			if addTrace {
 				cotel.SetAttribute(nvlIfcDAOSpan, attribute.String(prefix+"nvlink_domain_id", input.NVLinkDomainID.String()))
 			}
 		}
 		if input.Device != nil {
 			nvli.Device = input.Device
-			columns = append(columns, "device")
+			hasDevice = true
 			if addTrace {
 				cotel.SetAttribute(nvlIfcDAOSpan, attribute.String(prefix+"device", *input.Device))
 			}
 		}
 		if input.DeviceInstance != nil {
 			nvli.DeviceInstance = *input.DeviceInstance
-			columns = append(columns, "device_instance")
+			hasDeviceInstance = true
 		}
 		if input.GpuGUID != nil {
 			nvli.GpuGUID = input.GpuGUID
-			columns = append(columns, "gpu_guid")
+			hasGpuGUID = true
 			if addTrace {
 				cotel.SetAttribute(nvlIfcDAOSpan, attribute.String(prefix+"gpu_guid", *input.GpuGUID))
 			}
 		}
 		if input.Status != nil {
 			nvli.Status = *input.Status
-			columns = append(columns, "status")
+			hasStatus = true
 			if addTrace {
 				cotel.SetAttribute(nvlIfcDAOSpan, attribute.String(prefix+"status", *input.Status))
 			}
 		}
-
-		nvlIfcs = append(nvlIfcs, nvli)
-		ids = append(ids, input.NVLinkInterfaceID)
-		for _, col := range columns {
-			columnsSet[col] = true
-		}
 	}
 
-	columns := make([]string, 0, len(columnsSet)+1)
-	for col := range columnsSet {
-		columns = append(columns, col)
+	columns := make([]string, 0, 6)
+	if hasNVLinkDomainID {
+		columns = append(columns, "nvlink_domain_id")
+	}
+	if hasDevice {
+		columns = append(columns, "device")
+	}
+	if hasDeviceInstance {
+		columns = append(columns, "device_instance")
+	}
+	if hasGpuGUID {
+		columns = append(columns, "gpu_guid")
+	}
+	if hasStatus {
+		columns = append(columns, "status")
 	}
 	columns = append(columns, "updated")
 
 	query := db.GetIDB(tx, nvlisd.dbSession).NewUpdate().
 		Model(&nvlIfcs).
 		Column(columns...).
-		Bulk()
-	if expected := inputs[0].ExpectedStatus; expected != nil {
-		var result []NVLinkInterface
-		err := query.Where("nvli.status = ?", *expected).Returning("?TableColumns").Scan(ctx, &result)
-		if err != nil {
-			return nil, err
-		}
-		if len(result) == 0 {
-			return nil, db.ErrDoesNotExist
-		}
-		return result, nil
-	}
-
-	_, err := query.Exec(ctx)
-	if err != nil {
-		return nil, err
+		Bulk().
+		Returning("?TableColumns")
+	expected := inputs[0].ExpectedStatus
+	if expected != nil {
+		query = query.Where("nvli.status = ?", *expected)
 	}
 
 	var result []NVLinkInterface
-	err = db.GetIDB(tx, nvlisd.dbSession).NewSelect().Model(&result).Where("nvli.id IN (?)", bun.In(ids)).Scan(ctx)
+	err := query.Scan(ctx, &result)
 	if err != nil {
 		return nil, err
 	}
+	if expected != nil && len(result) == 0 {
+		return nil, db.ErrDoesNotExist
+	}
+	if len(result) != len(inputs) {
+		return nil, fmt.Errorf("unexpected result count: got %d, expected %d", len(result), len(inputs))
+	}
+	if len(result) == 1 {
+		return result, nil
+	}
 
-	if len(result) != len(ids) {
-		return nil, fmt.Errorf("unexpected result count: got %d, expected %d", len(result), len(ids))
-	}
-	idToIndex := make(map[uuid.UUID]int, len(ids))
-	for i, id := range ids {
-		idToIndex[id] = i
-	}
 	sorted := make([]NVLinkInterface, len(result))
 	for _, item := range result {
 		sorted[idToIndex[item.ID]] = item
