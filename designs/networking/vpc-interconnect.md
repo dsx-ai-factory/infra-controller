@@ -161,6 +161,7 @@ The operator lists the GW DPUs and their slots in site configuration:
 ```toml
 gw_max_vpcs_per_dpu = 20   # default
 gw_max_nat_rules_per_dpu = 360   # default
+gw_l3vni_vlans = { start = 1000, end = 1999 }
 
 [[gw_dpus]]
 dpu_machine_id = "<machine ID of gw-a>"
@@ -186,6 +187,8 @@ interconnect_slots = [
 The same entry holds `internet_slots`, `internet_routes` and `border_asn` for the internet-facing services. An attachment uses none of them, except that its peer ASN cannot equal a `border_asn`.
 
 An attachment takes one interconnect slot on every GW DPU of its VPC's group, so the number of slots on the GW DPU with the fewest bounds the number of attachments in that group.
+
+**L3 VNI VLANs.** A routing instance's L3 VNI needs a VLAN on the DPU. Left unset, HBN picks it from its reserved range, 65 VLANs (4000 to 4064) by default, and it hashes every routing instance again on each revision, so adding one VPC can move another VPC's L3 VNI interface. A GW DPU carries more routing instances than that range holds, so Core fixes the VLAN. `gw_l3vni_vlans` is the range Core takes them from. Core refuses to start when `[[gw_dpus]]` lists a GW DPU and the range is absent, when it holds fewer VLANs than `gw_max_vpcs_per_dpu`, or when it overlaps the `vlan-id` pool, HBN's reserved range or a slot's VLAN on any GW DPU. When a VPC takes its first slot on a GW DPU, Core gives it the lowest VLAN of the range that no other VPC holds on that DPU and records it on the slot assignment. Later slots of the VPC on that DPU carry the same VLAN, and it is free again once the VPC's last assignment there is gone, so a VPC that is still being dropped keeps it. Each GW DPU allocates on its own, and the GW DPUs of a group may give one VPC different VLANs. `GwVpc` carries it as `l3vni_vlan`. Tray DPUs carry one or two routing instances and leave the choice to HBN.
 
 #### 3.1.1 GW Groups
 
@@ -306,6 +309,8 @@ message GwVpc {
   repeated GwInterconnect interconnects = 8;
   // Imported next to the VPC's own target; the only export target.
   common.RouteTarget gw_route_target = 9;
+  // The L3 VNI's VLAN on this DPU, from gw_l3vni_vlans (section 3.1).
+  uint32 l3vni_vlan = 10;
 }
 
 message GwInterconnect {
@@ -360,6 +365,7 @@ router:
 vrf:
   vpc_2024501:
     evpn:
+      vlan: 1000
       vni:
         '2024501': {}
     router:
@@ -522,13 +528,14 @@ message InterconnectAttachmentCreationRequest {
 - `DeleteInterconnectAttachment` returns the attachment as it reads after the delete: `DELETING`, with its slots.
 - admin-cli: `interconnect-attachment create`, `show` and `delete`. `dpu fenced` comes with milestone 5 of `vpc-public-ip.md`.
 - Site configuration: `interconnect_slots` and `group` under `[[gw_dpus]]` (section 3.1), `gw_max_vpcs_per_dpu` and `gw_max_nat_rules_per_dpu` (section 3.1.1), `gw_report_stale_after`, and `[gw_route_target]` with `asn`, required with GW DPUs (section 3.3).
-- Network config: `GwVpc` carries `gw_route_target` (section 3.4).
+- Site configuration: `gw_l3vni_vlans`, required with GW DPUs (section 3.1).
+- Network config: `GwVpc` carries `gw_route_target` and `l3vni_vlan` (section 3.4).
 
 ### 3.10 Compatibility and Migration
 
-The migrations add the `interconnect_attachments` table, the `gw_slot_assignments` table with the group of each assignment, the per-DPU GW config versions and the controller's queue tables. `[[gw_dpus]]` is optional configuration, and a site without it refuses attachments with `FAILED_PRECONDITION`. The `gw_vpcs` list of the network config is empty on every DPU that is not a GW DPU. Existing VPCs, peerings and routing profiles are not touched. `group` and `gw_max_vpcs_per_dpu` are optional: a site that sets no `group` has one group, `default`, and every GW DPU carries every VPC that uses GW DPUs, up to the cap.
+The migrations add the `interconnect_attachments` table, the `gw_slot_assignments` table with the group and L3 VNI VLAN of each assignment, the per-DPU GW config versions and the controller's queue tables. `[[gw_dpus]]` is optional configuration, and a site without it refuses attachments with `FAILED_PRECONDITION`. The `gw_vpcs` list of the network config is empty on every DPU that is not a GW DPU. Existing VPCs, peerings and routing profiles are not touched. `group` and `gw_max_vpcs_per_dpu` are optional: a site that sets no `group` has one group, `default`, and every GW DPU carries every VPC that uses GW DPUs, up to the cap.
 
-`[gw_route_target]` comes with `[[gw_dpus]]`, and a site without GW DPUs leaves both out. At a site with them, the DPUs of an FNN VPC that holds a GW slot render one more route-target import, and nothing else on them changes. A DPU that hosts instances renders the same configuration whether or not its VPC has an attachment.
+`[gw_route_target]` and `gw_l3vni_vlans` come with `[[gw_dpus]]`, and a site without GW DPUs leaves them out. At a site with them, the DPUs of an FNN VPC that holds a GW slot render one more route-target import, and nothing else on them changes. A DPU that hosts instances renders the same configuration whether or not its VPC has an attachment.
 
 A site whose admin network is not on FNN turns `fnn.admin_vpc` on, and lets its agents apply it, before it lists GW DPUs.
 
@@ -541,7 +548,7 @@ Each step is one or more pull requests. Each pull request touches at most two of
 1. This document.
 2. Schema and model: the attachment table, its states, and the validation of peer ASN and remote prefixes.
 3. Core: the create, find and delete RPCs, vetting against stored address space, RBAC and admin-cli.
-4. Core: interconnect slots, their assignment, and slots in the status. GW groups with `group`, `gw_max_vpcs_per_dpu` and `gw_max_nat_rules_per_dpu`, group placement, joining and leaving a group, `GwVpc` and the GW config version come from milestone 4 of `vpc-public-ip.md`, and `[gw_route_target]` with its startup checks and the extra import on the VPC's other DPUs from the step that follows it ([#10321](https://github.com/dsx-ai-factory/infra-controller/pull/10321)).
+4. Core: interconnect slots, their assignment, and slots in the status. GW groups with `group`, `gw_max_vpcs_per_dpu` and `gw_max_nat_rules_per_dpu`, group placement, joining and leaving a group, `GwVpc`, the L3 VNI VLAN on each slot assignment and the GW config version come from milestone 4 of `vpc-public-ip.md`, and `[gw_route_target]` with its startup checks and the extra import on the VPC's other DPUs from the step that follows it ([#10321](https://github.com/dsx-ai-factory/infra-controller/pull/10321)).
 5. Core and agent: `GwInterconnect` in the GW config, and the slot interface, neighbor and filters in the FNN template.
 6. Agent and Core: the BGP state report and the attachment on the shared GW lifecycle. The lifecycle and `dpu fenced` come from milestone 5 of `vpc-public-ip.md`.
 
@@ -584,6 +591,7 @@ A GW DPU carries at most `gw_max_vpcs_per_dpu` routing instances for GW VPCs, on
 14. An attachment deleted while one of its GW DPUs is unreachable and removed from `[[gw_dpus]]` stays `deleting`, and its VPC cannot be deleted, until `dpu fenced` is run for that DPU. A report of an older GW config version that arrives late frees no slot.
 15. In a VPC that also has a NAT gateway with an address, both GW DPUs of the group carry the attachment's traffic, whichever of them is preferred for the VPC's internet slot.
 16. Core refuses to start with `[[gw_dpus]]` while `fnn.admin_vpc` is off. A GW DPU whose host runs no instance renders its GW VPCs in the FNN template next to the admin network.
+17. On a GW DPU, each VPC's routing instance has the L3 VNI VLAN Core assigned from `gw_l3vni_vlans`, and creating or deleting another VPC's attachment leaves it unchanged. Core refuses to start with a range that overlaps the `vlan-id` pool or a slot's VLAN, or holds fewer VLANs than `gw_max_vpcs_per_dpu`.
 
 ## 5. Alternatives Considered
 
