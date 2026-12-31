@@ -160,6 +160,7 @@ The operator lists the GW DPUs and their slots in site configuration:
 
 ```toml
 gw_max_vpcs_per_dpu = 20   # default
+gw_max_nat_rules_per_dpu = 360   # default
 
 [[gw_dpus]]
 dpu_machine_id = "<machine ID of gw-a>"
@@ -192,9 +193,9 @@ GW DPUs with the same `group` back each other up. A group is typically two GW DP
 
 **Preferred and standby.** The GW DPUs of a group do not share the work the same way for every service. Interconnect routes need no connection state, so every GW DPU of the group carries an attachment's traffic at the same time. A NAT gateway with an address keeps connection state on one GW DPU, so for a VPC's internet slot one GW DPU of the group is preferred and the others are standby. Core orders the group's GW DPUs per VPC by a hash of the VPC id and the DPU id, and across many VPCs each GW DPU is preferred for about the same share. A standby still renders the VPC's gateways, with the same addresses and rules. It exports the internet slot's routes, and announces the gateway addresses to the border, with its own ASN prepended `gw_standby_prepend` times (1 to 10, default 5), so the VPC's other DPUs and the border use it only when the preferred one is gone. Section 3.11 of the load balancing and NAT gateway design (`vpc-load-balancer.md`) has the details.
 
-**Placement.** Core chooses the group when the VPC takes its first GW slot, internet or interconnect. It considers the groups where every GW DPU carries fewer than `gw_max_vpcs_per_dpu` VPCs and has a free slot of the kind needed, and takes the one with the fewest VPCs. Among equals it takes the first by name. The VPC stays on that group until its last GW slot is released, and every later GW object of the VPC takes its slots there. A VPC is never spread over two groups. The VPC does not store its group. Each slot assignment records the group it was taken in, and the VPC's group is the one on its assignments.
+**Placement.** Core chooses the group when the VPC takes its first GW slot, internet or interconnect. It considers the groups where every GW DPU carries fewer than `gw_max_vpcs_per_dpu` VPCs, has room for the VPC's NAT rules under `gw_max_nat_rules_per_dpu`, and has a free slot of the kind needed, and takes the one with the fewest VPCs. Among equals it takes the first by name. The VPC stays on that group until its last GW slot is released, and every later GW object of the VPC takes its slots there. A VPC is never spread over two groups. The VPC does not store its group. Each slot assignment records the group it was taken in, and the VPC's group is the one on its assignments.
 
-**The cap.** `gw_max_vpcs_per_dpu` is a site setting from 1 to 1000, and Core refuses to start with a value outside that range. It bounds the routing instances one GW DPU carries. The default of 20 matches the number of routing instances the DPU software is validated for. A site whose DPU software is validated for more raises it.
+**The cap.** `gw_max_vpcs_per_dpu` is a site setting from 1 to 1000, and Core refuses to start with a value outside that range. It bounds the routing instances one GW DPU carries. The default of 20 matches the number of routing instances the DPU software is validated for. A site whose DPU software is validated for more raises it. `gw_max_nat_rules_per_dpu` bounds the NAT rules one GW DPU carries for public IPs and NAT gateways, as section 3.1 of `vpc-public-ip.md` defines. An interconnect attachment adds no NAT rules, so a VPC with only attachments fits any group under it.
 
 **Refusal.** When every group has a GW DPU at the cap, a create that needs a VPC's first GW slot is refused with `RESOURCE_EXHAUSTED`, and the message says a GW group must be added. When a group has room for the VPC but one of its GW DPUs has no free slot of the kind needed, the create is refused with `FAILED_PRECONDITION` and the message `GW DPU <id> has no free interconnect slot`. A VPC that already lives on a group gets the same `FAILED_PRECONDITION` when that group runs out of slots.
 
@@ -520,7 +521,7 @@ message InterconnectAttachmentCreationRequest {
 - `FindInterconnectAttachmentIds` filters by `vpc_id` and `state`. A deleted attachment is listed until its row is removed, and it matches the `DELETING` state filter.
 - `DeleteInterconnectAttachment` returns the attachment as it reads after the delete: `DELETING`, with its slots.
 - admin-cli: `interconnect-attachment create`, `show` and `delete`. `dpu fenced` comes with milestone 5 of `vpc-public-ip.md`.
-- Site configuration: `interconnect_slots` and `group` under `[[gw_dpus]]` (section 3.1), `gw_max_vpcs_per_dpu` (section 3.1.1), `gw_report_stale_after`, and `[gw_route_target]` with `asn`, required with GW DPUs (section 3.3).
+- Site configuration: `interconnect_slots` and `group` under `[[gw_dpus]]` (section 3.1), `gw_max_vpcs_per_dpu` and `gw_max_nat_rules_per_dpu` (section 3.1.1), `gw_report_stale_after`, and `[gw_route_target]` with `asn`, required with GW DPUs (section 3.3).
 - Network config: `GwVpc` carries `gw_route_target` (section 3.4).
 
 ### 3.10 Compatibility and Migration
@@ -540,7 +541,7 @@ Each step is one or more pull requests. Each pull request touches at most two of
 1. This document.
 2. Schema and model: the attachment table, its states, and the validation of peer ASN and remote prefixes.
 3. Core: the create, find and delete RPCs, vetting against stored address space, RBAC and admin-cli.
-4. Core: interconnect slots, their assignment, and slots in the status. GW groups with `group` and `gw_max_vpcs_per_dpu`, group placement, joining and leaving a group, `GwVpc` and the GW config version come from milestone 4 of `vpc-public-ip.md`, and `[gw_route_target]` with its startup checks and the extra import on the VPC's other DPUs from the step that follows it ([#10321](https://github.com/dsx-ai-factory/infra-controller/pull/10321)).
+4. Core: interconnect slots, their assignment, and slots in the status. GW groups with `group`, `gw_max_vpcs_per_dpu` and `gw_max_nat_rules_per_dpu`, group placement, joining and leaving a group, `GwVpc` and the GW config version come from milestone 4 of `vpc-public-ip.md`, and `[gw_route_target]` with its startup checks and the extra import on the VPC's other DPUs from the step that follows it ([#10321](https://github.com/dsx-ai-factory/infra-controller/pull/10321)).
 5. Core and agent: `GwInterconnect` in the GW config, and the slot interface, neighbor and filters in the FNN template.
 6. Agent and Core: the BGP state report and the attachment on the shared GW lifecycle. The lifecycle and `dpu fenced` come from milestone 5 of `vpc-public-ip.md`.
 
