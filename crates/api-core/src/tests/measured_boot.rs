@@ -139,29 +139,6 @@ pub(in crate::tests) mod tests {
     }
 
     #[test]
-    fn test_cli_make_cred_success_returns_cred_and_secret() {
-        use rsa::PublicKey as RsaPublicKey;
-        use rsa::pkcs1::{DecodeRsaPublicKey, EncodeRsaPublicKey};
-
-        use crate::attestation::cli_make_cred;
-
-        let key_info = TEST_TPM.key_info();
-        let (matches, ek_pub) =
-            do_compare_pub_key_against_cert(&ek_certificate(), &key_info.ek_pub).unwrap();
-        assert!(matches);
-        let der = ek_pub.to_pkcs1_der().unwrap();
-        assert_eq!(
-            RsaPublicKey::from_pkcs1_der(der.as_bytes()).unwrap(),
-            ek_pub
-        );
-
-        let (credential, secret) = cli_make_cred(ek_pub, &key_info.ak_name, b"test challenge")
-            .expect("generate TPM credential");
-        assert_eq!(credential.len(), 50);
-        assert_eq!(secret.len(), Rsa2048Block::size());
-    }
-
-    #[test]
     fn test_verify_signature_ak_pub_not_rsa_returns_error() {
         let TestQuote { quote, .. } = TEST_TPM.signed_quote(2);
         let result = verify_signature(

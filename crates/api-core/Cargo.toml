@@ -94,7 +94,7 @@ rms-observability = { path = "../rms-observability" }
 spancounter = { path = "../spancounter" }
 state-controller = { path = "../state-controller" }
 sqlx-query-tracing = { path = "../sqlx-query-tracing" }
-tpm = { path = "../tpm", optional = true }
+tpm = { path = "../tpm" }
 tpm-mock = { path = "../tpm-mock", optional = true }
 trace-propagation = { path = "../trace-propagation" }
 
@@ -104,7 +104,6 @@ asn1-rs = { workspace = true }
 async-trait = { workspace = true }
 axum = { workspace = true, features = ["http2"] }
 base64 = { workspace = true }
-byteorder = { workspace = true }
 casbin = { workspace = true, features = ["glob"] }
 chrono = { workspace = true }
 dashmap = { workspace = true }
@@ -169,7 +168,6 @@ sqlx = { workspace = true, features = [
   "macros",
   "json",
 ] }
-temp-dir = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
@@ -215,7 +213,6 @@ test-support = [
   "carbide-site-explorer/test-support",
   "carbide-utils/test-support",
   "state-controller/test-support",
-  "dep:tpm",
   "dep:tpm-mock",
 ]
 
@@ -258,7 +255,6 @@ carbide-test-support = { path = "../test-support" }
 carbide-utils = { path = "../utils", features = ["test-support"] }
 prometheus-text-parser = { path = "../prometheus-text-parser" }
 state-controller = { path = "../state-controller", features = ["test-support"] }
-tpm = { path = "../tpm" }
 tpm-mock = { path = "../tpm-mock" }
 
 # External dependencies. PLEASE KEEP ALPHABETIZED ORDER.
@@ -270,6 +266,7 @@ prost-types = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true, features = ["http2"] }
 strum = { workspace = true }
+temp-dir = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tonic-prost = { workspace = true }

@@ -19,8 +19,9 @@
 
 use std::sync::LazyLock;
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest as _, Sha256};
-use zeroize::ZeroizeOnDrop;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{Error, Rsa2048Block, Sha256Digest};
 
@@ -85,6 +86,7 @@ static EK_POLICY: LazyLock<Sha256Digest> = LazyLock::new(|| {
 
 /// Size of the verifier's credential in bytes.
 pub const CREDENTIAL_SIZE: usize = 32;
+const TPM2B_CREDENTIAL_SIZE: usize = size_of::<u16>() + CREDENTIAL_SIZE;
 
 /// A bounded native `MakeCredential` challenge, parsed before private-key operations.
 /// The RPC fields omit the outer TPM2B lengths and tpm2-tools transport header.
@@ -92,7 +94,7 @@ pub struct CredentialChallenge {
     pub(super) encrypted_seed: Rsa2048Block,
     pub(super) integrity_hmac: [u8; Sha256Digest::size()],
     // The credential's TPM2B length prefix is inside the ciphertext.
-    pub(super) encrypted_credential: [u8; size_of::<u16>() + CREDENTIAL_SIZE],
+    pub(super) encrypted_credential: [u8; TPM2B_CREDENTIAL_SIZE],
 }
 
 impl CredentialChallenge {
@@ -115,13 +117,33 @@ impl CredentialChallenge {
             encrypted_credential,
         })
     }
+
+    pub(super) fn encode_blob(
+        integrity_hmac: &[u8; Sha256Digest::size()],
+        encrypted_credential: &[u8; TPM2B_CREDENTIAL_SIZE],
+    ) -> Vec<u8> {
+        TpmBuffer::with_capacity(size_of::<u16>() + integrity_hmac.len() + TPM2B_CREDENTIAL_SIZE)
+            .sized(integrity_hmac)
+            .bytes(encrypted_credential)
+            .into_vec()
+    }
 }
 
-/// The verifier's secret, recovered only after authenticating the challenge.
+/// The verifier's secret, which the TPM releases after authenticating the challenge.
 #[derive(ZeroizeOnDrop)]
 pub struct Credential([u8; CREDENTIAL_SIZE]);
 
 impl Credential {
+    /// Generates a fresh credential using the system's cryptographic random source.
+    ///
+    /// # Errors
+    /// Returns an error if random bytes cannot be generated.
+    pub fn generate() -> Result<Self, Error> {
+        let mut credential = Self([0; CREDENTIAL_SIZE]);
+        SystemRandom::new().fill(&mut credential.0)?;
+        Ok(credential)
+    }
+
     pub(super) fn from_tpm2b(plaintext: &[u8]) -> Result<Self, Error> {
         let (credential, trailing) = parse_tpm2b(plaintext).ok_or(Error::Activation)?;
         if !trailing.is_empty() {
@@ -130,9 +152,24 @@ impl Credential {
         Ok(Self(*credential))
     }
 
-    /// Borrows the recovered credential bytes.
+    pub(super) fn to_tpm2b(&self) -> Zeroizing<[u8; TPM2B_CREDENTIAL_SIZE]> {
+        let mut encoded = Zeroizing::new([0; TPM2B_CREDENTIAL_SIZE]);
+        let (prefix, payload) = encoded.split_at_mut(size_of::<u16>());
+        let len = u16::try_from(CREDENTIAL_SIZE).expect("credential length fits in a u16");
+        prefix.copy_from_slice(&len.to_be_bytes());
+        payload.copy_from_slice(&self.0);
+        encoded
+    }
+
+    /// Borrows the credential bytes.
     pub fn as_bytes(&self) -> &[u8; CREDENTIAL_SIZE] {
         &self.0
+    }
+}
+
+impl From<[u8; CREDENTIAL_SIZE]> for Credential {
+    fn from(bytes: [u8; CREDENTIAL_SIZE]) -> Self {
+        Self(bytes)
     }
 }
 
@@ -230,6 +267,19 @@ impl TpmName {
 impl AsRef<[u8]> for TpmName {
     fn as_ref(&self) -> &[u8] {
         &self.0
+    }
+}
+
+impl TryFrom<&[u8]> for TpmName {
+    type Error = Error;
+
+    /// Parses a raw `TPM_ALG_SHA256` identifier and SHA-256 digest.
+    fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+        let name: [u8; Self::size()] = bytes.try_into().map_err(|_| Error::InvalidName)?;
+        if !name.starts_with(&TPM_ALG_SHA256.to_be_bytes()) {
+            return Err(Error::InvalidName);
+        }
+        Ok(Self(name))
     }
 }
 
@@ -399,6 +449,29 @@ mod tests {
         TpmBuffer, TpmName, TpmsAttest, ak_public_area, ek_public_area,
     };
     use crate::{Error, Rsa2048Block, Sha256Digest};
+
+    #[test]
+    fn parses_only_a_raw_sha256_name() {
+        const TPM_ALG_SHA384: u16 = 0x000c;
+
+        let name = TpmName::from_public_area(b"AK public area");
+        let bytes = name.as_ref();
+        assert_eq!(TpmName::try_from(bytes).unwrap(), name);
+
+        let mut wrong_algorithm = bytes.to_vec();
+        wrong_algorithm[..size_of::<u16>()].copy_from_slice(&TPM_ALG_SHA384.to_be_bytes());
+        let length_prefixed = TpmBuffer::default().sized(bytes).into_vec();
+        for invalid in [
+            &bytes[..bytes.len() - 1],
+            wrong_algorithm.as_slice(),
+            length_prefixed.as_slice(),
+        ] {
+            assert!(matches!(
+                TpmName::try_from(invalid),
+                Err(Error::InvalidName)
+            ));
+        }
+    }
 
     #[test]
     fn challenge_requires_exact_hmac_ciphertext_and_seed_lengths() {

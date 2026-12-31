@@ -15,13 +15,14 @@
  * limitations under the License.
  */
 
-//! RSA-2048 and SHA-256 protocol primitives for TPM 2.0 measured boot.
+//! TPM 2.0 measured boot protocol primitives for RSA and SHA-256.
 
 mod activation;
 mod wire;
 
 use std::array::TryFromSliceError;
 
+pub use activation::{EncryptedCredential, make_credential};
 use thiserror::Error;
 pub use wire::{
     CREDENTIAL_SIZE, Credential, CredentialChallenge, MAX_PCR_COUNT, TPM_ALG_SHA256,
@@ -109,6 +110,12 @@ pub enum Error {
     /// The incoming challenge has invalid RSA-2048/SHA-256 field lengths.
     #[error("malformed TPM credential challenge")]
     ChallengeFormat,
+    /// The Name is not a raw SHA-256 TPM object Name.
+    #[error("invalid SHA-256 TPM object name")]
+    InvalidName,
+    /// The EK does not encode a supported RSA public key.
+    #[error("invalid or unsupported RSA TPM endorsement key")]
+    InvalidEndorsementKey(#[source] aws_lc_rs::error::KeyRejected),
     /// The incoming challenge could not authenticate against the EK and AK.
     #[error("TPM credential activation failed")]
     Activation,
