@@ -81,7 +81,7 @@ jobs:
       # unsupported runner fails immediately. Shell-mode mkosi uses packages
       # installed for the distro interpreter, so keep this runtime off PATH.
       - name: Prepare Python for output validation
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.13'
           update-environment: false
@@ -526,7 +526,7 @@ jobs:
       # Activate the runtime prepared above only after both build paths finish.
       # This exports the matching Python library directory beside its PATH.
       - name: Activate Python for output validation
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.13'
 
