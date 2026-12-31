@@ -89,10 +89,14 @@ with your network team before filling in the site values below.
 
 DOCA Platform Framework (DPF) provisions DPUs on managed hosts. The presence or
 absence of DPUs on the site controller nodes does not change the installer
-default. If you use DPF, set `NICO_DPF_DPU_INTERFACE` to the site controller
-interface on which keepalived advertises the DPU cluster VIP. Set
-`NICO_DPF_DPU_CLUSTER_VIP` to an unused IPv4 address reachable from the
-managed-host DPUs.
+default. If you use DPF, choose a DPU cluster mode. For a Kamaji DPU cluster,
+set `NICO_DPF_DPU_INTERFACE` to the site controller interface on which
+keepalived advertises the DPU cluster VIP, and set `NICO_DPF_DPU_CLUSTER_VIP`
+to an unused IPv4 address reachable from the managed-host DPUs. For an
+[existing DPU cluster](../manuals/dpf.md#33b-existing-cluster), set
+`NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` to its admin kubeconfig instead of the
+interface and VIP. Both modes need resolver input, described in
+[Validate Configuration](#3j-validate-configuration).
 
 If the deployment does not use DPF, pass `--skip-dpf` to both standalone
 `preflight.sh` and `setup.sh`, or set `NICO_SKIP_DPF=true` or
@@ -100,7 +104,9 @@ If the deployment does not use DPF, pass `--skip-dpf` to both standalone
 `NICO_SKIP_DPF=true` overrides `NICO_INSTALL_DPF=true`. The flags
 `--skip-dpf` and `--install-dpf` override the environment. If you pass both,
 the last one wins. Without an opt-out, DPF is enabled and preflight reports
-missing interface or VIP values as errors, even with `--skip-core --skip-rest`.
+missing interface or VIP values as errors unless
+`NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` is set, even with
+`--skip-core --skip-rest`.
 Skipping DPF removes those requirements and skips the operator install. For a
 non-DPF deployment, make sure the effective Core configuration also disables
 DPF. Setup respects an explicit `dpf.enabled` setting in supplied values and
@@ -136,9 +142,13 @@ export NICO_REST_IMAGE_TAG=<nico-rest-image-tag>         # e.g. v2.0.0
 # export REGISTRY_PULL_USERNAME='$oauthtoken'            # default for NGC API-key auth
 # export REGISTRY_PULL_SECRET=<pull-secret-or-api-key>   # registry password or API key
 
-# Set both when installing DPF (the default):
+# DPF is installed by default. Pick one DPU cluster mode: set both for a
+# Kamaji DPU cluster, set only the kubeconfig below for an existing DPU
+# cluster, or pass --skip-dpf if the site does not use DPF for managed hosts:
 export NICO_DPF_DPU_INTERFACE=<control-plane-nic>     # NIC facing the DPUs
 export NICO_DPF_DPU_CLUSTER_VIP=<free-routable-ip>    # DPU cluster control-plane VIP
+# For an existing DPU cluster, use this export in place of the two above:
+# export NICO_DPF_EXISTING_CLUSTER_KUBECONFIG=/path/to/dpu-cluster-admin.kubeconfig
 # Optional: setup creates and mounts a persistent watched version-0 Secret.
 # export NICO_DPF_BMC_ROOT_PASSWORD=<existing-site-wide-password>
 # Otherwise configure it through the API after installation. DPU provisioning
@@ -175,8 +185,9 @@ For authenticated NGC pulls, obtain an API key at [ngc.nvidia.com](https://ngc.n
 | `NICO_CORE_IMAGE_TAG` | Unless `--skip-core` | NICo Core image tag (e.g. `v2.0.0`). |
 | `NICO_REST_IMAGE_TAG` | Unless `--skip-rest` | NICo REST image tag (e.g. `v2.0.0`). |
 | `KUBECONFIG` | No | Path to the target cluster kubeconfig. Omit when the current `kubectl` context is already correct. |
-| `NICO_DPF_DPU_INTERFACE`, `NICO_DPF_DPU_CLUSTER_VIP` | When DPF is enabled (the default) | The controller interface on which keepalived advertises the DPU cluster VIP and the unused IPv4 address for that VIP. The address must be reachable from the managed-host DPUs. Refer to [Choose Whether to Install DPF](#choose-whether-to-install-dpf). |
-| `NICO_DPF_COREDNS_UPSTREAM` | Required for DPF if the Kea `nameservers` value is empty | Before preflight on a DPF site, set this variable to resolver IP addresses separated by spaces or commas, or set `nico-dhcp.config.kea.hookParameters.nameservers` in the Core values file as a quoted string, for example `"192.0.2.53,192.0.2.54"`. Each resolver must be reachable from host-cluster CoreDNS and serve `.forge`. |
+| `NICO_DPF_DPU_INTERFACE`, `NICO_DPF_DPU_CLUSTER_VIP` | When DPF is enabled (the default), unless `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` is set | The controller interface on which keepalived advertises the DPU cluster VIP and the unused IPv4 address for that VIP. The address must be reachable from the managed-host DPUs. Refer to [Choose Whether to Install DPF](#choose-whether-to-install-dpf). |
+| `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` | No (DPF only) | Admin kubeconfig of an [existing DPU cluster](../manuals/dpf.md#33b-existing-cluster), used instead of Kamaji. It replaces the two variables above. |
+| `NICO_DPF_COREDNS_UPSTREAM` | Required for DPF in both DPU cluster modes if the Kea `nameservers` value is empty | Before preflight on a DPF site, set this variable to resolver IP addresses separated by spaces or commas, or set `nico-dhcp.config.kea.hookParameters.nameservers` in the Core values file as a quoted string, for example `"192.0.2.53,192.0.2.54"`. `setup.sh` writes them to `spec.coreDNS.upstreamNameservers` in the `DPFOperatorConfig`. For a Kamaji DPU cluster, each resolver must be reachable from host-cluster CoreDNS and serve `.forge`. An existing DPU cluster uses its own DNS, which must resolve `.forge` names. |
 | `NICO_DPF_BMC_ROOT_PASSWORD` | No (DPF only) | Existing site-wide BMC password. After a DPF-enabled Core deployment is accepted, setup stores it in `nico-system/nico-bmc-v0-credentials` and makes that watched Secret the authoritative local version-0 source. When omitted on such a deployment, setup reuses its marked Secret or leaves version 0 backend-managed. Declining deployment leaves the Secret untouched. A later non-DPF Core deployment preserves this configuration only when the installed release already uses it; a stray Secret is not adopted. A rerun rejects a different value, and using the variable with `--skip-core` or `--skip-dpf` is an error. |
 | `NICO_SITE_UUID` | No | Stable UUID for this site. If unset, `setup.sh` tries to reuse the UUID from a prior install (site-agent ConfigMap). If that fails, it adopts an existing REST site with the same name, or mints a UUID and seeds the site record itself. |
 | `NICO_KMIP_CLIENT_DIR` | No | Directory holding `ca.pem`, `client.pem`, and `client.key` for the opt-in [KMIP KEK provider](../configuration/kmip-kek-provider.md). Before Core deploys, setup creates the `nico-system/nico-kmip-client` Secret from them for `nico-api` to mount, and preflight checks that each of the provider's TLS paths lies under a chart-provided mount or under a mounted Secret that exists and has the key the path reads. An error with `--skip-core`. See [helm-prereqs → Opting in to the KMIP KEK provider](https://github.com/dsx-ai-factory/infra-controller/blob/main/helm-prereqs/README.md#opting-in-to-the-kmip-kek-provider). |
@@ -483,7 +494,7 @@ The resolved UUID is used as the Temporal namespace for the site and as the `CLU
 
 ### 3j. Validate Configuration
 
-On a DPF site, configure the resolvers for the DPU cluster CoreDNS before you run preflight. The shipped Kea `nameservers` value is empty, and preflight reports an error when it finds no resolver. This value is also the DNS resolver that DHCP gives to DPUs. Use the VIP of Unbound or another recursive resolver. Set the value in `helm-prereqs/values/nico-core.yaml` as a quoted string, with your resolver addresses in place of the example values:
+On a DPF site, configure the resolvers before you run preflight. Setup needs them in both DPU cluster modes. The shipped Kea `nameservers` value is empty, and preflight reports an error when it finds no resolver. This value is also the DNS resolver that DHCP gives to DPUs. Use the VIP of Unbound or another recursive resolver. Set the value in `helm-prereqs/values/nico-core.yaml` as a quoted string, with your resolver addresses in place of the example values:
 
 ```yaml
 nico-dhcp:
@@ -495,7 +506,7 @@ nico-dhcp:
 
 To use other resolvers for the DPU cluster CoreDNS, export `NICO_DPF_COREDNS_UPSTREAM` in the shell that runs preflight and `setup.sh`. The variable does not change the value that DHCP gives to DPUs.
 
-With either setting, each resolver must be reachable from the DPU cluster CoreDNS, which runs in the host cluster, and serve `.forge`.
+For a Kamaji DPU cluster, each resolver must be reachable from the DPU cluster CoreDNS, which runs in the host cluster, and serve `.forge`. An existing DPU cluster uses its own DNS, which must resolve `.forge` names.
 
 Run the pre-flight check to catch issues before deployment:
 

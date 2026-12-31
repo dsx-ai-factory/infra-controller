@@ -222,6 +222,162 @@ for row in \
     fi
 done
 
+dpf_mode_check="$(awk '
+    /^_check_dpf_cluster_mode\(\) \{$/ { printing = 1 }
+    printing { print }
+    printing && /^}$/ { exit }
+' "${PREFLIGHT_SH}")"
+for row in \
+    "kamaji-rerun||kamaji||0" \
+    "existing-cluster-rerun|/tmp/dpu.kubeconfig|static|carbide-dpf-cluster-existing-kubeconfig|0" \
+    "kamaji-to-existing-cluster|/tmp/dpu.kubeconfig|kamaji||1" \
+    "existing-cluster-to-kamaji||static|carbide-dpf-cluster-existing-kubeconfig|1" \
+    "existing-cluster-other-secret|/tmp/dpu.kubeconfig|static|other|1"; do
+    IFS='|' read -r name kubeconfig installed_type installed_secret expected_blocking <<< "${row}"
+    dpf_mode_result="$(NICO_DPF_EXISTING_CLUSTER_KUBECONFIG="${kubeconfig}" \
+        TEST_INSTALLED="${installed_type}|${installed_secret}" "${TEST_BASH}" -c '
+        set -eu
+        ERRORS=() BLOCKING_ERRORS=()
+        kubectl() { printf "%s" "${TEST_INSTALLED}"; }
+        eval "$1"
+        _check_dpf_cluster_mode
+        printf "%s|%s" "${#BLOCKING_ERRORS[@]}" "${#ERRORS[@]}"
+    ' _ "${dpf_mode_check}" 2>&1)" || true
+    if [[ "${dpf_mode_result}" != "${expected_blocking}|0" ]]; then
+        echo "FAIL DPU cluster mode ${name}: got '${dpf_mode_result}', expected '${expected_blocking}|0'" >&2
+        failures=$((failures + 1))
+    fi
+done
+
+for row in \
+    "absent-crd|ok|0" \
+    "unreadable-dpucluster|crd|1" \
+    "unreachable-cluster|fail|1"; do
+    IFS='|' read -r name crd_lookup expected_blocking <<< "${row}"
+    dpf_mode_result="$(TEST_CRD="${crd_lookup}" "${TEST_BASH}" -c '
+        set -eu
+        ERRORS=() BLOCKING_ERRORS=()
+        kubectl() {
+            case "$*" in
+                "get dpuclusters.provisioning.dpu.nvidia.com "*) return 1 ;;
+                "get crd dpuclusters.provisioning.dpu.nvidia.com "*)
+                    case "${TEST_CRD}" in
+                        crd) echo customresourcedefinition.apiextensions.k8s.io/dpuclusters.provisioning.dpu.nvidia.com ;;
+                        fail) return 1 ;;
+                    esac ;;
+            esac
+        }
+        eval "$1"
+        _check_dpf_cluster_mode
+        printf "%s|%s" "${#BLOCKING_ERRORS[@]}" "${#ERRORS[@]}"
+    ' _ "${dpf_mode_check}" 2>&1)" || true
+    if [[ "${dpf_mode_result}" != "${expected_blocking}|0" ]]; then
+        echo "FAIL DPU cluster mode ${name}: got '${dpf_mode_result}', expected '${expected_blocking}|0'" >&2
+        failures=$((failures + 1))
+    fi
+done
+
+dpf_recheck="$(sed -n '/^_recheck_dpf_cluster_mode() {$/,/^}$/p' "${SETUP_SH}")"
+recheck_status=0
+"${TEST_BASH}" -c '
+    set -eu
+    kubectl() { return 1; }
+    eval "$1"; eval "$2"
+    _recheck_dpf_cluster_mode
+' _ "${dpf_mode_check}" "${dpf_recheck}" > /dev/null 2>&1 || recheck_status=$?
+if [[ "${recheck_status}" == 0 ]]; then
+    echo "FAIL DPU cluster mode recheck: setup.sh must stop when it cannot read the DPUCluster" >&2
+    failures=$((failures + 1))
+fi
+first_dpf_change="$(awk '
+    /^if "\$\{INSTALL_DPF\}"; then$/ { in_dpf = 1 }
+    in_dpf && /^    (_recheck_dpf_cluster_mode|helmfile |kubectl )/ { print $1; exit }
+' "${SETUP_SH}")"
+if [[ "${first_dpf_change}" != "_recheck_dpf_cluster_mode" ]]; then
+    echo "FAIL DPU cluster mode recheck: setup.sh must recheck the mode before its first DPF change, found '${first_dpf_change}' first" >&2
+    failures=$((failures + 1))
+fi
+
+dpf_vip_check="$(sed -n '/^# DPF DPU-cluster keepalived VIP must be a valid IPv4/,/^fi$/p' "${PREFLIGHT_SH}")"
+for row in "kamaji-malformed-vip||not-an-ip|1" "kamaji-valid-vip||192.0.2.10|0" \
+    "existing-cluster-leftover-vip|/tmp/dpu.kubeconfig|not-an-ip|0"; do
+    IFS='|' read -r name kubeconfig vip expected_errors <<< "${row}"
+    dpf_vip_result="$(NICO_DPF_EXISTING_CLUSTER_KUBECONFIG="${kubeconfig}" \
+        NICO_DPF_DPU_CLUSTER_VIP="${vip}" "${TEST_BASH}" -c '
+        set -eu
+        ERRORS=() INSTALL_DPF=true
+        _is_ipv4() { [[ "$1" == 192.0.2.10 ]]; }
+        eval "$1"
+        printf "%s" "${#ERRORS[@]}"
+    ' _ "${dpf_vip_check}" 2>&1)" || true
+    if [[ "${dpf_vip_result}" != "${expected_errors}" ]]; then
+        echo "FAIL DPU cluster VIP ${name}: got '${dpf_vip_result}', expected '${expected_errors}'" >&2
+        failures=$((failures + 1))
+    fi
+done
+
+dpf_existing_check="$(awk '
+    /^_dpf_existing_kubeconfig_error\(\) \{$/ || /^_check_dpf_existing_cluster\(\) \{$/ { printing = 1 }
+    printing { print }
+    printing && /^}$/ { printing = 0 }
+' "${PREFLIGHT_SH}")"
+dpf_secret_write="$(sed -n '/^_create_dpf_existing_cluster_secret_untraced() {$/,/^}$/p' "${SETUP_SH}")"
+for row in \
+    'embedded-token|{"clusters":[{"cluster":{"server":"https://192.0.2.20:6443","certificate-authority-data":"Y2E="}}],"users":[{"user":{"token":"t"}}]}|0|0|1' \
+    'exec-plugin|{"clusters":[{"cluster":{"server":"https://192.0.2.20:6443","certificate-authority-data":"Y2E="}}],"users":[{"user":{"exec":{"command":"probe-me"}}}]}|1|0|0' \
+    'token-file|{"clusters":[{"cluster":{"server":"https://192.0.2.20:6443","certificate-authority-data":"Y2E="}}],"users":[{"user":{"tokenFile":"/tmp/t"}}]}|1|0|0' \
+    'not-a-kubeconfig|unreadable|1|0|0'; do
+    IFS='|' read -r name config expected_blocking expected_errors expected_probes <<< "${row}"
+    probe_log="${TEST_TMP_DIR}/${name}.probes"
+    : > "${probe_log}"
+    dpf_existing_result="$(TEST_CONFIG="${config}" TEST_PROBES="${probe_log}" "${TEST_BASH}" -c '
+        set -eu
+        ERRORS=() WARNINGS=() BLOCKING_ERRORS=()
+        kubectl() {
+            case "$*" in
+                "config view "*) [[ "${TEST_CONFIG}" != unreadable ]] || return 1; printf "%s" "${TEST_CONFIG}" ;;
+                *"auth can-i"*) echo probe >> "${TEST_PROBES}"; echo yes ;;
+            esac
+        }
+        eval "$1"
+        _check_dpf_existing_cluster /tmp/dpu.kubeconfig
+        printf "%s|%s" "${#BLOCKING_ERRORS[@]}" "${#ERRORS[@]}"
+    ' _ "${dpf_existing_check}" 2>&1)" || true
+    probes="$(wc -l < "${probe_log}" | tr -d ' ')"
+    if [[ "${dpf_existing_result}|${probes}" != "${expected_blocking}|${expected_errors}|${expected_probes}" ]]; then
+        echo "FAIL existing DPU cluster kubeconfig ${name}: got '${dpf_existing_result}|${probes}', expected '${expected_blocking}|${expected_errors}|${expected_probes}'" >&2
+        failures=$((failures + 1))
+    fi
+    write_log="${TEST_TMP_DIR}/${name}.writes"
+    : > "${write_log}"
+    secret_status=0
+    TEST_CONFIG="${config}" TEST_WRITES="${write_log}" "${TEST_BASH}" -c '
+        set -eu
+        kubectl() {
+            case "$*" in
+                "config view "*"-o json") [[ "${TEST_CONFIG}" != unreadable ]] || return 1; printf "%s" "${TEST_CONFIG}" ;;
+                "config view "*) printf "apiVersion: v1\n" ;;
+                "get secret "*) ;;
+                "create secret "*) echo "{}" ;;
+                *) echo "kubectl $*" >> "${TEST_WRITES}" ;;
+            esac
+        }
+        eval "$1"; eval "$2"
+        _create_dpf_existing_cluster_secret_untraced /tmp/dpu.kubeconfig
+    ' _ "${dpf_existing_check}" "${dpf_secret_write}" > /dev/null 2>&1 || secret_status=$?
+    writes="$(wc -l < "${write_log}" | tr -d ' ')"
+    expected_writes=1
+    expected_secret_status=0
+    if [[ "${expected_blocking}" == 1 ]]; then
+        expected_writes=0
+        expected_secret_status=1
+    fi
+    if [[ "${secret_status}|${writes}" != "${expected_secret_status}|${expected_writes}" ]]; then
+        echo "FAIL existing DPU cluster Secret write ${name}: got status|writes '${secret_status}|${writes}', expected '${expected_secret_status}|${expected_writes}'" >&2
+        failures=$((failures + 1))
+    fi
+done
+
 if (( failures > 0 )); then
     exit 1
 fi

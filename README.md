@@ -389,7 +389,9 @@ export NICO_REST_IMAGE_TAG="${IMAGE_TAG}"
 # read -r -s -p 'Registry pull secret: ' REGISTRY_PULL_SECRET && export REGISTRY_PULL_SECRET
 
 # DPF provisions managed-host DPUs and installs by default, even without
-# site controller DPUs. Set these two variables if using DPF:
+# site controller DPUs. Set these two variables if using DPF, or set
+# NICO_DPF_EXISTING_CLUSTER_KUBECONFIG instead to use an existing DPU
+# cluster (docs/manuals/dpf.md):
 export NICO_DPF_DPU_INTERFACE=ens1f0          # controller NIC facing the DPUs
 export NICO_DPF_DPU_CLUSTER_VIP=192.0.2.10    # free routable IP for the DPU cluster control plane
 
