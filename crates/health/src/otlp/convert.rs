@@ -1451,22 +1451,28 @@ mod tests {
     }
 
     #[test]
-    fn log_event_converts_to_otlp_record() {
-        let ctx = test_context();
-        let log = CollectorEvent::Log(Box::new(LogRecord {
-            body: "something happened".to_string(),
-            severity: LogSeverity::Warn,
-            attributes: vec![(Cow::Borrowed("entry_id"), "42".to_string())],
-            diagnostic_record: None,
-        }));
+    fn credential_rejection_converts_to_otlp_warning() {
+        use crate::collectors::{ReachabilityService, endpoint_credential_rejected};
 
-        let request = build_export_request(&[(ctx, log)], EXPORT_NANOS, false);
+        let event = endpoint_credential_rejected(ReachabilityService::Redfish);
+        let request = build_export_request(&[(test_context(), event)], EXPORT_NANOS, false);
+
         assert_eq!(request.resource_logs.len(), 1);
 
-        let records = &request.resource_logs[0].scope_logs[0].log_records;
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].severity_text, "WARN");
-        assert_eq!(records[0].severity_number, SeverityNumber::Warn as i32);
+        let [record] = request.resource_logs[0].scope_logs[0]
+            .log_records
+            .as_slice()
+        else {
+            panic!("expected one credential warning");
+        };
+
+        assert_eq!(record.severity_text, "WARN");
+        assert_eq!(record.severity_number, SeverityNumber::Warn as i32);
+
+        assert_eq!(
+            attr_value(&record.attributes, "authentication.service"),
+            Some("redfish")
+        );
     }
 
     #[test]

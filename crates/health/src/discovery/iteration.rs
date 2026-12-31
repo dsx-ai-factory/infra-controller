@@ -32,11 +32,12 @@ use super::identity::ensure_primary_system_uuid;
 use super::reachability::reconcile_reachability_collectors;
 use super::spawn::{spawn_collectors_for_endpoint, switch_supports_nmxc_subscription};
 use crate::HealthError;
+use crate::collectors::ReachabilityService;
 use crate::config::Configurable;
 use crate::endpoint::{BmcEndpoint, EndpointSnapshot, EndpointSource};
 use crate::inventory::InventoryRefreshFailed;
 use crate::sharding::ShardManager;
-use crate::sink::DataSink;
+use crate::sink::{DataSink, EventContext};
 
 fn active_keys(sharded_endpoints: &[Arc<BmcEndpoint>]) -> HashSet<Cow<'static, str>> {
     sharded_endpoints
@@ -115,6 +116,29 @@ pub async fn run_discovery_iteration(
             ctx.instrumentation.emit(InventoryRefreshFailed {
                 error: error.to_string(),
             });
+        }
+    }
+
+    // Use the first row for each shared client, matching collector selection.
+    {
+        let mut configured = HashSet::new();
+
+        for endpoint in &sharded_endpoints {
+            if !configured.insert(Arc::as_ptr(endpoint.bmc())) {
+                continue;
+            }
+
+            endpoint
+                .bmc
+                .set_credential_rejection_sink(data_sink.as_ref().map(|sink| {
+                    (
+                        sink.clone(),
+                        EventContext::from_endpoint(
+                            endpoint,
+                            ReachabilityService::Redfish.as_str(),
+                        ),
+                    )
+                }));
         }
     }
 

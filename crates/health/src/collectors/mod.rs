@@ -34,6 +34,8 @@ mod runtime;
 mod sensors;
 mod telemetry;
 
+use std::borrow::Cow;
+
 pub use discovery::{EntityDiscoveryCollector, EntityDiscoveryCollectorConfig};
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use entity_metrics::catalogue_samples;
@@ -70,3 +72,28 @@ pub use runtime::{
 };
 pub use sensors::{SensorCollector, SensorCollectorConfig};
 pub use telemetry::{TelemetryCollector, TelemetryCollectorConfig};
+
+use crate::sink::{CollectorEvent, LogRecord, LogSeverity};
+
+/// Builds an operator warning after an endpoint rejects refreshed credentials.
+pub(crate) fn endpoint_credential_rejected(service: ReachabilityService) -> CollectorEvent {
+    let service = service.as_str();
+
+    CollectorEvent::Log(Box::new(LogRecord {
+        body: "Endpoint rejected refreshed credentials".to_string(),
+        severity: LogSeverity::Warn,
+        attributes: vec![
+            (
+                Cow::Borrowed("message_id"),
+                "CarbideHealth.1.0.EndpointCredentialRejected".to_string(),
+            ),
+            (Cow::Borrowed("message_args"), format!("[\"{service}\"]")),
+            (Cow::Borrowed("authentication.service"), service.to_string()),
+            (
+                Cow::Borrowed("authentication.state"),
+                "rejected".to_string(),
+            ),
+        ],
+        diagnostic_record: None,
+    }))
+}

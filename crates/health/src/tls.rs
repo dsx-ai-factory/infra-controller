@@ -233,6 +233,7 @@ pub(crate) enum MtlsHttpError {
 impl MtlsHttpClient {
     /// Sends one GET request and buffers the whole response body.
     ///
+    /// Calls `observe_status` when response headers arrive, before reading the body.
     /// `request_timeout` covers both request execution and response body
     /// collection so callers keep the same timeout shape as the previous
     /// `reqwest` implementation.
@@ -241,6 +242,7 @@ impl MtlsHttpClient {
         url: &Url,
         headers: impl IntoIterator<Item = (HeaderName, HeaderValue)>,
         request_timeout: Duration,
+        observe_status: impl FnOnce(StatusCode),
     ) -> Result<MtlsHttpResponse, MtlsHttpError> {
         let mut builder = Request::builder().method(Method::GET).uri(url.as_str());
 
@@ -260,6 +262,8 @@ impl MtlsHttpClient {
                 .map_err(|source| MtlsHttpError::Execute { source })?;
 
             let status = response.status();
+            observe_status(status);
+
             let body = response
                 .into_body()
                 .collect()
