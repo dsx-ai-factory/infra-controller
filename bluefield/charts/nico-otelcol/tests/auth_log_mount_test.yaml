@@ -1,0 +1,43 @@
+# filelog/auth must follow /var/log/auth.log across logrotate, which needs the
+# directory mounted, not the file (#10767).
+suite: auth log mount
+templates: [configmap.yaml, daemonset.yaml]
+tests:
+  - it: mounts the host log directory read-only where filelog/auth reads
+    template: daemonset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: host-var-log
+            mountPath: /var/log
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: host-var-log
+            hostPath:
+              path: /var/log
+              type: Directory
+
+  - it: does not mount auth.log as a single file
+    template: daemonset.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            mountPath: /var/log/auth.log
+          any: true
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            hostPath:
+              path: /var/log/auth.log
+          any: true
+
+  - it: reads auth.log under that mount
+    template: configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'filelog/auth:\n    include:\n      - /var/log/auth\.log\n'

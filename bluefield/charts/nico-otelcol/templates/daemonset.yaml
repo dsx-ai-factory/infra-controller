@@ -89,6 +89,13 @@ spec:
               mountPath: /etc/otelcol-contrib/config.yaml
               subPath: config.yaml
               readOnly: true
+            # The directory, not the file: a single-file hostPath stays on the inode it
+            # started with, so after logrotate replaces auth.log the receiver would keep
+            # reading the rotated file. filelog/auth reads /var/log/auth.log only; the
+            # mounts below sit inside this one.
+            - name: host-var-log
+              mountPath: /var/log
+              readOnly: true
             - name: journal
               mountPath: /var/log/journal
               readOnly: true
@@ -97,9 +104,6 @@ spec:
               readOnly: true
             - name: doca-logs
               mountPath: /var/log/doca
-              readOnly: true
-            - name: auth-log
-              mountPath: /var/log/auth.log
               readOnly: true
             - name: nico-certs
               mountPath: {{ .Values.certsDir | default "/opt/forge" }}
@@ -222,10 +226,10 @@ spec:
           hostPath:
             path: /var/log/doca
             type: DirectoryOrCreate
-        - name: auth-log
+        - name: host-var-log
           hostPath:
-            path: /var/log/auth.log
-            type: FileOrCreate
+            path: /var/log
+            type: Directory
         - name: nico-certs
           hostPath:
             path: {{ .Values.certsDir | default "/opt/forge" }}
