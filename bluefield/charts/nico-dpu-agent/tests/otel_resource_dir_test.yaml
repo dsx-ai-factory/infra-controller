@@ -1,0 +1,29 @@
+# The agent writes the machine-id files nico-otelcol labels DPU logs with into
+# the host directory the collector mounts (#10766).
+suite: OpenTelemetry resource directory
+templates: [daemonset.yaml]
+tests:
+  - it: mounts the host resource directory writable into the agent container
+    template: daemonset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: otelcol-resource-dir
+            mountPath: /run/otelcol-contrib
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: otelcol-resource-dir
+            mountPath: /run/otelcol-contrib
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: otelcol-resource-dir
+            hostPath:
+              path: /run/otelcol-contrib
+              type: DirectoryOrCreate
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: nico-dpu-agent
