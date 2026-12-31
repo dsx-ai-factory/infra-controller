@@ -72,6 +72,7 @@ async fn ensure_network_segment(
             can_stretch: None,
             allocation_strategy: AllocationStrategy::Dynamic,
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         },
         txn,
         NetworkSegmentControllerState::Ready,

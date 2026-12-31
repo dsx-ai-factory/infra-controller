@@ -762,6 +762,7 @@ async fn test_machine_interface_create_with_ipv6_prefix(
         can_stretch: None,
         allocation_strategy: AllocationStrategy::Dynamic,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     };
     let network_segment =
         db::network_segment::persist(new_ns, &mut txn, NetworkSegmentControllerState::Ready)
@@ -841,6 +842,7 @@ async fn test_ipv6_allocation_skips_address_owned_outside_managed_segment(
             can_stretch: Some(false),
             allocation_strategy: AllocationStrategy::Reserved,
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         },
         &mut txn,
         NetworkSegmentControllerState::Ready,
@@ -882,6 +884,7 @@ async fn test_ipv6_allocation_skips_address_owned_outside_managed_segment(
             can_stretch: Some(false),
             allocation_strategy: AllocationStrategy::Dynamic,
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         },
         &mut txn,
         NetworkSegmentControllerState::Ready,
@@ -1059,6 +1062,7 @@ async fn test_machine_interface_create_dual_stack(
         can_stretch: None,
         allocation_strategy: AllocationStrategy::Dynamic,
         infer_slaac_eui64_addresses: false,
+        ignore_unexpected_devices: false,
     };
     let network_segment =
         db::network_segment::persist(new_ns, &mut txn, NetworkSegmentControllerState::Ready)
@@ -1166,6 +1170,7 @@ async fn test_machine_interface_ipv6_allocation_across_prefix_widths(
                 can_stretch: None,
                 allocation_strategy: AllocationStrategy::Dynamic,
                 infer_slaac_eui64_addresses: false,
+                ignore_unexpected_devices: false,
             },
             &mut txn,
             NetworkSegmentControllerState::Ready,
@@ -1284,6 +1289,7 @@ async fn test_machine_interface_ipv6_exhausted_segment_falls_through(
             can_stretch: None,
             allocation_strategy: AllocationStrategy::Dynamic,
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         },
         &mut txn,
         NetworkSegmentControllerState::Ready,
@@ -1308,6 +1314,7 @@ async fn test_machine_interface_ipv6_exhausted_segment_falls_through(
             can_stretch: None,
             allocation_strategy: AllocationStrategy::Dynamic,
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         },
         &mut txn,
         NetworkSegmentControllerState::Ready,
@@ -1488,6 +1495,7 @@ async fn test_allocate_address_for_family_dual_stack_round_trip(
             can_stretch: None,
             allocation_strategy: AllocationStrategy::Dynamic,
             infer_slaac_eui64_addresses: false,
+            ignore_unexpected_devices: false,
         },
         &mut txn,
         NetworkSegmentControllerState::Ready,

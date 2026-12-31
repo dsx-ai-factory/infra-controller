@@ -276,6 +276,7 @@ async fn create_dual_stack_admin_segment(
                 vpc_id,
                 segment_type: rpc::forge::NetworkSegmentType::Admin as i32,
                 infer_slaac_eui64_addresses: false,
+                ignore_unexpected_devices: false,
             },
         ))
         .await
