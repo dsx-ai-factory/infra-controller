@@ -359,6 +359,7 @@ fn rms_node_descriptor_config_error(
 /// other inventory kinds or prevent reassignment after the lookup.
 pub struct RmsBackend {
     instrumentation: carbide_instrument::Instrumentation,
+    power_client: Arc<dyn RmsApi>,
     client: Arc<dyn RmsApi>,
     core_component_manager: Option<Arc<crate::core_component_manager::CoreComponentManager>>,
     switch_system_image_client: Option<Arc<dyn RmsSwitchSystemImageStatusApi>>,
@@ -1483,6 +1484,7 @@ impl RmsBackend {
     ) -> Self {
         Self {
             instrumentation,
+            power_client: client.clone(),
             client,
             core_component_manager: None,
             switch_system_image_client,
@@ -1491,6 +1493,13 @@ impl RmsBackend {
             firmware_jobs: Mutex::new(HashMap::new()),
             staged_firmware_objects: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(super) fn with_power_client(mut self, client: Option<Arc<dyn RmsApi>>) -> Self {
+        if let Some(client) = client {
+            self.power_client = client;
+        }
+        self
     }
 
     /// Delegates compute AC cycles and all management-controller resets to Core.
@@ -2646,7 +2655,7 @@ impl PowerShelfManager for RmsBackend {
                 &self.instrumentation,
                 "rms",
                 "batch_set_power_state",
-                self.client.batch_set_power_state(request),
+                self.power_client.batch_set_power_state(request),
             )
             .await
             {
@@ -4224,7 +4233,7 @@ impl NvSwitchManager for RmsBackend {
                 &self.instrumentation,
                 "rms",
                 "batch_set_power_state",
-                self.client.batch_set_power_state(request),
+                self.power_client.batch_set_power_state(request),
             )
             .await
             {
@@ -6525,7 +6534,7 @@ impl ComputeTrayManager for RmsBackend {
                 &self.instrumentation,
                 "rms",
                 "batch_set_power_state",
-                self.client.batch_set_power_state(request),
+                self.power_client.batch_set_power_state(request),
             )
             .await
             {
@@ -14501,7 +14510,9 @@ mod tests {
 
     #[carbide_macros::sqlx_test]
     async fn ct_power_control_success(pool: sqlx::PgPool) {
-        let (mock, backend, rack_id, ct1, ct2) = make_compute_tray_backend(&pool).await;
+        let (updates, backend, rack_id, ct1, ct2) = make_compute_tray_backend(&pool).await;
+        let mock = Arc::new(MockRmsApi::new());
+        let backend = backend.with_power_client(Some(mock.clone()));
         let eps = vec![
             make_ct_endpoint(CT_IP_1, CT_MAC_1),
             make_ct_endpoint(CT_IP_2, CT_MAC_2),
@@ -14541,6 +14552,7 @@ mod tests {
                 assert!(dev.host_endpoint.is_none());
             }
         }
+        assert!(updates.batch_set_power_state_calls().await.is_empty());
     }
 
     #[carbide_macros::sqlx_test]

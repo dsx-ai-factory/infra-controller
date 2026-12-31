@@ -944,7 +944,38 @@ impl ComponentManager {
 pub async fn build_component_manager(
     config: &ComponentManagerConfig,
     rack_profiles: RackProfileConfig,
-    rms_client: Option<Arc<dyn RmsApi>>,
+    rms_default_client: Option<Arc<dyn RmsApi>>,
+    rms_switch_system_image_client: Option<Arc<dyn RmsSwitchSystemImageStatusApi>>,
+    db: Option<PgPool>,
+    redfish_pool: Option<Arc<dyn RedfishClientPool>>,
+    driver_connector: Option<Arc<DriverConnector>>,
+    instrumentation: carbide_instrument::Instrumentation,
+) -> Result<ComponentManager, ComponentManagerError> {
+    build_component_manager_with_power_client(
+        config,
+        rack_profiles,
+        rms_default_client,
+        None,
+        rms_switch_system_image_client,
+        db,
+        redfish_pool,
+        driver_connector,
+        instrumentation,
+    )
+    .await
+}
+
+/// Like [`build_component_manager`], with an optional dedicated RMS client for
+/// power commands. Other operations retain the original client and job caches.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the backend factory keeps the site runtime dependencies explicit"
+)]
+pub async fn build_component_manager_with_power_client(
+    config: &ComponentManagerConfig,
+    rack_profiles: RackProfileConfig,
+    rms_default_client: Option<Arc<dyn RmsApi>>,
+    rms_power_client: Option<Arc<dyn RmsApi>>,
     rms_switch_system_image_client: Option<Arc<dyn RmsSwitchSystemImageStatusApi>>,
     db: Option<PgPool>,
     redfish_pool: Option<Arc<dyn RedfishClientPool>>,
@@ -988,7 +1019,7 @@ pub async fn build_component_manager(
             )
         }
         NvSwitchBackend::Rms => {
-            let client = rms_client.clone().ok_or_else(|| {
+            let client = rms_default_client.clone().ok_or_else(|| {
                 ComponentManagerError::InvalidArgument(
                     "nv_switch_backend is 'rms' but RMS client is not configured".into(),
                 )
@@ -1007,6 +1038,7 @@ pub async fn build_component_manager(
                     config.nvos_password_rotation_enabled,
                     instrumentation.clone(),
                 )
+                .with_power_client(rms_power_client.clone())
                 .with_core_component_manager(core_component_manager.clone()),
             )
         }
@@ -1031,7 +1063,7 @@ pub async fn build_component_manager(
             )
         }
         PowerShelfBackend::Rms => {
-            let client = rms_client.clone().ok_or_else(|| {
+            let client = rms_default_client.clone().ok_or_else(|| {
                 ComponentManagerError::InvalidArgument(
                     "power_shelf_backend is 'rms' but RMS client is not configured".into(),
                 )
@@ -1050,6 +1082,7 @@ pub async fn build_component_manager(
                     config.nvos_password_rotation_enabled,
                     instrumentation.clone(),
                 )
+                .with_power_client(rms_power_client.clone())
                 .with_core_component_manager(core_component_manager.clone()),
             )
         }
@@ -1058,7 +1091,7 @@ pub async fn build_component_manager(
 
     let compute_tray: Arc<dyn ComputeTrayManager> = match config.compute_tray_backend {
         ComputeBackend::Rms => {
-            let client = rms_client.clone().ok_or_else(|| {
+            let client = rms_default_client.clone().ok_or_else(|| {
                 ComponentManagerError::InvalidArgument(
                     "compute_tray_backend is 'rms' but RMS client is not configured".into(),
                 )
@@ -1083,6 +1116,7 @@ pub async fn build_component_manager(
                     config.nvos_password_rotation_enabled,
                     instrumentation,
                 )
+                .with_power_client(rms_power_client)
                 .with_core_component_manager(Some(core)),
             )
         }

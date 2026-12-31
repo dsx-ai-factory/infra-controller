@@ -399,53 +399,39 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         instrumentation.clone(),
     )?;
 
-    let (rms_client, site_explorer_machine_info_provider, switch_system_image_rms_api) =
-        match carbide_config.rms.api_url.clone() {
-            Some(url) if !url.is_empty() => {
-                let mut rms_client_config = librms::client_config::RmsClientConfig::new(
-                    carbide_config.rms.root_ca_path.clone(),
-                    carbide_config.rms.client_cert.clone(),
-                    carbide_config.rms.client_key.clone(),
-                    carbide_config.rms.enforce_tls,
-                );
-                let audit_log_filter = dynamic_settings.log_filter.clone();
-                rms_observability::configure(
-                    &mut rms_client_config,
-                    Some(dynamic_settings.tracing_enabled.clone()),
-                    Some(Arc::new(move || {
-                        audit_log_filter
-                            .enables(rms_observability::AUDIT_TARGET, &tracing::Level::DEBUG)
-                    })),
-                );
-                let rms_api_config = librms::client::RmsApiConfig::new(&url, &rms_client_config);
-                let rms_client_pool = librms::RmsClientPool::new(&rms_api_config);
-                let shared_rms_client = rms_client_pool.create_client().await;
-                let site_explorer_rms_api_config =
-                    rms_api_config.with_retry_config(librms::client::RetryConfig {
-                        retries: 0,
-                        interval: Duration::ZERO,
-                    });
-                let site_explorer_rms_client =
-                    librms::RmsClientPool::new(&site_explorer_rms_api_config)
-                        .create_client()
-                        .await;
-
-                let site_explorer_machine_info_provider = Arc::new(
-                    component_manager::rms::rms_machine_info_provider(site_explorer_rms_client),
-                )
-                    as Arc<dyn component_manager::MachineInfoProvider>;
-
-                let switch_system_image_rms_api =
-                    Arc::new(librms::RackManagerApi::new(&rms_api_config));
-
-                (
-                    Some(shared_rms_client),
-                    Some(site_explorer_machine_info_provider),
-                    Some(switch_system_image_rms_api),
-                )
-            }
-            _ => (None, None, None),
-        };
+    let (rms_clients, switch_system_image_rms_api) = match carbide_config.rms.api_url.clone() {
+        Some(url) if !url.is_empty() => {
+            let mut rms_client_config = librms::client_config::RmsClientConfig::new(
+                carbide_config.rms.root_ca_path.clone(),
+                carbide_config.rms.client_cert.clone(),
+                carbide_config.rms.client_key.clone(),
+                carbide_config.rms.enforce_tls,
+            );
+            let audit_log_filter = dynamic_settings.log_filter.clone();
+            rms_observability::configure(
+                &mut rms_client_config,
+                Some(dynamic_settings.tracing_enabled.clone()),
+                Some(Arc::new(move || {
+                    audit_log_filter
+                        .enables(rms_observability::AUDIT_TARGET, &tracing::Level::DEBUG)
+                })),
+            );
+            let rms_api_config = librms::client::RmsApiConfig::new(&url, &rms_client_config);
+            let clients = RmsClients::new(&rms_api_config).await;
+            (
+                Some(clients),
+                Some(Arc::new(librms::RackManagerApi::new(&rms_api_config))),
+            )
+        }
+        _ => (None, None),
+    };
+    let rms_power_client = rms_clients.as_ref().map(|clients| clients.shared.clone());
+    let site_explorer_machine_info_provider = rms_clients.as_ref().map(|clients| {
+        Arc::new(component_manager::rms::rms_machine_info_provider(
+            clients.site_explorer.clone(),
+        )) as Arc<dyn component_manager::MachineInfoProvider>
+    });
+    let rms_default_client = rms_clients.map(|clients| clients.default_client);
     let ib_config = carbide_config.ib_config.clone().unwrap_or_default();
     let fabric_manager_type = match ib_config.enabled {
         true => ib::IBFabricManagerType::Rest,
@@ -825,10 +811,11 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     };
 
     let component_manager = if let Some(cd_config) = &carbide_config.component_manager {
-        match component_manager::component_manager::build_component_manager(
+        match component_manager::component_manager::build_component_manager_with_power_client(
             cd_config,
             carbide_config.rack_profiles.clone(),
-            rms_client.clone(),
+            rms_default_client.clone(),
+            rms_power_client.clone(),
             switch_system_image_rms_api.clone().map(|client| {
                 client as Arc<dyn component_manager::rms::RmsSwitchSystemImageStatusApi>
             }),
@@ -928,7 +915,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         bmc_session_manager,
         runtime_config: carbide_config.clone(),
         scout_stream_registry: ConnectionRegistry::new(),
-        rms_client: rms_client.clone(),
+        rms_client: rms_power_client.clone(),
         nmxc_client_pool: shared_nmxc_pool.clone(),
         work_lock_manager_handle,
         dpf_sdk: dpf_sdk.clone(),
@@ -951,6 +938,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
             api_service.clone(),
             bmc_client,
             site_explorer_machine_info_provider,
+            rms_default_client,
             meter.clone(),
             per_object_metrics,
             ipmi_tool.clone(),
@@ -986,6 +974,34 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     .await?;
 
     Ok(listen_address)
+}
+
+struct RmsClients {
+    shared: Arc<dyn librms::RmsApi>,
+    site_explorer: Arc<dyn librms::RmsApi>,
+    default_client: Arc<dyn librms::RmsApi>,
+}
+
+impl RmsClients {
+    async fn new(config: &librms::client::RmsApiConfig<'_>) -> Self {
+        // Leave retries to controllers without consuming their handler budgets.
+        // Each readiness probe retains the configured connect timeout.
+        let single_probe = config.with_retry_config(librms::client::RetryConfig {
+            retries: 0,
+            interval: Duration::ZERO,
+        });
+        Self {
+            shared: librms::RmsClientPool::new(&single_probe)
+                .create_client()
+                .await,
+            // Keep Site Explorer's lazy connection lock independent of rack operations.
+            site_explorer: librms::RmsClientPool::new(&single_probe)
+                .create_client()
+                .await,
+            // Firmware and partially submitted NVOS updates can fail terminally.
+            default_client: librms::RmsClientPool::new(config).create_client().await,
+        }
+    }
 }
 
 /// Controllers and NIC artifact serving share this configured transfer pool.
@@ -2049,6 +2065,7 @@ async fn initialize_and_start_controllers<'a>(
     api_service: Arc<Api>,
     bmc_client: Arc<AuthenticatedBmcClient>,
     site_explorer_machine_info_provider: Option<Arc<dyn component_manager::MachineInfoProvider>>,
+    rms_default_client: Option<Arc<dyn librms::RmsApi>>,
     meter: Meter,
     per_object_prometheus_registry: Option<prometheus::Registry>,
     ipmi_tool: Arc<dyn IPMITool>,
@@ -2066,7 +2083,6 @@ async fn initialize_and_start_controllers<'a>(
         direct_redfish_pool,
         driver_connector,
         work_lock_manager_handle,
-        rms_client,
         component_manager,
         firmware_object_fetcher,
         dpf_sdk,
@@ -2074,14 +2090,14 @@ async fn initialize_and_start_controllers<'a>(
         ..
     } = api_service.as_ref();
 
-    let nvos_update_manager = rms_client.clone().map(|client| {
+    let nvos_update_manager = rms_default_client.clone().map(|client| {
         Arc::new(component_manager::rms::rms_nvos_update_manager(
             client,
             api_service.instrumentation.clone(),
         )) as Arc<dyn component_manager::NvosUpdateManager>
     });
 
-    let rack_firmware_update_manager = rms_client.clone().map(|client| {
+    let rack_firmware_update_manager = rms_default_client.map(|client| {
         Arc::new(component_manager::rms::rms_rack_firmware_update_manager(
             client,
             api_service.instrumentation.clone(),
@@ -3216,6 +3232,70 @@ mod tests {
         InitialObjectsConfig, VmaasConfig, default_hbn_bridge,
     };
     use crate::cfg::load::parse_carbide_config;
+
+    #[tokio::test]
+    async fn controller_rms_clients_fail_without_connection_retries_and_recover() {
+        // Hold a listener without serving HTTP/2 so the real readiness probes time out.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = librms::client_config::RmsClientConfig::new(None, None, None, false);
+        config.connect_timeout = Some(Duration::from_millis(500));
+        let api_config = librms::client::RmsApiConfig::new(&url, &config);
+        let clients = RmsClients::new(&api_config).await;
+
+        // Two shared callers contend for the lazy connection lock. Both and Site
+        // Explorer must finish before the default 10-second retry backoff.
+        let probes = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                clients.shared.get_version(),
+                clients.shared.get_version(),
+                clients.site_explorer.get_version(),
+            )
+        });
+        let update =
+            tokio::time::timeout(Duration::from_secs(2), clients.default_client.get_version());
+        let (probes, update) = tokio::join!(probes, update);
+        assert!(update.is_err(), "updates must retain readiness backoff");
+        let (first, second, explorer) = probes.expect("controller probes must skip retry backoff");
+        for result in [first, second, explorer] {
+            assert!(matches!(
+                result,
+                Err(librms::RackManagerError::ApiInvocationError(status))
+                    if status.code() == tonic::Code::Unavailable
+            ));
+        }
+
+        let mock = Arc::new(rms_mock::RmsMock::new(
+            Arc::new(rms_mock::StaticInventory::new(Vec::new().into())),
+            rms_mock::RmsMockConfig {
+                version_string: "recovered-rms".to_string(),
+                ..Default::default()
+            },
+        ));
+        let cancel = CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, rms_mock::router(mock))
+                .with_graceful_shutdown(server_cancel.cancelled_owned())
+                .await
+        });
+        let recovered =
+            tokio::time::timeout(Duration::from_secs(5), clients.shared.get_version()).await;
+        drop(clients);
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("RMS mock must stop after the clients are dropped")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            recovered
+                .expect("the same client must reconnect after RMS recovers")
+                .unwrap()
+                .version,
+            "recovered-rms"
+        );
+    }
 
     /// Verifies `dhcp_on_all_static_vfs` claims VF0-VF15 with HBN and DHCP only for opted-in
     /// static BF3 and generic-BF4 inventories, and that the omitted setting keeps the established
