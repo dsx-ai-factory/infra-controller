@@ -36,6 +36,7 @@ mod firmware;
 mod inventory;
 mod jobs;
 mod lifecycle;
+mod nvlink;
 mod nvos;
 mod resolve;
 mod router;
@@ -70,6 +71,7 @@ pub struct RmsMock {
     inventory: std::sync::Arc<dyn RmsInventory>,
     jobs: jobs::JobStore,
     fabric: fabric::FabricState,
+    nvlink: nvlink::NvlinkState,
     config: RmsMockConfig,
 }
 
@@ -79,6 +81,7 @@ impl RmsMock {
             inventory,
             jobs: jobs::JobStore::new(&config),
             fabric: fabric::FabricState::new(),
+            nvlink: nvlink::NvlinkState::new(),
             config,
         }
     }

@@ -22,6 +22,17 @@ use duration_str::deserialize_duration;
 use libnmxc::{NmxcClientIdentity, NmxcTlsConfig};
 use serde::{Deserialize, Serialize};
 
+/// How the partition monitor reaches NMX-C.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NvlinkBackend {
+    /// Connect to NMX-C on the NVSwitch directly.
+    #[default]
+    NmxC,
+    /// Go through Rack Manager (RMS), which talks to NMX-C. Requires `rms.api_url`.
+    Rms,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NvLinkConfig {
@@ -37,6 +48,14 @@ pub struct NvLinkConfig {
         serialize_with = "as_std_duration"
     )]
     pub monitor_run_interval: std::time::Duration,
+
+    /// How the partition monitor reaches NMX-C: `nmx_c` (direct, the default) or `rms`.
+    ///
+    /// With `rms`, RMS owns the NMX-C connection: `nmx_c_tls_*`, `nmx_c_endpoint_port` and
+    /// `allow_insecure` do not apply to the monitor, RMS uses its own NMX-C port, and the
+    /// endpoint must resolve to a switch IP address. NMX-C browse always connects directly.
+    #[serde(default)]
+    pub backend: NvlinkBackend,
 
     /// PEM file path: extra CA bundle for verifying the NMX-C server over HTTPS (optional).
     #[serde(default)]
@@ -455,6 +474,7 @@ impl Default for NvLinkConfig {
         Self {
             enabled: false,
             monitor_run_interval: Self::default_monitor_run_interval(),
+            backend: NvlinkBackend::default(),
             nmx_c_tls_ca_cert_path: None,
             nmx_c_tls_client_cert_path: None,
             nmx_c_tls_client_key_path: None,
@@ -628,6 +648,7 @@ mod test {
             NvLinkConfig {
                 enabled: true,
                 monitor_run_interval: std::time::Duration::from_secs(33),
+                backend: NvlinkBackend::NmxC,
                 nmx_c_tls_ca_cert_path: None,
                 nmx_c_tls_client_cert_path: None,
                 nmx_c_tls_client_key_path: None,

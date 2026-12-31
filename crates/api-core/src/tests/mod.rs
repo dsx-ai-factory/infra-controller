@@ -95,6 +95,7 @@ mod nic_firmware_operation;
 mod nvl_instance;
 mod nvl_logical_partition;
 mod nvlink_domain;
+mod nvlink_rms_backend;
 mod preingestion_bfb_identity;
 mod preingestion_dpu_nic_mode;
 mod preserved_allocation;

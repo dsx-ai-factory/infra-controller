@@ -432,6 +432,15 @@ rack_manager_impl! {
     }
 
     delegated {
+        get_nvlink_cluster_info(GetNvlinkClusterInfoRequest) -> GetNvlinkClusterInfoResponse => crate::nvlink::get_nvlink_cluster_info,
+        get_nvlink_domain_properties(GetNvlinkDomainPropertiesRequest) -> GetNvlinkDomainPropertiesResponse => crate::nvlink::get_nvlink_domain_properties,
+        list_nvlink_partitions(ListNvlinkPartitionsRequest) -> ListNvlinkPartitionsResponse => crate::nvlink::list_nvlink_partitions,
+        create_nvlink_partition(CreateNvlinkPartitionRequest) -> CreateNvlinkPartitionResponse => crate::nvlink::create_nvlink_partition,
+        delete_nvlink_partition(DeleteNvlinkPartitionRequest) -> DeleteNvlinkPartitionResponse => crate::nvlink::delete_nvlink_partition,
+        add_gpus_to_nvlink_partition(AddGpusToNvlinkPartitionRequest) -> AddGpusToNvlinkPartitionResponse => crate::nvlink::add_gpus_to_nvlink_partition,
+        remove_gpus_from_nvlink_partition(RemoveGpusFromNvlinkPartitionRequest) -> RemoveGpusFromNvlinkPartitionResponse => crate::nvlink::remove_gpus_from_nvlink_partition,
+        list_nvlink_gpus(ListNvlinkGpusRequest) -> ListNvlinkGpusResponse => crate::nvlink::list_nvlink_gpus,
+        list_nvlink_compute_nodes(ListNvlinkComputeNodesRequest) -> ListNvlinkComputeNodesResponse => crate::nvlink::list_nvlink_compute_nodes,
         list_firmware_objects(ListFirmwareObjectsRequest) -> ListFirmwareObjectsResponse => crate::firmware::list_firmware_objects,
         apply_firmware_object(ApplyFirmwareObjectRequest) -> ApplyFirmwareObjectResponse => crate::firmware::apply_firmware_object,
         apply_switch_system_image(ApplySwitchSystemImageRequest) -> ApplySwitchSystemImageResponse => crate::nvos::apply_switch_system_image,

@@ -408,6 +408,15 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
                     carbide_config.rms.client_key.clone(),
                     carbide_config.rms.enforce_tls,
                 );
+                // The RMS NVLink backend relays a domain's GPU and partition lists, which can
+                // exceed tonic's 4 MiB default. An operator-set size still wins.
+                if carbide_config.nvlink_config.as_ref().is_some_and(|c| {
+                    c.backend == carbide_nvlink_manager::config::NvlinkBackend::Rms
+                }) {
+                    rms_client_config
+                        .max_decoding_message_size
+                        .get_or_insert(usize::MAX);
+                }
                 let audit_log_filter = dynamic_settings.log_filter.clone();
                 rms_observability::configure(
                     &mut rms_client_config,
@@ -2948,9 +2957,28 @@ async fn initialize_and_start_controllers<'a>(
     )
     .start(join_set, cancel_token.clone())?;
 
+    // The partition monitor goes through RMS when configured to. The pool on `Api`
+    // stays direct: NMX-C browse reads raw NMX-C data that RMS does not offer.
+    let nvlink_config = carbide_config.nvlink_config.clone().unwrap_or_default();
+    let nvlink_monitor_pool: Arc<dyn libnmxc::NmxcPool> = match nvlink_config.backend {
+        carbide_nvlink_manager::config::NvlinkBackend::NmxC => api_service.nmxc_client_pool.clone(),
+        carbide_nvlink_manager::config::NvlinkBackend::Rms => {
+            let rms = rms_client.clone().ok_or_else(|| {
+                eyre::eyre!("nvlink_config.backend = \"rms\" requires rms.api_url to be set")
+            })?;
+            if nvlink_config.nmx_c_endpoint_port.is_some() {
+                tracing::warn!(
+                    "nvlink_config.nmx_c_endpoint_port is ignored with the rms backend; RMS \
+                     chooses the NMX-C port"
+                );
+            }
+            Arc::new(carbide_nvlink_manager::rms_backend::RmsNmxcPool::new(rms))
+        }
+    };
+
     NvLinkManager::new(NvLinkManagerArgs {
         db_pool: db_pool.clone(),
-        nmxc_client_pool: api_service.nmxc_client_pool.clone(),
+        nmxc_client_pool: nvlink_monitor_pool,
         meter: meter.clone(),
         instrumentation: api_service.instrumentation.clone(),
         config: carbide_config.nvlink_config.clone().unwrap_or_default(),

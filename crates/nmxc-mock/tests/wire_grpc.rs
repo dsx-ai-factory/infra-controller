@@ -223,10 +223,12 @@ async fn partition_lifecycle_through_nicos_client() {
     );
 
     client.delete_partition(delete(32766)).await.unwrap();
-    client
-        .delete_partition(delete(32766))
-        .await
-        .expect("deleting an id that is gone is not an error");
+    let gone = client.delete_partition(delete(32766)).await.unwrap_err();
+    assert_eq!(
+        gone.nmx_return_code(),
+        Some(nmx::StReturnCode::NmxStPartitionIdNotInUse as i32),
+        "deleting an id that is gone is NMX_ST_PARTITION_ID_NOT_IN_USE"
+    );
 
     let created = client
         .create_partition(create("tenant-1", &[0xa0, 0xa1]))
