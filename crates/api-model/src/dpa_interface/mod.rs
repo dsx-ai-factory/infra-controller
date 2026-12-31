@@ -904,6 +904,7 @@ mod tests {
     }
 
     const DPA_MAC: &str = "00:11:22:33:44:55";
+    const OTHER_MAC: &str = "00:11:22:33:44:66";
 
     /// A `DpaInterface` on `DPA_MAC` in controller state `state` whose
     /// managed-host (fallback) network config version is `mh_version`.
@@ -1013,6 +1014,27 @@ mod tests {
         }
     }
 
+    /// An instance SPX attachment for another card, which leaves `DPA_MAC` unattached.
+    fn other_instance_attachment() -> InstanceSpxAttachment {
+        InstanceSpxAttachment {
+            mac_address: Some(OTHER_MAC.to_string()),
+            ..matching_instance_attachment()
+        }
+    }
+
+    /// A report that carries another card only, as the DPU sends when `DPA_MAC`
+    /// is not in its config.
+    fn other_card_observation(config_version: ConfigVersion) -> MachineSpxStatusObservation {
+        MachineSpxStatusObservation {
+            spx_attachments: vec![MachineSpxAttachmentStatusObservation {
+                mac_address: MacAddress::from_str(OTHER_MAC).unwrap(),
+                config_version: Some(config_version),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
     /// An SPX status observation for `DPA_MAC` reporting `config_version`.
     fn observation(config_version: ConfigVersion) -> MachineSpxStatusObservation {
         MachineSpxStatusObservation {
@@ -1088,6 +1110,40 @@ mod tests {
                     DpaInterfaceControllerState::Assigned,
                     Some(instance_snapshot(vec![matching_instance_attachment()], instance_version)),
                     Some(observation(mh_version)),
+                ) => false,
+            }
+
+            // A report that leaves the card out counts only for an assigned card
+            // the instance does not attach.
+            "card the instance does not attach is synced without its own report" {
+                (
+                    DpaInterfaceControllerState::Assigned,
+                    Some(instance_snapshot(vec![other_instance_attachment()], instance_version)),
+                    Some(other_card_observation(instance_version)),
+                ) => true,
+            }
+
+            "card the instance does not attach is not synced before assigned state" {
+                (
+                    DpaInterfaceControllerState::Ready,
+                    Some(instance_snapshot(vec![other_instance_attachment()], instance_version)),
+                    Some(other_card_observation(instance_version)),
+                ) => false,
+            }
+
+            "attached card is not synced without its own report" {
+                (
+                    DpaInterfaceControllerState::Assigned,
+                    Some(instance_snapshot(vec![matching_instance_attachment()], instance_version)),
+                    Some(other_card_observation(instance_version)),
+                ) => false,
+            }
+
+            "card without an instance is not synced without its own report" {
+                (
+                    DpaInterfaceControllerState::Assigned,
+                    None,
+                    Some(other_card_observation(mh_version)),
                 ) => false,
             }
         );
