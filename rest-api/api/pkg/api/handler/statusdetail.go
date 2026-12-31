@@ -10,7 +10,7 @@ import (
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/pagination"
-	cerr "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
+	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	cdbp "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
@@ -18,20 +18,15 @@ import (
 	"github.com/rs/zerolog"
 )
 
-func handleEntityStatusDetails(ctx context.Context, echoCtx echo.Context, dbSession *cdb.Session, entityID string, logger zerolog.Logger) ([]model.APIStatusDetail, error) {
-	// Validate pagination request
-	pageRequest := pagination.PageRequest{}
-	err := echoCtx.Bind(&pageRequest)
-	if err != nil {
-		logger.Warn().Err(err).Msg("error binding pagination request data into API model")
-		return nil, cerr.NewAPIErrorResponse(echoCtx, http.StatusBadRequest, "Failed to parse request pagination data", nil)
-	}
-
+// handleEntityStatusDetails retrieves the Status Details for an entity and builds the
+// pagination response header value. It does not write a response: callers render the
+// returned APIError, or set the header and render the Status Details.
+func handleEntityStatusDetails(ctx context.Context, dbSession *cdb.Session, entityID string, pageRequest pagination.PageRequest, logger zerolog.Logger) ([]model.APIStatusDetail, string, *cutil.APIError) {
 	// Validate request attributes
-	err = pageRequest.Validate(cdbm.StatusDetailOrderByFields)
+	err := pageRequest.Validate(cdbm.StatusDetailOrderByFields)
 	if err != nil {
 		logger.Warn().Err(err).Msg("error validating pagination request data")
-		return nil, cerr.NewAPIErrorResponse(echoCtx, http.StatusBadRequest, "Failed to validate pagination request data", err)
+		return nil, "", cutil.NewAPIError(http.StatusBadRequest, "Failed to validate pagination request data", err)
 	}
 
 	// Get status details
@@ -39,7 +34,7 @@ func handleEntityStatusDetails(ctx context.Context, echoCtx echo.Context, dbSess
 	dbSds, total, serr := sdDAO.GetAll(ctx, nil, cdbm.StatusDetailFilterInput{EntityIDs: []string{entityID}}, cdbp.PageInput{Offset: pageRequest.Offset, Limit: pageRequest.Limit, OrderBy: pageRequest.OrderBy})
 	if serr != nil {
 		logger.Error().Err(serr).Msg("error retrieving Status Details")
-		return nil, cerr.NewAPIErrorResponse(echoCtx, http.StatusInternalServerError, "Failed to retrieve Status Details", nil)
+		return nil, "", cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Status Details", nil)
 	}
 
 	// Create response
@@ -53,10 +48,30 @@ func handleEntityStatusDetails(ctx context.Context, echoCtx echo.Context, dbSess
 	pageHeader, err := json.Marshal(pageReponse)
 	if err != nil {
 		logger.Error().Err(err).Msg("error marshaling pagination response")
-		return nil, cerr.NewAPIErrorResponse(echoCtx, http.StatusInternalServerError, "Failed to generate pagination response header", nil)
+		return nil, "", cutil.NewAPIError(http.StatusInternalServerError, "Failed to generate pagination response header", nil)
 	}
 
-	echoCtx.Response().Header().Set(pagination.ResponseHeaderName, string(pageHeader))
+	return apiSds, string(pageHeader), nil
+}
 
-	return apiSds, nil
+// sendEntityStatusDetails binds the pagination request, retrieves the entity's Status Details,
+// and writes exactly one response: either the error or the paginated Status Details.
+func sendEntityStatusDetails(ctx context.Context, c echo.Context, dbSession *cdb.Session, entityID string, logger zerolog.Logger) error {
+	pageRequest := pagination.PageRequest{}
+	err := c.Bind(&pageRequest)
+	if err != nil {
+		logger.Warn().Err(err).Msg("error binding pagination request data into API model")
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request pagination data", nil)
+	}
+
+	apiSds, pageHeader, apiErr := handleEntityStatusDetails(ctx, dbSession, entityID, pageRequest, logger)
+	if apiErr != nil {
+		return apiErr.Send(c)
+	}
+
+	c.Response().Header().Set(pagination.ResponseHeaderName, pageHeader)
+
+	logger.Info().Msg("finishing API handler")
+
+	return c.JSON(http.StatusOK, apiSds)
 }

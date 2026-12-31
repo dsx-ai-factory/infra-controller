@@ -1230,12 +1230,5 @@ func (gssdh GetSiteStatusDetailsHandler) Handle(c echo.Context) error {
 	}
 
 	// handle retrieving and building status details response
-	apiSds, err := handleEntityStatusDetails(ctx, c, gssdh.dbSession, stStrID, logger)
-	if err != nil {
-		return err
-	}
-
-	logger.Info().Msg("finishing API handler")
-
-	return c.JSON(http.StatusOK, apiSds)
+	return sendEntityStatusDetails(ctx, c, gssdh.dbSession, stStrID, logger)
 }

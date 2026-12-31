@@ -3510,12 +3510,13 @@ func TestSiteHandler_GetStatusDetails(t *testing.T) {
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
 	tests := []struct {
-		name      string
-		reqSiteID string
-		reqOrg    string
-		reqUser   *cdbm.User
-		query     url.Values
-		respCode  int
+		name        string
+		reqSiteID   string
+		reqOrg      string
+		reqUser     *cdbm.User
+		query       url.Values
+		respCode    int
+		respMessage string
 	}{
 		{
 			name:      "success with Provider admin",
@@ -3523,6 +3524,15 @@ func TestSiteHandler_GetStatusDetails(t *testing.T) {
 			reqOrg:    ipOrg,
 			reqUser:   ipu,
 			respCode:  http.StatusOK,
+		},
+		{
+			name:        "failure invalid pagination renders only the error response",
+			reqSiteID:   st.ID.String(),
+			reqOrg:      ipOrg,
+			reqUser:     ipu,
+			query:       url.Values{"orderBy": []string{"INVALID_FIELD_ASC"}},
+			respCode:    http.StatusBadRequest,
+			respMessage: "Failed to validate pagination request data",
 		},
 		{
 			name:      "success with Provider viewer",
@@ -3611,6 +3621,9 @@ func TestSiteHandler_GetStatusDetails(t *testing.T) {
 
 			assert.NoError(t, handler.Handle(ec))
 			assert.Equal(t, tc.respCode, rec.Code)
+			if tc.respMessage != "" {
+				assertSingleAPIErrorResponse(t, ec, rec, tc.respCode, tc.respMessage)
+			}
 
 			// only check the rest if the response code is OK
 			if rec.Code == http.StatusOK {

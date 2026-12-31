@@ -2964,7 +2964,9 @@ func TestMachineHandler_GetStatusDetails(t *testing.T) {
 		reqMachineID string
 		reqOrg       string
 		reqUser      *cdbm.User
+		query        url.Values
 		respCode     int
+		respMessage  string
 	}{
 		{
 			name:         "failure user not found in request context",
@@ -3009,6 +3011,15 @@ func TestMachineHandler_GetStatusDetails(t *testing.T) {
 			respCode:     http.StatusOK,
 		},
 		{
+			name:         "failure invalid pagination renders only the error response",
+			reqMachineID: m.ID,
+			reqOrg:       ipOrg1,
+			reqUser:      ipu,
+			query:        url.Values{"orderBy": []string{"INVALID_FIELD_ASC"}},
+			respCode:     http.StatusBadRequest,
+			respMessage:  "Failed to validate pagination request data",
+		},
+		{
 			name:         "success case when user has Provider viewer role",
 			reqMachineID: m.ID,
 			reqOrg:       ipOrg1,
@@ -3023,8 +3034,7 @@ func TestMachineHandler_GetStatusDetails(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
-			q := req.URL.Query()
-			req.URL.RawQuery = q.Encode()
+			req.URL.RawQuery = tc.query.Encode()
 
 			ec := e.NewContext(req, rec)
 			ec.SetPath(fmt.Sprintf("/v2/org/%v/nico/machine/%v/status-history", tc.reqOrg, tc.reqMachineID))
@@ -3036,6 +3046,9 @@ func TestMachineHandler_GetStatusDetails(t *testing.T) {
 
 			assert.NoError(t, handler.Handle(ec))
 			assert.Equal(t, tc.respCode, rec.Code)
+			if tc.respMessage != "" {
+				assertSingleAPIErrorResponse(t, ec, rec, tc.respCode, tc.respMessage)
+			}
 
 			// only check the rest if the response code is OK
 			if rec.Code == http.StatusOK {
