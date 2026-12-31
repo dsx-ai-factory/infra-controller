@@ -1,0 +1,287 @@
+- header:
+    model: VX
+    nvue-api-version: nvue_v1
+    rev-id: 1.0
+    version: Cumulus Linux 5.6.0
+- set:
+    bridge:
+      domain:
+        br_default:
+          vlan:
+            '100':
+              vni:
+                '1000': {}
+    evpn:
+      state: enabled
+    interface:
+      lo:
+        ipv4:
+          address:
+            10.0.0.1/32: {}
+        type: loopback
+      pf0dpu1_if:
+        ipv4:
+          address:
+            169.254.169.253/30: {}
+      p0_if:
+        type: swp
+      pf0vf0_if:
+        type: swp
+        bridge:
+          domain:
+            br_default:
+              access: 100
+        acl:
+          drop_dhcp_flood_over_overlay:
+            inbound: {}
+          p0005_security_group_ipv4_in:
+            inbound: {}
+          p0005_security_group_ipv6_in:
+            inbound: {}
+          p0005_security_group_ipv4_out:
+            outbound: {}
+          p0005_security_group_ipv6_out:
+            outbound: {}
+      vlan100:
+        type: svi
+        vlan: 100
+        ipv4:
+          address:
+            10.0.1.1/24: {}
+    nve:
+      vxlan:
+        arp-nd-suppress: enabled
+        state: enabled
+        source:
+          address: 10.0.0.1
+    router:
+      bgp:
+        autonomous-system: 65000
+        state: enabled
+        router-id: 10.0.0.1
+      policy:
+        prefix-list:
+          FORGE_FROM_UNDERLAY:
+            rule:
+              '10':
+                action: permit
+                match:
+                  0.0.0.0/0: {}
+              '1000':
+                action: deny
+                match:
+                  any: {}
+          dpu_from_instance:
+            rule:
+              '65535':
+                action: deny
+                match:
+                  any: {}
+        route-map:
+          FORGE_TO_UNDERLAY:
+            rule:
+              '10':
+                action:
+                  deny: {}
+                match:
+                  interface: vlan100
+              '1000':
+                action:
+                  permit: {}
+          dpu_to_instance:
+            rule:
+              '10':
+                action:
+                  deny: {}
+    system:
+      api:
+        listening-address:
+          0.0.0.0: {}
+    vrf:
+      default:
+        router:
+          nexthop-tracking:
+            ipv4:
+              resolved-via-default: enabled
+          static:
+          bgp:
+            address-family:
+              ipv4-unicast:
+                network:
+                  10.0.0.1/32: {}
+                state: enabled
+                multipaths:
+                  ebgp: 128
+                redistribute:
+                  connected:
+                    state: enabled
+              l2vpn-evpn:
+                state: enabled
+            state: enabled
+            neighbor:
+              p0_if:
+                peer-group: underlay
+                type: unnumbered
+            path-selection:
+              multipath:
+                aspath-ignore: enabled
+            peer-group:
+              routeserver:
+                address-family:
+                  ipv4-unicast:
+                    state: disabled
+                  l2vpn-evpn:
+                    aspath:
+                      allow-my-asn:
+                        state: enabled
+                    state: enabled
+                multihop-ttl: 255
+                remote-as: external
+                update-source: lo
+              tenant:
+                address-family:
+                  ipv4-unicast:
+                    policy:
+                      inbound:
+                        prefix-list: dpu_from_instance
+                      outbound:
+                        route-map: dpu_to_instance
+                nexthop-connected-check: disabled
+                remote-as: 65100
+                timers:
+                  connection-retry: 10
+                  hold: 9
+                  keepalive: 3
+                  route-advertisement: none
+              underlay:
+                remote-as: external
+                address-family:
+                  ipv4-unicast:
+                    policy:
+                      inbound:
+                        prefix-list: FORGE_FROM_UNDERLAY
+                      outbound:
+                        route-map: FORGE_TO_UNDERLAY
+                    aspath:
+                      allow-my-asn:
+                        state: enabled
+                  l2vpn-evpn:
+                    aspath:
+                      allow-my-asn:
+                        state: enabled
+                    state: enabled
+    acl:
+      p0005_security_group_ipv4_in:
+        rule:
+          '2000':
+            action:
+              permit: {}
+            match:
+              ip:
+                dest-ip: 192.0.2.0/24
+                protocol: udp
+                source-ip: 10.0.1.0/24
+                udp:
+                  source-port:
+                    '53': {}
+          '2001':
+            action:
+              permit: {}
+            match:
+              ip:
+                dest-ip: 192.0.2.0/24
+                source-ip: 10.0.1.0/24
+          '65535':
+            action:
+              deny: {}
+        type: ipv4
+      p0005_security_group_ipv6_in:
+        rule:
+          '2000':
+            action:
+              permit: {}
+            match:
+              ip:
+                dest-ip: 2001:db8:2::/64
+                protocol: udp
+                source-ip: 2001:db8:1::/64
+                udp:
+                  source-port:
+                    '53': {}
+          '2001':
+            action:
+              permit: {}
+            match:
+              ip:
+                dest-ip: 2001:db8:2::/64
+                source-ip: 2001:db8:1::/64
+          '65535':
+            action:
+              deny: {}
+        type: ipv6
+      p0005_security_group_ipv4_out:
+        rule:
+          '2000':
+            action:
+              permit: {}
+            match:
+              ip:
+                dest-ip: 10.0.1.0/24
+                protocol: tcp
+                source-ip: 192.0.2.0/24
+                tcp:
+                  dest-port:
+                    '443': {}
+          '2001':
+            action:
+              permit: {}
+            match:
+              ip:
+                dest-ip: 10.0.1.0/24
+                protocol: icmp
+                source-ip: 192.0.2.0/24
+          '65535':
+            action:
+              deny: {}
+        type: ipv4
+      p0005_security_group_ipv6_out:
+        type: ipv6
+        rule:
+          '2000':
+            action:
+              permit: {}
+            match:
+              ip:
+                dest-ip: 2001:db8:1::/64
+                protocol: tcp
+                source-ip: 2001:db8:2::/64
+                tcp:
+                  dest-port:
+                    '443': {}
+          '2001':
+            action:
+              permit: {}
+            match:
+              ip:
+                dest-ip: 2001:db8:1::/64
+                protocol: icmpv6
+                source-ip: 2001:db8:2::/64
+          '65535':
+            action:
+              deny: {}
+      drop_dhcp_flood_over_overlay:
+        rule:
+          '10':
+            action:
+              deny: {}
+            hw-offload: disabled
+            match:
+              ip:
+                dest-ip: 255.255.255.255
+                protocol: udp
+                udp:
+                  dest-port:
+                    '67': {}
+                  source-port:
+                    '68': {}
+        type: ipv4

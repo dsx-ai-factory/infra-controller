@@ -27,9 +27,11 @@ repository.workspace = true
 name = "nvue_client"
 
 [features]
+validator = ["dep:jsonschema", "dep:serde_json", "dep:thiserror"]
 
 [dependencies]
 carbide-instrument = { path = "../instrument" }
+jsonschema = { workspace = true, optional = true }
 reqwest = { features = ["rustls", "json"], workspace = true }
 serde = { features = ["derive"], workspace = true }
 serde_json = { workspace = true }
@@ -38,6 +40,11 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 urlencoding = { workspace = true }
+
+[build-dependencies]
+jsonschema = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum = { workspace = true }
