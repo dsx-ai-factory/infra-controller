@@ -331,3 +331,13 @@ Starting with NICo v2.6 ([PR #10751](https://github.com/dsx-ai-factory/infra-con
 The NICo Helm chart does not set `bmc_backend`. An upgrade to NICo v2.6 switches a site to `"drivers"` only when no configuration layer sets it: the base TOML, the site TOML, or `CARBIDE_API_BMC_BACKEND`. Preview driver selection before you switch to `"drivers"`. Before upgrading production, verify BMC connectivity and exercise affected operations, such as reading the host power state, in a test deployment with `bmc_backend = "drivers"`. Ordinary driver connections require an explored endpoint whose stored report includes `service_root`. For proxy, session, and direct-connectivity requirements, refer to [Prerequisites and Behavioral Differences](../../docs/configuration/bmc-drivers.md#prerequisites-and-behavioral-differences). For the preview procedure, refer to [Previewing Driver Selection Before Switching](../../docs/configuration/bmc-drivers.md#previewing-driver-selection-before-switching).
 
 To keep the previous behavior, set `CARBIDE_API_BMC_BACKEND=libredfish` before upgrading to NICo v2.6 if your deployment uses that environment override. Otherwise, set `bmc_backend = "libredfish"` at the top level of the site TOML. Refer to [Configuring BMC Drivers](../../docs/configuration/bmc-drivers.md#site-configuration).
+
+### Org Provider and Tenant created on first request
+
+Builds containing [PR #8978](https://github.com/dsx-ai-factory/infra-controller/pull/8978) create an org's Infrastructure Provider or Tenant on the first REST request from a user with a matching role, whichever endpoint that request calls. Previously, only `GET /v2/org/{org}/nico/infrastructure-provider/current`, `GET /v2/org/{org}/nico/tenant/current` and `GET /v2/org/{org}/nico/service-account/current` created them, so other endpoints returned an error until one of those endpoints was called.
+
+- A request from a Provider Admin or Provider Viewer creates the Infrastructure Provider. A request from a Tenant Admin creates the Tenant and links Tenant Account invitations sent to the org before it existed.
+- A request from a service account creates both, along with a `Ready` Tenant Account between them that has `targetedInstanceCreation` enabled.
+- Parallel first requests to a new org create one Infrastructure Provider and one Tenant.
+- The GET current endpoints still return these entities, so scripts that call them first keep working.
+- An org display name in the token replaces the stored one on the next request. A token without a display name leaves the stored one unchanged.

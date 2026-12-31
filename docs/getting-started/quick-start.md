@@ -715,7 +715,7 @@ NICo has two CLIs that serve different purposes:
 
 | CLI | Communicates with | Used for |
 |---|---|---|
-| `nicocli` | NICo REST (REST API) | Site management, org bootstrap, instance operations |
+| `nicocli` | NICo REST (REST API) | Site management, instance operations |
 | `nico-admin-cli` | NICo Core (gRPC API) | Host ingestion, credentials, expected machines, TPM approval |
 
 `nicocli` is built from the `rest-api/` directory. `nico-admin-cli` is built from `crates/admin-cli`.
@@ -750,24 +750,19 @@ auth:
   token: <paste value of $TOKEN here>
 ```
 
-#### 5. Bootstrap the Org (Required One-Time Call)
+#### 5. Check the Org's Service Account (Optional)
 
-This `GET` endpoint lazily initializes the org on first call as follows:
+With the service account token from `setup.sh`, the org's first request initializes `ncx` as follows:
 
-1. Checks if service account is enabled in the auth config
+1. Checks whether the token is a service account for the org
 1. Creates an **InfrastructureProvider** for the org if one doesn't exist
 1. Creates a **Tenant** for the org if one doesn't exist
 1. Creates a **TenantAccount** linking the provider and tenant if one doesn't exist, already in `Ready` status with the `targetedInstanceCreation` capability enabled
-1. Returns the service account status with the provider and tenant IDs
 
-Without this call, site operations return 404. Subsequent calls are read-only.
+To view the service account status and the provider and tenant IDs:
 
 ```bash
-TOKEN=$(helm-prereqs/keycloak/get-token.sh)
-
-curl -sS -H "Authorization: Bearer $TOKEN" \
-    http://localhost:8388/v2/org/ncx/nico/service-account/current \
-    | python3 -m json.tool
+nicocli service-account current
 ```
 
 #### 6. Verify your Site

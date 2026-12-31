@@ -31,6 +31,7 @@ import (
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdbp "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
+	"github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/queue"
 )
 
 // ~~~~~ Create Handler ~~~~~ //
@@ -175,7 +176,7 @@ func (ctah CreateTenantAccountHandler) Handle(c echo.Context) error {
 	}
 
 	// Generate a unique account number
-	accountNumber := common.GenerateAccountNumber()
+	accountNumber := cdbm.GenerateAccountNumber()
 
 	sdDAO := cdbm.NewStatusDetailDAO(ctah.dbSession)
 
@@ -725,8 +726,8 @@ func (utah UpdateTenantAccountHandler) Handle(c echo.Context) error {
 
 // tenantAccountIssuedToTenant reports whether tn may accept the invitation ta. A linked
 // invitation belongs to the Tenant it names. An unlinked one belongs to the Tenant of the
-// org it was issued to: GET /service-account/current creates a Tenant without linking
-// earlier invitations, so a missing TenantID does not mean the invitation is foreign.
+// org it was issued to, covering invitations created concurrently with Tenant creation or
+// before Tenant creation started linking earlier invitations.
 func tenantAccountIssuedToTenant(ta *cdbm.TenantAccount, tn *cdbm.Tenant) bool {
 	if ta.TenantID == nil {
 		return ta.TenantOrg == tn.Org
@@ -1122,7 +1123,16 @@ func (utah UpdateTenantAccountHandler) handleProviderSiteCapabilitiesUpdate(c ec
 		return common.HandleTxError(c, logger, err, "Failed to update Tenant Account capabilities")
 	}
 	for _, siteID := range newSiteIDs {
-		startTenantCreate(ctx, utah.scp, logger, ta.Tenant, siteID)
+		stc, err := utah.scp.GetClientByID(siteID)
+		if err == nil {
+			_, err = stc.ExecuteWorkflow(ctx, temporalClient.StartWorkflowOptions{
+				ID:        "tenant-create-" + ta.Tenant.Org,
+				TaskQueue: queue.SiteTaskQueue,
+			}, "CreateTenant", ta.Tenant.ToCreateRequestProto())
+		}
+		if err != nil {
+			logger.Error().Err(err).Str("Site ID", siteID.String()).Str("Tenant ID", ta.Tenant.ID.String()).Msg("failed to trigger Tenant creation; inventory reconciliation will retry")
+		}
 	}
 
 	ta, err = taDAO.GetByID(ctx, nil, taID, nil)
@@ -1265,7 +1275,7 @@ func (dtah DeleteTenantAccountHandler) Handle(c echo.Context) error {
 
 	err = cdb.WithTx(ctx, dtah.dbSession, func(tx *cdb.Tx) error {
 		if ta.TenantID != nil {
-			// Serialize cleanup with ensurePrivilegedTenantSites.
+			// Serialize cleanup with middleware.EnsurePrivilegedTenantSites.
 			lockKey := fmt.Sprintf("tenant-account-capabilities-%s-%s", *ta.TenantID, ta.InfrastructureProviderID)
 			err := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString(lockKey), nil)
 			if err != nil {
