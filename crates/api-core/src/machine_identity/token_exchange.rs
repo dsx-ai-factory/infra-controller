@@ -271,7 +271,7 @@ mod tests {
     use carbide_instrument::testing::{CapturedLog, MetricsCapture, capture_logs};
     use carbide_test_support::Outcome::*;
     use carbide_test_support::{Case, Check, check_cases_async, check_values};
-    use tokio::io::AsyncWriteExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     use super::*;
 
@@ -520,6 +520,18 @@ mod tests {
                 );
                 let responder = tokio::spawn(async move {
                     let (mut stream, _) = listener.accept().await.expect("request should connect");
+                    // Since we're closing the connection early, we do at least
+                    // need to wait for the client to finish sending its request
+                    // before we do that.
+                    let mut request_bytes = Vec::new();
+                    while !request_bytes.ends_with(b"\r\n\r\n") {
+                        request_bytes.push(
+                            stream
+                                .read_u8()
+                                .await
+                                .expect("request headers should be received completely"),
+                        );
+                    }
                     stream
                         .write_all(
                             b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nshort",

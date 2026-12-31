@@ -82,7 +82,13 @@ pub(in crate::bmc) async fn spawn(
         master: pty_master,
         slave: pty_slave,
     } = io_util::alloc_pty(80, 24)?;
-    let pty_master = AsyncFd::new(pty_master).expect("BUG: not in tokio runtime?");
+    let pty_master = unsafe {
+        // SAFETY: AsyncFd::register requires that the file descriptor inside
+        // `pty_master` that we give it with is open and valid for the lifetime
+        // of the `AsyncFd` it returns. In other words, we pinky swear that
+        // haven't done any shenanigans on the inner fd.
+        AsyncFd::register(pty_master).expect("BUG: not in tokio runtime?")
+    };
 
     // Run `ipmitool sol activate` with the appropriate args
     let mut command = sol_activate_command(&connection_details, &config);
@@ -1067,7 +1073,13 @@ mod tests {
             master: pty_master,
             slave: pty_slave,
         } = io_util::alloc_pty(80, 24).expect("allocate pty");
-        let pty_master = AsyncFd::new(pty_master).expect("register pty with tokio");
+        let pty_master = unsafe {
+            // SAFETY: AsyncFd::register requires that the file descriptor
+            // inside `pty_master` that we give it with is open and valid for
+            // the lifetime of the `AsyncFd` it returns. In other words, we
+            // pinky swear that haven't done any shenanigans on the inner fd.
+            AsyncFd::register(pty_master).expect("register pty with tokio")
+        };
         let mut command = tokio::process::Command::new("sh");
         command
             .arg("-c")
