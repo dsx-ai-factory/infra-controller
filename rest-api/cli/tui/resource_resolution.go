@@ -104,6 +104,9 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 		descriptor.FreeFormReason = "attestation profiles are listed per Site, and siteId is collected after path parameters; enter the hardware class, or any, shown by attestation profile list"
 	case strings.HasPrefix(commandName, "attestation job ") && parameter == "jobId":
 		descriptor.FreeFormReason = "attestation jobs are listed per Site, and siteId is collected after path parameters; enter the job ID shown by attestation job list or machine attestation trigger"
+	case commandName == "machine validation runs results" && parameter == "validationId":
+		descriptor.ResourceType = "machine-validation-run"
+		descriptor.ParentParameter = "machineId"
 	case commandName == "instance-type machine-association delete" && strings.EqualFold(parameter, "machineAssociationId"):
 		descriptor.ResourceType = "instance-type-machine"
 		descriptor.ParentParameter = "instanceTypeId"
@@ -157,8 +160,8 @@ func (s *Session) ResolveGeneratedResource(
 			}
 		}
 		switch descriptor.ResourceType {
-		case "machine-label-key", "expected-machine-label-key", "machine-chassis":
-			// Explicit keys and chassis IDs don't depend on discovery and
+		case "machine-label-key", "expected-machine-label-key", "machine-chassis", "machine-validation-run":
+			// Explicit keys, chassis IDs and run IDs don't depend on discovery and
 			// must retain their exact spelling for the API.
 			return &NamedItem{Name: value, ID: value}, true, nil
 		}
@@ -341,6 +344,13 @@ func (s *Session) GeneratedResourceItems(
 			return nil, true, err
 		}
 		items, err := s.fetchMachineHealthReportSources(ctx, parent)
+		return items, true, err
+	case "machine-validation-run":
+		parent, err := requiredResolvedValue(descriptor, resolvedValues)
+		if err != nil {
+			return nil, true, err
+		}
+		items, err := s.fetchMachineValidationRuns(ctx, parent)
 		return items, true, err
 	case "instance-type-machine":
 		parent, err := requiredResolvedValue(descriptor, resolvedValues)
@@ -685,6 +695,28 @@ func (s *Session) fetchDPUExtensionServiceVersions(ctx context.Context, serviceI
 				"dpuExtensionServiceId": serviceID,
 			},
 		})
+	}
+	return items, nil
+}
+
+func (s *Session) fetchMachineValidationRuns(ctx context.Context, machineID string) ([]NamedItem, error) {
+	raw, _, err := s.Client.DoWithContext(ctx, "GET", apiPath(s, "machine/"+url.PathEscape(machineID)+"/validation/run"), nil, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var runs []map[string]interface{}
+	err = json.Unmarshal(raw, &runs)
+	if err != nil {
+		return nil, fmt.Errorf("parsing machine validation runs: %w", err)
+	}
+	items := make([]NamedItem, len(runs))
+	for i, run := range runs {
+		items[i] = NamedItem{
+			Name:   strings.TrimSpace(str(run, "startTime") + " " + str(run, "context")),
+			ID:     str(run, "validationID"),
+			Status: nestedString(run, "status", "state"),
+			Raw:    run,
+		}
 	}
 	return items, nil
 }
