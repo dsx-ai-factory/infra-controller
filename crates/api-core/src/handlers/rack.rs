@@ -30,7 +30,7 @@ use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
 use component_manager::component_manager::{
     RackMaintenanceAccessToken, RackMaintenanceEligibility, RackMaintenanceRequestOutcome,
-    lock_nvlink_domain, nvlink_domain_for_rack, request_rack_maintenance_via_state_controller,
+    lock_nvlink_domain, nvlink_domain_for_rack, request_racks_maintenance_via_state_controller,
 };
 use db::{
     ObjectColumnFilter, WithTransaction, machine as db_machine, power_shelf as db_power_shelf,
@@ -711,29 +711,69 @@ pub(crate) async fn on_demand_rack_maintenance(
     let rack_id = req
         .rack_id
         .ok_or_else(|| CarbideError::InvalidArgument("rack_id is required".into()))?;
+    let proto_scope = req.scope.unwrap_or_default();
+
+    trace_propagation::correlation::scope(
+        trace_id,
+        request_racks_maintenance(
+            api,
+            vec![RackMaintenanceTarget {
+                rack_id,
+                machine_ids: proto_scope.machine_ids,
+                switch_ids: proto_scope.switch_ids,
+                power_shelf_ids: proto_scope.power_shelf_ids,
+            }],
+            &proto_scope.activities,
+        ),
+    )
+    .await?;
+
+    Ok(Response::new(rpc::RackMaintenanceOnDemandResponse {}))
+}
+
+/// Devices of one rack selected for maintenance. A single target with no
+/// devices selects every rack of its NVLink Domain.
+pub(crate) struct RackMaintenanceTarget {
+    pub(crate) rack_id: RackId,
+    pub(crate) machine_ids: Vec<String>,
+    pub(crate) switch_ids: Vec<String>,
+    pub(crate) power_shelf_ids: Vec<String>,
+}
+
+/// Requests maintenance of the NVLink Domain owning every target rack as one
+/// request, so devices of several member racks are accepted together.
+/// Targets in different Domains are rejected.
+pub(crate) async fn request_racks_maintenance(
+    api: &Api,
+    targets: Vec<RackMaintenanceTarget>,
+    activities: &[rpc::MaintenanceActivityConfig],
+) -> Result<(), Status> {
+    if targets.is_empty() {
+        return Err(CarbideError::InvalidArgument("rack_id is required".into()).into());
+    }
 
     // Reject an unknown rack before validating its scope. Eligibility and
     // pending requests belong to the rack's NVLink Domain and are checked
     // atomically when the request is written.
-    db_rack::find_by(
-        api.pg_pool(),
-        ObjectColumnFilter::One(db_rack::IdColumn, &rack_id),
-    )
-    .await
-    .map_err(CarbideError::from)?
-    .pop()
-    .ok_or_else(|| CarbideError::NotFoundError {
-        kind: "rack",
-        id: rack_id.to_string(),
-    })?;
+    for target in &targets {
+        db_rack::find_by(
+            api.pg_pool(),
+            ObjectColumnFilter::One(db_rack::IdColumn, &target.rack_id),
+        )
+        .await
+        .map_err(CarbideError::from)?
+        .pop()
+        .ok_or_else(|| CarbideError::NotFoundError {
+            kind: "rack",
+            id: target.rack_id.to_string(),
+        })?;
+    }
 
     use rpc::maintenance_activity_config::Activity as ProtoActivity;
 
-    let proto_scope = req.scope.unwrap_or_default();
-
-    let mut activities = Vec::with_capacity(proto_scope.activities.len());
+    let mut parsed_activities = Vec::with_capacity(activities.len());
     let mut maintenance_access_token = None;
-    for entry in &proto_scope.activities {
+    for entry in activities {
         let activity = match &entry.activity {
             Some(ProtoActivity::FirmwareUpgrade(fw)) => {
                 let firmware_version = non_empty_string(&fw.firmware_version);
@@ -790,38 +830,46 @@ pub(crate) async fn on_demand_rack_maintenance(
                 .into());
             }
         };
-        activities.push(activity);
+        parsed_activities.push(activity);
     }
 
-    let scope = MaintenanceScope {
+    let rack_ids: Vec<RackId> = targets.iter().map(|t| t.rack_id.clone()).collect();
+    let racks_label = match rack_ids.as_slice() {
+        [rack_id] => format!("rack {rack_id}"),
+        rack_ids => format!("racks [{}]", rack_ids.iter().join(", ")),
+    };
+    let mut scope = MaintenanceScope {
         action_id: None,
-        machine_ids: proto_scope
+        machine_ids: Vec::new(),
+        switch_ids: Vec::new(),
+        power_shelf_ids: Vec::new(),
+        activities: parsed_activities,
+        requested_at: None,
+        requested_rack_ids: Vec::new(),
+    };
+    let mut reader = api.db_reader();
+    for target in targets {
+        let rack_id = target.rack_id;
+        let machine_ids = target
             .machine_ids
             .iter()
             .map(|s| HostMachineId::from_str(s))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| CarbideError::InvalidArgument(format!("invalid machine_id: {e}")))?,
-        switch_ids: proto_scope
+            .map_err(|e| CarbideError::InvalidArgument(format!("invalid machine_id: {e}")))?;
+        let switch_ids = target
             .switch_ids
             .iter()
             .map(|s| SwitchId::from_str(s))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| CarbideError::InvalidArgument(format!("invalid switch_id: {e}")))?,
-        power_shelf_ids: proto_scope
+            .map_err(|e| CarbideError::InvalidArgument(format!("invalid switch_id: {e}")))?;
+        let power_shelf_ids = target
             .power_shelf_ids
             .iter()
             .map(|s| PowerShelfId::from_str(s))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| CarbideError::InvalidArgument(format!("invalid power_shelf_id: {e}")))?,
-        activities,
-        requested_at: None,
-        requested_rack_id: None,
-    };
+            .map_err(|e| CarbideError::InvalidArgument(format!("invalid power_shelf_id: {e}")))?;
 
-    if !scope.is_full_rack() {
-        let mut reader = api.db_reader();
-
-        if !scope.machine_ids.is_empty() {
+        if !machine_ids.is_empty() {
             let rack_machines: HashSet<HostMachineId> =
                 db_machine::find_machine_ids::<HostMachineId>(
                     reader.as_mut(),
@@ -835,8 +883,7 @@ pub(crate) async fn on_demand_rack_maintenance(
                 .into_iter()
                 .collect();
 
-            let foreign: Vec<_> = scope
-                .machine_ids
+            let foreign: Vec<_> = machine_ids
                 .iter()
                 .filter(|id| !rack_machines.contains(id))
                 .collect();
@@ -849,7 +896,7 @@ pub(crate) async fn on_demand_rack_maintenance(
             }
         }
 
-        if !scope.switch_ids.is_empty() {
+        if !switch_ids.is_empty() {
             let rack_switches: HashSet<SwitchId> = db_switch::find_ids(
                 reader.as_mut(),
                 model::switch::SwitchSearchFilter {
@@ -862,8 +909,7 @@ pub(crate) async fn on_demand_rack_maintenance(
             .into_iter()
             .collect();
 
-            let foreign: Vec<_> = scope
-                .switch_ids
+            let foreign: Vec<_> = switch_ids
                 .iter()
                 .filter(|id| !rack_switches.contains(id))
                 .collect();
@@ -876,7 +922,7 @@ pub(crate) async fn on_demand_rack_maintenance(
             }
         }
 
-        if !scope.power_shelf_ids.is_empty() {
+        if !power_shelf_ids.is_empty() {
             let rack_power_shelves: HashSet<PowerShelfId> = db_power_shelf::find_ids(
                 reader.as_mut(),
                 model::power_shelf::PowerShelfSearchFilter {
@@ -889,8 +935,7 @@ pub(crate) async fn on_demand_rack_maintenance(
             .into_iter()
             .collect();
 
-            let foreign: Vec<_> = scope
-                .power_shelf_ids
+            let foreign: Vec<_> = power_shelf_ids
                 .iter()
                 .filter(|id| !rack_power_shelves.contains(id))
                 .collect();
@@ -902,7 +947,12 @@ pub(crate) async fn on_demand_rack_maintenance(
                 .into());
             }
         }
+
+        scope.machine_ids.extend(machine_ids);
+        scope.switch_ids.extend(switch_ids);
+        scope.power_shelf_ids.extend(power_shelf_ids);
     }
+    drop(reader);
 
     let maintenance_access_token =
         maintenance_access_token.map(|token| RackMaintenanceAccessToken {
@@ -910,15 +960,12 @@ pub(crate) async fn on_demand_rack_maintenance(
             token,
         });
 
-    let schedule_result = trace_propagation::correlation::scope(
-        trace_id,
-        request_rack_maintenance_via_state_controller(
-            api,
-            &rack_id,
-            scope,
-            RackMaintenanceEligibility::AllowErrorRecovery,
-            maintenance_access_token,
-        ),
+    let schedule_result = request_racks_maintenance_via_state_controller(
+        api,
+        &rack_ids,
+        scope,
+        RackMaintenanceEligibility::AllowErrorRecovery,
+        maintenance_access_token,
     )
     .await;
 
@@ -929,13 +976,13 @@ pub(crate) async fn on_demand_rack_maintenance(
         ) => None,
         Ok(RackMaintenanceRequestOutcome::Busy) => Some(
             CarbideError::InvalidArgument(format!(
-                "maintenance of the NVLink domain containing rack {rack_id} is already scheduled",
+                "maintenance of the NVLink domain containing {racks_label} is already scheduled",
             ))
             .into(),
         ),
         Ok(RackMaintenanceRequestOutcome::Deferred { state }) => Some(
             CarbideError::InvalidArgument(format!(
-                "the NVLink domain containing rack {rack_id} is not in ready or error state (current: {state}). maintenance can only be requested when the domain is ready or in error",
+                "the NVLink domain containing {racks_label} is not in ready or error state (current: {state}). maintenance can only be requested when the domain is ready or in error",
             ))
             .into(),
         ),
@@ -946,12 +993,9 @@ pub(crate) async fn on_demand_rack_maintenance(
         return Err(status);
     }
 
-    tracing::info!(
-        rack_id = %rack_id,
-        "On-demand maintenance scheduled",
-    );
+    tracing::info!(racks = %racks_label, "On-demand maintenance scheduled");
 
-    Ok(Response::new(rpc::RackMaintenanceOnDemandResponse {}))
+    Ok(())
 }
 
 #[cfg(test)]

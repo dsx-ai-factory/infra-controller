@@ -744,6 +744,119 @@ async fn empty_version_resolves_profile_for_state_controller_paths(
     Ok(())
 }
 
+/// Switches in two member racks of one Domain are accepted as one Domain
+/// request instead of the second rack finding the first rack's request busy.
+#[crate::sqlx_test]
+async fn switch_firmware_across_member_racks_is_one_domain_request(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = create_firmware_object_fixture(pool.clone()).await?;
+    let second_rack = RackId::new(uuid::Uuid::new_v4().to_string());
+    let second_switch = SwitchId::from(uuid::Uuid::new_v4());
+    let second_switch_mac = "02:00:00:00:00:03".parse::<MacAddress>()?;
+
+    let mut txn = pool.txn_begin().await?;
+    db::rack::create(
+        txn.as_mut(),
+        &second_rack,
+        Some(&RackProfileId::new("NVL72")),
+        &RackConfig::default(),
+        None,
+    )
+    .await?;
+    db::expected_switch::create(
+        &mut txn,
+        ExpectedSwitch {
+            bmc_mac_address: second_switch_mac,
+            serial_number: "second-rack-switch".to_owned(),
+            rack_id: Some(second_rack.clone()),
+            ..Default::default()
+        },
+    )
+    .await?;
+    db::switch::create(
+        txn.as_mut(),
+        &NewSwitch {
+            id: second_switch,
+            config: SwitchConfig {
+                name: "second-rack-switch".to_owned(),
+                enable_nmxc: false,
+                fabric_manager_config: None,
+            },
+            bmc_mac_address: Some(second_switch_mac),
+            metadata: None,
+            rack_id: Some(second_rack.clone()),
+            slot_number: Some(0),
+            tray_index: Some(0),
+        },
+    )
+    .await?;
+    sqlx::query("UPDATE expected_rack_groups SET racks = $2 WHERE rack_group_id = $1")
+        .bind(format!("firmware-{}", fixture.rack_id))
+        .bind(serde_json::json!([
+            {"rack_id": fixture.rack_id, "members": []},
+            {"rack_id": second_rack, "members": []},
+        ]))
+        .execute(&mut *txn)
+        .await?;
+    let domain =
+        db::nvlink_domain::find_by_ids(txn.as_mut(), std::slice::from_ref(&fixture.domain_id))
+            .await?
+            .pop()
+            .expect("fixture Domain exists")
+            .domain;
+    db::nvlink_domain::claim_members(
+        txn.as_mut(),
+        &domain,
+        &[model::nvlink_domain::NvLinkDomainMember {
+            rack_index: 1,
+            slot_index: 1,
+            component_type: model::nvlink_domain::NvLinkDomainMemberType::Compute,
+        }],
+    )
+    .await?;
+    txn.commit().await?;
+
+    // An empty version resolves one rack's profile, so name the version.
+    let mut request = switch_request(fixture.switch_id, false);
+    request.get_mut().target_version = FIRMWARE_OBJECT.to_owned();
+    if let Some(rpc::update_component_firmware_request::Target::Switches(target)) =
+        request.get_mut().target.as_mut()
+    {
+        target.switch_ids.as_mut().unwrap().ids.push(second_switch);
+    }
+    let results =
+        crate::handlers::component_manager::update_component_firmware(&fixture.env.api, request)
+            .await?
+            .into_inner()
+            .results;
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| (result.component_id.clone(), result.status))
+            .collect::<Vec<_>>(),
+        [fixture.switch_id, second_switch].map(|id| (
+            Some(id.to_string()),
+            rpc::ComponentManagerStatusCode::Success as i32
+        )),
+    );
+
+    let mut txn = fixture.env.api.txn_begin().await?;
+    let requested =
+        component_manager::component_manager::lock_nvlink_domain(&mut txn, &fixture.domain_id)
+            .await?
+            .config
+            .maintenance_requested
+            .clone()
+            .expect("the request is persisted on the Domain");
+    let mut expected_racks = vec![fixture.rack_id.clone(), second_rack];
+    expected_racks.sort();
+    assert_eq!(requested.switch_ids, [fixture.switch_id, second_switch]);
+    assert_eq!(requested.requested_rack_ids, expected_racks);
+
+    Ok(())
+}
+
 #[crate::sqlx_test]
 async fn empty_version_resolves_profile_for_direct_rms_paths(
     pool: sqlx::PgPool,

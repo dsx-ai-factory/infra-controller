@@ -126,18 +126,49 @@ pub async fn request_rack_maintenance_via_state_controller(
     eligibility: RackMaintenanceEligibility,
     maintenance_access_token: Option<RackMaintenanceAccessToken<'_>>,
 ) -> Result<RackMaintenanceRequestOutcome, ComponentManagerError> {
-    let transaction_rack_id = rack_id.clone();
+    request_racks_maintenance_via_state_controller(
+        transactions,
+        std::slice::from_ref(rack_id),
+        scope,
+        eligibility,
+        maintenance_access_token,
+    )
+    .await
+}
+
+/// Atomically request maintenance of the one NVLink Domain containing every
+/// rack in `rack_ids`, as a single request covering devices across those
+/// racks.
+///
+/// Racks in different Domains are rejected, so a request never partially
+/// succeeds. Otherwise this behaves as
+/// [`request_rack_maintenance_via_state_controller`].
+pub async fn request_racks_maintenance_via_state_controller(
+    transactions: &(impl TransactionVending + Sync),
+    rack_ids: &[RackId],
+    scope: MaintenanceScope,
+    eligibility: RackMaintenanceEligibility,
+    maintenance_access_token: Option<RackMaintenanceAccessToken<'_>>,
+) -> Result<RackMaintenanceRequestOutcome, ComponentManagerError> {
+    let mut requested_rack_ids = rack_ids.to_vec();
+    requested_rack_ids.sort();
+    requested_rack_ids.dedup();
+    if requested_rack_ids.is_empty() {
+        return Err(ComponentManagerError::InvalidArgument(
+            "maintenance requires at least one rack".into(),
+        ));
+    }
     let stores_token = maintenance_access_token.is_some();
 
     let result = transactions
         .with_txn(|txn| {
             Box::pin(async move {
-                let domain_id = nvlink_domain_for_rack(txn.as_mut(), &transaction_rack_id).await?;
+                let domain_id = nvlink_domain_for_racks(txn.as_mut(), &requested_rack_ids).await?;
                 let mut domain = lock_nvlink_domain(txn.as_mut(), &domain_id).await?;
                 // Deletion can commit between the lookup and the lock.
                 if domain.deleted.is_some() {
                     return Err(ComponentManagerError::RejectedBeforeDispatch(format!(
-                        "the NVLink domain containing rack {transaction_rack_id} is being deleted"
+                        "NVLink Domain {domain_id} is being deleted"
                     )));
                 }
 
@@ -190,7 +221,7 @@ pub async fn request_rack_maintenance_via_state_controller(
                         }));
                 let mut accepted_scope = scope;
                 accepted_scope.requested_at = Some(chrono::Utc::now());
-                accepted_scope.requested_rack_id = Some(transaction_rack_id.clone());
+                accepted_scope.requested_rack_ids = requested_rack_ids;
                 domain.config.maintenance_requested = Some(accepted_scope.clone());
                 domain.config.maintenance_credentials_pending = stores_token;
                 db::nvlink_domain::lifecycle::request_config(
@@ -406,6 +437,40 @@ pub async fn nvlink_domain_for_rack(
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ")
+        ))),
+    }
+}
+
+/// The single NVLink Domain that owns every rack in `rack_ids`. Racks are
+/// locked in the given order, so callers pass them sorted.
+async fn nvlink_domain_for_racks(
+    txn: &mut sqlx::PgConnection,
+    rack_ids: &[RackId],
+) -> Result<NvLinkDomainId, ComponentManagerError> {
+    let mut domains: Vec<(NvLinkDomainId, Vec<&RackId>)> = Vec::new();
+    for rack_id in rack_ids {
+        let domain_id = nvlink_domain_for_rack(txn, rack_id).await?;
+        match domains.iter_mut().find(|(id, _)| *id == domain_id) {
+            Some((_, racks)) => racks.push(rack_id),
+            None => domains.push((domain_id, vec![rack_id])),
+        }
+    }
+    match <[_; 1]>::try_from(domains) {
+        Ok([(domain_id, _)]) => Ok(domain_id),
+        Err(domains) => Err(ComponentManagerError::RejectedBeforeDispatch(format!(
+            "racks belong to different NVLink Domains ({}); request maintenance of one Domain at a time",
+            domains
+                .iter()
+                .map(|(domain_id, racks)| format!(
+                    "{domain_id}: [{}]",
+                    racks
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+                .collect::<Vec<_>>()
+                .join("; ")
         ))),
     }
 }
@@ -1509,7 +1574,7 @@ mod tests {
             scheduled,
             MaintenanceScope {
                 requested_at: Some(requested_at),
-                requested_rack_id: Some(ready_rack.clone()),
+                requested_rack_ids: vec![ready_rack.clone()],
                 ..scope.clone()
             },
         );
@@ -1912,6 +1977,69 @@ mod tests {
                 "unexpected error for {rack_id}: {error:?}"
             );
         }
+    }
+
+    #[carbide_macros::sqlx_test]
+    async fn multi_rack_maintenance_is_one_domain_request(pool: PgPool) {
+        let (domain_id, mut racks) =
+            create_domain_in_state(&pool, 2, NvLinkDomainState::Ready).await;
+        let (other_domain_id, other_racks) =
+            create_domain_in_state(&pool, 1, NvLinkDomainState::Ready).await;
+        racks.sort();
+        let scope = firmware_scope("fw");
+        let request = |rack_ids: Vec<RackId>| {
+            let pool = pool.clone();
+            let scope = scope.clone();
+            async move {
+                request_racks_maintenance_via_state_controller(
+                    &pool,
+                    &rack_ids,
+                    scope,
+                    RackMaintenanceEligibility::RequireReady,
+                    None,
+                )
+                .await
+            }
+        };
+
+        // Racks of different Domains are rejected before either is touched.
+        let error = request(vec![racks[0].clone(), other_racks[0].clone()])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, ComponentManagerError::RejectedBeforeDispatch(message)
+                if message.contains("different NVLink Domains")),
+            "unexpected error: {error:?}"
+        );
+        for id in [&domain_id, &other_domain_id] {
+            assert_eq!(
+                load_domain(&pool, id).await.config.maintenance_requested,
+                None
+            );
+        }
+
+        // Both member racks are accepted as one request, in either order,
+        // and a retry is idempotent rather than busy.
+        assert_eq!(
+            request(vec![racks[1].clone(), racks[0].clone()])
+                .await
+                .unwrap(),
+            RackMaintenanceRequestOutcome::Scheduled,
+        );
+        assert_eq!(
+            load_domain(&pool, &domain_id)
+                .await
+                .config
+                .maintenance_requested
+                .clone()
+                .expect("the request is persisted")
+                .requested_rack_ids,
+            racks,
+        );
+        assert_eq!(
+            request(racks.clone()).await.unwrap(),
+            RackMaintenanceRequestOutcome::AlreadyPending,
+        );
     }
 
     fn rms_rack_profiles(profile: RackProfile) -> RackProfileConfig {

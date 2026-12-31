@@ -62,6 +62,7 @@ use tonic::{Code, Request, Response, Status};
 use crate::CarbideError;
 use crate::api::{Api, log_request_data, log_request_data_redacted};
 use crate::handlers::firmware::load_desired_firmware_version_entries;
+use crate::handlers::rack::RackMaintenanceTarget;
 
 #[cfg(test)]
 mod credentials_tests;
@@ -1444,15 +1445,8 @@ fn reject_firmware_object_json_for_direct_dispatch(
     }
 }
 
-struct RackFirmwareMaintenanceTarget {
-    rack_id: RackId,
-    machine_ids: Vec<String>,
-    switch_ids: Vec<String>,
-    power_shelf_ids: Vec<String>,
-}
-
 fn push_rack_firmware_target(
-    targets: &mut Vec<RackFirmwareMaintenanceTarget>,
+    targets: &mut Vec<RackMaintenanceTarget>,
     rack_id: RackId,
     machine_id: Option<String>,
     switch_id: Option<String>,
@@ -1461,7 +1455,7 @@ fn push_rack_firmware_target(
     let target = match targets.iter_mut().find(|target| target.rack_id == rack_id) {
         Some(target) => target,
         None => {
-            targets.push(RackFirmwareMaintenanceTarget {
+            targets.push(RackMaintenanceTarget {
                 rack_id,
                 machine_ids: Vec::new(),
                 switch_ids: Vec::new(),
@@ -1485,7 +1479,7 @@ fn push_rack_firmware_target(
 async fn group_machine_ids_by_rack(
     api: &Api,
     machine_ids: &[HostMachineId],
-) -> Result<Vec<RackFirmwareMaintenanceTarget>, Status> {
+) -> Result<Vec<RackMaintenanceTarget>, Status> {
     let machines = db::machine::find(
         api.pg_pool(),
         db::ObjectFilter::List(machine_ids),
@@ -1638,7 +1632,7 @@ async fn schedule_one_host_reprovisioning_firmware_update(
 async fn group_switch_ids_by_rack(
     api: &Api,
     switch_ids: &[SwitchId],
-) -> Result<Vec<RackFirmwareMaintenanceTarget>, Status> {
+) -> Result<Vec<RackMaintenanceTarget>, Status> {
     let switches = db::switch::find_by(
         api.pg_pool(),
         db::ObjectColumnFilter::List(db::switch::IdColumn, switch_ids),
@@ -1674,7 +1668,7 @@ async fn group_switch_ids_by_rack(
 async fn group_power_shelf_ids_by_rack(
     api: &Api,
     power_shelf_ids: &[PowerShelfId],
-) -> Result<Vec<RackFirmwareMaintenanceTarget>, Status> {
+) -> Result<Vec<RackMaintenanceTarget>, Status> {
     let power_shelves = db::power_shelf::find_by(
         api.pg_pool(),
         db::ObjectColumnFilter::List(db::power_shelf::IdColumn, power_shelf_ids),
@@ -1781,7 +1775,7 @@ async fn resolve_rack_firmware_object<'a>(
 
 async fn submit_rack_firmware_maintenance_requests(
     api: &Api,
-    targets: Vec<RackFirmwareMaintenanceTarget>,
+    targets: Vec<RackMaintenanceTarget>,
     activities: Vec<rpc::MaintenanceActivityConfig>,
 ) -> Result<Vec<rpc::ComponentResult>, Status> {
     if targets.is_empty() {
@@ -1795,36 +1789,29 @@ async fn submit_rack_firmware_maintenance_requests(
         ));
     }
 
-    let mut results = Vec::new();
-    for target in targets {
-        let affected_ids: Vec<_> = target
-            .machine_ids
-            .iter()
-            .chain(target.switch_ids.iter())
-            .chain(target.power_shelf_ids.iter())
-            .cloned()
-            .collect();
-        let maintenance_req = Request::new(rpc::RackMaintenanceOnDemandRequest {
-            rack_id: Some(target.rack_id),
-            scope: Some(rpc::RackMaintenanceScope {
-                machine_ids: target.machine_ids,
-                switch_ids: target.switch_ids,
-                power_shelf_ids: target.power_shelf_ids,
-                activities: activities.clone(),
-            }),
-        });
-
-        match crate::handlers::rack::on_demand_rack_maintenance(api, maintenance_req).await {
-            Ok(_) => results.extend(affected_ids.into_iter().map(success_result)),
-            Err(status) => results.extend(
-                affected_ids
-                    .into_iter()
-                    .map(|id| status_result(id, status.clone())),
-            ),
-        }
-    }
-
-    Ok(results)
+    // One request per call: devices in several member racks of a Domain are
+    // accepted together, and racks in different Domains are rejected as a
+    // whole rather than partially scheduled.
+    let affected_ids: Vec<_> = targets
+        .iter()
+        .flat_map(|target| {
+            target
+                .machine_ids
+                .iter()
+                .chain(target.switch_ids.iter())
+                .chain(target.power_shelf_ids.iter())
+                .cloned()
+        })
+        .collect();
+    Ok(
+        match crate::handlers::rack::request_racks_maintenance(api, targets, &activities).await {
+            Ok(()) => affected_ids.into_iter().map(success_result).collect(),
+            Err(status) => affected_ids
+                .into_iter()
+                .map(|id| status_result(id, status.clone()))
+                .collect(),
+        },
+    )
 }
 
 fn firmware_upgrade_activity(
