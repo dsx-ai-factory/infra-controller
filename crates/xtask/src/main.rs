@@ -45,7 +45,7 @@ enum Xtask {
     IsolatedPackageBuilds,
     #[clap(
         name = "check-metric-docs",
-        about = "Check that every #[derive(Event)] counter/histogram has a row in docs/observability/core_metrics.md"
+        about = "Check that every #[derive(Event)] counter/histogram and directly registered observable gauge has a row in docs/observability/core_metrics.md"
     )]
     CheckMetricDocs(CheckMetricDocs),
     #[clap(

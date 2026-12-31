@@ -42,19 +42,32 @@
 //! names, the doubled `_total_total`), not the verbatim string, so a source
 //! match is not meaningful. Cataloguing those precisely wants the events
 //! registry from #3221; until then they stay documented by scrape-and-retain.
+//!
+//! Observable gauges registered directly on a meter with a literal `carbide_`
+//! name are checked the same way. The same builder chain needs a string literal
+//! in `with_description`. A unit adds a suffix to the exported name that this
+//! gate does not derive, so a gauge that sets `with_unit` is an error. Gauges
+//! with runtime-built names (`format!(...)`, a variable) use scrape-and-retain.
 
 use std::path::{Path, PathBuf};
 
 use eyre::{Context, bail};
 use proc_macro2::{TokenStream, TokenTree};
-use syn::{Attribute, Item, ItemStruct, Meta};
+use syn::visit::Visit;
+use syn::{Attribute, Expr, ExprMethodCall, Item, ItemStruct, Lit, Meta};
 use walkdir::WalkDir;
 
 static REPO_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../.."); // crates/xtask/../..
 const CATALOGUE: &str = "docs/observability/core_metrics.md";
+const GAUGE_CONSTRUCTORS: [&str; 3] = [
+    "u64_observable_gauge",
+    "i64_observable_gauge",
+    "f64_observable_gauge",
+];
 
-/// A counter or histogram declared by a `#[derive(Event)]` `#[event(...)]`
-/// site, keyed by its verbatim exposed name.
+/// A counter, histogram, or gauge declared by a `#[derive(Event)]`,
+/// `#[derive(MetricFamily)]`, or direct observable-gauge registration, keyed by
+/// its verbatim exposed name.
 struct DeclaredMetric {
     name: String,
     kind: &'static str,
@@ -80,7 +93,7 @@ pub(super) fn check(fix: bool) -> eyre::Result<()> {
 
     if missing.is_empty() {
         println!(
-            "OK: all {} framework metrics are documented in {CATALOGUE}.",
+            "OK: all {} source-declared metrics are documented in {CATALOGUE}.",
             declared.len(),
         );
         return Ok(());
@@ -98,8 +111,8 @@ pub(super) fn check(fix: bool) -> eyre::Result<()> {
     }
 
     eprintln!(
-        "{} framework metric(s) are declared with #[derive(Event)] or #[derive(MetricFamily)] \
-         but missing from {CATALOGUE}:\n",
+        "{} metric(s) are declared with #[derive(Event)], #[derive(MetricFamily)], or a direct \
+         observable-gauge registration but missing from {CATALOGUE}:\n",
         missing.len(),
     );
     for m in &missing {
@@ -107,10 +120,11 @@ pub(super) fn check(fix: bool) -> eyre::Result<()> {
         eprintln!("      {}", suggested_row(m));
     }
     eprintln!(
-        "\nEvery metric declared through the instrumentation framework needs a row \
-         in {CATALOGUE}, so the metric is documented even when no test scrapes it. Run \
-         `cargo xtask check-metric-docs --fix` to add the row(s) above automatically, name-sorted and \
-         with the Description column taken from the declaration's `describe`, then commit \
+        "\nEvery metric declared through the instrumentation framework, and every directly \
+         registered observable gauge, needs a row in {CATALOGUE}, so the metric is documented \
+         even when no test scrapes it. Run `cargo xtask check-metric-docs --fix` to add the \
+         row(s) above automatically, name-sorted and with the Description column taken from \
+         the declaration's `describe` or the gauge's `with_description`, then commit \
          {CATALOGUE}. \
          (metric_name_unchecked declarations are exempt -- their exposed name is a sanitized transform; see #3221.)"
     );
@@ -184,19 +198,159 @@ fn collect(dir: &Path, repo_root: &Path, out: &mut Vec<DeclaredMetric>) -> eyre:
         // does, a parse failure is loud -- never a silent skip of a metric. A
         // metric family need not sit next to an Event (a family shared across
         // crates lives in neither), so `#[metric(` is a trigger of its own.
-        if !src.contains("#[event(") && !src.contains("#[metric(") {
+        if !src.contains("#[event(")
+            && !src.contains("#[metric(")
+            && !src.contains("_observable_gauge")
+        {
             continue;
         }
         let file = syn::parse_file(&src).with_context(|| {
             format!(
-                "{} declares #[event(...)] or #[metric(...)] but the metric-docs gate could not \
-                 parse it",
+                "{} declares #[event(...)], #[metric(...)], or an observable gauge but the \
+                 metric-docs gate could not parse it",
                 rel.display()
             )
         })?;
         collect_items(&file.items, false, rel, out)?;
+        collect_observable_gauges(&file, rel, out)?;
     }
     Ok(())
+}
+
+/// Collects directly registered `carbide_` observable gauges, which live in fn
+/// bodies that [`collect_items`] does not walk.
+fn collect_observable_gauges(
+    file: &syn::File,
+    source: &Path,
+    out: &mut Vec<DeclaredMetric>,
+) -> eyre::Result<()> {
+    let mut visitor = GaugeVisitor {
+        source,
+        out,
+        error: None,
+    };
+    visitor.visit_file(file);
+    visitor.error.map_or(Ok(()), Err)
+}
+
+struct GaugeVisitor<'a> {
+    source: &'a Path,
+    out: &'a mut Vec<DeclaredMetric>,
+    error: Option<eyre::Report>,
+}
+
+impl GaugeVisitor<'_> {
+    /// `chain` lists a builder chain outermost call first, so the builder
+    /// methods applied to a gauge constructor precede it.
+    fn record_gauge(&mut self, chain: &[&ExprMethodCall]) -> eyre::Result<()> {
+        let Some(pos) = chain
+            .iter()
+            .position(|call| GAUGE_CONSTRUCTORS.iter().any(|m| call.method == m))
+        else {
+            return Ok(());
+        };
+        let Some(name) = str_arg(chain[pos]).filter(|name| name.starts_with("carbide_")) else {
+            return Ok(());
+        };
+        if chain[..pos].iter().any(|call| call.method == "with_unit") {
+            bail!(
+                "{}: observable gauge `{name}` sets `with_unit(...)`, which adds a suffix to its \
+                 exported name that the metric-docs gate does not derive",
+                self.source.display(),
+            );
+        }
+        let Some(describe) = chain[..pos]
+            .iter()
+            .find(|call| call.method == "with_description")
+            .and_then(|call| str_arg(call))
+        else {
+            bail!(
+                "{}: observable gauge `{name}` has no string-literal `with_description(...)` in \
+                 its builder chain; the metric-docs gate will not skip it silently",
+                self.source.display(),
+            );
+        };
+        if let Some(previous) = self.out.iter().find(|metric| metric.name == name) {
+            if previous.kind == "gauge" && previous.describe.as_deref() == Some(describe.as_str()) {
+                return Ok(());
+            }
+            bail!(
+                "conflicting declarations for metric `{name}` in {} and {}",
+                previous.source.display(),
+                self.source.display(),
+            );
+        }
+        self.out.push(DeclaredMetric {
+            name,
+            kind: "gauge",
+            describe: Some(describe),
+            source: self.source.to_path_buf(),
+        });
+        Ok(())
+    }
+}
+
+impl<'ast> Visit<'ast> for GaugeVisitor<'_> {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if !has_cfg_test(&item.attrs) {
+            syn::visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        let is_test = item.attrs.iter().any(|attr| {
+            attr.path()
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "test")
+        });
+        if !has_cfg_test(&item.attrs) && !is_test {
+            syn::visit::visit_item_fn(self, item);
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if !has_cfg_test(&item.attrs) {
+            syn::visit::visit_item_impl(self, item);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if !has_cfg_test(&item.attrs) {
+            syn::visit::visit_impl_item_fn(self, item);
+        }
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
+        // Each chain is inspected once, from its outermost call; the inner
+        // calls are not revisited as chains of their own.
+        let mut chain = vec![call];
+        let mut receiver = &*call.receiver;
+        while let Expr::MethodCall(inner) = receiver {
+            chain.push(inner);
+            receiver = &*inner.receiver;
+        }
+        if self.error.is_none()
+            && let Err(error) = self.record_gauge(&chain)
+        {
+            self.error = Some(error);
+        }
+        self.visit_expr(receiver);
+        for call in &chain {
+            for arg in &call.args {
+                self.visit_expr(arg);
+            }
+        }
+    }
+}
+
+fn str_arg(call: &ExprMethodCall) -> Option<String> {
+    match call.args.first() {
+        Some(Expr::Lit(syn::ExprLit {
+            lit: Lit::Str(lit), ..
+        })) => Some(lit.value()),
+        _ => None,
+    }
 }
 
 /// Walks the module item tree, carrying whether an enclosing module is
@@ -508,7 +662,9 @@ fn html_escape(s: &str) -> String {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{DeclaredMetric, collect, collect_items, rebuild_catalogue};
+    use super::{
+        DeclaredMetric, collect, collect_items, collect_observable_gauges, rebuild_catalogue,
+    };
 
     /// Collect the counter/histogram metrics the gate would require from a
     /// snippet of source (the same item walk the real scan uses).
@@ -727,6 +883,149 @@ mod tests {
         );
         let names: Vec<&str> = metrics.iter().map(|m| m.name.as_str()).collect();
         assert!(names.is_empty(), "got {names:?}");
+    }
+
+    fn gauges(src: &str) -> eyre::Result<Vec<DeclaredMetric>> {
+        let file = syn::parse_file(src).expect("snippet parses");
+        let mut out = Vec::new();
+        collect_observable_gauges(&file, Path::new("snippet.rs"), &mut out)?;
+        Ok(out)
+    }
+
+    /// Directly registered `carbide_` gauges are collected with their
+    /// `with_description`, whether registered in a free fn or an impl method,
+    /// and a gauge registered twice yields one row. Runtime-built names cannot
+    /// be read from source and are left to scrape-and-retain, and `#[cfg(test)]`
+    /// and `#[test]` registrations are fixtures.
+    #[test]
+    fn observable_gauges_are_collected() {
+        let metrics = gauges(
+            r#"
+            fn register(meter: Meter) {
+                meter
+                    .u64_observable_gauge("carbide_free_fn_count")
+                    .with_description("Number of free fn things")
+                    .with_callback(|_| {})
+                    .build();
+                meter
+                    .u64_observable_gauge("carbide_free_fn_count")
+                    .with_description("Number of free fn things")
+                    .build();
+                meter
+                    .u64_observable_gauge(format!("{prefix}_runtime_count"))
+                    .with_description("Number of runtime things")
+                    .build();
+            }
+
+            #[test]
+            fn standalone_fixture(meter: Meter) {
+                meter
+                    .u64_observable_gauge("carbide_standalone_fixture_count")
+                    .with_description("Number of standalone fixtures")
+                    .build();
+            }
+
+            impl Instruments {
+                fn register(meter: Meter) {
+                    meter
+                        .i64_observable_gauge(
+                            "carbide_impl_fn_seconds",
+                        )
+                        .with_description("Impl fn expiry")
+                        .build();
+                }
+            }
+
+            #[cfg(test)]
+            mod tests {
+                fn fixture(meter: Meter) {
+                    meter
+                        .u64_observable_gauge("carbide_fixture_count")
+                        .with_description("Number of fixtures")
+                        .build();
+                }
+            }
+            "#,
+        )
+        .expect("no fail-closed error");
+        let rows: Vec<(&str, &str, Option<&str>)> = metrics
+            .iter()
+            .map(|m| (m.name.as_str(), m.kind, m.describe.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "carbide_free_fn_count",
+                    "gauge",
+                    Some("Number of free fn things")
+                ),
+                ("carbide_impl_fn_seconds", "gauge", Some("Impl fn expiry")),
+            ]
+        );
+    }
+
+    /// A `carbide_` gauge is an error rather than a wrong row when its
+    /// description cannot be read, when a unit suffixes its exported name, or
+    /// when two registrations of the name disagree on the description.
+    #[test]
+    fn observable_gauge_without_literal_description_fails_closed() {
+        for src in [
+            r#"fn f(meter: Meter) { meter.u64_observable_gauge("carbide_bare_count").build(); }"#,
+            r#"fn f(meter: Meter) {
+                meter
+                    .u64_observable_gauge("carbide_dynamic_count")
+                    .with_description(format!("Number of {kind}"))
+                    .build();
+            }"#,
+            r#"fn f(meter: Meter) {
+                meter
+                    .f64_observable_gauge("carbide_wait")
+                    .with_description("Wait time")
+                    .with_unit("s")
+                    .build();
+            }"#,
+            r#"fn f(meter: Meter) {
+                meter
+                    .u64_observable_gauge("carbide_twice_count")
+                    .with_description("Number of things")
+                    .build();
+                meter
+                    .u64_observable_gauge("carbide_twice_count")
+                    .with_description("Number of other things")
+                    .build();
+            }"#,
+        ] {
+            assert!(gauges(src).is_err(), "expected fail-closed error for {src}");
+        }
+    }
+
+    /// A file that only registers observable gauges must reach the gate, so
+    /// the file-level scan filter accepts it. This drives the real `collect`.
+    #[test]
+    fn collect_scans_a_file_declaring_only_observable_gauges() {
+        let dir = std::env::temp_dir().join("metric-docs-gauge-only-scan");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp scan root");
+        std::fs::write(
+            dir.join("gauge_only.rs"),
+            r#"
+            fn register(meter: Meter) {
+                meter
+                    .u64_observable_gauge /* current count */ ("carbide_gauge_only_count")
+                    .with_description("Number of gauge-only things")
+                    .build();
+            }
+            "#,
+        )
+        .expect("write gauge-only source");
+
+        let mut out = Vec::new();
+        collect(&dir, &dir, &mut out).expect("scan succeeds");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let names: Vec<&str> = out.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["carbide_gauge_only_count"]);
     }
 
     /// `--fix` inserts each missing row in byte-sorted position, preserves the
