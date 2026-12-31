@@ -23,6 +23,7 @@ use std::path::Path;
 use ::rpc::forge as rpc;
 use carbide_network::ip::prefix::IpNet;
 use carbide_network::sanitized_mac;
+use carbide_network::security_group::{RuleProtocol, RuleSize, TrackingShape, rendered_port_range};
 use carbide_network::virtualization::{RouteTargetContributions, VpcVirtualizationType};
 use eyre::WrapErr;
 use gtmpl_derive::Gtmpl;
@@ -984,38 +985,7 @@ pub(super) fn validate_network_security_group_rule_count(
     let mut total_rule_count: usize = 0;
 
     for rule in rules.iter() {
-        // Calculate and accumulate what the number of rules
-        // would be after expansion so we can cut things off
-        // and err if we got a bad payload that could risk
-        // the DPU itself.
-        total_rule_count = match total_rule_count.overflowing_add(
-            rule.src_prefixes
-                .len()
-                .saturating_mul(rule.dst_prefixes.len())
-                .saturating_mul(
-                    (rule
-                        .src_port_end
-                        .unwrap_or_default()
-                        .saturating_sub(rule.src_port_start.unwrap_or_default())
-                        + 1) as usize,
-                )
-                .saturating_mul(
-                    (rule
-                        .dst_port_end
-                        .unwrap_or_default()
-                        .saturating_sub(rule.dst_port_start.unwrap_or_default())
-                        + 1) as usize,
-                ),
-        ) {
-            (_, true) => {
-                return Err(eyre::eyre!(
-                    "supplied network security group rule count exceeds limit of {}",
-                    NETWORK_SECURITY_GROUP_RULE_COUNT_MAX
-                ));
-            }
-            (v, false) => v,
-        };
-
+        total_rule_count = total_rule_count.saturating_add(rendered_rule_count(rule));
         if total_rule_count > NETWORK_SECURITY_GROUP_RULE_COUNT_MAX {
             return Err(eyre::eyre!(
                 "supplied network security group rule count exceeds limit of {}",
@@ -1025,6 +995,18 @@ pub(super) fn validate_network_security_group_rule_count(
     }
 
     Ok(())
+}
+
+/// The rules one rule renders to, counted the way Core counts them.
+fn rendered_rule_count(rule: &NetworkSecurityGroupRule) -> usize {
+    RuleSize {
+        src_prefixes: rule.src_prefixes.len(),
+        dst_prefixes: rule.dst_prefixes.len(),
+        src_ports: rendered_port_range(rule.src_port_start, rule.src_port_end),
+        dst_ports: rendered_port_range(rule.dst_port_start, rule.dst_port_end),
+        tracked_any: rule.can_be_stateful && rule.can_match_any_protocol,
+    }
+    .rendered_rule_count()
 }
 
 /// Prepares a set of network security groups rules for template use.
@@ -1049,7 +1031,7 @@ fn prepare_network_security_group_rules(
     // ETV merges every group into one ACL and its template can't see the
     // group's flag, so a group without tracking must not carry eligible rules.
     let rules = if stateful {
-        split_stateful_any_rules(rules)
+        rules
     } else {
         rules
             .into_iter()
@@ -1059,7 +1041,9 @@ fn prepare_network_security_group_rules(
             })
             .collect()
     };
+    // The count includes the split, so it runs on the rules before it.
     validate_network_security_group_rule_count(&rules)?;
+    let rules = split_stateful_any_rules(rules);
 
     let mut ingress_ipv4_rules: Vec<&NetworkSecurityGroupRule> = vec![];
     let mut egress_ipv4_rules: Vec<&NetworkSecurityGroupRule> = vec![];
@@ -1137,12 +1121,12 @@ fn expand_network_security_group_rules(
     // given list.
 
     for rule in rules {
+        let src_ports = rendered_port_range(rule.src_port_start, rule.src_port_end);
+        let dst_ports = rendered_port_range(rule.dst_port_start, rule.dst_port_end);
         for src_prefix in &rule.src_prefixes {
             for dst_prefix in &rule.dst_prefixes {
-                if let (Some(src_start), Some(src_end)) = (rule.src_port_start, rule.src_port_end) {
-                    if let (Some(dst_start), Some(dst_end)) =
-                        (rule.dst_port_start, rule.dst_port_end)
-                    {
+                if let Some((src_start, src_end)) = src_ports {
+                    if let Some((dst_start, dst_end)) = dst_ports {
                         for si in src_start..=src_end {
                             for di in dst_start..=dst_end {
                                 tmpl_rules.push(TmplNetworkSecurityGroupRule {
@@ -1183,9 +1167,7 @@ fn expand_network_security_group_rules(
                             });
                         }
                     }
-                } else if let (Some(dst_start), Some(dst_end)) =
-                    (rule.dst_port_start, rule.dst_port_end)
-                {
+                } else if let Some((dst_start, dst_end)) = dst_ports {
                     for di in dst_start..=dst_end {
                         tmpl_rules.push(TmplNetworkSecurityGroupRule {
                             Id: rule.id.clone(),
@@ -1627,6 +1609,17 @@ pub struct NetworkSecurityGroupRule {
     pub dst_prefixes: Vec<String>,
 }
 
+fn rule_protocol(protocol: rpc::NetworkSecurityGroupRuleProtocol) -> Option<RuleProtocol> {
+    match protocol {
+        rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoInvalid => None,
+        rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoAny => Some(RuleProtocol::Any),
+        rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoTcp => Some(RuleProtocol::Tcp),
+        rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoUdp => Some(RuleProtocol::Udp),
+        rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoIcmp => Some(RuleProtocol::Icmp),
+        rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoIcmp6 => Some(RuleProtocol::Icmp6),
+    }
+}
+
 impl TryFrom<&rpc::ResolvedNetworkSecurityGroupRule> for NetworkSecurityGroupRule {
     type Error = eyre::Error;
 
@@ -1643,34 +1636,24 @@ impl TryFrom<&rpc::ResolvedNetworkSecurityGroupRule> for NetworkSecurityGroupRul
                 == rpc::NetworkSecurityGroupRuleDirection::NsgRuleDirectionIngress,
             can_match_any_protocol: rule.protocol()
                 == rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoAny,
-            // IPv4 permits in both directions track connections, so a reply comes
-            // back through the other ACL's established rules. A flow opened by an
-            // untracked permit has no conntrack entry and its replies are dropped,
-            // so every permit that can be tracked is. Denies don't open
-            // connections. A src port marks a rule written for return traffic,
-            // which stays untracked. `any` is split into per-protocol rules when
-            // the group is rendered. IPv6 keeps the narrower egress rule.
-            can_be_stateful: rule.action()
-                == rpc::NetworkSecurityGroupRuleAction::NsgRuleActionPermit
-                && rule.src_port_start.is_none()
-                && if rule.ipv6 {
-                    rule.direction()
-                        == rpc::NetworkSecurityGroupRuleDirection::NsgRuleDirectionEgress
-                        && matches!(
-                            rule.protocol(),
-                            rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoTcp
-                                | rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoUdp
-                        )
-                        && rule.dst_port_start.is_some()
-                } else {
-                    matches!(
-                        rule.protocol(),
-                        rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoTcp
-                            | rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoUdp
-                            | rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoIcmp
-                            | rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoAny
-                    )
-                },
+            // A reply comes back through the other ACL's established rules, so
+            // every permit that can be tracked is. `any` is split into
+            // per-protocol rules when the group is rendered.
+            can_be_stateful: rule_protocol(rule.protocol()).is_some_and(|protocol| {
+                TrackingShape {
+                    ipv6: rule.ipv6,
+                    egress: rule.direction()
+                        == rpc::NetworkSecurityGroupRuleDirection::NsgRuleDirectionEgress,
+                    permit: rule.action()
+                        == rpc::NetworkSecurityGroupRuleAction::NsgRuleActionPermit,
+                    protocol,
+                    has_src_port: rendered_port_range(rule.src_port_start, rule.src_port_end)
+                        .is_some(),
+                    has_dst_port: rendered_port_range(rule.dst_port_start, rule.dst_port_end)
+                        .is_some(),
+                }
+                .can_be_tracked()
+            }),
             ipv6: rule.ipv6,
             priority: rule.priority,
             src_port_start: rule.src_port_start,
@@ -3497,6 +3480,53 @@ mod tests {
     /// Verifies stateful IPv4 permits track connections in both directions, a
     /// stateful `any` permit is split by protocol, denies are never tracked,
     /// and a group that did not opt in stays untracked on FNN and ETV.
+    /// Verifies the count matches what renders: a range over every port is one
+    /// rule without a port match, and a tracked `any` permit counts as the four
+    /// rules it splits into.
+    #[test]
+    fn test_nsg_rule_count_matches_rendering() {
+        let rule = |protocol: &str, dst_ports: Option<(u32, u32)>| NetworkSecurityGroupRule {
+            id: "r".into(),
+            ingress: false,
+            ipv6: false,
+            priority: 100,
+            src_port_start: None,
+            src_port_end: None,
+            dst_port_start: dst_ports.map(|(start, _)| start),
+            dst_port_end: dst_ports.map(|(_, end)| end),
+            can_match_any_protocol: protocol == "any",
+            can_be_stateful: true,
+            protocol: protocol.into(),
+            action: "permit".into(),
+            src_prefixes: vec!["0.0.0.0/0".into()],
+            dst_prefixes: vec!["10.0.0.0/24".into()],
+        };
+        let any = rule("any", None);
+        let quarter = NETWORK_SECURITY_GROUP_RULE_COUNT_MAX / 4;
+
+        value_scenarios!(
+            run = |(rules, stateful): (Vec<NetworkSecurityGroupRule>, bool)| {
+                // (rendered egress rules, whether any of them matches a port)
+                prepare_network_security_group_rules(rules, stateful)
+                    .map(|(_, egress, _, _)| {
+                        (egress.len(), egress.iter().any(|rule| rule.HasDstPort))
+                    })
+                    .map_err(drop)
+            };
+            "a range over every port renders as one rule without a port" {
+                (vec![rule("tcp", Some((1, 65535)))], false) => Ok((1, false)),
+                (vec![rule("tcp", Some((0, 65535)))], false) => Ok((1, false)),
+                (vec![rule("tcp", Some((30000, 30002)))], false) => Ok((3, true)),
+            }
+
+            "a tracked any permit counts as the four rules it renders" {
+                (vec![any.clone(); quarter], true) => Ok((NETWORK_SECURITY_GROUP_RULE_COUNT_MAX, false)),
+                (vec![any.clone(); quarter + 1], true) => Err(()),
+                (vec![any; quarter + 1], false) => Ok((quarter + 1, false)),
+            }
+        );
+    }
+
     #[test]
     fn test_build_ipv4_stateful_nsg() {
         use ::rpc::forge::NetworkSecurityGroupRuleAction::{

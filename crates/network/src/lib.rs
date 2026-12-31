@@ -23,6 +23,7 @@ use serde::de::Deserializer;
 
 pub mod base_mac;
 pub mod ip;
+pub mod security_group;
 
 /// virtualization is a module specific to shared code around
 /// network virtualization, where shared means shared between
