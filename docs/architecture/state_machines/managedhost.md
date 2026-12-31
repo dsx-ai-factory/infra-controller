@@ -55,7 +55,7 @@ The following table lists these overview transitions:
 | `Ready` | `Measuring` | Redo Measurements Request |
 | `Ready` | `BomValidating` | BOM Validation Request |
 | `Ready` | `Validation` | Machine Validation Request |
-| Any state except `ForceDeletion` and `Decommissioning` | `Decommissioning/SuppressingSiteExplorer` | Pending decommission request and no attached instance |
+| `Ready` in v2.5.0. With [early takeover](#decommissioning-state-details), any state except `ForceDeletion` and `Decommissioning` | `Decommissioning/SuppressingSiteExplorer` | Pending decommission request and no attached instance |
 | `Assigned` | `PostAssignedMeasuring` | Measurements required |
 | `Assigned` | `WaitingForCleanup` | Cleanup |
 | `Assigned` | `HostReprovision` | Host reprovision needed |
@@ -814,6 +814,10 @@ stateDiagram-v2
 ```
 
 ## Decommissioning State Details
+
+In v2.5.0, Core accepts a decommission request only for a `Ready` host
+without an attached Instance. The takeover and repeat-request behavior
+below requires [early takeover support](https://github.com/dsx-ai-factory/infra-controller/pull/9730).
 
 The controller handles a pending decommission request before normal lifecycle
 work if the host has no attached instance and is outside `ForceDeletion` and

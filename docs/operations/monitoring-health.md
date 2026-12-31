@@ -98,6 +98,10 @@ Enable log collection only through the target site's deployment values.
 
 #### Configuration File
 
+In v2.5.0, set environment variables in `nico-hardware-health.env`.
+The chart ignores `config`. The following examples require
+[TOML configuration support](https://github.com/dsx-ai-factory/infra-controller/pull/10209).
+
 The chart can provide hardware health settings as a TOML file instead of
 environment variables. Set `config` to the TOML text:
 
@@ -172,6 +176,9 @@ when you move the targets to the file. Refer to
 
 #### Sensor Selection
 
+The v2.5.0 collector does not filter sensors by path. The example below requires
+[sensor path filtering](https://github.com/dsx-ai-factory/infra-controller/pull/9909).
+
 Set the sensor path list as a string in the site's Helm values. The same list
 applies to every BMC that the hardware health service monitors. Before rollout,
 verify the patterns against the sensor paths for each BMC type at the site.
@@ -195,6 +202,10 @@ Set the list to `'[]'` to restore full sensor polling. See
 [pattern matching and health-report behavior](../architecture/redfish_workflow.md#sensor-collection).
 
 #### Hardware Health Shards
+
+The v2.5.0 chart creates a Deployment. Increasing `replicas` does not divide
+the endpoints among pods. The `shards` setting below requires
+[sharding support](https://github.com/dsx-ai-factory/infra-controller/pull/10087).
 
 By default, one pod polls every BMC endpoint of the site. Run the service as
 shards on a site that has more endpoints than one pod can poll. Each shard pod

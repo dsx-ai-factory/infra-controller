@@ -1,5 +1,11 @@
 # On-Demand Rack Maintenance
 
+<Note>
+In v2.5.0, the rack controller runs maintenance on the selected rack.
+Use the [v2.5 procedure](https://github.com/dsx-ai-factory/infra-controller/blob/release/v2.5/docs/architecture/state_machines/rack.md).
+The workflow below requires [Domain-based rack maintenance](https://github.com/dsx-ai-factory/infra-controller/pull/10389).
+</Note>
+
 On-demand maintenance allows an operator to trigger a maintenance cycle through a rack. The request is addressed by `rack_id`, but it runs on the rack's [NVLink Domain](nvlink_domain.md): the rack must belong to exactly one Domain, and that Domain must be in the **Ready** or **Error** state. The [rack state machine](rackstatemachine.md) does not run maintenance. The request supports both **full** and **device** scoping: the caller can optionally specify which machines, switches, or power shelves to maintain, and which maintenance **activities** to perform.
 
 <a id="scope-full-rack-vs-partial-rack"></a>

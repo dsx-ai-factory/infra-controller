@@ -276,8 +276,9 @@ connection error.
 
 The switch reachability monitor could not open a TCP connection to the
 configured NMX-T endpoint on a primary switch.
-`nvlink_config.switch_reachability.nmx_t_port` defaults to `9351`, the NMX-T
-management port.
+Check `nvlink_config.switch_reachability.nmx_t_port` against the switch's
+management port. The default is `9352` in v2.5.0 and `9351` in builds with
+[the NMX-T port correction](https://github.com/dsx-ai-factory/infra-controller/pull/9881).
 Only switches marked `is_primary` host NMX-T, so other switches never receive
 this alert, and a primary that is demoted has the alert removed on the next
 pass while its `SwitchUnreachable` checks continue.

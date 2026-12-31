@@ -39,8 +39,15 @@ Preserve the declared rack and member ordering and use consistent identities
 across DCIM records. A group cannot contain duplicate rack IDs or duplicate
 device identity tuples.
 
-A rack can belong to only one Expected Rack Group at a time. Core rejects a create
-or membership update that would assign the same rack to two groups. If a bulk
+<Note>
+In v2.5.0, [declare NVLink Domains explicitly](#nvlink-domain-declarations).
+Keep each rack in only one group. Core does not enforce that restriction
+across groups in v2.5.0. The ownership check, `managed_domain` setting,
+and automatic creation described below require
+[default Domain reconciliation](https://github.com/dsx-ai-factory/infra-controller/pull/9682).
+</Note>
+
+With the ownership check, Core rejects a create or membership update that would assign the same rack to two groups. If a bulk
 replacement assigns a rack to more than one group, Core rejects the entire
 replacement and preserves the existing inventory. This rule applies even when
 `managed_domain` is disabled.
@@ -52,9 +59,10 @@ treats the declaration as the source of truth and does not check it against the
 hardware, so partial declarations can unexpectedly shift slot assignments. See
 [Managed Domain creation](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#managed-domain-creation).
 
-For groups declared without positions, run
+The [position backfill script](https://github.com/dsx-ai-factory/infra-controller/pull/10393)
+is unavailable in v2.5.0. On builds that include it, run
 [`scripts/backfill-rack-group-positions.py`](https://github.com/dsx-ai-factory/infra-controller/blob/main/scripts/backfill-rack-group-positions.py)
-against the Core database. In each rack, it assigns the sorted slot numbers of
+against the Core database for groups declared without positions. In each rack, it assigns the sorted slot numbers of
 the discovered compute trays and switches to the rack's Compute and Switch
 members by type, writing each position as the slot number plus `--base`
 (default `10`, the GB200 NVL72 layout). It skips and reports a rack whose
@@ -79,11 +87,13 @@ a hardware serial number; use the identifier required by each endpoint.
 
 Core NVLink Domain declarations claim tray positions within a RackGroup. They
 are managed through the [NVLink Domain CLI](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/nvlink-domain/nvlink-domain.md),
-separately from expected inventory. The CLI returns the Domain ID, which is
-also the `id` in the [REST Domain inventory](api:GET/v2/org/:org/nico/domain/nvlink)
-and identifies the Domain in REST Domain operations. A Domain declared through
-the CLI gets a generated UUID as its ID. A default Domain that Core manages for
-a rack group uses the rack group ID. Domain IDs are case-sensitive.
+separately from expected inventory. Use the UUID returned by the CLI to
+inspect or delete a declaration through Core.
+
+In v2.5.0, the [REST Domain inventory](api:GET/v2/org/:org/nico/domain/nvlink)
+uses the rack group ID. With [Core-backed REST Domains](https://github.com/dsx-ai-factory/infra-controller/pull/10393),
+REST uses the Core Domain ID. That ID is the generated UUID for a CLI
+declaration or the rack group ID for a default Domain. IDs are case-sensitive.
 
 A declaration requires an existing group and at least one distinct
 `rack_index:slot_index:component_type` position. Use a zero-based rack index and
@@ -104,7 +114,9 @@ declaration exists, even if a replacement would retain the referenced group.
 A deletion request does not confirm that positions have been released. Legacy
 declarations without controller state are removed immediately. For Domains in
 `Created` or `Discovering`, the controller removes the declaration and releases
-its positions on reconciliation.
+its positions on reconciliation. In v2.5.0, a deletion request after the
+Domain reaches `Maintenance` can leave it waiting in `Deleting`. Do not
+reuse positions while the declaration still exists.
 
 Use `nico-admin-cli nvlink-domain show <ID>` to check for removal. The error
 `nvlink_domain not found: <ID>` confirms that the declaration has been removed.
@@ -389,6 +401,14 @@ discovery, and health again. Read back REST identifiers after recreation rather
 than assuming an old record UUID can be reused.
 
 ### Removing expected machines
+
+<Warning>
+In v2.5.0, Core can remove an Expected Machine even if its BMC MAC is still in
+use. Before deleting, replacing, or clearing records, save the inventory and
+verify which records to keep. Include every BMC MAC you want to retain in a
+replacement. The [removal check and override](#version-compatibility) described
+below are unavailable in v2.5.0.
+</Warning>
 
 By default, Core refuses to remove an Expected Machine if a machine owns an
 interface with its BMC MAC, or if an explored endpoint exists at an address

@@ -3,6 +3,15 @@
 `nico-admin-cli` is the command-line tool for managing a NICo site. It communicates with
 `nico-api` over gRPC with mutual TLS (mTLS).
 
+## Check command availability in v2.5.0
+
+The linked command reference follows `main`. Check your installed binary
+with `--help` before using a command in a script.
+
+- For SPDM, use [`attestation spdm job waive`](../design/attestation/spdm-jobs.md) for a specific job. The standing waiver group (`attestation spdm waiver`) is unavailable in v2.5.0.
+- The v2.5.0 CLI lacks `firmware baseline`, `firmware nic update` (including `request` and `status`), `logical-partition set-multicast-limit`, and `nvl-partition recreate`.
+- The v2.5.0 binary supports `instance update-extension-services` and the `extension-service create --service-vpc-family` option even though its generated reference omits them. See [Service VPCs](dpu_extension_service.md#service-vpcs) for deployment prerequisites. Use the instance update only on test Sites. It requires the global `--cloud-unsafe-op <USERNAME>` option before `instance`.
+
 ## Building
 
 From the repository root:
@@ -81,7 +90,7 @@ with a "Only SOCKS5 Proxy supported" error. This is enforced in
 `get_proxy_info()`; see `crates/tls/src/client_config.rs`.
 
 For commands that call the NICo API, the proxy host can be an IP address or a
-host name. The `redfish` and `rms` commands do not use this lookup. The CLI
+host name. The `redfish` command bypasses this lookup. The CLI
 resolves a name once at startup with the system resolver, so `/etc/hosts`
 entries such as `localhost` work. If the name has both IPv4 and IPv6
 addresses, the CLI uses the IPv4 address; to use IPv6, give a bracketed

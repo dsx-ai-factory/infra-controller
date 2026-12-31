@@ -35,7 +35,7 @@ A definition contains model-level settings and one or more component entries:
 | `type` | Component | Identifies the component as BMC, UEFI, CEC, NIC, CPLD, HGX BMC, GPU, CX7, a combined BMC and UEFI package, or the firmware of one drive model. In legacy TOML, the type is the key below `components`, and a drive is keyed `drive-<model>`. The API names a drive with type `Drive` and a separate `driveModel`. |
 | `current_version_reported_as` | Component | Regular expression used to find the component in the firmware inventory reported by the BMC. The API derives this matcher from the vendor, model, and component type; for a drive it is `^Drive_<driveModel>_`, with the model's regex characters escaped. |
 | `preingest_upgrade_when_below` | Component | Sets the threshold for pre-ingestion firmware work. A lower reported version triggers an update when global automatic updates are enabled. |
-| `version_format` | Component | Optional. Selects how NICo orders the component's version strings when it compares a reported version with `preingest_upgrade_when_below`. The only accepted value is `vbios`. When omitted, NICo uses the generic ordering. Can be set only in a legacy `metadata.toml` or in `host_models`; the API does not expose it. |
+| `version_format` | Component | Omit in v2.5.0. Builds with [VBIOS version support](#version-format) accept `vbios` for hexadecimal comparisons with `preingest_upgrade_when_below`. Omit the field for generic ordering. Set it only in legacy `metadata.toml` or `host_models`. |
 | `known_firmware` | Component | Lists the versions NICo can install and the artifacts used to install them. |
 | `version` | Firmware version | Version string NICo expects the firmware inventory to report after installation. |
 | `default` | Firmware version | Marks the desired version used for drift detection after ingestion. |
@@ -60,12 +60,18 @@ setting here.
 
 ### Version format
 
+<Warning>
+Omit `version_format` in v2.5.0. The component parser rejects that field.
+Do not rely on hexadecimal ordering for VBIOS thresholds without
+[VBIOS version support](https://github.com/dsx-ai-factory/infra-controller/pull/9821).
+</Warning>
+
 By default, NICo splits a version string into parts and orders numeric parts as
 decimal numbers. This ordering is wrong for a version whose fields are
 hexadecimal. For example, it orders `97.10.64.00.0C` above `97.10.7E.00.03`.
 
-Set `version_format = "vbios"` on a component that reports an NVIDIA GPU VBIOS
-version. NICo then requires both the reported version and
+On builds with this support, set `version_format = "vbios"` on a component
+that reports an NVIDIA GPU VBIOS version. NICo then requires both the reported version and
 `preingest_upgrade_when_below` to be five dot-separated fields of two
 hexadecimal digits each, and orders them field by field as bytes. Upper-case
 and lower-case digits are equal.

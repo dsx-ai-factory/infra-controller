@@ -2,6 +2,14 @@
 
 An **NVLink Domain** declares a set of compute and switch tray positions in the racks of one rack group. Each position is a rack index within the rack group, a slot index, and a component type (`Compute` or `Switch`). Power shelves are not Domain members.
 
+<Note>
+In v2.5.0, you declare Domains explicitly. After discovery, the Domain
+controller enters `Maintenance` and waits. A Domain that enters `Deleting`
+waits for teardown. The maintenance workflow below requires
+[Domain-based rack maintenance](https://github.com/dsx-ai-factory/infra-controller/pull/10389).
+For v2.5.0 rack operations, see the [rack controller](https://github.com/dsx-ai-factory/infra-controller/blob/release/v2.5/docs/architecture/state_machines/rack.md).
+</Note>
+
 The NVLink Domain state machine ingests the Domain's trays and runs rack maintenance: firmware upgrade, NVOS update, compute-host power reset, and NMX-C cluster configuration. Operator maintenance requests are addressed by rack ID and written onto the rack's Domain; see [On-Demand Rack Maintenance](rack.md). The rack state machine itself only counts devices and raises rack health alerts; see [Rack State Machine](rackstatemachine.md).
 
 ## States
@@ -313,6 +321,9 @@ Deletion intent is evaluated before any other check. A Domain marked deleted in 
 Domains do not validate. A Domain persisted in `Validating` transitions to `Ready` on its next iteration.
 
 ## Default Domains
+
+Automatic creation requires [default Domain reconciliation](https://github.com/dsx-ai-factory/infra-controller/pull/9682).
+In v2.5.0, use the [Admin CLI to declare a Domain](../../provisioning/expected-inventory.md#nvlink-domain-declarations).
 
 When the top-level `managed_domain` setting is enabled, a background task in `nico-api` periodically creates a default Domain for every expected rack group that has no Domain. It runs at the NVLink Domain state controller's iteration interval. The default Domain:
 

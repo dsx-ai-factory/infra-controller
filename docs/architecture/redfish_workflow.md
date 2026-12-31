@@ -258,7 +258,7 @@ Sensors (temperature, fan speed, power consumption, current draw) are collected 
 |---|---|---|
 | `sensor_fetch_interval` | 60 seconds | How often sensors are polled |
 | `include_sensor_thresholds` | true | Export critical-threshold metric attributes and reading-range series |
-| `include_sensor_paths` | Empty list | Globs for Redfish sensor resource IDs to poll |
+| `include_sensor_paths` | Empty list | Globs for Redfish sensor resource IDs to poll. [Sensor path filtering](../operations/monitoring-health.md#sensor-selection) is unavailable in v2.5.0. |
 
 Set `include_sensor_paths` under `[collectors.sensors]` to reduce sensor GETs. The
 list applies to all BMCs monitored by the instance. Patterns match the full,

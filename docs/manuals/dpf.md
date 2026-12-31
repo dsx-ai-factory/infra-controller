@@ -1644,9 +1644,20 @@ and a BMC MAC address or ID selector.
 
 #### 3.7.d. `nico-admin-cli expected-machine replace-all --filename` — destructive full reload
 
-Wipes the entire `expected_machines` table and re-creates it from the file.
-The file shape is a wrapper object whose `expected_machines` array uses the
-same per-entry shape as `update`:
+<Warning>
+Save the inventory before running `replace-all`. The command removes every
+Expected Machine whose BMC MAC you omit. In v2.5.0 this includes machines
+that are still in inventory or linked to explored endpoints.
+
+With the [removal check](../provisioning/expected-inventory.md#version-compatibility),
+Core rejects the entire replacement if an omitted MAC is still in use,
+unless you pass `--allow-delete-with-actual-inventory`. That override is
+unavailable in v2.5.0.
+</Warning>
+
+Include every record you want to keep in the `expected_machines` array.
+Each entry has the same format as for `update`. If you omit `dpf_enabled`,
+it defaults to `true`. Set it to `false` explicitly to keep a host on iPXE.
 
 `em-all.json`:
 
@@ -1667,16 +1678,6 @@ same per-entry shape as `update`:
 ```bash
 nico-admin-cli expected-machine replace-all --filename em-all.json
 ```
-
-<Warning>
-This replaces the entire set. On success, NICo deletes expected machines
-whose BMC MACs you omit from the file. If an omitted BMC MAC still belongs
-to a machine or is linked to an explored endpoint, NICo rejects the entire
-replacement unless you pass `--allow-delete-with-actual-inventory`.
-An entry that omits `dpf_enabled` defaults to `true`. To keep a host on iPXE,
-set `dpf_enabled` to `false` explicitly.
-Refer to the [Core build requirement](../provisioning/expected-inventory.md#version-compatibility).
-</Warning>
 
 #### 3.7.e. Quick reference
 

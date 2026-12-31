@@ -106,11 +106,20 @@ The expected inventory often contains the following information:
 
 After NICo imports the expected inventory, it goes through the following workflow to discover and ingest the trays and bring up the rack and NVLink domain.
 
-1. NICo discovers compute, switch, and powershelf trays via DHCP requests.
-1. NICo explores these trays and ingest them for management.
-1. The site administrator tells NICo to start the rack bringup.
-1. The rack becomes *ready* when its discovered and ready switch counts meet the rack profile minimum. Missing compute or powershelf trays remain visible in rack health without blocking this. See the [rack state machine](../architecture/state_machines/rackstatemachine.md#discovering-r_discovering) for the transition contract.
-1. The rack's NVLink Domain starts ingestion when every declared Domain tray is discovered and every declared switch is ready. It then updates firmware and performs the configured bringup operations, and becomes *ready*. See the [NVLink Domain state machine](../architecture/state_machines/nvlink_domain.md#discovering). Missing trays continue to raise rack health alerts.
+1. NICo discovers compute, switch, and power shelf trays through DHCP.
+1. NICo explores these trays and ingests them for management.
+1. The Site administrator starts rack bringup.
+
+In v2.5.0, the [rack controller](../architecture/state_machines/rackstatemachine.md)
+starts ingestion when the number of ready switches meets the rack profile
+minimum. It runs maintenance before the rack becomes ready.
+
+With [Domain-based rack maintenance](https://github.com/dsx-ai-factory/infra-controller/pull/10389),
+the rack becomes ready when the discovered and ready switch counts meet
+the rack profile minimum. The [NVLink Domain](../architecture/state_machines/nvlink_domain.md#discovering)
+starts ingestion when NICo discovers every declared tray and all declared
+switches are ready. It updates firmware and performs the configured bringup
+operations before becoming ready. Missing trays still raise rack health alerts.
 
 </Step>
 
@@ -186,6 +195,13 @@ validation to investigate missing hardware. Details do not require
 `includeComponents=true`.
 
 ### Read Installed and Expected Firmware
+
+<Note>
+In v2.5.0, you can submit rack and tray firmware updates with `PATCH`.
+The following `GET` commands require the
+[tray firmware read](https://github.com/dsx-ai-factory/infra-controller/pull/10176)
+or [rack firmware read](https://github.com/dsx-ai-factory/infra-controller/pull/10494).
+</Note>
 
 Use the tray read to check a compute tray, NVLink switch, or power shelf.
 Use the rack read to see which members reported firmware and which trays an
@@ -291,9 +307,10 @@ field definitions, and the full set of HTTP responses.
 - [GET /v2/org/{org}/nico/rack/{id}](api:GET/v2/org/:org/nico/rack/:id): Retrieve a rack with the specified ID.
 - [GET /v2/org/{org}/nico/rack/validation](api:GET/v2/org/:org/nico/rack/validation): Validate components of all racks in the specified site by comparing the expected inventory data to the actual inventory data.
 - [GET /v2/org/{org}/nico/rack/{id}/validation](api:GET/v2/org/:org/nico/rack/:id/validation): Validate components of the specified rack by comparing the expected inventory data to the actual inventory data.
+- [GET /v2/org/{org}/nico/rack/{id}/power](api:GET/v2/org/:org/nico/rack/:id/power): Provider admins can compare actual and desired power and inspect outstanding tasks. Use the external rack ID and the required `siteId` query parameter. The provider must own the Site. If Flow is disabled, the request returns HTTP 412.
 - [PATCH /v2/org/{org}/nico/rack/power](api:PATCH/v2/org/:org/nico/rack/power): Control power of explicitly named racks in the site.
 - [PATCH /v2/org/{org}/nico/rack/{id}/power](api:PATCH/v2/org/:org/nico/rack/:id/power): Control power of the specified rack.
-- [GET /v2/org/{org}/nico/rack/{id}/firmware](api:GET/v2/org/:org/nico/rack/:id/firmware): Retrieve firmware details for current rack members and outstanding firmware tasks for the rack.
+- [GET /v2/org/{org}/nico/rack/{id}/firmware](api:GET/v2/org/:org/nico/rack/:id/firmware): [Requires a newer build than v2.5.0](#read-installed-and-expected-firmware). Retrieve firmware details for current rack members and outstanding firmware tasks for the rack.
 - [PATCH /v2/org/{org}/nico/rack/firmware](api:PATCH/v2/org/:org/nico/rack/firmware): Update firmware on explicitly named racks in the site.
 - [PATCH /v2/org/{org}/nico/rack/{id}/firmware](api:PATCH/v2/org/:org/nico/rack/:id/firmware): Update firmware on the specified rack.
 - [POST /v2/org/{org}/nico/rack/bringup](api:POST/v2/org/:org/nico/rack/bringup): Bring up explicitly named racks in the site.
@@ -308,31 +325,54 @@ To operate on every rack in a Site, list every intended rack name.
 
 For task status, interruption, and retry guidance, see
 [task completion and recovery](../operations/flow/overview.md#task-completion-and-recovery).
-Core rack maintenance has a separate [persisted compute reboot barrier](../architecture/state_machines/nvlink_domain.md#powersequence);
-an on-demand Core NVOS activity alone does not select that barrier.
+In builds with Domain-based maintenance, Core uses a separate [persisted compute reboot barrier](../architecture/state_machines/nvlink_domain.md#powersequence).
+An on-demand Core NVOS activity alone does not select that barrier.
 
 ### Tray (Rack Component) Endpoints
 
+<Warning title="Before decommissioning a tray">
+Decommissioning resets hardware and removes managed credentials. For a
+[compute host](../decommissioning/hosts.md), release any Instance and verify
+that every attached DPU supports BFB installation through Redfish. For an
+NVSwitch or power shelf, the rack must have no assigned hosts. An NVSwitch
+also requires the RMS backend.
+
+HTTP 202 confirms acceptance. The request returns no Flow task. Check the
+Machine or Core component state for completion, including after a timeout,
+before retrying or releasing the hardware.
+</Warning>
+
 - [GET /v2/org/{org}/nico/tray](api:GET/v2/org/:org/nico/tray): Retrieve all trays and their health snapshots in the specified site.
 - [GET /v2/org/{org}/nico/tray/{id}](api:GET/v2/org/:org/nico/tray/:id): Retrieve a tray and its health snapshot with the specified ID.
+- [POST /v2/org/{org}/nico/tray/{id}/decommission](api:POST/v2/org/:org/nico/tray/:id/decommission): Provider admins can decommission a `Ready` tray at a Registered Site their provider owns. Supply the Core tray ID in the path and `siteId` in the request body.
 - [GET /v2/org/{org}/nico/tray/validation](api:GET/v2/org/:org/nico/tray/validation): Validate all or selected trays in the site by comparing the expected inventory data to the actual inventory data.
 - [GET /v2/org/{org}/nico/tray/{id}/validation](api:GET/v2/org/:org/nico/tray/:id/validation): Validate the specified tray by comparing the expected inventory data to the actual inventory data.
 - [GET /v2/org/{org}/nico/tray/{id}/power](api:GET/v2/org/:org/nico/tray/:id/power): Retrieve the actual power state, stored desired power policy, tracked power actions, and outstanding power tasks for the specified tray.
 - [PATCH /v2/org/{org}/nico/tray/power](api:PATCH/v2/org/:org/nico/tray/power): Control the power of all or selected trays in the site.
 - [PATCH /v2/org/{org}/nico/tray/{id}/power](api:PATCH/v2/org/:org/nico/tray/:id/power): Control the power of the specified tray.
-- [GET /v2/org/{org}/nico/tray/{id}/firmware](api:GET/v2/org/:org/nico/tray/:id/firmware): Retrieve installed and expected firmware, actions, and outstanding firmware tasks for the specified tray.
+- [GET /v2/org/{org}/nico/tray/{id}/firmware](api:GET/v2/org/:org/nico/tray/:id/firmware): [Requires a newer build than v2.5.0](#read-installed-and-expected-firmware). Retrieve installed and expected firmware, actions, and outstanding firmware tasks for the specified tray.
 - [PATCH /v2/org/{org}/nico/tray/firmware](api:PATCH/v2/org/:org/nico/tray/firmware): Update the firmware on all or selected trays in the site.
 - [PATCH /v2/org/{org}/nico/tray/{id}/firmware](api:PATCH/v2/org/:org/nico/tray/:id/firmware): Update the firmware on the specified tray.
 
 ### NVLink Domain Endpoints
 
+In v2.5.0, use the rack group ID for REST operations. REST supports Domain
+reads, but deletion requires the [Core Admin CLI](../provisioning/expected-inventory.md#nvlink-domain-declarations)
+and the declaration UUID. Wait for the declaration to disappear before
+reusing its positions. Core does not create default Domains in v2.5.0.
+
 - [GET /v2/org/{org}/nico/domain/nvlink](api:GET/v2/org/:org/nico/domain/nvlink): Retrieve NVLink Domains in the specified Site.
 - [GET /v2/org/{org}/nico/domain/nvlink/{id}](api:GET/v2/org/:org/nico/domain/nvlink/:id): Retrieve an NVLink Domain by its ID.
-- [DELETE /v2/org/{org}/nico/domain/nvlink/{id}](api:DELETE/v2/org/:org/nico/domain/nvlink/:id): Ask NICo Core to delete an NVLink Domain.
+- [DELETE /v2/org/{org}/nico/domain/nvlink/{id}](api:DELETE/v2/org/:org/nico/domain/nvlink/:id): Ask NICo Core to delete an NVLink Domain. Requires [Core-backed REST Domains](https://github.com/dsx-ai-factory/infra-controller/pull/10393).
 - [PATCH /v2/org/{org}/nico/domain/nvlink/power](api:PATCH/v2/org/:org/nico/domain/nvlink/power): Control power for explicitly selected NVLink Domains.
 - [PATCH /v2/org/{org}/nico/domain/nvlink/{id}/power](api:PATCH/v2/org/:org/nico/domain/nvlink/:id/power): Control power for one NVLink Domain.
 - [PATCH /v2/org/{org}/nico/domain/nvlink/firmware](api:PATCH/v2/org/:org/nico/domain/nvlink/firmware): Update firmware for explicitly selected NVLink Domains.
 - [PATCH /v2/org/{org}/nico/domain/nvlink/{id}/firmware](api:PATCH/v2/org/:org/nico/domain/nvlink/:id/firmware): Update firmware for one NVLink Domain.
+
+#### Remove a rack group with default Domains enabled
+
+The following procedure applies to builds with [default Domain reconciliation](https://github.com/dsx-ai-factory/infra-controller/pull/9682)
+and [Domain-based rack maintenance](https://github.com/dsx-ai-factory/infra-controller/pull/10389).
 
 Deleting a Domain releases its member trays. A Domain in maintenance first
 withdraws the device requests that have not started. Core does not cancel

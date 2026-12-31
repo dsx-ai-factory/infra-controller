@@ -6,7 +6,11 @@ This page describes backend setup, pool growth, inspection, and recovery. The [c
 
 ## Support Boundary
 
-Integrated is the default for new pools. Core builds with [gRPC configuration support](https://github.com/dsx-ai-factory/infra-controller/issues/8566) can select a named gRPC provider for a new pool. Earlier builds reject both newly selected and saved gRPC bindings at startup. The [Postgres backend](https://github.com/dsx-ai-factory/infra-controller/pull/10418) can also serve new pools. Its operator instructions are tracked in [#8571](https://github.com/dsx-ai-factory/infra-controller/issues/8571).
+For v2.5.0, use Integrated allocation for every pool. Core rejects a saved
+gRPC binding or a newly selected gRPC provider at startup. Declaring an
+unused provider does not select it for a pool.
+
+Integrated is the default for new pools. Core builds with [gRPC configuration support](https://github.com/dsx-ai-factory/infra-controller/pull/10733) can select a named gRPC provider for a new pool. The [Postgres backend](https://github.com/dsx-ai-factory/infra-controller/pull/10418) can also serve new pools. Its operator instructions are tracked in [#8571](https://github.com/dsx-ai-factory/infra-controller/issues/8571).
 
 An unused named gRPC backend is validated without reading its certificate files or contacting the provider.
 
