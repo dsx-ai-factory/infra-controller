@@ -4,9 +4,11 @@
 
 Statements about current behavior describe `main` at commit `836080a9b77a04cf38c7f81323833c8dfce6a244`.
 
-Requirement: follows from [#10319](https://github.com/dsx-ai-factory/infra-controller/issues/10319), split out of [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988). This document amends the public IP design and the load-balancer design (section 6).
+Requirement: [#10742](https://github.com/dsx-ai-factory/infra-controller/issues/10742), related to [#2446](https://github.com/dsx-ai-factory/infra-controller/issues/2446). #2446 asks for overlapping tenant address space across isolated VPCs in general and leaves their internet NAT to the operator, while this design takes up that NAT on a DPU the VPCs share. It amends the public IP design and the load-balancer design for [#10319](https://github.com/dsx-ai-factory/infra-controller/issues/10319) (section 6).
 
 ## Summary
+
+A site that enables prefix reuse can have VPCs of different tenants on the same private range, such as `10.0.0.0/16`. If two of them port-translate on one DPU, HBN keeps the state of both in one connection-tracking zone, so a flow of one VPC can take the other VPC's translation and a reply can be delivered into the wrong VPC. That breaks tenant isolation, and no existing check in Core covers the GW DPUs, which carry many VPCs. Until HBN keeps that state per VRF, Core has to refuse these configurations, which costs the affected VPCs a shared egress address, public IPs placed on the GW DPUs and interconnect attachments.
 
 - HBN's translation rules are not VRF-aware, and every VRF on a DPU shares one connection-tracking zone. Port translation is the only VPC service that keeps state there, so it is the only one that breaks when two VPCs on one DPU use the same private addresses. One-to-one public IPs and load-balancer listeners are stateless and bound to a per-VPC sub-interface, so they keep working (check N1).
 - Port translation is the `NatGateway`. It has two forms. With an `address`, the GW DPUs (gateway DPUs) of the VPC's group translate the whole VPC to that address. Without one, each tray DPU translates its own instance to an address of its own.
@@ -21,9 +23,11 @@ Requirement: follows from [#10319](https://github.com/dsx-ai-factory/infra-contr
 
 The public IP design translates a public address one-to-one on a DPU, and a `NatGateway` gives a VPC port-translated egress, on the site's GW DPUs or on each tray DPU. The sibling designs state the constraint and its refusals: the VPCs that port-translate on one DPU need prefixes that don't overlap. This design gives the failure cases, the full set of checks, what happens to the connection table when one tenant fills it, and how the constraint is lifted.
 
-NICo also lets VPCs reuse a prefix. With `tenant_prefix_overlap_enabled`, two FNN VPCs can hold the same tenant-managed `VpcPrefix` when their routing keeps them isolated. A site that turns this on will have many VPCs on `10.0.0.0/16`, and the first tenant who asks for a shared egress address for two of them meets the constraint.
+NICo also lets VPCs reuse a prefix. With `tenant_prefix_overlap_enabled`, two FNN VPCs can hold the same tenant-managed `VpcPrefix` when their routing keeps them isolated. The setting is off by default, and turning it on also needs `vpc_isolation_behavior = "mutual_isolation"` with no site-global VPC VNI, no site-wide route targets and no site anycast prefixes, so reuse is a mode of the whole site (section 1.3.2). A site that turns this on will have many VPCs on `10.0.0.0/16`, and the first tenant who asks for a shared egress address for two of them meets the constraint.
 
 ### 1.1 Purpose
+
+The design has four parts: which services the problem reaches, how Core keeps it from being built, how it goes away, and how one VPC can use up the table of others.
 
 1. A matrix of which VPC service is safe when two VPCs on one DPU overlap.
 2. The v1 guard rails in Core, as exact checks with their call sites, and what a tenant reads when one applies.
@@ -151,11 +155,59 @@ flowchart TB
 
 The tray DPU is protected by a rule that already exists for another reason. The GW DPU has no check, and v1 adds them there. Refusing overlap on service links would refuse the feature, so the service endpoint design keeps every rule stateless and needs no check (section 3.7).
 
+### 2.4 Worked Example
+
+Tenant A has VPC `alpha`, VNI 2024601, and tenant B has VPC `beta`, VNI 2024602. Both use `10.0.0.0/16` under their own tenant-managed site prefixes, which the tenant prefix overlap rules admit, and both VPCs live on the same GW group. Each tenant runs an instance at `10.0.1.10`. An instance has one machine, so the two instances sit behind different tray DPUs, and the only DPU the two VPCs can share is a GW DPU.
+
+Each tenant asks for a `NatGateway` with an address: `203.0.113.10` for `alpha` and `203.0.113.20` for `beta`. If both were rendered, both instances could open TCP `10.0.1.10:40000` to `198.51.100.7:443` and reach a GW DPU with the same 5-tuple, one in VRF `vpc_2024601` and one in `vpc_2024602`. In the shared zone the second flow matches the entry of the first, so `beta`'s traffic can leave as `203.0.113.10` and the reply to it can be delivered into `alpha` (section 2.1).
+
+What Core does in v1:
+
+1. Both VPCs already hold `10.0.0.0/16`, so the GW slot rule refuses both gateways with `VPC <id> shares address space with another VPC and cannot use the shared GW DPUs`. Each tenant reads only its own VPC's ID, and nothing is created.
+2. If `alpha` took its gateway before `beta` had the prefix, the request that fails is `beta`'s `CreateVpcPrefix` for `10.0.0.0/16`, because `alpha` holds a GW slot (section 3.3).
+3. Each tenant can ask for a `NatGateway` without an address. G2 passes, because neither instance has an interface in the other VPC, which G1 would refuse anyway. `alpha`'s tray DPU translates to an address such as `203.0.113.130` and `beta`'s to `203.0.113.131`, both from `tray_internet.egress_pool`, so the two flows sit in the tables of two different DPUs (section 3.2).
+4. If stored state already held both gateways, for example from a version without these checks, G5 leaves port translation for both VPCs out of the GW DPU configs, and both gateways read `error` with the message of section 3.1.1.
+
+With a zone per VRF (section 3.4), the two flows get entries in the zones of `vpc_2024601` and `vpc_2024602`, which never match each other, so `alpha` leaves as `203.0.113.10` and `beta` as `203.0.113.20`. Lifting the guard rails on DPUs that report this capability is later work (section 7), and with it both gateways could be accepted. Each VPC's zone can then also carry its own session limit (section 3.6).
+
 ## 3. Detailed Design
 
 ### 3.1 Guard Rails in Core
 
 The checks G2 to G5 use the overlap test of section 1.2 on retained prefixes, loaded with `db::vpc_peering::get_retained_prefixes_by_vpcs`. Every writer takes `db::tenant_prefix_overlap::lock_checks` before any resource lock, as the VPC prefix, peering and instance writers already do, so a prefix and a gateway created at the same moment cannot pass each other. A refusal by G2, G3 or G4 returns `FAILED_PRECONDITION` with the message `VPC <id> would be port-translated on a DPU next to another VPC with overlapping address space`. The refusals of the GW slot rule in section 3.3 return `INVALID_ARGUMENT`, and so does G1. Every refusal names only the caller's own resources, because the conflicting VPC can belong to another tenant. `overlap_error` already follows that rule.
+
+A `NatGateway` meets the checks in the order below. Refusals happen at create and leave nothing behind, and G5 runs again on every config Core builds for a DPU that renders the gateway.
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 260}}}%%
+flowchart TB
+    req["CreateNatGateway"]
+    addr{"With an<br/>address?"}
+    g2["G2: does an instance of<br/>the VPC also have an<br/>interface in an<br/>overlapping VPC?"]
+    slot["GW slot rule: does the<br/>VPC share address space<br/>with any other VPC?"]
+    g3["G3: does the VPC overlap<br/>another VPC with a<br/>gateway that has an<br/>address?"]
+    refuse["Refused with<br/>FAILED_PRECONDITION.<br/>Nothing is created"]
+    refgw["Refused with<br/>INVALID_ARGUMENT.<br/>The tenant can ask<br/>again without an<br/>address (section 3.3)"]
+    tray["Accepted. Each tray DPU<br/>translates its own<br/>instance"]
+    gw["Accepted. The VPC takes<br/>a slot on every GW DPU<br/>of its group"]
+    g5["G5, on every DPU config:<br/>do VPCs translated on<br/>this DPU overlap?"]
+    off["Port translation left<br/>out on this DPU. Gateway<br/>reads error with the reason"]
+    on["Rendered. Gateway reads<br/>ready once every DPU<br/>reports it applied"]
+    req --> addr
+    addr -->|"no"| g2
+    addr -->|"yes"| slot
+    g2 -->|"yes"| refuse
+    slot -->|"yes"| refgw
+    slot -->|"no"| g3
+    g3 -->|"yes"| refuse
+    g2 -->|"no"| tray
+    g3 -->|"no"| gw
+    tray --> g5
+    gw --> g5
+    g5 -->|"yes"| off
+    g5 -->|"no"| on
+    off -->|"overlap<br/>removed"| on
+```
 
 **G1. An instance's VPCs do not overlap.** This is `validate_instance_network`, unchanged. Port translation on a tray DPU now depends on it, so this design adds a test that pins it for the case that matters here: an instance with a physical function in one VPC and a virtual function in another VPC with the same prefix is refused.
 
@@ -379,6 +431,7 @@ Per gateway: `status.state` and `status.message`, which name the DPU that has no
 - **VPC interconnect.** An attachment takes an interconnect slot on every GW DPU of its VPC's group, so the GW slot rule of section 3.3 applies to it.
 - **Tenant prefix overlap checks.** Used as they are. This design adds callers of the same lock and the same overlap test, adds the GW slot check to the startup validation, and asks one question about internet links (open question 4).
 - **VPC service endpoints.** Uses stateless rules only, on service links, so no guard rail here applies to it (section 3.7).
+- **[#2446](https://github.com/dsx-ai-factory/infra-controller/issues/2446).** Overlapping tenant address space across isolated VPCs. Its scope leaves internet ingress and egress for those VPCs to NAT the operator provides. This design covers what has to hold when NICo's own DPUs do that port translation, using the tenant prefix overlap checks above.
 
 ## 7. Later Work
 
