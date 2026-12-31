@@ -1046,10 +1046,18 @@ fn prepare_network_security_group_rules(
     ),
     eyre::Error,
 > {
+    // ETV merges every group into one ACL and its template can't see the
+    // group's flag, so a group without tracking must not carry eligible rules.
     let rules = if stateful {
         split_stateful_any_rules(rules)
     } else {
         rules
+            .into_iter()
+            .map(|rule| NetworkSecurityGroupRule {
+                can_be_stateful: false,
+                ..rule
+            })
+            .collect()
     };
     validate_network_security_group_rule_count(&rules)?;
 
@@ -3487,9 +3495,10 @@ mod tests {
     }
 
     /// Verifies stateful IPv4 permits track connections in both directions, a
-    /// stateful `any` permit is split by protocol, and denies are never tracked.
+    /// stateful `any` permit is split by protocol, denies are never tracked,
+    /// and a group that did not opt in stays untracked on FNN and ETV.
     #[test]
-    fn test_build_fnn_ipv4_stateful_nsg() {
+    fn test_build_ipv4_stateful_nsg() {
         use ::rpc::forge::NetworkSecurityGroupRuleAction::{
             NsgRuleActionDeny as Deny, NsgRuleActionPermit as Permit,
         };
@@ -3608,9 +3617,25 @@ mod tests {
             .concat(),
         );
 
-        value_scenarios!(run = |(site_enabled, stateful_egress): (bool, bool)| {
-            // Attach one NSG to the FNN host representor with the requested stateful settings.
+        // ETV keeps the established rules whenever the site flag is on, since
+        // its merged ACLs can't tell which group opened a flow.
+        let with_established = |acl: &Summary| -> Summary {
+            let (rules, default) = acl.split_at(acl.len() - 1);
+            [rules.to_vec(), established(), default.to_vec()].concat()
+        };
+        let etv_opted_out = (
+            with_established(&stateless.0),
+            with_established(&stateless.1),
+        );
+
+        value_scenarios!(run = |(etv, site_enabled, stateful_egress): (bool, bool, bool)| {
+            // Attach one NSG to the host representor with the requested stateful settings.
             let mut conf = dual_stack_fnn_config();
+            if etv {
+                conf.is_fnn = false;
+                conf.vpc_virtualization_type = VpcVirtualizationType::EthernetVirtualizer;
+                conf.ct_routing_profile = None;
+            }
             conf.ct_port_configs[0].network_security_group_id = Some("tenant-nsg".into());
             conf.stateful_acls_enabled = site_enabled;
             conf.network_security_groups = vec![NetworkSecurityGroup {
@@ -3620,21 +3645,36 @@ mod tests {
             }];
 
             // Render the config that NVUE receives and inspect both host ACLs.
-            let output = build(conf).expect("FNN stateful NSG should render");
+            let output = build(conf).expect("stateful NSG should render");
             let documents: serde_yaml::Value =
                 serde_yaml::from_str(&output).expect("rendered NVUE YAML");
             let acl = &documents[1]["set"]["acl"];
-            (
-                summarize(&acl["p0005_0_security_group_ipv4_host_egress"]["rule"]),
-                summarize(&acl["p0005_0_security_group_ipv4_host_ingress"]["rule"]),
-            )
+            // ETV names its ACLs from the DPU's side, so `_in` holds the egress rules.
+            let (egress, ingress) = if etv {
+                ("p0005_security_group_ipv4_in", "p0005_security_group_ipv4_out")
+            } else {
+                (
+                    "p0005_0_security_group_ipv4_host_egress",
+                    "p0005_0_security_group_ipv4_host_ingress",
+                )
+            };
+            (summarize(&acl[egress]["rule"]), summarize(&acl[ingress]["rule"]))
         };
             // Permits track both ways; the deny and the src-port return rule do not.
-            "stateful group" { (true, true) => stateful }
+            "stateful group" {
+                (false, true, true) => stateful.clone(),
+                (true, true, true) => stateful,
+            }
             // Without the site flag nothing is tracked or split.
-            "site disables stateful ACLs" { (false, true) => stateless.clone() }
+            "site disables stateful ACLs" {
+                (false, false, true) => stateless.clone(),
+                (true, false, true) => stateless.clone(),
+            }
             // The site flag alone does not make a group stateful.
-            "NSG disables stateful egress" { (true, false) => stateless }
+            "NSG disables stateful egress" {
+                (false, true, false) => stateless,
+                (true, true, false) => etv_opted_out,
+            }
         );
     }
 
