@@ -112,7 +112,7 @@ class NicoClient(object):
         body, _status = self._request('GET', path)
         return body
 
-    def list_all(self, path, params=None, allow_missing=None):
+    def list_all(self, path, params=None, allow_missing=None, require_complete=False):
         """GET a collection with automatic pagination.
 
         Returns the complete list of resources across all pages.
@@ -123,6 +123,11 @@ class NicoClient(object):
         whose value is one of the listed values.  Keys in ``allow_missing``
         may be absent from a resource without excluding it — some response
         schemas omit scope fields (e.g. SshKey has no parent group ID).
+        With ``require_complete``, a proxy response that reports more
+        records than it returned fails loudly instead of silently
+        truncating the result: callers that filter or cache client-side
+        would otherwise mistake a partial response for the whole
+        collection.
         """
         results = []
         direct_api = (self.path_prefix == 'nico')
@@ -195,6 +200,25 @@ class NicoClient(object):
             results.extend(items)
 
             if not direct_api:
+                # The proxy serves the whole collection in one response;
+                # verify that it actually did when the caller cannot
+                # tolerate a silent truncation.
+                if require_complete:
+                    pagination_header = resp.headers.get('X-Pagination') or ''
+                    total = None
+                    if pagination_header:
+                        try:
+                            total = json.loads(pagination_header).get('total')
+                        except (ValueError, TypeError):
+                            total = None
+                    if total is not None and total > len(results):
+                        self.module.fail_json(
+                            msg='API list request %s returned %d of %d records: the site '
+                                'proxy must return the complete list in one response.' % (
+                                    url, len(results), total,
+                                ),
+                        )
+                        return results
                 break
 
             # Check pagination header
