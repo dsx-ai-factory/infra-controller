@@ -4,9 +4,11 @@
 
 Statements about current behavior describe `main` at commit `836080a9b77a04cf38c7f81323833c8dfce6a244`.
 
-Requirement: none filed yet. This design adds to the VPC services tracked in [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).
+Requirement: [#10737](https://github.com/dsx-ai-factory/infra-controller/issues/10737). This design adds to the VPC services tracked in [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).
 
 ## Summary
+
+A tenant or the operator cannot offer one service in a VPC to other VPCs today without connecting the whole networks. VPC peering and shared-service route targets both put the two sides' addresses in one routing table, so the consumer can route to every instance of the provider and only security groups stand between them. Neither works when the two sides use the same prefix, and neither lets the service's owner choose who connects. An operator registry or a team's database therefore cannot be offered to tenants whose prefixes overlap, and every tenant it is offered to gets a route to the whole provider VPC.
 
 - A tenant or the operator publishes a **service** that lives in one VPC. Another VPC gets an **endpoint** for it and reaches the service on one private address, with no peering and no route between the two VPCs. This is the model of AWS PrivateLink.
 - The provider side is the load-balancer design, pointed at a private address: a service address from an operator pool, with listener rules on each backend's DPU, announced only while that backend's health check passes.
@@ -17,7 +19,7 @@ Requirement: none filed yet. This design adds to the VPC services tracked in [#8
 
 ## 1. Introduction
 
-Two VPCs can exchange traffic today in two ways. VPC peering imports each VPC's native route target into the other, so every instance on one side can route to every instance on the other, and network security groups are the only limit. The shared-service pattern in `docs/manuals/vpc/tenant_connectivity.md` gives a service VRF its own route target, which authorized VPCs import through their routing profile, and the service VRF imports the tenants' export targets for the return path.
+Two VPCs can exchange traffic today in two ways. VPC peering imports each VPC's native route target into the other, so every instance on one side can route to every instance on the other, and network security groups are the only limit. Core refuses every peering unless the site sets `vpc_peering_policy` to `exclusive` or its deprecated alias `mixed`, which admit pairs of compatible virtualization types, and `vpc_peering_policy_on_existing = "none"` stops the imports of stored peerings. The shared-service pattern in `docs/manuals/vpc/tenant_connectivity.md` gives a service VRF its own route target, which authorized VPCs import through their routing profile, and the service VRF imports the tenants' export targets for the return path.
 
 Both put the two sides' addresses in one routing table. Peering between tenants is created by a provider admin, and the REST API has no invitation or acceptance exchange. The shared-service guide states the limit of the route-target pattern itself: it needs tenant return addresses that don't overlap in the service's routing table, and NICo's route-target imports and peering perform no source or destination translation. NICo also lets VPCs reuse a prefix where the site sets `tenant_prefix_overlap_enabled` and the routing profile is eligible, so overlapping tenants are a supported case that neither mechanism can serve.
 
@@ -26,6 +28,8 @@ What is missing is a way to expose one service, on listed ports, to chosen consu
 The first consumers to keep in mind are services the operator runs for every tenant at a site: a container registry, a managed Kubernetes API. Tenant-to-tenant services use the same objects.
 
 ### 1.1 Purpose
+
+The design gives a service's owner an object to publish and each consumer an object to request, and connects the two through translation on each host's own DPU, so no VPC's prefix enters another VPC's routing table. It defines:
 
 1. A `VpcEndpointService` object: a service address, listeners, backends and a health check in the provider's VPC, and the organizations that may connect.
 2. A `VpcEndpoint` object: one consumer VPC's connection to one service, with an acceptance step between the two owners.
@@ -55,6 +59,7 @@ Out of scope for v1:
 - Consumers on hosts without a DPU in DPU mode: Flat VPCs, zero-DPU hosts, BF4 Astra, and the External VPCs proposed in [#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840).
 - IPv6, SCTP, anything above layer 4, and ICMP to a service address.
 - Names. Endpoints work by address.
+- Storage networks. A storage service reachable on one address can be published from an operator VPC as an ordinary service, with endpoints in tenant VPCs. Per-tenant storage networks, a service on many addresses, and storage protocols that need a direct L2 or RDMA path each need a design of their own.
 
 Section 7 lists what is designed for later.
 
@@ -99,6 +104,21 @@ The running example of the other VPC service designs has one tenant, `acme`. Ser
 - Tenant `globex` has VPC `ml`, prefix `10.20.0.0/16`, VNI 2024720. `train-1` has `10.20.1.5`, the same address as acme's bastion-1.
 - Service pool `100.80.0.0/16`, source pool `100.96.0.0/12`. The registry service gets service address `100.80.0.40`, with listener TCP 443 to 8443.
 - bastion-1's interface gets source address `100.96.3.17`, db-1's gets `100.96.3.18`, and train-1's gets `100.96.7.2`.
+
+The registry allows acme and globex, with manual acceptance (section 3.2). Creating it gives each backend's DPU a provider link: reg-2's is VLAN 2980 with `100.126.20.7/31`, the leaf holding `100.126.20.6`. acme asks for an endpoint in `prod`, globex for one in `ml`, and site-ops accepts both (section 3.4). Each acceptance gives every instance of the VPC a consumer link and its interfaces their source addresses: bastion-1's link is VLAN 2980 with `100.126.12.45/31`, the leaf holding `100.126.12.44`.
+
+Core then sends bastion-1's DPU a `ServiceLink` with role `CONSUMER`, VNI 2024501, one `sources` entry from `10.20.1.5` to `100.96.3.17`, and one `endpoints` entry for `100.80.0.40` with TCP 443 (section 3.11). From it the DPU renders the rule pair of section 3.6, a route filter that admits only `100.80.0.40/32` from the leaf, and an announcement of `100.96.3.17/32`. reg-2's DPU gets a `ServiceLink` with role `PROVIDER`, VNI 2024610, `source_pool` `100.96.0.0/12`, and one `services` entry with `service_address` `100.80.0.40`, `backend_address` `10.20.1.12`, listener TCP 443 to 8443 and the HTTP check. It renders the listener and reply rules of section 3.7 and announces `100.80.0.40/32` while the check passes.
+
+One connection from bastion-1, hop by hop, as section 3.8 draws it:
+
+| Hop | Source | Destination |
+|---|---|---|
+| bastion-1 sends | `10.20.1.5:40000` | `100.80.0.40:443` |
+| bastion-1's DPU to the leaf | `100.96.3.17:40000` | `100.80.0.40:443` |
+| reg-2's DPU to reg-2 | `100.96.3.17:40000` | `10.20.1.12:8443` |
+| reg-2 replies | `10.20.1.12:8443` | `100.96.3.17:40000` |
+| reg-2's DPU to the leaf | `100.80.0.40:443` | `100.96.3.17:40000` |
+| bastion-1's DPU to bastion-1 | `100.80.0.40:443` | `10.20.1.5:40000` |
 
 ### 2.3 What Each Routing Table Holds
 
@@ -273,6 +293,7 @@ Accepting an endpoint gives every instance of the VPC a consumer link on its DPU
 An endpoint belongs to the whole VPC. Every instance in it can reach the service, subject to its security group. An instance that joins the VPC later gets its consumer link and source addresses when its DPU next fetches its network config, and so does an interface added to an instance later. If the DPU has no free VLAN or a pool is empty at that moment, Core tries again on the DPU's next request, and the VPC's accepted endpoints read `error` and name the DPU until it has its link and a source address for every interface (section 3.12).
 
 ```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 260}}}%%
 flowchart TB
     new(["created"]) --> pa["pending-acceptance"]
     new -->|"auto-<br/>accepted"| p["pending"]
@@ -460,7 +481,7 @@ A provider that needs to tell consumers apart at layer 3 cannot do it from the s
 
 ### 3.11 Network Config and Status
 
-Core adds the DPU's service links to its network config. `ManagedHostNetworkConfigResponse` gains `repeated ServiceLink service_links`, next to the `gw_config_version` string that identifies what the DPU is asked to render.
+Core adds the DPU's service links to its network config. `ManagedHostNetworkConfigResponse` gains `repeated ServiceLink service_links`, next to the `gw_config_version` string that the public IP design adds to identify what the DPU is asked to render.
 
 ```protobuf
 enum ServiceLinkRole {
@@ -519,7 +540,7 @@ A report against the DPU's current links also tells Core what the DPU dropped: a
 
 Services and endpoints follow the lifecycle of the other VPC GW objects. One controller pattern serves six kinds: public IP, NAT gateway, load balancer, interconnect attachment, endpoint service and endpoint. Every status carries a state and a message with the reason.
 
-Both kinds have the states `pending`, `ready`, `error` and `deleting`. An endpoint also has `pending-acceptance` and `rejected`. Those two are decisions of the provider, and the controller leaves an endpoint in either of them alone.
+Both kinds have the states `pending`, `ready`, `error` and `deleting`. An endpoint also has `pending-acceptance` and `rejected`. Those two are decisions of the provider, and the controller leaves an endpoint in either of them alone. The figure at the end of section 3.4 draws every transition of an endpoint, and a service uses only the four shared states, `ready` while one backend's DPU announces its address (section 3.3).
 
 **Becoming ready.** The DPUs that render an endpoint are the DPUs of the VPC's instances, whether or not they got a consumer link. The endpoint is `ready` when each of them reports it applied and the service has at least one healthy backend. Its status shows `dpus_expected` and `dpus_applied`, and while accepted it shows the service `address` and `listeners`. The DPUs that render a service are the ones of its backends, and one of them announcing is enough (section 3.3).
 
@@ -671,6 +692,7 @@ Each step is its own pull request, touches at most two of the review domains in 
 4. Core: service link allocation, source addresses and the network config fields for both roles.
 5. Agent: the consumer link, its rules, route filter, blackhole statics and EVPN exclusion, and the provider link with listener rules and health-conditional announcement, with golden files under `crates/agent/templates/tests`. Checks V1 to V9 and V11.
 6. Core: the service and endpoint controllers on the shared lifecycle, revocation and release. Check V10.
+7. REST: tenant routes under `/v2/org/{org}/nico` for both objects, with the same validation and status as the gRPC API, reaching Core through site workflows as `vpc-peering` does. `vpc-endpoint-service` and `vpc-endpoint` take `POST` and `GET` on the collection and `GET` and `DELETE` on `/{id}`. `POST` on `vpc-endpoint/{id}/accept` and `vpc-endpoint/{id}/reject` records the provider's decision, with `service_tenant_organization_id` set to the caller's tenant organization.
 
 Section 7 lists what follows.
 
@@ -763,7 +785,6 @@ The three placements of the datapath, side by side:
 - A hold-down before a recovered backend is announced again.
 - An endpoint address from the consumer's own prefix.
 - Service links on both uplinks of a DPU.
-- Tenant REST routes under `/v2/org/{org}/nico` for both objects.
 - Metrics for endpoints not `ready` and for the time from acceptance to `ready`.
 
 ## 8. Open Questions
