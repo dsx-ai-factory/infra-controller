@@ -142,6 +142,11 @@ controls the YAML→JSON name mapping.
 {{- $interfaces := default (list "eth0") $ic.interfaces -}}
 {{- $socketType := default "udp" $ic.dhcpSocketType -}}
 {{- $ld := default (dict) $k.leaseDatabase -}}
+{{- $mt := default (dict) $k.multiThreading -}}
+{{- $threadPoolSize := $mt.threadPoolSize -}}
+{{- if kindIs "invalid" $threadPoolSize -}}
+{{- $threadPoolSize = 4 -}}
+{{- end -}}
 {{- $subnets := default (list) $k.subnet4 -}}
 {{- $subnetIds := dict -}}
 {{- range $s := $subnets -}}
@@ -208,7 +213,15 @@ controls the YAML→JSON name mapping.
       "lfc-interval": {{ default 3600 $ld.lfcInterval | toJson }}
     },
     "cache-threshold": 0.0,
+{{- if $mt.enabled }}
+    "multi-threading": {
+      "enable-multi-threading": true,
+      "thread-pool-size": {{ $threadPoolSize | toJson }},
+      "packet-queue-size": {{ default 28 $mt.packetQueueSize | toJson }}
+    },
+{{- else }}
     "multi-threading": { "enable-multi-threading": false },
+{{- end }}
     "match-client-id": {{ default false $k.matchClientId | toJson }},
     "authoritative": {{ default true $k.authoritative | toJson }},
     "renew-timer": {{ default 900 $k.renewTimer | toJson }},
