@@ -30,4 +30,6 @@ pub(in crate::tests) mod postgres;
 #[cfg(test)]
 pub(in crate::tests) mod resource_pool;
 pub(in crate::tests) mod rpc_builder;
+#[cfg(test)]
+pub(in crate::tests) mod runtime;
 pub(in crate::tests) mod sqlx_fixtures;

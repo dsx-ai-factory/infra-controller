@@ -40,6 +40,58 @@ use crate::tests::common::api_fixtures::site_explorer::{
 };
 use crate::tests::common::api_fixtures::{TestEnv, create_test_env};
 
+/// Exercise the handler on the API that start_runtime actually gave the listener.
+#[crate::sqlx_test]
+async fn runtime_rms_handler_returns_the_first_failed_probe(
+    pool: sqlx::PgPool,
+) -> eyre::Result<()> {
+    use std::time::Duration;
+
+    use crate::tests::common::runtime::{start_test_runtime, startup_config};
+
+    let env = create_test_env(pool).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mut config = startup_config(&env);
+    config.listen_only = true;
+    config.rms.api_url = Some(format!("http://{}", listener.local_addr()?));
+    config.rms.enforce_tls = false;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let started = start_test_runtime(
+        &env,
+        config,
+        None,
+        &mut tasks,
+        cancel.clone(),
+        Box::new(move |api, _| {
+            let _ = sender.send(api);
+            Ok(tower_http::normalize_path::NormalizePath::trim_trailing_slash(axum::Router::new()))
+        }),
+    )
+    .await;
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        started?;
+        let api = receiver.await?;
+        // Close the first connection before HTTP/2 readiness. A client with
+        // default retries would wait ten seconds before its next attempt.
+        let reject = async {
+            let (stream, _) = listener.accept().await?;
+            drop(stream);
+            Ok::<_, std::io::Error>(())
+        };
+        let request = crate::handlers::rms::get_rms_version(&api, Request::new(Default::default()));
+        let (accepted, response) = tokio::join!(reject, request);
+        accepted?;
+        Ok::<_, eyre::Report>(response)
+    })
+    .await;
+    cancel.cancel();
+    tasks.join_all().await;
+    assert_eq!(result??.unwrap_err().code(), tonic::Code::Unavailable);
+    Ok(())
+}
+
 #[crate::sqlx_test]
 async fn compute_restart_and_ac_cycle_preserve_intent_and_routing(pool: sqlx::PgPool) {
     use carbide_uuid::machine::{HostMachineId, MachineId, MachineIdSource, MachineType};

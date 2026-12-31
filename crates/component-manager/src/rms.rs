@@ -359,6 +359,7 @@ fn rms_node_descriptor_config_error(
 /// other inventory kinds or prevent reassignment after the lookup.
 pub struct RmsBackend {
     instrumentation: carbide_instrument::Instrumentation,
+    power_client: Arc<dyn RmsApi>,
     client: Arc<dyn RmsApi>,
     core_component_manager: Option<Arc<crate::core_component_manager::CoreComponentManager>>,
     switch_system_image_client: Option<Arc<dyn RmsSwitchSystemImageStatusApi>>,
@@ -1483,6 +1484,7 @@ impl RmsBackend {
     ) -> Self {
         Self {
             instrumentation,
+            power_client: client.clone(),
             client,
             core_component_manager: None,
             switch_system_image_client,
@@ -1491,6 +1493,11 @@ impl RmsBackend {
             firmware_jobs: Mutex::new(HashMap::new()),
             staged_firmware_objects: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(super) fn with_power_client(mut self, client: Arc<dyn RmsApi>) -> Self {
+        self.power_client = client;
+        self
     }
 
     /// Delegates compute AC cycles and all management-controller resets to Core.
@@ -2646,7 +2653,7 @@ impl PowerShelfManager for RmsBackend {
                 &self.instrumentation,
                 "rms",
                 "batch_set_power_state",
-                self.client.batch_set_power_state(request),
+                self.power_client.batch_set_power_state(request),
             )
             .await
             {
@@ -4224,7 +4231,7 @@ impl NvSwitchManager for RmsBackend {
                 &self.instrumentation,
                 "rms",
                 "batch_set_power_state",
-                self.client.batch_set_power_state(request),
+                self.power_client.batch_set_power_state(request),
             )
             .await
             {
@@ -6525,7 +6532,7 @@ impl ComputeTrayManager for RmsBackend {
                 &self.instrumentation,
                 "rms",
                 "batch_set_power_state",
-                self.client.batch_set_power_state(request),
+                self.power_client.batch_set_power_state(request),
             )
             .await
             {
@@ -14501,7 +14508,36 @@ mod tests {
 
     #[carbide_macros::sqlx_test]
     async fn ct_power_control_success(pool: sqlx::PgPool) {
-        let (mock, backend, rack_id, ct1, ct2) = make_compute_tray_backend(&pool).await;
+        use carbide_redfish::libredfish::test_support::RedfishSim;
+
+        use crate::component_manager::{
+            RmsComponentClients, build_component_manager_with_rms_clients,
+        };
+        use crate::config::ComponentManagerConfig;
+
+        let (updates, _, rack_id, ct1, ct2) = make_compute_tray_backend(&pool).await;
+        let mock = Arc::new(MockRmsApi::new());
+        let backend = build_component_manager_with_rms_clients(
+            &ComponentManagerConfig {
+                compute_tray_backend: ComputeTrayBackend::Rms,
+                nv_switch_backend: NvSwitchBackend::Mock,
+                power_shelf_backend: PowerShelfBackend::Mock,
+                ..Default::default()
+            },
+            rack_profile_config(),
+            Some(RmsComponentClients {
+                power: mock.clone(),
+                default_client: updates.clone(),
+            }),
+            None,
+            Some(pool),
+            Some(Arc::new(RedfishSim::default())),
+            None,
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .await
+        .unwrap()
+        .compute_tray;
         let eps = vec![
             make_ct_endpoint(CT_IP_1, CT_MAC_1),
             make_ct_endpoint(CT_IP_2, CT_MAC_2),
@@ -14522,9 +14558,7 @@ mod tests {
                 .await;
             }
 
-            let results = ComputeTrayManager::power_control(&backend, &eps, action)
-                .await
-                .unwrap();
+            let results = backend.power_control(&eps, action).await.unwrap();
 
             assert_eq!(results.len(), 2, "{action:?}");
             assert!(results.iter().all(|result| result.success), "{action:?}");
@@ -14541,6 +14575,20 @@ mod tests {
                 assert!(dev.host_endpoint.is_none());
             }
         }
+        assert!(updates.batch_set_power_state_calls().await.is_empty());
+
+        updates
+            .enqueue_get_job_status(Ok(MockRmsApi::job_status_ok(
+                "firmware-job",
+                rms::JobExecutionState::Running,
+            )))
+            .await;
+        backend
+            .get_firmware_job_status(eps[0].bmc_ip, eps[0].bmc_mac, "firmware-job")
+            .await
+            .unwrap();
+        assert_eq!(updates.get_job_status_calls().await.len(), 1);
+        assert!(mock.get_job_status_calls().await.is_empty());
     }
 
     #[carbide_macros::sqlx_test]
