@@ -38,6 +38,7 @@ use carbide_secrets::credentials::{
 use carbide_test_harness::prelude::*;
 use carbide_test_harness::test_support::fixture_config::FixtureDefault as _;
 use carbide_utils::HostPortPair;
+use chrono::{DateTime, Utc};
 use libredfish::Redfish;
 use libredfish::model::service_root::RedfishVendor;
 use model::machine::{BiosConfigInfo, BiosConfigState, MachineState, ManagedHostState};
@@ -135,21 +136,34 @@ impl RedfishClientPool for HostBmcPool {
     }
 }
 
-fn restarting_host() -> ManagedHostState {
+fn restarting_host(applied_at: Option<DateTime<Utc>>) -> ManagedHostState {
     ManagedHostState::HostInit {
         machine_state: MachineState::WaitingForBiosJob {
             bios_config_info: BiosConfigInfo {
                 bios_job_id: None,
                 bios_config_state: BiosConfigState::RebootHost,
                 retry_count: 0,
+                applied_at,
             },
         },
     }
 }
 
-fn polling_bios_setup() -> ManagedHostState {
+fn polling_bios_setup(bios_applied_at: Option<DateTime<Utc>>) -> ManagedHostState {
     ManagedHostState::HostInit {
-        machine_state: MachineState::PollingBiosSetup { retry_count: 0 },
+        machine_state: MachineState::PollingBiosSetup {
+            retry_count: 0,
+            bios_applied_at,
+        },
+    }
+}
+
+fn bios_applied_at(state: &ManagedHostState) -> Option<DateTime<Utc>> {
+    match state {
+        ManagedHostState::HostInit {
+            machine_state: MachineState::WaitingForBiosJob { bios_config_info },
+        } => bios_config_info.applied_at,
+        _ => None,
     }
 }
 
@@ -265,10 +279,16 @@ async fn configure_bios_against_a_slow_bmc(pool: PgPool) {
     });
 
     env.run_single_iteration().await;
-    assert_eq!(mh.host.machine().await.state.value, restarting_host());
+    let state = mh.host.machine().await.state.value;
+    let applied_at = bios_applied_at(&state);
+    assert!(applied_at.is_some(), "{state:?}");
+    assert_eq!(state, restarting_host(applied_at));
     assert!(resets.lock().unwrap().is_empty());
 
     env.run_single_iteration().await;
-    assert_eq!(mh.host.machine().await.state.value, polling_bios_setup());
+    assert_eq!(
+        mh.host.machine().await.state.value,
+        polling_bios_setup(applied_at)
+    );
     assert_eq!(*resets.lock().unwrap(), ["ForceRestart"]);
 }

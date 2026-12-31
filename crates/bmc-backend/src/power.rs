@@ -184,6 +184,11 @@ fn boot_progress(progress: LibredfishBootProgress) -> BootProgress {
     };
     BootProgress {
         last_state,
+        last_state_time: progress
+            .last_state_time
+            .as_deref()
+            .and_then(|time| time.parse::<EdmDateTimeOffset>().ok())
+            .and_then(|time| SystemTime::try_from(time).ok()),
         oem_last_state: progress.oem_last_state,
     }
 }
@@ -231,6 +236,8 @@ fn system_power_control(reset_type: ResetType) -> Option<SystemPowerControl> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use carbide_test_support::value_scenarios;
 
     use super::*;
@@ -280,6 +287,26 @@ mod tests {
                 progress(Some(LibredfishBootProgressTypes::OEM), Some("UEFI"))
                     => Some(BootProgressTypes::Oem),
                 progress(None, None) => None,
+            }
+        );
+    }
+
+    #[test]
+    fn a_last_state_time_reads_only_as_rfc_3339() {
+        let progress = |last_state_time: &str| LibredfishBootProgress {
+            last_state: Some(LibredfishBootProgressTypes::OSRunning),
+            last_state_time: Some(last_state_time.to_string()),
+            oem_last_state: None,
+        };
+        let a_minute_after_the_epoch = SystemTime::UNIX_EPOCH + Duration::from_secs(60);
+        value_scenarios!(run = |time: &str| boot_progress(progress(time)).last_state_time;
+            "RFC 3339" {
+                "1970-01-01T00:01:00Z" => Some(a_minute_after_the_epoch),
+                "1970-01-01T01:01:00+01:00" => Some(a_minute_after_the_epoch),
+            }
+            "not RFC 3339" {
+                "1970-01-01 00:01:00 UTC" => None,
+                "not a timestamp" => None,
             }
         );
     }

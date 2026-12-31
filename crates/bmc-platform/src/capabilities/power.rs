@@ -29,6 +29,7 @@ use crate::{DriverOutcome, FixedBiosSettings, OpCx, PlatformError};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BootProgress {
     pub last_state: Option<BootProgressTypes>,
+    pub last_state_time: Option<SystemTime>,
     pub oem_last_state: Option<String>,
 }
 
