@@ -92,7 +92,7 @@ impl ScoutRuntime {
     ) {
         let interface_id = self.options.machine_interface_id.expect("PXE interface");
         let instrumentation = Instrumentation::noop();
-        let mut device_report_pending = false;
+        let mut device_report_pending = None;
         while !control.cancellation().is_cancelled() {
             match query_api_with_retries(&self.options, &machine_id, timings, &control).await {
                 Ok(Some(response)) => {

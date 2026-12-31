@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Read-only NIC firmware preflight and target checks before Scout receives
-//! commands for an accepted initial or idle update.
+//! commands for a prepared host or allocation update.
 
 use carbide_uuid::machine::HostMachineId;
 use chrono::{DateTime, Utc};
@@ -16,7 +16,8 @@ use model::machine::nic_firmware::{
     NicFirmwareOperation, NicFirmwarePhase, NicFirmwarePurpose, NicFirmwareTarget,
 };
 use model::machine::{
-    HardwareInfoScope, HostMachine, LoadSnapshotOptions, MachineState, ManagedHostState,
+    HardwareInfoScope, HostMachine, InstanceState, LoadSnapshotOptions, MachineState,
+    ManagedHostState,
 };
 use rpc::forge_agent_control_response as fac;
 
@@ -24,12 +25,13 @@ use super::{FirmwareLockdown, device_action, observe_request, observed_card_matc
 use crate::api::Api;
 use crate::{CarbideError, CarbideResult};
 
-/// Read the current preparation without enrolling an otherwise idle host.
+/// Read the host's initial, assigned or pending idle preparation. An assigned
+/// check belongs to the live instance that enrolled; release clears that enrollment.
 /// The caller holds the host row when the result authorizes a Scout action or write.
 ///
 /// # Arguments
 /// * `db` - Reader in the caller's transaction when the host must remain stable.
-/// * `id` - Host whose pending idle preparation is stored in the baseline.
+/// * `id` - Physical host used to check the allocation owner or load pending idle work.
 /// * `state` - Host controller state checked under that transaction's row lock.
 pub(in crate::handlers) async fn preparation(
     db: impl DbReader<'_>,
@@ -40,6 +42,18 @@ pub(in crate::handlers) async fn preparation(
         ManagedHostState::HostInit {
             machine_state: MachineState::CheckingNicFirmware { preparation },
         } => Ok(Some(preparation.clone())),
+        ManagedHostState::Assigned {
+            instance_state:
+                InstanceState::CheckingNicFirmware {
+                    instance_id,
+                    preparation,
+                },
+        } => {
+            let owner = db::instance::find_by_id(db, *instance_id).await?;
+            Ok(owner
+                .filter(|owner| owner.machine_id == id && state.awaiting_tenant_nic_firmware(owner))
+                .map(|_| preparation.clone()))
+        }
         ManagedHostState::Ready => {
             let baseline = db::nic_firmware::baseline::find(db, id).await?;
             Ok(match baseline.and_then(|baseline| baseline.idle_update) {
@@ -202,8 +216,8 @@ async fn eligible_idle_host(
 /// Match the one status read that this state revision requested. Report
 /// publication and hardware dispatch can replace its inputs without advancing
 /// the state version, so read them again under the same lock as the status write.
-/// Pending idle requests stay Ready; both preparation paths advance the revision
-/// after saving a result so a delayed reply cannot qualify the next read.
+/// A saved result advances the controller revision for initial, assigned and
+/// idle preparation. Idle hosts stay Ready. A delayed reply cannot qualify the next read.
 ///
 /// # Arguments
 /// * `api` - Database and rollout configuration for this bounded report attempt.
@@ -266,10 +280,31 @@ pub(super) async fn persist_status(
         };
         (host, pending)
     } else {
-        if matches!(
-            db::machine::lock_controller_state(&mut txn, &snapshot.id, version).await?,
-            ConditionalWrite::NotApplied(_)
-        ) {
+        // Release locks the instance before the host. A tenant status result
+        // must keep that same owner live until its revision is committed.
+        let applied = match snapshot.current_state() {
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::CheckingNicFirmware { instance_id, .. },
+            } => {
+                db::limit_scout_lock_wait(&mut txn).await?;
+                match db::machine::prepare_nic_firmware_completion(
+                    &mut txn,
+                    &snapshot.id,
+                    version,
+                    &NicFirmwarePurpose::Allocation {
+                        instance_id: *instance_id,
+                        current_cards: None,
+                    },
+                )
+                .await
+                {
+                    Err(error) if error.is_lock_not_available() => return Ok(false),
+                    result => result?,
+                }
+            }
+            _ => db::machine::lock_controller_state(&mut txn, &snapshot.id, version).await?,
+        };
+        if matches!(applied, ConditionalWrite::NotApplied(_)) {
             return Ok(false);
         }
         // The host is locked. A SKU replacement may need it before the
@@ -383,6 +418,16 @@ pub(super) async fn persist_status(
         })
         .await?;
         ManagedHostState::Ready
+    } else if let ManagedHostState::Assigned {
+        instance_state: InstanceState::CheckingNicFirmware { instance_id, .. },
+    } = host.current_state()
+    {
+        ManagedHostState::Assigned {
+            instance_state: InstanceState::CheckingNicFirmware {
+                instance_id: *instance_id,
+                preparation,
+            },
+        }
     } else {
         ManagedHostState::HostInit {
             machine_state: MachineState::CheckingNicFirmware { preparation },
@@ -428,6 +473,14 @@ pub(super) fn may_request_target_inventory(operation: &NicFirmwareOperation) -> 
     }
 }
 
+/// Only an outstanding unlock mutation can be replaced by a tenant inventory
+/// request. A potentially submitted update must still look up its receipt.
+pub(super) fn unlock_change(operation: &NicFirmwareOperation) -> bool {
+    matches!(operation.phase, NicFirmwarePhase::Unlocking { .. })
+        && operation.lockdown.step == NicFirmwareLockdownStep::Change
+        && operation.lockdown.result.is_none()
+}
+
 /// Acquire the catalog read lock for a potentially eligible empty inventory
 /// report. A busy catalog leaves the publisher free to retry the same scan.
 ///
@@ -451,16 +504,17 @@ pub(in crate::handlers) async fn refresh_requested_after(
     host_id: HostMachineId,
     operation: &NicFirmwareOperation,
 ) -> CarbideResult<Option<DateTime<Utc>>> {
-    let Some(target) = operation
-        .current_target()
-        .filter(|_| may_request_target_inventory(operation))
-    else {
+    let Some(target) = operation.current_target() else {
         return Ok(None);
     };
-    let baseline = db::nic_firmware::baseline::find(&mut *txn, host_id)
-        .await?
-        .unwrap_or_default();
-    if !includes_target(&baseline, target) || awaiting_receipt(&baseline, operation, target) {
+    if may_request_target_inventory(operation) {
+        let baseline = db::nic_firmware::baseline::find(&mut *txn, host_id)
+            .await?
+            .unwrap_or_default();
+        if !includes_target(&baseline, target) || awaiting_receipt(&baseline, operation, target) {
+            return Ok(None);
+        }
+    } else if !operation.purpose.is_enrolled_allocation() || !unlock_change(operation) {
         return Ok(None);
     }
     lock_for_empty_inventory(txn).await?;
@@ -515,7 +569,8 @@ fn awaiting_receipt(
 
 /// Recheck the saved card under the caller's history and machine locks just
 /// before publishing a mutation. A prepared update still owns its rollout
-/// choices after a config change. Its physical NIC can disappear or move.
+/// choices after a config change. If the target disappears during an enrolled
+/// allocation update, Scout keeps observing the possible handout for a receipt.
 pub(super) async fn defer_mutation(
     txn: &mut db::Transaction<'_>,
     host_id: HostMachineId,
@@ -523,13 +578,6 @@ pub(super) async fn defer_mutation(
     target: &NicFirmwareTarget,
     previous_contact: Option<DateTime<Utc>>,
 ) -> CarbideResult<Option<fac::Action>> {
-    let baseline = db::nic_firmware::baseline::find(&mut *txn, host_id)
-        .await?
-        .unwrap_or_default();
-    if baseline.initial_preparation.is_none() {
-        // Operations without an initial-preparation stage keep their existing mutation path.
-        return Ok(None);
-    }
     let receipt_or_noop = || {
         if matches!(operation.phase, NicFirmwarePhase::UpdatingFirmware { .. }) {
             device_action(
@@ -542,9 +590,21 @@ pub(super) async fn defer_mutation(
             fac::Action::noop()
         }
     };
-    if !includes_target(&baseline, target) {
-        return Ok(Some(receipt_or_noop()));
-    }
+    let receipt_required = if operation.purpose.is_enrolled_allocation() {
+        // Keep the supervisor journal observable while the physical target is absent.
+        matches!(operation.phase, NicFirmwarePhase::UpdatingFirmware { .. })
+    } else {
+        let baseline = db::nic_firmware::baseline::find(&mut *txn, host_id)
+            .await?
+            .unwrap_or_default();
+        if baseline.initial_preparation.is_none() {
+            return Ok(None);
+        }
+        if !includes_target(&baseline, target) {
+            return Ok(Some(receipt_or_noop()));
+        }
+        awaiting_receipt(&baseline, operation, target)
+    };
     // A replacement can hold the catalog while waiting on the locked host.
     // Keep the possible submission observable until Scout can recheck the card.
     if !db::sku::try_lock_for_machine_snapshot(txn).await? {
@@ -561,7 +621,7 @@ pub(super) async fn defer_mutation(
     }
     // Scout cannot collect inventory while the supervisor owns hardware. A
     // lost submission reply must remain observable even when its claim sticks.
-    if awaiting_receipt(&baseline, operation, target) {
+    if receipt_required {
         return Ok(Some(receipt_or_noop()));
     }
     // If the previous poll already supplied a fresh collection, observe any

@@ -5795,7 +5795,7 @@ mod machine_preparation {
             if !matches!(busy, Busy::Instance) {
                 let mut probe = env.pool.begin().await.unwrap();
                 assert!(
-                    db::instance::try_lock_force_delete_instance(probe.as_mut(), instance_id)
+                    db::instance::try_lock_by_id_for_update(probe.as_mut(), instance_id)
                         .await
                         .unwrap(),
                     "rejected attempt retained its Instance lock"
@@ -6196,7 +6196,7 @@ mod machine_preparation {
         env: &TestEnv,
         host: &TestManagedHost,
         segment: NetworkSegmentId,
-    ) {
+    ) -> InstanceId {
         let instance_id = env
             .api
             .allocate_instance(
@@ -6219,6 +6219,118 @@ mod machine_preparation {
             .expect("allocated consent Instance exists");
         assert_eq!(instance.machine_id, *host.id);
         assert!(instance.deleted.is_none());
+        instance_id
+    }
+
+    /// An existing host may first enroll in NIC firmware during allocation. Both an active
+    /// lockdown command and a tenant write owed at release must survive force-delete.
+    #[crate::sqlx_test]
+    async fn force_delete_preserves_tenant_nic_recovery_without_initial_preparation(
+        pool: sqlx::PgPool,
+    ) {
+        use model::machine::nic_firmware::{
+            NicFirmwareLockdownPolicy, NicFirmwareLockdownStep, NicFirmwarePhase,
+            NicFirmwarePurpose,
+        };
+        use model::nic_firmware::NicFirmwareSelectionScope;
+
+        let env = create_test_env(pool).await;
+        let host = create_managed_host(&env).await;
+        let segment = env.create_vpc_and_tenant_segment().await;
+        let owner = allocate_for_consent(&env, &host, segment).await;
+        let mut operation = model::test_support::nic_firmware::operation();
+        operation.purpose = NicFirmwarePurpose::Allocation {
+            instance_id: owner,
+            current_cards: Some(Vec::new()),
+        };
+        operation.targets[0].resolution.scope = NicFirmwareSelectionScope::Allocation;
+        operation.targets[0].original_lockdown = NicFirmwareLockdownPolicy::Locked {
+            mac_address: "02:00:00:00:00:01".parse().unwrap(),
+            ikm_version: 1,
+        };
+        operation.targets[0].supervisor_instance_id = Some("tenant-supervisor".into());
+        operation.phase = NicFirmwarePhase::Unlocking { target_index: 0 };
+        operation.lockdown.step = NicFirmwareLockdownStep::Change;
+        operation.validate().unwrap();
+
+        for (state, releasing) in [
+            // The unlock may be in flight before the first firmware write.
+            (
+                ManagedHostState::NicFirmwareUpdating {
+                    operation: operation.clone(),
+                },
+                false,
+            ),
+            // Release clears the tenant snapshot while the host still owes the provider its image.
+            (
+                ManagedHostState::Assigned {
+                    instance_state: InstanceState::Ready,
+                },
+                true,
+            ),
+        ] {
+            let mut txn = env.db_txn().await;
+            db::machine::update_state(&mut txn, &host.id, &state)
+                .await
+                .unwrap();
+            if releasing {
+                db::instance::mark_as_deleted(owner, txn.as_mut())
+                    .await
+                    .unwrap();
+            }
+            let before = db::nic_firmware::baseline::update(&mut txn, *host.id, |baseline| {
+                if releasing {
+                    let target = &operation.targets[0];
+                    baseline.record_submission(
+                        &operation.operation_id,
+                        &target.selector,
+                        &target.resolution.entry.firmware,
+                        &[],
+                    );
+                }
+                baseline.clone()
+            })
+            .await
+            .unwrap();
+            txn.commit().await.unwrap();
+            assert!(before.initial_preparation.is_none());
+            assert_eq!(before.writes.len(), usize::from(releasing));
+            let version = host
+                .snapshot(&mut env.db_reader())
+                .await
+                .host_snapshot
+                .state
+                .version;
+
+            let error = env
+                .api
+                .admin_force_delete_machine(Request::new(AdminForceDeleteMachineRequest {
+                    allow_delete_with_instance_type: true,
+                    ..force_delete_request(&host.id)
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+            let expected = if releasing {
+                "release the instance and wait for NIC firmware restoration"
+            } else {
+                "wait for the NIC firmware update"
+            };
+            assert!(error.message().contains(expected), "{error}");
+            let saved = host.snapshot(&mut env.db_reader()).await;
+            assert_eq!(saved.host_snapshot.state.value, state);
+            assert_eq!(saved.host_snapshot.state.version, version);
+            let instance = saved.instance.unwrap();
+            assert_eq!(instance.id, owner);
+            assert_eq!(instance.deleted.is_some(), releasing);
+            assert_eq!(
+                db::nic_firmware::baseline::find(&env.pool, *host.id)
+                    .await
+                    .unwrap()
+                    .unwrap_or_default(),
+                before,
+            );
+        }
     }
 
     /// The interface writer commits during the initial Instance lookup without

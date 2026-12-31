@@ -43,9 +43,16 @@ use rpc::forge::forge_server::Forge;
 use crate::test_support::builder::TestApiBuilder;
 use crate::test_support::fixture_config::FixtureDefault as _;
 use crate::test_support::mac_address_pool::DPU_OOB_MAC_ADDRESS_POOL;
+use crate::test_support::network_segment::FIXTURE_TENANT_ORG_ID;
 use crate::tests::common;
 use crate::tests::common::api_fixtures::site_explorer::MockExploredHost;
+use crate::tests::common::postgres::pending_at;
 use crate::tests::common::rpc_builder::DhcpDiscovery;
+use crate::tests::instance_allocate::{
+    set_tenant_nic_firmware_profile, tenant_firmware_allocation_request,
+};
+use crate::tests::instance_ipxe_behaviors::create_instance;
+use crate::tests::nic_firmware_operation::{create_ready_host_for_nic_firmware, idle_config};
 
 async fn move_machine_to_needed_state(
     machine_id: MachineId,
@@ -544,6 +551,122 @@ async fn test_pxe_instance(pool: sqlx::PgPool) {
         instructions.pxe_script,
         "set nico-retry-provisioning 1\nSomeRandomiPxe"
     );
+}
+
+/// Tenant firmware takes priority over an existing operator boot override from
+/// allocation commit. The tenant's one-time script is still owed after handoff.
+#[crate::sqlx_test]
+async fn tenant_firmware_preserves_ipxe_override_and_one_time_script(pool: sqlx::PgPool) {
+    let env =
+        create_test_env_with_overrides(pool, TestEnvOverrides::with_config(idle_config())).await;
+    let host = create_ready_host_for_nic_firmware(&env).await;
+    let segment = env.create_vpc_and_tenant_segment().await;
+    set_tenant_nic_firmware_profile(&env, Some("tenant-boot")).await;
+    let iface = host.host().db_machine(&env.pool).await.status.interfaces[0].id;
+    let boot = || get_pxe_instructions(&env, iface, rpc::forge::MachineArchitecture::X86, None);
+    let override_script = "echo operator boot override";
+    env.api
+        .set_machine_boot_override(tonic::Request::new(rpc::forge::MachineBootOverride {
+            machine_interface_id: Some(iface),
+            custom_pxe: Some(override_script.into()),
+            custom_user_data: None,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(boot().await.pxe_script, override_script);
+
+    // Before the first controller pass the host still reports Ready, but this
+    // boot already belongs to the newly enrolled allocation.
+    let request = tenant_firmware_allocation_request(&host, segment, FIXTURE_TENANT_ORG_ID);
+    let instance_id = env
+        .api
+        .allocate_instance(tonic::Request::new(request))
+        .await
+        .unwrap()
+        .into_inner()
+        .id
+        .unwrap();
+    assert!(boot().await.pxe_script.contains("x86_64/scout.efi"));
+    env.run_machine_state_controller_iteration_until_state_condition(&host.id, 5, |machine| {
+        matches!(machine.current_state(), ManagedHostState::Assigned {
+            instance_state: InstanceState::CheckingNicFirmware { instance_id: owner, .. },
+        } if *owner == instance_id)
+    })
+    .await;
+    assert!(boot().await.pxe_script.contains("x86_64/scout.efi"));
+
+    // Resume at the post-check state to isolate which script the public PXE
+    // endpoint serves. The retained override takes precedence until cleared.
+    move_machine_to_needed_state(
+        host.host().id.into(),
+        &ManagedHostState::Assigned {
+            instance_state: InstanceState::Ready,
+        },
+        &env.pool,
+    )
+    .await;
+    assert_eq!(boot().await.pxe_script, override_script);
+    env.api
+        .clear_machine_boot_override(tonic::Request::new(iface))
+        .await
+        .unwrap();
+    assert_eq!(
+        boot().await.pxe_script,
+        "set nico-retry-provisioning 1\nSomeRandomiPxe"
+    );
+    assert!(
+        !db::instance::find_by_id(&env.pool, instance_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .use_custom_pxe_on_boot
+    );
+}
+
+/// A release can commit while the host still reports Assigned/Ready. Serialize
+/// the PXE decision with that release for both independent tenant boot modes.
+#[crate::sqlx_test]
+async fn releasing_instance_boots_scout_instead_of_tenant_ipxe(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let segment = env.create_vpc_and_tenant_segment().await;
+    let arch = rpc::forge::MachineArchitecture::X86;
+    for every_boot in [false, true] {
+        let host = common::api_fixtures::create_managed_host(&env).await;
+        let interface = host.host().first_interface(&env.pool).await;
+        let owner = create_instance(&env, &host, every_boot, segment).await;
+        if every_boot {
+            // Consume the initial one-time instruction so this case relies on
+            // the independent every-boot setting.
+            assert_eq!(
+                interface.get_pxe_instructions(arch).await.pxe_script,
+                "set nico-retry-provisioning 1\nSomeRandomiPxe"
+            );
+        }
+
+        let mut release = env.db_txn().await;
+        db::instance::mark_as_deleted(owner.id, release.as_mut())
+            .await
+            .unwrap();
+        let release_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(release.as_mut())
+            .await
+            .unwrap();
+        let boot = interface.get_pxe_instructions(arch);
+        tokio::pin!(boot);
+        pending_at(boot.as_mut(), &env.pool, release_pid, "FOR UPDATE OF i").await;
+        release.commit().await.unwrap();
+
+        let instructions = boot.await;
+        assert!(
+            instructions.pxe_script.contains("x86_64/scout.efi"),
+            "every_boot={every_boot}: {}",
+            instructions.pxe_script
+        );
+        assert_eq!(
+            owner.db_instance(&env.pool).await.use_custom_pxe_on_boot,
+            !every_boot
+        );
+    }
 }
 
 #[crate::sqlx_test]

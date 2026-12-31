@@ -334,7 +334,7 @@ async fn service_loop(
 
     // Registration must finish before inventory is published. Keep the report
     // pending if an operation from an earlier Scout process still owns hardware.
-    let mut device_report_pending = true;
+    let mut device_report_pending = Some(mlx_device::PendingDeviceReport::Startup(machine_id));
     let publish_mlx = platform.mlx_unavailable().is_none();
     if publish_mlx {
         let Some(_active) = control.enter().await else {
@@ -342,7 +342,6 @@ async fn service_loop(
         };
         mlx_device::publish_device_report_if_pending(
             config,
-            machine_id,
             &mut device_report_pending,
             &instrumentation,
         )
@@ -494,7 +493,6 @@ async fn service_loop(
                 // firmware receipt. Receipt polling continues while hardware is busy.
                 mlx_device::publish_device_report_if_pending(
                     config,
-                    machine_id,
                     &mut device_report_pending,
                     &instrumentation,
                 )
@@ -629,7 +627,7 @@ pub(super) async fn run_standalone(config: &Options) -> Result<(), eyre::Report>
         },
         script_poll,
         None,
-        &mut false,
+        &mut None,
     )
     .await?;
     Ok(())
@@ -655,7 +653,7 @@ pub(super) async fn handle_action(
     }: ActionContext<'_>,
     script_poll: Option<FirmwareScriptPoll>,
     service_discovery: Option<&mut discovery::DiscoveryAction>,
-    device_report_pending: &mut bool,
+    device_report_pending: &mut Option<mlx_device::PendingDeviceReport>,
 ) -> Result<(), CarbideClientError> {
     match action {
         fac::Action::Discovery(ref request) | fac::Action::Rediscovery(ref request) => {
@@ -775,8 +773,12 @@ pub(super) async fn handle_action(
             ));
         }
         fac::Action::MlxAction(mlx_action) => {
-            *device_report_pending |=
-                handle_mlxreport_action(config, machine_id, mlx_action, instrumentation).await;
+            if let Some(refresh) =
+                handle_mlxreport_action(config, machine_id, mlx_action, instrumentation).await
+            {
+                // A genuine startup report already covers the same physical inventory.
+                device_report_pending.get_or_insert(refresh);
+            }
             return Ok(());
         }
         fac::Action::MlxDeviceInfoReport(_) => {
@@ -1077,7 +1079,7 @@ async fn handle_mlxreport_action(
     machine_id: &MachineId,
     mlx_action: fac::MlxAction,
     instrumentation: &Instrumentation,
-) -> bool {
+) -> Option<mlx_device::PendingDeviceReport> {
     let supervisor_config = SupervisorConfig::from_env();
     collect_and_publish_mlx_observations(
         machine_id,
@@ -1101,7 +1103,7 @@ pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
     discover: impl FnMut(&str) -> Result<rpc::protos::mlx_device::MlxDeviceInfo, DeviceDiscoveryError>,
     publish: impl FnOnce(PublishMlxObservationReportRequest) -> PublishFuture,
     instrumentation: &Instrumentation,
-) -> bool
+) -> Option<mlx_device::PendingDeviceReport>
 where
     PublishFuture:
         std::future::Future<Output = CarbideClientResult<PublishMlxObservationReportResponse>>,
@@ -1165,7 +1167,7 @@ where
     // Deferred commands have nothing to report yet. Core rejects an empty
     // report, which would turn an expected wait into a publish failure.
     if report.observations.is_empty() {
-        return false;
+        return None;
     }
     let refresh_inventory = report.observations.iter().any(|observation| {
         matches!(
@@ -1188,7 +1190,7 @@ where
             error: error.to_string(),
         });
     }
-    refresh_inventory
+    refresh_inventory.then_some(mlx_device::PendingDeviceReport::Firmware)
 }
 
 // A configuration error can contain credentials, so its text stays local and
@@ -1952,7 +1954,7 @@ mod tests {
                 },
                 None,
                 Some(&mut discovery::DiscoveryAction::default()),
-                &mut false,
+                &mut None,
             )
             .await
             .unwrap_err();
@@ -2220,7 +2222,7 @@ mod tests {
         ))
         .await;
         assert!(
-            !refresh_inventory,
+            refresh_inventory.is_none(),
             "configuration failures do not request inventory"
         );
 

@@ -1084,6 +1084,24 @@ pub(crate) async fn invoke_power(
         .into());
     }
 
+    // Protect the interval before controller pickup. Once CheckingNicFirmware starts,
+    // its saved state also blocks power after release clears the instance snapshot.
+    if matches!(
+        snapshot.managed_state,
+        ManagedHostState::Assigned {
+            instance_state: InstanceState::CheckingNicFirmware { .. }
+        }
+    ) || snapshot.instance.as_ref().is_some_and(|instance| {
+        snapshot
+            .managed_state
+            .awaiting_tenant_nic_firmware(instance)
+    }) {
+        return Err(CarbideError::FailedPrecondition(
+            "instance power control is blocked during tenant NIC firmware preparation".into(),
+        )
+        .into());
+    }
+
     // Reject Instance reboot requests before boot writes or Redfish because pending force deletion skips Ready work.
     if snapshot
         .host_snapshot

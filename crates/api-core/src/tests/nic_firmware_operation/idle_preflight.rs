@@ -76,7 +76,7 @@ pub(in crate::tests) fn idle_config() -> CarbideConfig {
 ///
 /// # Arguments
 /// * `env` - Idle-update fixture with no selected NIC firmware yet.
-pub(super) async fn create_ready_host(env: &TestEnv) -> TestManagedHost {
+pub(in crate::tests) async fn create_ready_host(env: &TestEnv) -> TestManagedHost {
     super::initial_preparation::create_ready_host_with_initial_nic_checks(env).await
 }
 

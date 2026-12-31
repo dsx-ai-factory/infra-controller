@@ -27,11 +27,11 @@ use carbide_utils::config::as_duration;
 use chrono::Duration;
 use duration_str::deserialize_duration_chrono;
 use model::hardware_info::DmiData;
-use model::machine::HostMachine;
 use model::machine::nic_firmware::initial::{
     NicFirmwarePreparationTarget, NicFirmwareQualificationError,
 };
 use model::machine::nic_firmware::{NicFirmwareActivation, NicFirmwareExecutionOptions};
+use model::machine::{HostMachine, InstanceState, ManagedHostState};
 use serde::{Deserialize, Serialize};
 
 /// Global firmware management settings controlling
@@ -39,15 +39,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FirmwareGlobal {
-    /// Check selected NIC firmware during ingestion, ordinary instance release
-    /// and automatic idle Ready maintenance.
-    /// Defaults to false; changes require a Core restart. Already-admitted
-    /// operations continue while disabled. Release retains unresolved writes
-    /// and waits if resolving them needs a new flash while updates are disabled
-    /// or no profile is selected. Keep this disabled while upgrading all Core
-    /// replicas before enabling idle updates. Older builds reject persisted
-    /// idle requests, including unreserved ones; disabling does not remove them
-    /// or make rollback compatible.
+    /// Check selected NIC firmware during ingestion, release and idle maintenance.
+    /// Also enroll new allocations with a tenant profile for a check before tenant boot.
+    /// Defaults to false. Changes require a Core restart. Disabling allows admitted
+    /// operations to finish. A pending check that needs a new flash waits for enablement.
+    /// Upgrade every Core replica before enabling updates. Disabling preserves saved
+    /// requests and allocation states that older Core versions cannot interpret.
     #[serde(default)]
     pub nic_firmware_updates_enabled: bool,
     /// Qualified host and NIC combinations for new flashes. An empty list
@@ -154,11 +151,11 @@ pub struct FirmwareGlobal {
 }
 
 impl FirmwareGlobal {
-    /// Before starting a write, exclude selected cards managed by legacy SuperNIC
-    /// firmware profiles. Only cards that need a write require a qualified platform.
+    /// Exclude legacy-managed cards before a write or a tenant handoff. DPA provisioning
+    /// can replace even an already-current tenant image. Only writes require a qualified platform.
     ///
     /// # Arguments
-    /// * `host` - Current host inventory supplying the DMI vendor and product.
+    /// * `host` - Host state identifying a tenant handoff and inventory supplying the DMI.
     /// * `selected` - All selected firmware, including cards already current.
     /// * `changes` - Selected targets that need a write with shared execution options.
     /// * `legacy_pairs` - Firmware part numbers and PSIDs owned by the legacy updater.
@@ -169,18 +166,24 @@ impl FirmwareGlobal {
         changes: &[NicFirmwarePreparationTarget],
         legacy_pairs: &[(String, String)],
     ) -> Result<Option<NicFirmwareExecutionOptions>, NicFirmwareQualificationError> {
-        let Some(first) = changes.first() else {
-            return Ok(None);
-        };
-        if selected.into_iter().any(|firmware| {
-            legacy_pairs
-                .iter()
-                .any(|(part, psid)| part == &firmware.part_number && psid == &firmware.psid)
-        }) {
+        let tenant_handoff = matches!(
+            host.state.value,
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::CheckingNicFirmware { .. },
+            }
+        );
+        if (tenant_handoff || !changes.is_empty())
+            && selected
+                .into_iter()
+                .any(|firmware| legacy_supernic_owns_firmware(firmware, legacy_pairs))
+        {
             return Err(NicFirmwareQualificationError::Policy(
                 "selected card also has a legacy SuperNIC firmware profile",
             ));
         }
+        let Some(first) = changes.first() else {
+            return Ok(None);
+        };
         let dmi = host
             .status
             .hardware_info
@@ -281,6 +284,20 @@ impl FirmwareGlobal {
     pub fn get_retry_interval() -> Duration {
         Duration::seconds(1)
     }
+}
+
+/// Whether the legacy SuperNIC writer owns the hardware pair selected for generic firmware.
+///
+/// # Arguments
+/// * `firmware` - Selected image whose part number and PSID identify the card model.
+/// * `legacy_pairs` - Profile keys from the site's enabled legacy SuperNIC writer.
+pub(crate) fn legacy_supernic_owns_firmware(
+    firmware: &FirmwareSpec,
+    legacy_pairs: &[(String, String)],
+) -> bool {
+    legacy_pairs
+        .iter()
+        .any(|(part, psid)| part == &firmware.part_number && psid == &firmware.psid)
 }
 
 /// One qualified pairing of a host's DMI identity and the card's part number and PSID.
@@ -506,6 +523,37 @@ mod tests {
             "platforms removed" { (true, false, None) => FailsWith(
                 NicFirmwareQualificationError::Policy("selected NIC firmware is not qualified for this platform")
             ) }
+        );
+    }
+
+    /// DPA provisioning can flash an already-current tenant card after the generic handoff.
+    #[test]
+    fn current_tenant_image_requires_exclusive_firmware_ownership() {
+        use carbide_test_support::Outcome::{FailsWith, Yields};
+        use carbide_test_support::scenarios;
+        use carbide_uuid::instance::InstanceId;
+        use model::machine::nic_firmware::initial::NicFirmwarePreparation;
+        use model::test_support::{machine_snapshot, nic_firmware};
+
+        let mut host: HostMachine = machine_snapshot::host_machine().into();
+        host.state.value = ManagedHostState::Assigned {
+            instance_state: InstanceState::CheckingNicFirmware {
+                instance_id: InstanceId::new(),
+                preparation: NicFirmwarePreparation::awaiting_inventory(chrono::Utc::now()),
+            },
+        };
+        let firmware = nic_firmware::target().resolution.entry.firmware;
+        let check = |psid: &str| {
+            let legacy = [(firmware.part_number.clone(), psid.to_owned())];
+            FirmwareGlobal::default().initial_nic_firmware_options(&host, [&firmware], &[], &legacy)
+        };
+        scenarios!(check:
+            // Only the exact part number and PSID give the legacy writer this card.
+            "legacy owns the selected card" { firmware.psid.as_str() => FailsWith(
+                NicFirmwareQualificationError::Policy("selected card also has a legacy SuperNIC firmware profile")
+            ) }
+            // S-VPC can still manage cards with other firmware profiles at the site.
+            "legacy owns a different PSID" { "other-psid" => Yields(None) }
         );
     }
 

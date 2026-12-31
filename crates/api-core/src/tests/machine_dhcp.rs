@@ -3958,6 +3958,9 @@ async fn test_dhcp_allows_zero_dpu_host_with_instance(
 async fn test_dhcp_record_carries_zero_dpu_tenant_dhcp_values(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use model::machine::nic_firmware::initial::NicFirmwarePreparation;
+    use model::machine::{InstanceState, ManagedHostState};
+
     let env = create_test_env_with_overrides(
         pool,
         TestEnvOverrides {
@@ -4006,42 +4009,54 @@ async fn test_dhcp_record_carries_zero_dpu_tenant_dhcp_values(
         .and_then(|set| set.id)
         .unwrap();
 
-    // A Ready instance on the host.
     let mut txn = env.pool.txn_begin().await?;
-    sqlx::query(
+    let instance_id = sqlx::query_scalar(
         "INSERT INTO instances (machine_id, tenant_org, os_ipxe_script, network_config, nvlink_config) \
-         VALUES ($1, 'Tenant1', 'exit', '{\"interfaces\": []}'::jsonb, '{\"gpu_configs\": []}'::jsonb)",
+         VALUES ($1, 'Tenant1', 'exit', '{\"interfaces\": []}'::jsonb, '{\"gpu_configs\": []}'::jsonb) RETURNING id",
     )
     .bind(mh.host().id.to_machine_id())
-    .execute(txn.as_mut())
-    .await?;
-    db::machine::update_state(
-        txn.as_mut(),
-        &mh.host().id,
-        &model::machine::ManagedHostState::Assigned {
-            instance_state: model::machine::InstanceState::Ready,
-        },
-    )
+    .fetch_one(txn.as_mut())
     .await?;
     txn.commit().await?;
 
-    // Tenant values reach the record only when the OS boots via the option set.
     let (host_mac, gateway) = host_interface_and_gateway(&env, mh.host().id).await?;
-    for (external_boot_set, expected) in [
+    for (state, external_boot_set, expected) in [
+        // Firmware preparation needs Scout even when the tenant has a boot URL.
         (
+            InstanceState::CheckingNicFirmware {
+                instance_id,
+                preparation: NicFirmwarePreparation::awaiting_inventory(chrono::Utc::now()),
+            },
+            Some(set_id),
+            (None, vec![]),
+        ),
+        // Tenant boot settings become available after handoff.
+        (
+            InstanceState::Ready,
             Some(set_id),
             (
                 Some("http://boot.example.com/x.efi".to_string()),
                 vec!["10.0.0.53".to_string()],
             ),
         ),
-        (None, (None, vec![])),
+        // A Ready tenant without an external boot set still uses the site defaults.
+        (InstanceState::Ready, None, (None, vec![])),
     ] {
+        let mut txn = env.pool.txn_begin().await?;
+        db::machine::update_state(
+            txn.as_mut(),
+            &mh.host().id,
+            &ManagedHostState::Assigned {
+                instance_state: state,
+            },
+        )
+        .await?;
         sqlx::query("UPDATE instances SET os_external_boot_id = $1 WHERE machine_id = $2")
             .bind(external_boot_set)
             .bind(mh.host().id.to_machine_id())
-            .execute(&env.pool)
+            .execute(txn.as_mut())
             .await?;
+        txn.commit().await?;
         let record = env
             .api
             .discover_dhcp(

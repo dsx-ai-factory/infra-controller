@@ -27,6 +27,8 @@ lazy_static! {
 pub const HOST_UPDATE_HEALTH_REPORT_SOURCE: &str = "host-update";
 pub const HOST_FW_UPDATE_HEALTH_REPORT_SOURCE: &str = "host-fw-update";
 pub const DPU_FIRMWARE_UPDATE_TARGET: &str = "DpuFirmware";
+/// Persisted initiator for host reprovision requests admitted by the update manager.
+pub const AUTOMATIC_HOST_REPROVISION_INITIATOR: &str = "Automated";
 
 pub struct AutomaticFirmwareUpdateReference {
     pub from: String,

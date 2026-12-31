@@ -854,7 +854,7 @@ async fn deliver_command(
         .parse()
         .unwrap();
     let mut publication = None;
-    let refresh_inventory = crate::collect_and_publish_mlx_observations(
+    let mut refresh_inventory = crate::collect_and_publish_mlx_observations(
         &machine_id,
         vec![fac::MlxDeviceAction {
             pci_name: DEVICE.into(),
@@ -870,12 +870,45 @@ async fn deliver_command(
         &carbide_instrument::Instrumentation::noop(),
     )
     .await;
-    // The caller's scenario sets this expectation independently of the returned
-    // report: only missing work rearms inventory after a completed startup scan.
+    // A missing receipt can discover a new card after startup. Feed the
+    // dispatcher result into the polling loop's publisher and check the wire ID.
     assert_eq!(
-        refresh_inventory, expect_inventory_refresh,
+        refresh_inventory.is_some(),
+        expect_inventory_refresh,
         "{operation_id}: inventory refresh"
     );
+    if expect_inventory_refresh {
+        let mut inventory = None;
+        super::publish_pending_device_report(
+            &mut refresh_inventory,
+            |report_id| {
+                std::future::ready(Ok(Some(pb::PublishMlxDeviceReportRequest {
+                    report: Some(pb::MlxDeviceReport {
+                        machine_id: report_id,
+                        devices: vec![pb::MlxDeviceInfo {
+                            pci_name: DEVICE.into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    is_partial: false,
+                })))
+            },
+            |request| {
+                inventory = request.report;
+                std::future::ready(Ok(pb::PublishMlxDeviceReportResponse::default()))
+            },
+            &carbide_instrument::Instrumentation::noop(),
+        )
+        .await;
+        assert_eq!(
+            inventory
+                .expect("Scout publishes the firmware inventory")
+                .machine_id,
+            None
+        );
+        assert!(refresh_inventory.is_none());
+    }
     let report = publication
         .expect("Scout published the generic firmware result")
         .report

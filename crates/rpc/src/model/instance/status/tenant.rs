@@ -33,7 +33,7 @@ use crate::errors::RpcDataConversionError;
 /// When `operator_managed_networking` is true, NICo has no data-plane readiness
 /// signal to wait for. Allocation and network-wait states are therefore projected
 /// as tenant-ready while terminal and update states retain precedence.
-/// Pre-assignment attestation and assignment-cycle setup remain provisioning.
+/// Pre-assignment attestation, assignment-cycle setup and NIC firmware preflight remain provisioning.
 pub fn instance_status_tenant_state(
     machine_state: ManagedHostState,
     configs_synced: SyncState,
@@ -69,6 +69,7 @@ pub fn instance_status_tenant_state(
             TenantState::Provisioning
         }
         ManagedHostState::Assigned { instance_state } => match instance_state {
+            InstanceState::CheckingNicFirmware { .. } => TenantState::Provisioning,
             InstanceState::Init
             | InstanceState::WaitingForNetworkSegmentToBeReady
             | InstanceState::WaitingForNetworkConfig
@@ -206,6 +207,7 @@ mod tests {
     use health_report::{HealthReport, REPAIR_REQUEST_MERGE_SOURCE};
     use model::health::HealthReportSources;
     use model::instance::status::SyncState;
+    use model::machine::nic_firmware::initial::NicFirmwarePreparation;
     use model::machine::{
         DpuReprovisionStates, FailureCause, FailureDetails, FailureSource, InstanceState,
         ManagedHostState,
@@ -229,11 +231,11 @@ mod tests {
                 ).map_err(drop)
             };
             "active work cannot become tenant ready" {
-                (NicFirmwarePurpose::Allocation { instance_id: owner }, NicFirmwarePhase::ObservingSupervisor { target_index: 0 })
+                (NicFirmwarePurpose::Allocation { instance_id: owner, current_cards: None }, NicFirmwarePhase::ObservingSupervisor { target_index: 0 })
                     => Yields(TenantState::Updating),
             }
             "terminal allocation failure remains visible" {
-                (NicFirmwarePurpose::Allocation { instance_id: owner }, NicFirmwarePhase::Failed { reason: "required verification failed".into() })
+                (NicFirmwarePurpose::Allocation { instance_id: owner, current_cards: None }, NicFirmwarePhase::Failed { reason: "required verification failed".into() })
                     => Yields(TenantState::Failed),
             }
             "baseline restoration keeps the old tenant terminating" {
@@ -488,6 +490,14 @@ mod tests {
                         platform_config_state: model::machine::HostPlatformConfigurationState::CheckHostConfig,
                     },
                 } => Yields(TenantState::Configuring),
+            }
+            "firmware preflight holds provisioning even with operator-managed networking" {
+                ManagedHostState::Assigned {
+                    instance_state: InstanceState::CheckingNicFirmware {
+                        instance_id: uuid::Uuid::nil().into(),
+                        preparation: NicFirmwarePreparation::awaiting_inventory(Utc::now()),
+                    },
+                } => Yields(TenantState::Provisioning),
             }
             "reprovision and DPA work remain updating" {
                 ManagedHostState::Assigned {

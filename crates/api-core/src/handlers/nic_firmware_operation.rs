@@ -18,7 +18,7 @@ use model::machine::nic_firmware::{
     NicFirmwareLockdownResult, NicFirmwareLockdownStatus, NicFirmwareLockdownStep,
     NicFirmwareOperation, NicFirmwarePhase, NicFirmwareTarget,
 };
-use model::machine::{MachineState, ManagedHostState};
+use model::machine::{InstanceState, MachineState, ManagedHostState};
 use rpc::forge_agent_control_response as fac;
 use rpc::protos::mlx_device as pb;
 use rpc::protos::mlx_device::mlx_device_update_firmware_result::Result as WireResult;
@@ -180,10 +180,12 @@ pub(super) async fn control_action(
     let submit = matches!(command, fac::mlx_device_action::Command::UpdateFirmware(_));
     let initial_mutation = initial::may_request_target_inventory(operation)
         && (submit || matches!(command, fac::mlx_device_action::Command::Lockdown(_)));
-    if submit || initial_mutation {
+    let allocation_mutation =
+        operation.purpose.is_enrolled_allocation() && (submit || initial::unlock_change(operation));
+    if submit || initial_mutation || allocation_mutation {
         let mut txn = api.txn_begin().await?;
         db::limit_scout_lock_wait(&mut txn).await?;
-        // Submission and initial lockdown changes lock Instance, then History,
+        // Submission and unlock changes lock Instance, then History,
         // then Machine to recheck ownership. Restoration locks only History and
         // Machine so a failed owner cannot block relocking. Read-only lockdown
         // status requests skip this mutation transaction.
@@ -231,7 +233,7 @@ pub(super) async fn control_action(
                 fac::Action::noop()
             });
         }
-        if initial_mutation
+        if (initial_mutation || allocation_mutation)
             && let Some(wait) =
                 initial::defer_mutation(&mut txn, host, operation, target, previous_contact).await?
         {
@@ -240,6 +242,32 @@ pub(super) async fn control_action(
             return Ok(wait);
         }
         if submit {
+            if target.first_handout_pending
+                && let NicFirmwarePhase::UpdatingFirmware { target_index } = operation.phase
+            {
+                // A release decision made before this handout must lose its revision
+                // check, even if Scout never receives the response or returns a receipt.
+                let mut handed_out = operation.clone();
+                handed_out.targets[target_index].first_handout_pending = false;
+                let next = ManagedHostState::NicFirmwareUpdating {
+                    operation: handed_out,
+                };
+                if matches!(
+                    db::machine::try_update_controller_state(
+                        &mut txn,
+                        &host,
+                        version,
+                        version.increment(),
+                        &next,
+                    )
+                    .await?,
+                    ConditionalWrite::NotApplied(_)
+                ) {
+                    return Err(CarbideError::FailedPrecondition(
+                        "NIC firmware operation changed before delivery".into(),
+                    ));
+                }
+            }
             db::nic_firmware::baseline::update_with_inventory(
                 &mut txn,
                 host,
@@ -693,6 +721,8 @@ pub(super) async fn persist(
             machine.current_state(),
             ManagedHostState::HostInit {
                 machine_state: MachineState::CheckingNicFirmware { .. },
+            } | ManagedHostState::Assigned {
+                instance_state: InstanceState::CheckingNicFirmware { .. },
             } | ManagedHostState::Ready
         ) {
             // Preflight has no accepted firmware operation to update. Only the

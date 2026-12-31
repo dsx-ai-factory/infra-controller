@@ -230,9 +230,14 @@ fn compatible(pair: &NicFirmwareHardware, firmware: &FirmwareSpec) -> bool {
 }
 
 impl NicFirmwareVerification {
-    /// Confirm each collected card against a distinct row in the latest host
-    /// inventory before promoting any approval or clearing any outstanding write.
-    fn confirmed_cards(
+    /// Match each verified card to a distinct inventory row, returning its index
+    /// and confirmed identity in verification order. Returns `None` if any card
+    /// lacks a distinct, consistent readback. Leaves approvals and writes intact.
+    ///
+    /// # Arguments
+    /// * `devices` - Complete physical inventory to compare with the saved verification.
+    /// * `previous` - Existing approvals used to recover an unambiguous historical GUID.
+    pub fn confirmed_cards(
         &self,
         devices: &[MlxDeviceInfo],
         previous: &[VerifiedNicFirmware],

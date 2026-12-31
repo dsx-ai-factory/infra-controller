@@ -609,6 +609,7 @@ async fn frozen_artifacts_stream_during_observation_after_catalog_changes_withou
     operation.phase = NicFirmwarePhase::ObservingSupervisor { target_index: 0 };
     operation.purpose = NicFirmwarePurpose::Allocation {
         instance_id: InstanceId::new(),
+        current_cards: None,
     };
     operation.targets[0].receipt = Some(FirmwareOperation {
         operation_id: operation.operation_id.clone(),

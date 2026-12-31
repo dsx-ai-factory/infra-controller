@@ -6,15 +6,36 @@
 use std::collections::HashSet;
 
 use carbide_uuid::machine::{HostMachineId, MachineType};
-use model::machine_update_module::AutomaticFirmwareUpdateReference;
+use const_format::concatcp;
+use model::machine_update_module::{
+    AUTOMATIC_HOST_REPROVISION_INITIATOR, AutomaticFirmwareUpdateReference,
+};
 
 use crate::db_read::DbReader;
 use crate::{DatabaseError, DatabaseResult};
 
+// An enrolled allocation reaches Failed only after lockdown readback. JSONB
+// containment with [] matches any saved current_cards array.
+const SETTLED_TENANT_HANDOFF: &str = r#"'{"state":"nicfirmwareupdating","operation":{"purpose":{"Allocation":{"current_cards":[]}},"phase":{"Failed":{}}}}'"#;
+
+/// A manager-admitted reprovision keeps its slot while the tenant handoff
+/// is parked in Failed so it can resume on release. Only unstarted manual
+/// requests stop counting while parked. A started request always counts.
+pub(crate) const HOST_REPROVISION_RESERVES_SLOT: &str = concatcp!(
+    "m.host_reprovisioning_requested IS NOT NULL AND (
+        m.host_reprovisioning_requested->>'started_at' IS NOT NULL OR
+        m.host_reprovisioning_requested->>'initiator' = '",
+    AUTOMATIC_HOST_REPROVISION_INITIATOR,
+    "' OR
+        (m.controller_state @> ",
+    SETTLED_TENANT_HANDOFF,
+    ") IS NOT TRUE)"
+);
+
 /// Compare the site's effective host limit with the manager's recorded updates
 /// and live reservations, after taking the candidate's hardware and artifact locks.
 /// The manager serializes starts; an unstarted host or attached-DPU reprovision
-/// waits until initial preparation finishes and can lend its slot to the same host.
+/// waits until initial or tenant firmware preparation finishes and can lend its slot to the same host.
 /// DPU requests count only for automatic updates while their manager is enabled.
 /// The caller retains the manager lease and candidate locks through saving the
 /// operation; this query neither takes those locks nor reserves a slot itself.
@@ -35,10 +56,13 @@ pub async fn has_slot(
     updating_hosts: &HashSet<HostMachineId>,
     count_dpu_reprovisions: bool,
 ) -> DatabaseResult<bool> {
-    let query = r#"
+    let query = concatcp!(
+        r#"
         WITH requests(host_id, started) AS (
-            SELECT id, host_reprovisioning_requested->>'started_at' IS NOT NULL
-              FROM machines WHERE host_reprovisioning_requested IS NOT NULL
+            SELECT m.id, m.host_reprovisioning_requested->>'started_at' IS NOT NULL
+              FROM machines m WHERE "#,
+        HOST_REPROVISION_RESERVES_SLOT,
+        r#"
             UNION ALL
             SELECT i.machine_id, d.reprovisioning_requested->>'started_at' IS NOT NULL
               FROM machines d JOIN machine_interfaces i ON i.attached_dpu_machine_id = d.id
@@ -47,17 +71,23 @@ pub async fn has_slot(
                AND $3 AND d.reprovisioning_requested->>'initiator' LIKE $4
             UNION ALL
             SELECT id, true FROM machines WHERE controller_state->>'state' = 'nicfirmwareupdating'
+               AND NOT controller_state @> "#,
+        SETTLED_TENANT_HANDOFF,
+        r#"
             UNION ALL
             SELECT id, false FROM machines
              WHERE nic_firmware_baseline->'idle_update'->>'state' = 'started'
         )
-        SELECT r.host_id, bool_or(r.started) OR
-               (h.controller_state @> '{"state":"hostinit","machine_state":{"state":"checkingnicfirmware"}}') IS NOT TRUE,
+        SELECT r.host_id, bool_or(r.started) OR (
+                   h.controller_state @> '{"state":"hostinit","machine_state":{"state":"checkingnicfirmware"}}'
+                   OR h.controller_state @> '{"state":"assigned","instance_state":{"state":"checkingnicfirmware"}}'
+               ) IS NOT TRUE,
                COALESCE(h.nic_firmware_baseline->'idle_update'->>'state' = 'started', false)
           FROM requests r JOIN machines h ON h.id = r.host_id
          WHERE h.id LIKE $1 OR h.id LIKE $2
          GROUP BY r.host_id, h.id
-    "#;
+    "#
+    );
     let reservations: Vec<(HostMachineId, bool, bool)> = sqlx::query_as(query)
         .bind(format!("{}%", MachineType::Host.id_prefix()))
         .bind(format!("{}%", MachineType::PredictedHost.id_prefix()))
@@ -98,9 +128,10 @@ pub async fn has_slot(
 
 #[cfg(test)]
 mod tests {
+    use carbide_uuid::instance::InstanceId;
     use carbide_uuid::machine::{MachineId, MachineIdSource};
     use model::machine::nic_firmware::initial::NicFirmwarePreparation;
-    use model::machine::{MachineState, ManagedHostState};
+    use model::machine::{InstanceState, MachineState, ManagedHostState};
     use model::test_support::machine_snapshot;
 
     use super::*;
@@ -115,25 +146,32 @@ mod tests {
         let peer: HostMachineId =
             MachineId::new(MachineIdSource::Tpm, [128; 32], MachineType::Host).try_into()?;
         let dpu = machine_snapshot::dpu_machine_id(0);
-        let checking = ManagedHostState::HostInit {
-            machine_state: MachineState::CheckingNicFirmware {
-                preparation: NicFirmwarePreparation {
-                    requested_at: chrono::Utc::now(),
-                    targets: Vec::new(),
-                    observed_dispatch: None,
-                    diagnostic: None,
-                    retry_inventory_after: None,
-                    preflight_inventory_received_at: None,
-                },
-            },
-        };
+        let preparation = NicFirmwarePreparation::awaiting_inventory(chrono::Utc::now());
         let mut setup = pool.txn_begin().await?;
-        for id in [candidate, peer] {
+        for (id, checking) in [
+            (
+                candidate,
+                ManagedHostState::HostInit {
+                    machine_state: MachineState::CheckingNicFirmware {
+                        preparation: preparation.clone(),
+                    },
+                },
+            ),
+            (
+                peer,
+                ManagedHostState::Assigned {
+                    instance_state: InstanceState::CheckingNicFirmware {
+                        instance_id: InstanceId::new(),
+                        preparation,
+                    },
+                },
+            ),
+        ] {
             crate::machine::create(
                 &mut setup,
                 None,
                 &id.into(),
-                checking.clone(),
+                checking,
                 None,
                 model::machine::CURRENT_STATE_MODEL_VERSION,
             )
@@ -212,9 +250,10 @@ mod tests {
         writer.commit().await?;
         let previously_reserved = HashSet::from([candidate, peer]);
         assert!(!has_slot(&mut pass, candidate, 0, &previously_reserved, true).await?);
-        // Both reprovisions on the checking peer are dormant; the candidate can
-        // use its own host reservation first.
+        // Neither reprovision can start on the assigned peer until tenant preparation finishes.
+        // Each checking host can use its own reservation at a site limit of one.
         assert!(has_slot(&mut pass, candidate, 1, &previously_reserved, true).await?);
+        assert!(has_slot(&mut pass, peer, 1, &previously_reserved, true).await?);
         let mut writer = pool.txn_begin().await?;
         crate::machine::update_dpu_reprovision_start_time(&dpu, &mut writer).await?;
         writer.commit().await?;
@@ -243,14 +282,7 @@ mod tests {
         let now = chrono::Utc::now();
         let checking = ManagedHostState::HostInit {
             machine_state: MachineState::CheckingNicFirmware {
-                preparation: NicFirmwarePreparation {
-                    requested_at: now,
-                    targets: Vec::new(),
-                    observed_dispatch: None,
-                    diagnostic: None,
-                    retry_inventory_after: None,
-                    preflight_inventory_received_at: None,
-                },
+                preparation: NicFirmwarePreparation::awaiting_inventory(now),
             },
         };
         let mut txn = pool.txn_begin().await?;

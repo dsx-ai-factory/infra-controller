@@ -1822,9 +1822,8 @@ pub(crate) async fn allocate_instance(
         .ok_or_else(|| CarbideError::internal("instance allocation returned no result".to_string()))
 }
 
-/// Rejects SPX allocation and legacy attachment edits when a tenant profile is selected.
-/// Remove this guard when tenant firmware preparation is implemented by
-/// https://github.com/dsx-ai-factory/infra-controller/issues/6686.
+/// Protects SPX allocations with firmware admission disabled and attachment edits
+/// on legacy instances that have no frozen firmware requirement.
 ///
 /// Missing tenant rows and unset profiles are allowed. Snapshot-backed edits
 /// use their frozen requirement and bindings instead of this live lookup.
@@ -2102,16 +2101,22 @@ pub(crate) async fn batch_allocate_instances(
         db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
     }
 
-    // Preserve unsupported-preparation error precedence before allocation work.
-    // The final capture rechecks tenant input after every attachment is bound.
-    let spx_tenants: Vec<_> = requests
-        .iter()
-        .filter(|request| !request.config.spxconfig.spx_attachments.is_empty())
-        .map(|request| request.config.tenant.tenant_organization_id.clone())
-        .unique()
-        .collect();
-    for tenant_organization_id in spx_tenants {
-        validate_tenant_nic_firmware_preparation(txn.as_mut(), &tenant_organization_id).await?;
+    // Sites without tenant firmware preparation retain the original SPX rejection,
+    // including its precedence over resource allocation errors.
+    let prepare_nic_firmware = api
+        .runtime_config
+        .firmware_global
+        .nic_firmware_updates_enabled;
+    if !prepare_nic_firmware {
+        let spx_tenants: Vec<_> = requests
+            .iter()
+            .filter(|request| !request.config.spxconfig.spx_attachments.is_empty())
+            .map(|request| request.config.tenant.tenant_organization_id.clone())
+            .unique()
+            .collect();
+        for tenant_organization_id in &spx_tenants {
+            validate_tenant_nic_firmware_preparation(txn.as_mut(), tenant_organization_id).await?;
+        }
     }
 
     // ==== Phase 2: Check against allocations for tenants in requests ====
@@ -2868,12 +2873,12 @@ pub(crate) async fn batch_allocate_instances(
                 "NIC firmware bindings for instance {instance_id} were not found"
             ))
         })?;
-        if !snapshot.targets.is_empty()
-            && snapshot
-                .tenant
-                .as_ref()
-                .is_some_and(|tenant| tenant.profile_id.is_some())
-        {
+        let tenant_requires_firmware = snapshot
+            .tenant
+            .as_ref()
+            .is_some_and(|tenant| tenant.profile_id.is_some());
+        snapshot.check_before_handoff = prepare_nic_firmware && tenant_requires_firmware;
+        if !prepare_nic_firmware && tenant_requires_firmware && !snapshot.targets.is_empty() {
             return Err(CarbideError::FailedPrecondition(format!(
                 "tenant {} requires NIC firmware preparation for SPX attachments, which is not supported",
                 snapshot.tenant_organization_id

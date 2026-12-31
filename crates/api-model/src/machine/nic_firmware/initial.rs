@@ -99,6 +99,21 @@ pub struct NicFirmwarePreparation {
 }
 
 impl NicFirmwarePreparation {
+    /// Start a firmware check that needs a fresh inventory before selecting cards.
+    ///
+    /// # Arguments
+    /// * `requested_at` - Database time of the request, used for ordering and the inventory cutoff.
+    pub fn awaiting_inventory(requested_at: DateTime<Utc>) -> Self {
+        Self {
+            requested_at,
+            retry_inventory_after: None,
+            preflight_inventory_received_at: None,
+            diagnostic: None,
+            targets: Vec::new(),
+            observed_dispatch: None,
+        }
+    }
+
     /// The latest event after which Scout must collect this preparation's inventory.
     pub fn inventory_not_before(&self, status: &MachineStatus) -> DateTime<Utc> {
         let dispatch_time = status

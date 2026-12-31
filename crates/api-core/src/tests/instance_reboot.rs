@@ -2494,6 +2494,7 @@ async fn instance_reboot_and_nic_work_exclude_each_other(pool: sqlx::PgPool) {
     let mut operation = model::test_support::nic_firmware::operation();
     operation.purpose = model::machine::nic_firmware::NicFirmwarePurpose::Allocation {
         instance_id: instance.id,
+        current_cards: None,
     };
     let nic_state = ManagedHostState::NicFirmwareUpdating { operation };
     let actions = env.redfish_sim.timepoint();

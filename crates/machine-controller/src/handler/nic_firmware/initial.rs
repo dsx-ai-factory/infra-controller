@@ -9,6 +9,7 @@ use db::nic_firmware::initial::{
     Check, CombinedHardwareCheck, assess, check_combined_hardware, checking_baseline,
     recheck_qualified_cards,
 };
+use model::machine::nic_firmware::baseline::NicFirmwareBaseline;
 use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
 use model::machine::nic_firmware::initial::{
     InitialNicFirmwareStage, NicFirmwarePreparation, merge_verified_card_selectors,
@@ -136,30 +137,7 @@ pub(in crate::handler) async fn lifecycle_transition(
                 if !enabled && baseline.writes.is_empty() {
                     return;
                 }
-                // Keep the cleanup transition. HostInit checks current policy
-                // after cleanup and validation; retained cards cannot pass that
-                // check merely because their current selection disappeared.
-                let stage = baseline.initial_preparation.get_or_insert(
-                    InitialNicFirmwareStage::Requalifying {
-                        cards: Vec::new(),
-                        submitted: Vec::new(),
-                    },
-                );
-                if matches!(stage, InitialNicFirmwareStage::Discovery) {
-                    *stage = InitialNicFirmwareStage::Requalifying {
-                        cards: Vec::new(),
-                        submitted: Vec::new(),
-                    };
-                }
-                if let InitialNicFirmwareStage::Requalifying { cards, .. }
-                | InitialNicFirmwareStage::Checked { cards } = stage
-                {
-                    for write in &baseline.writes {
-                        if !cards.contains(&write.identity) {
-                            cards.push(write.identity.clone());
-                        }
-                    }
-                }
+                enroll_release_writes(baseline);
                 return;
             }
             // Managed-host reset can delete an instance while retaining a
@@ -279,15 +257,32 @@ pub(in crate::handler) async fn lifecycle_transition(
         )
         .await?;
     }
-    let preparation = NicFirmwarePreparation {
-        requested_at: db::machine::database_now(txn.as_mut()).await?,
-        retry_inventory_after: None,
-        preflight_inventory_received_at: None,
-        diagnostic: None,
-        targets: Vec::new(),
-        observed_dispatch: None,
-    };
+    let preparation =
+        NicFirmwarePreparation::awaiting_inventory(db::machine::database_now(txn.as_mut()).await?);
     Ok(checking(preparation).with_txn(txn))
+}
+
+/// Retain every outstanding write for the provider firmware check before Ready.
+/// The caller holds the host row through release or reset re-ingestion.
+pub(in crate::handler) fn enroll_release_writes(baseline: &mut NicFirmwareBaseline) {
+    let stage = baseline
+        .initial_preparation
+        .get_or_insert(InitialNicFirmwareStage::Discovery);
+    if matches!(stage, InitialNicFirmwareStage::Discovery) {
+        *stage = InitialNicFirmwareStage::Requalifying {
+            cards: Vec::new(),
+            submitted: Vec::new(),
+        };
+    }
+    if let InitialNicFirmwareStage::Requalifying { cards, .. }
+    | InitialNicFirmwareStage::Checked { cards } = stage
+    {
+        for write in &baseline.writes {
+            if !cards.contains(&write.identity) {
+                cards.push(write.identity.clone());
+            }
+        }
+    }
 }
 
 fn checking(preparation: NicFirmwarePreparation) -> Outcome {
@@ -301,7 +296,9 @@ fn checking(preparation: NicFirmwarePreparation) -> Outcome {
 ///
 /// # Arguments
 /// * `txn` - Preparation transaction in which the SKU lock was unavailable.
-async fn wait_for_sku_replacement(txn: db::Transaction<'_>) -> Result<Outcome, StateHandlerError> {
+pub(super) async fn wait_for_sku_replacement(
+    txn: db::Transaction<'_>,
+) -> Result<Outcome, StateHandlerError> {
     txn.rollback()
         .await
         .map_err(StateHandlerError::from_transaction)?;

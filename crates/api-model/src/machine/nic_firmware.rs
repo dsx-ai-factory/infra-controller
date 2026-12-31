@@ -85,11 +85,15 @@ pub enum NicFirmwarePurpose {
         /// Existing host preparation or idle state to resume.
         continuation: NicFirmwareBaselineContinuation,
     },
-    /// Apply the firmware requirement frozen for one allocation, then resume
-    /// `InstanceState::DpaProvisioning`.
+    /// Apply the firmware requirement frozen for one allocation, then resume its provisioning.
     Allocation {
         /// Allocation that must still own the host at completion.
         instance_id: InstanceId,
+        /// Cards already running the selected firmware at admission. Recheck them at handoff.
+        /// An empty list means every selected card required a write. Older allocations
+        /// omit the field and retain their original completion behavior.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_cards: Option<Vec<baseline::VerifiedNicFirmware>>,
     },
     /// Return the cards to the baseline that applies at release, then resume
     /// `CleanupState::Init` with the original cleanup context.
@@ -139,6 +143,11 @@ pub struct NicFirmwareTarget {
     /// neither this value nor a receipt. Present values contain 1..=256
     /// printable nonspace ASCII bytes.
     pub supervisor_instance_id: Option<String>,
+    /// The enrolled allocation reached submission with this card unlocked, but
+    /// Core has not handed its update to Scout. Cleared in the first handout's
+    /// transaction. Older targets omit this evidence and may have been submitted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_handout_pending: bool,
     /// Last accepted correlated receipt; a terminal receipt cannot regress.
     pub receipt: Option<FirmwareOperation>,
     /// Nonsecret workflow diagnostic from correlated delivery, missing-receipt,
@@ -676,13 +685,24 @@ impl NicFirmwareOperation {
 }
 
 impl NicFirmwarePurpose {
+    /// Whether admission enrolled this allocation in the pre-handoff firmware check.
+    pub fn is_enrolled_allocation(&self) -> bool {
+        matches!(
+            self,
+            Self::Allocation {
+                current_cards: Some(_),
+                ..
+            }
+        )
+    }
+
     /// Check the attached instance and its deletion status before delivery or
     /// continuation. General instance configuration edits preserve ownership.
     /// Cleanup may outlive its deleted owner, but cannot attach to a replacement.
     pub fn matches_owner(&self, owner: Option<(InstanceId, bool)>) -> bool {
         match (self, owner) {
             (Self::Baseline { .. } | Self::RestoreBaseline { .. }, None) => true,
-            (Self::Allocation { instance_id }, Some((current_id, deleted))) => {
+            (Self::Allocation { instance_id, .. }, Some((current_id, deleted))) => {
                 *instance_id == current_id && !deleted
             }
             (Self::RestoreBaseline { instance_id, .. }, Some((current_id, deleted))) => {

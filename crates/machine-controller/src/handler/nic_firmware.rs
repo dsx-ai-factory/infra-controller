@@ -14,6 +14,7 @@ use carbide_libmlx_model::device::identity::normalize_pci_address;
 use carbide_libmlx_model::firmware::operation::FirmwareOperationState;
 use chrono::{DateTime, Utc};
 use db::TransactionVending as _;
+use db::nic_firmware::initial::{HandoffBlocker, check_allocation_handoff};
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::nic_firmware::baseline::{
     NicFirmwareVerification, VerifiedNicFirmware, observed_identity,
@@ -33,8 +34,10 @@ use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
 
+use crate::config::firmware_global::legacy_supernic_owns_firmware;
 use crate::context::MachineStateHandlerContextObjects;
 
+pub(super) mod allocation;
 pub(super) mod idle;
 pub(super) mod initial;
 
@@ -96,8 +99,11 @@ pub(super) async fn handle(
         );
         if !recovering {
             if let Some(target) = operation.current_target() {
+                let first_handout_pending =
+                    operation.purpose.is_enrolled_allocation() && target.first_handout_pending;
                 let possibly_submitted = target.receipt.is_some()
-                    || matches!(operation.phase, NicFirmwarePhase::UpdatingFirmware { .. });
+                    || (matches!(operation.phase, NicFirmwarePhase::UpdatingFirmware { .. })
+                        && !first_handout_pending);
                 if possibly_submitted && !target.can_restore_lockdown(&operation.operation_id) {
                     let reason = with_target_diagnostic(
                         target,
@@ -105,8 +111,7 @@ pub(super) async fn handle(
                             "{reason}; waiting for already authorized NIC firmware effects to settle"
                         ),
                     );
-                    // An absent receipt in `UpdatingFirmware` is not proof that
-                    // submission never happened, even on the same helper.
+                    // A missing receipt cannot clear a possible handout, even on the same helper.
                     if target.receipt.is_none()
                         && target
                             .delivery_error_code
@@ -443,40 +448,78 @@ pub(super) async fn handle(
             )
             .await?
             .check_applied()?;
-            let still_current = db::nic_firmware::baseline::update_with_inventory(
-                &mut txn,
-                host,
-                |baseline, current| {
-                    // Publishing a new inventory does not advance the controller version.
-                    // Only save the collection we verified if it is still the current one.
-                    if current != Some(observation) {
-                        return false;
-                    }
-                    // Tenant firmware satisfies this allocation. Keep the saved
-                    // tenant-free image for a later release.
-                    if !matches!(operation.purpose, NicFirmwarePurpose::Allocation { .. }) {
-                        let ambiguous_macs = baseline
-                            .restoring
-                            .take()
-                            .filter(|prior| prior.operation_id == operation.operation_id)
-                            .map(|prior| prior.ambiguous_macs)
-                            .unwrap_or_default();
-                        baseline.restoring = Some(NicFirmwareVerification {
-                            operation_id: operation.operation_id.clone(),
-                            cards,
-                            ambiguous_macs,
-                        });
-                        baseline.note_ambiguous_macs(&observation.devices);
-                    }
-                    true
-                },
-            )
-            .await?;
-            if !still_current {
-                return Ok(StateHandlerOutcome::wait(
-                    "NIC inventory changed during firmware verification".into(),
+            let wait_reason =
+                db::nic_firmware::baseline::update_with_inventory(
+                    &mut txn,
+                    host,
+                    |baseline, current| {
+                        // Publishing a new inventory does not advance the controller version.
+                        // Only save the collection we verified if it is still the current one.
+                        if current != Some(observation) {
+                            return Some(
+                                "NIC inventory changed during firmware verification".into(),
+                            );
+                        }
+                        // New tenant operations retain this collection through lockdown
+                        // readback. Their completion never promotes it to provider approval.
+                        let enrolled = operation.purpose.is_enrolled_allocation();
+                        if enrolled
+                            && baseline
+                                .restoring
+                                .as_ref()
+                                .is_some_and(|prior| prior.operation_id != operation.operation_id)
+                        {
+                            return Some(
+                                "waiting for the earlier NIC firmware verification to finish"
+                                    .into(),
+                            );
+                        }
+                        if enrolled
+                            || !matches!(operation.purpose, NicFirmwarePurpose::Allocation { .. })
+                        {
+                            let previous = baseline
+                                .restoring
+                                .take()
+                                .filter(|prior| prior.operation_id == operation.operation_id);
+                            let retrying_handoff = enrolled && previous.is_some();
+                            baseline.restoring = Some(NicFirmwareVerification {
+                                operation_id: operation.operation_id.clone(),
+                                cards,
+                                ambiguous_macs: previous
+                                    .map(|p| p.ambiguous_macs)
+                                    .unwrap_or_default(),
+                            });
+                            baseline.note_ambiguous_macs(&observation.devices);
+                            // The first collection must always proceed to lockdown restoration.
+                            // A collection requested after that restoration can wait for a missing
+                            // peer here; the locked handoff below still rechecks all evidence.
+                            if retrying_handoff
+                                && let Some(owner) = &snapshot.instance
+                                && let Err(HandoffBlocker::Inventory(reason)) =
+                                    check_allocation_handoff(
+                                        baseline,
+                                        &snapshot.host_snapshot,
+                                        owner,
+                                        operation,
+                                        |firmware| {
+                                            legacy_supernic_owns_firmware(
+                                                firmware,
+                                                &ctx.services
+                                                    .site_config
+                                                    .legacy_supernic_firmware_pairs,
+                                            )
+                                        },
+                                    )
+                            {
+                                return Some(reason);
+                            }
+                        }
+                        None
+                    },
                 )
-                .with_txn(txn));
+                .await?;
+            if let Some(reason) = wait_reason {
+                return Ok(StateHandlerOutcome::wait(reason).with_txn(txn));
             }
             Ok(outcome.with_txn(txn))
         }
@@ -545,24 +588,13 @@ pub(super) async fn handle(
                 // Only safe, independently restored failure reaches this phase.
                 // A deleted original owner must still follow normal network and
                 // instance teardown; jumping to cleanup would skip those steps.
-                let mut txn = ctx
+                let txn = ctx
                     .services
                     .db_pool
                     .txn_begin()
                     .await
                     .map_err(StateHandlerError::from_transaction)?;
-                db::machine::prepare_nic_firmware_owner_release(
-                    &mut txn,
-                    &snapshot.host_snapshot.id,
-                    snapshot.host_snapshot.state.version,
-                    &instance_id,
-                )
-                .await?
-                .check_applied()?;
-                return Ok(StateHandlerOutcome::transition(ManagedHostState::Assigned {
-                    instance_state: InstanceState::WaitingForRebootToReady,
-                })
-                .with_txn(txn));
+                return allocation::release(&snapshot.host_snapshot, instance_id, txn).await;
             }
             let reason = match machine_failure_reason {
                 Some(blocker) if !reason.contains(blocker.as_str()) => {
@@ -613,6 +645,11 @@ fn transition(
         && let Some(target) = next.targets.get_mut(target_index)
     {
         target.diagnostic = None;
+        if operation.purpose.is_enrolled_allocation()
+            && matches!(phase, NicFirmwarePhase::UpdatingFirmware { .. })
+        {
+            target.first_handout_pending = true;
+        }
     }
     next.phase = phase;
     next.lockdown = NicFirmwareLockdownProgress::default();
@@ -824,8 +861,62 @@ async fn complete(
     )
     .await?
     .check_applied()?;
-    if !matches!(operation.purpose, NicFirmwarePurpose::Allocation { .. }) {
-        let verified = db::nic_firmware::baseline::update_with_inventory(
+    let verified = if operation.purpose.is_enrolled_allocation() {
+        let id = snapshot.host_snapshot.id;
+        let owner = snapshot
+            .instance
+            .as_ref()
+            .ok_or_else(|| StateHandlerError::MissingData {
+                object_id: id.to_string(),
+                missing: "owner of tenant NIC firmware handoff",
+            })?;
+        // The owner fence above rechecked that the original instance is still live
+        // and locked its immutable firmware input. Yield if SKU replacement holds
+        // its table lock and needs this host before we reload the current inventory.
+        if !db::sku::try_lock_for_machine_snapshot(&mut txn).await? {
+            return initial::wait_for_sku_replacement(txn).await;
+        }
+        // Inventory can change without changing the host revision while the
+        // controller waits to lock the owner or restore lockdown.
+        let host = db::machine::find_one(&mut *txn, &id, Default::default())
+            .await?
+            .ok_or_else(|| StateHandlerError::MissingData {
+                object_id: id.to_string(),
+                missing: "host during tenant NIC firmware handoff",
+            })?;
+        continuation = allocation::continuation(ctx.services.site_config.ewethers_enabled);
+        let handoff = db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+            let handoff = check_allocation_handoff(baseline, &host, owner, operation, |firmware| {
+                legacy_supernic_owns_firmware(
+                    firmware,
+                    &ctx.services.site_config.legacy_supernic_firmware_pairs,
+                )
+            });
+            if matches!(handoff, Ok(()) | Err(HandoffBlocker::UnadmittedWrite(_))) {
+                // Lockdown settled. Keep the provider approvals and every possible
+                // write for release, including when a new card needs a separate write.
+                baseline.restoring = None;
+            }
+            handoff
+        })
+        .await?;
+        match handoff {
+            Ok(()) => true,
+            Err(HandoffBlocker::Inventory(reason)) => {
+                tracing::info!(host_machine_id = %id, %reason, "Requesting tenant NIC inventory before handoff");
+                false
+            }
+            Err(HandoffBlocker::Policy(reason)) => {
+                return Ok(StateHandlerOutcome::wait(reason).with_txn(txn));
+            }
+            Err(HandoffBlocker::UnadmittedWrite(reason)) => {
+                return Ok(transition(operation, NicFirmwarePhase::Failed { reason }).with_txn(txn));
+            }
+        }
+    } else if matches!(operation.purpose, NicFirmwarePurpose::Allocation { .. }) {
+        true
+    } else {
+        db::nic_firmware::baseline::update_with_inventory(
             &mut txn,
             snapshot.host_snapshot.id,
             |baseline, latest| {
@@ -857,16 +948,14 @@ async fn complete(
                 )
             },
         )
-        .await?;
-        if !verified {
-            // The saved collection can be missing or invalidated by fresh inventory
-            // or a later write. Repeat verification and lockdown checks before
-            // completing this firmware operation.
-            let not_before = db::machine::database_now(txn.as_pgconn()).await?;
-            return Ok(
-                transition(operation, NicFirmwarePhase::Reobserving { not_before }).with_txn(txn),
-            );
-        }
+        .await?
+    };
+    if !verified {
+        // A fresh report or later write invalidated the retained verification.
+        let not_before = db::machine::database_now(txn.as_pgconn()).await?;
+        return Ok(
+            transition(operation, NicFirmwarePhase::Reobserving { not_before }).with_txn(txn),
+        );
     }
     Ok(StateHandlerOutcome::transition(continuation).with_txn(txn))
 }

@@ -1220,7 +1220,7 @@ async fn prepare_force_delete_attempt(
             .await?
             .is_empty()
     {
-        if !db::instance::try_lock_force_delete_instance(txn.as_mut(), instance_id).await? {
+        if !db::instance::try_lock_by_id_for_update(txn.as_mut(), instance_id).await? {
             return Ok(ForceDeleteAttempt::Retry(Some(
                 db::machine::ForceDeleteLock::Instance(instance_id),
             )));
@@ -1480,13 +1480,24 @@ async fn prepare_force_delete_attempt(
         let (baseline, first_write) =
             db::nic_firmware::initial::checking_baseline(txn.as_pgconn(), host_machine_id).await?;
         retire_idle_update = baseline.idle_update.is_some();
-        // Keep recovery evidence until the firmware operation has finished.
-        // A host can then be retired even if later platform discovery cannot finish.
-        if let Some(
-            InitialNicFirmwareStage::Requalifying { .. } | InitialNicFirmwareStage::Checked { .. },
-        ) = &baseline.initial_preparation
+        retire_initial_firmware = matches!(
+            baseline.initial_preparation,
+            Some(
+                InitialNicFirmwareStage::Requalifying { .. }
+                    | InitialNicFirmwareStage::Checked { .. },
+            )
+        );
+        let state = host_machine.current_state();
+        // An allocation can run without an initial stage and leave writes owed at release.
+        // Retrying a committed retirement may still see older writes from a combined reservation.
+        let recovery_pending = !baseline.writes.is_empty()
+            || baseline.restoring.is_some()
+            || matches!(state, ManagedHostState::NicFirmwareUpdating { operation }
+                if operation.purpose.is_enrolled_allocation());
+        if retire_initial_firmware
+            || (recovery_pending && !matches!(state, ManagedHostState::ForceDeletion))
         {
-            let firmware_finished = match host_machine.current_state() {
+            let firmware_finished = match state {
                 ManagedHostState::NicFirmwareUpdating { operation } => {
                     matches!(operation.phase, NicFirmwarePhase::Failed { .. })
                 }
@@ -1507,7 +1518,7 @@ async fn prepare_force_delete_attempt(
                     ))
                 && !hardware_command_pending;
             if !can_retire {
-                let recovery = match host_machine.current_state() {
+                let recovery = match state {
                     ManagedHostState::Failed { .. }
                     | ManagedHostState::NicFirmwareUpdating {
                         operation:
@@ -1518,6 +1529,9 @@ async fn prepare_force_delete_attempt(
                     } => {
                         "operator reconciliation is required; inspect the saved NIC firmware operation before retrying deletion"
                     }
+                    ManagedHostState::Assigned { .. } if !baseline.writes.is_empty() => {
+                        "release the instance and wait for NIC firmware restoration before retrying deletion"
+                    }
                     _ => "wait for the NIC firmware update and post-flash checks to finish",
                 };
                 return Err(CarbideError::FailedPrecondition(format!(
@@ -1527,7 +1541,6 @@ async fn prepare_force_delete_attempt(
                 ))
                 .into());
             }
-            retire_initial_firmware = true;
         }
     }
 

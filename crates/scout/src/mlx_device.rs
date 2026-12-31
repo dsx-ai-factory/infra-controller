@@ -81,19 +81,25 @@ async fn create_device_report_request(
     .await
 }
 
-/// Retry inventory from startup or a missing firmware receipt while firmware
-/// owns the hardware. A confirmed empty scan finishes locally; a complete
-/// populated scan finishes when Core accepts it. Partial rows can update S-VPC
-/// while complete inventory stays pending.
+/// Only startup announces S-VPC interfaces. A missing receipt requests fresh
+/// physical inventory without registering the NICs discovered by that scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PendingDeviceReport {
+    Startup(MachineId),
+    Firmware,
+}
+
+/// Retry a deferred startup or firmware scan on the ordinary Scout poll.
 pub(super) async fn publish_device_report_if_pending(
     config: &Options,
-    machine_id: MachineId,
-    pending: &mut bool,
+    pending: &mut Option<PendingDeviceReport>,
     instrumentation: &Instrumentation,
 ) {
     publish_pending_device_report(
         pending,
-        create_device_report_request(Some(machine_id), discovery::RunningVersionBudget::Startup),
+        |report_id| {
+            create_device_report_request(report_id, discovery::RunningVersionBudget::Startup)
+        },
         |request| async {
             publish_mlx_device_report(config, request)
                 .await
@@ -111,10 +117,10 @@ pub(super) async fn publish_device_report_if_pending(
 pub(super) async fn publish_requested_device_report(
     config: &Options,
     machine_id: Option<MachineId>,
-    startup_pending: &mut bool,
+    pending: &mut Option<PendingDeviceReport>,
 ) -> CarbideClientResult<()> {
     publish_requested_report(
-        startup_pending,
+        pending,
         create_device_report_request(machine_id, discovery::RunningVersionBudget::Requested),
         |request| publish_mlx_device_report(config, request),
     )
@@ -125,7 +131,7 @@ pub(super) async fn publish_requested_device_report(
 /// run again on a later poll. Query and publication failures return errors,
 /// which the action's result records.
 async fn publish_requested_report<PublishFuture>(
-    startup_pending: &mut bool,
+    pending: &mut Option<PendingDeviceReport>,
     query: impl std::future::Future<Output = Result<Option<PublishMlxDeviceReportRequest>, String>>,
     publish: impl FnOnce(PublishMlxDeviceReportRequest) -> PublishFuture,
 ) -> CarbideClientResult<()>
@@ -139,33 +145,37 @@ where
     else {
         return Ok(());
     };
-    let includes_startup_report = !request.is_partial
-        && request
-            .report
-            .as_ref()
-            .is_some_and(|report| report.machine_id.is_some());
+    // A complete inventory-only scan can satisfy a receipt refresh. Startup
+    // still needs an announcement with the embedded machine ID.
+    let satisfies_pending = !request.is_partial
+        && request.report.as_ref().is_some_and(|report| {
+            report.machine_id.is_some() || *pending == Some(PendingDeviceReport::Firmware)
+        });
     publish(request).await?;
-    // Startup still owes its per-card announcement after an inventory-only scan.
-    if includes_startup_report {
-        *startup_pending = false;
+    if satisfies_pending {
+        *pending = None;
     }
     Ok(())
 }
 
 /// Keep the publication pending on both hardware deferral and transport errors.
 /// After a complete report is acknowledged, neither the query nor publisher runs again.
-async fn publish_pending_device_report<PublishFuture>(
-    pending: &mut bool,
-    query: impl std::future::Future<Output = Result<Option<PublishMlxDeviceReportRequest>, String>>,
+async fn publish_pending_device_report<QueryFuture, PublishFuture>(
+    pending: &mut Option<PendingDeviceReport>,
+    query: impl FnOnce(Option<MachineId>) -> QueryFuture,
     publish: impl FnOnce(PublishMlxDeviceReportRequest) -> PublishFuture,
     instrumentation: &Instrumentation,
 ) where
+    QueryFuture:
+        std::future::Future<Output = Result<Option<PublishMlxDeviceReportRequest>, String>>,
     PublishFuture: std::future::Future<Output = Result<PublishMlxDeviceReportResponse, String>>,
 {
-    if !*pending {
-        return;
-    }
-    let request = match query.await {
+    let report_id = match *pending {
+        Some(PendingDeviceReport::Startup(id)) => Some(id),
+        Some(PendingDeviceReport::Firmware) => None,
+        None => return,
+    };
+    let request = match query(report_id).await {
         Ok(Some(request)) => request,
         Ok(None) => return,
         Err(error) => {
@@ -173,22 +183,23 @@ async fn publish_pending_device_report<PublishFuture>(
             return;
         }
     };
-    // Empty inventory is only useful during firmware collection or missing-target
-    // recovery. An empty startup scan has nothing to announce.
+    // Startup and a missing receipt both trigger unsolicited scans. Neither
+    // establishes that Core can accept an empty replacement. An explicit
+    // inventory request publishes an empty collection through the requested path.
     if !request.is_partial
         && request
             .report
             .as_ref()
             .is_some_and(|report| report.devices.is_empty())
     {
-        *pending = false;
+        *pending = None;
         return;
     }
     let is_partial = request.is_partial;
     match publish(request).await {
         Ok(response) => {
             if !is_partial {
-                *pending = false;
+                *pending = None;
             }
             tracing::info!(?response, "received PublishMlxDeviceReportResponse");
         }
@@ -3033,7 +3044,7 @@ mod tests {
                 ))
                 .await;
             assert!(
-                !refresh_inventory,
+                refresh_inventory.is_none(),
                 "{}: request errors do not request inventory",
                 case.name
             );
@@ -3470,36 +3481,40 @@ mod tests {
         let machine_id = "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
             .parse()
             .unwrap();
-        let mut pending = true;
+        let mut pending = Some(PendingDeviceReport::Startup(machine_id));
 
         // Restarting Scout while a helper owns the host must leave this report
         // pending without probing hardware or submitting an empty replacement.
         publish_pending_device_report(
             &mut pending,
-            create_device_report_request_with_query(Some(machine_id), &config, async {
-                panic!("inventory must defer while firmware owns hardware")
-            }),
+            |report_id| {
+                create_device_report_request_with_query(report_id, &config, async {
+                    panic!("inventory must defer while firmware owns hardware")
+                })
+            },
             |_| async { panic!("a deferred inventory must not be published") },
             metrics.instrumentation(),
         )
         .await;
-        assert!(pending);
+        assert!(pending.is_some());
 
         std::fs::remove_file(claim).unwrap();
         let mut queries = 0;
         publish_pending_device_report(
             &mut pending,
-            create_device_report_request_with_query(Some(machine_id), &config, async {
-                queries += 1;
-                Err(discovery::DeviceDiscoveryError::InvalidReport(
-                    "fixture inventory query failed".to_string(),
-                ))
-            }),
+            |report_id| {
+                create_device_report_request_with_query(report_id, &config, async {
+                    queries += 1;
+                    Err(discovery::DeviceDiscoveryError::InvalidReport(
+                        "fixture inventory query failed".to_string(),
+                    ))
+                })
+            },
             |_| async { panic!("a failed inventory query must not publish a report") },
             metrics.instrumentation(),
         )
         .await;
-        assert!(pending);
+        assert!(pending.is_some());
         assert_eq!(queries, 1);
         assert_eq!(
             metrics.counter_delta(
@@ -3544,10 +3559,12 @@ mod tests {
             });
             publish_pending_device_report(
                 &mut pending,
-                create_device_report_request_with_query(Some(machine_id), &config, async {
-                    queries += 1;
-                    Ok(inventory.clone())
-                }),
+                |report_id| {
+                    create_device_report_request_with_query(report_id, &config, async {
+                        queries += 1;
+                        Ok(inventory.clone())
+                    })
+                },
                 |request| {
                     requests.push(request);
                     std::future::ready(publish_result)
@@ -3555,7 +3572,7 @@ mod tests {
                 metrics.instrumentation(),
             )
             .await;
-            assert_eq!(pending, expected_pending);
+            assert_eq!(pending.is_some(), expected_pending);
         }
         assert_eq!(queries, 3);
         assert_eq!(requests, expected_requests);
@@ -3564,12 +3581,12 @@ mod tests {
         // not repeated and no further inventory query is started.
         publish_pending_device_report(
             &mut pending,
-            async { panic!("an already published inventory must not be queried again") },
+            |_| async { panic!("an already published inventory must not be queried again") },
             |_| async { panic!("an already published inventory must not be republished") },
             metrics.instrumentation(),
         )
         .await;
-        assert!(!pending);
+        assert!(pending.is_none());
         assert_eq!(requests.len(), 2);
     }
 
@@ -3600,7 +3617,7 @@ mod tests {
             // the query recovers and Core accepts the complete report.
             ("idle snapshot", true, None),
         ] {
-            let mut pending = true;
+            let mut pending = Some(PendingDeviceReport::Startup(machine_id));
             for is_partial in [true, false] {
                 inventory.timestamp = chrono::Utc::now();
                 let before_query = chrono::Utc::now();
@@ -3650,7 +3667,7 @@ mod tests {
                 } else {
                     publish_pending_device_report(
                         &mut pending,
-                        std::future::ready(Ok(Some(request))),
+                        |_| std::future::ready(Ok(Some(request))),
                         |request| {
                             published = Some(request);
                             std::future::ready(Ok(PublishMlxDeviceReportResponse::default()))
@@ -3660,7 +3677,11 @@ mod tests {
                     .await;
                 }
                 assert_eq!(published, Some(expected), "{scenario}");
-                assert_eq!(pending, is_partial || reported_id.is_none(), "{scenario}");
+                assert_eq!(
+                    pending.is_some(),
+                    is_partial || reported_id.is_none(),
+                    "{scenario}"
+                );
             }
         }
     }
@@ -3669,25 +3690,24 @@ mod tests {
     /// unsolicited empty report. Core can still request that inventory later.
     #[tokio::test]
     async fn startup_inventory_with_no_cards_skips_publication() {
-        let mut pending = true;
+        let machine_id = "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
+            .parse()
+            .unwrap();
+        let mut pending = Some(PendingDeviceReport::Startup(machine_id));
         let mut report = MlxDeviceReport::new();
-        report.machine_id = Some(
-            "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
-                .parse()
-                .unwrap(),
-        );
+        report.machine_id = Some(machine_id);
         let request = PublishMlxDeviceReportRequest {
             is_partial: false,
             report: Some(report.into()),
         };
         publish_pending_device_report(
             &mut pending,
-            std::future::ready(Ok(Some(request.clone()))),
+            |_| std::future::ready(Ok(Some(request.clone()))),
             |_| async { panic!("empty startup inventory must not be published") },
             MetricsCapture::owned().instrumentation(),
         )
         .await;
-        assert!(!pending);
+        assert!(pending.is_none());
 
         // Finishing startup must not suppress an explicit request from Core.
         let mut published = None;
@@ -3702,7 +3722,7 @@ mod tests {
         .await
         .expect("a requested inventory must still publish after startup finishes");
         assert_eq!(published, Some(request));
-        assert!(!pending);
+        assert!(pending.is_none());
     }
 
     /// A requested inventory publishes when the query yields a report. Busy
@@ -3763,7 +3783,9 @@ mod tests {
         ] {
             let mut published = None;
 
-            let mut startup_pending = true;
+            let mut startup_pending = Some(PendingDeviceReport::Startup(
+                request.report.as_ref().unwrap().machine_id.unwrap(),
+            ));
             let result = publish_requested_report(
                 &mut startup_pending,
                 std::future::ready(case.query),
@@ -3779,7 +3801,7 @@ mod tests {
             .await;
 
             assert_eq!(
-                startup_pending,
+                startup_pending.is_some(),
                 !(case.publishes && case.expect.is_ok()),
                 "{}",
                 case.scenario
@@ -3788,7 +3810,7 @@ mod tests {
                 // The next service poll must not collect or publish startup inventory again.
                 publish_pending_device_report(
                     &mut startup_pending,
-                    async { panic!("requested inventory already cleared startup") },
+                    |_| async { panic!("requested inventory already cleared startup") },
                     |_| async { panic!("requested inventory already published") },
                     MetricsCapture::owned().instrumentation(),
                 )
@@ -3829,7 +3851,7 @@ mod tests {
                 .await
                 .expect("a later Core acknowledgement must finish the requested report");
                 assert_eq!(retried, Some(request.clone()));
-                assert!(!startup_pending);
+                assert!(startup_pending.is_none());
             }
         }
     }
@@ -4202,7 +4224,7 @@ mod tests {
                     ))
                     .await;
                 assert!(
-                    !refresh_inventory,
+                    refresh_inventory.is_none(),
                     "{}: legacy receipts do not request inventory",
                     case.name
                 );

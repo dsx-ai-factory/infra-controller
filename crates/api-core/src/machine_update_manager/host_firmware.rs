@@ -27,7 +27,9 @@ use carbide_uuid::machine::HostMachineId;
 use db::work_lock_manager::WorkLock;
 use db::{self, desired_firmware, host_firmware_config};
 use model::machine::ManagedHostStateSnapshot;
-use model::machine_update_module::HOST_FW_UPDATE_HEALTH_REPORT_SOURCE;
+use model::machine_update_module::{
+    AUTOMATIC_HOST_REPROVISION_INITIATOR, HOST_FW_UPDATE_HEALTH_REPORT_SOURCE,
+};
 use opentelemetry::metrics::Meter;
 use sqlx::PgConnection;
 use tokio::sync::Mutex;
@@ -143,7 +145,7 @@ impl MachineUpdateModule for HostFirmwareUpdate {
             // batch read. Recheck both on the host row before queuing firmware.
             if !db::host_machine_update::try_trigger_host_reprovisioning_request(
                 &mut txn,
-                "Automated",
+                AUTOMATIC_HOST_REPROVISION_INITIATOR,
                 &machine_update.id,
             )
             .await?

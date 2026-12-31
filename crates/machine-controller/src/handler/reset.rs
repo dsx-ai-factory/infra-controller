@@ -281,6 +281,14 @@ async fn start_host_reingestion(
 
     // A surviving failure record would re-park the host via `get_failed_state`.
     db::machine::clear_failure_details(host_id, &mut txn).await?;
+    // Reset bypasses ordinary instance release. Recover outstanding writes even
+    // if the instance was deleted before a controller restart or updates were disabled.
+    db::nic_firmware::baseline::update(&mut txn, *host_id, |baseline| {
+        if !baseline.writes.is_empty() {
+            super::nic_firmware::initial::enroll_release_writes(baseline);
+        }
+    })
+    .await?;
     db::machine_topology::set_topology_update_needed(&mut txn, host_id, true).await?;
 
     for dpu in &state.dpu_snapshots {

@@ -59,6 +59,7 @@ pub fn target() -> NicFirmwareTarget {
         },
         original_lockdown: NicFirmwareLockdownPolicy::Unlocked,
         supervisor_instance_id: None,
+        first_handout_pending: false,
         receipt: None,
         diagnostic: None,
         delivery_error_code: None,

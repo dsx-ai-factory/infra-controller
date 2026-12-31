@@ -21,6 +21,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::LazyLock;
 
 use carbide_uuid::domain::DomainId;
+use carbide_uuid::instance::InstanceId;
 use carbide_uuid::machine::{
     AsMachineId, DpuMachineId, HostMachineId, InvalidMachineType, MachineId, MachineIdSubtypeTrait,
     MachineInterfaceId, PredictedHostMachineId, StableHostMachineId,
@@ -526,8 +527,7 @@ impl ManagedHostStateSnapshot {
 
     /// Returns `true` if the instance boots from its DHCP option set in the current state.
     pub fn instance_uses_tenant_dhcp_options(&self) -> bool {
-        // Reprovisioning runs on the tenant network and boots NICo's discovery image, so those
-        // states keep NICo's values.
+        // NIC firmware preparation and reprovisioning need NICo's boot options for Scout.
         self.instance.as_ref().is_some_and(|instance| {
             instance.deleted.is_none()
                 && matches!(
@@ -538,7 +538,8 @@ impl ManagedHostStateSnapshot {
             &self.managed_state,
             ManagedHostState::Assigned { instance_state } if !matches!(
                 instance_state,
-                InstanceState::HostPlatformConfiguration { .. }
+                InstanceState::CheckingNicFirmware { .. }
+                    | InstanceState::HostPlatformConfiguration { .. }
                     | InstanceState::WaitingForDpusToUp
                     | InstanceState::BootingWithDiscoveryImage { .. }
                     | InstanceState::DPUReprovision { .. }
@@ -2164,6 +2165,44 @@ impl std::fmt::Display for ValidationState {
 pub const MAX_FIRMWARE_UPGRADE_RETRIES: u32 = 5;
 
 impl ManagedHostState {
+    /// Whether an enrolled allocation still needs to enter NIC firmware preparation.
+    /// A failed pre-assignment SPDM check resumes at `StartAssignmentCycle`.
+    pub fn precedes_tenant_nic_firmware_check(&self) -> bool {
+        matches!(
+            self,
+            Self::Ready
+                | Self::PreAssignedMeasuring { .. }
+                | Self::StartAssignmentCycle
+                | Self::Failed {
+                    details: FailureDetails {
+                        cause: FailureCause::SpdmAttestationFailed { .. },
+                        source: FailureSource::StateMachineArea(StateMachineArea::MainFlow),
+                        ..
+                    },
+                    ..
+                }
+        )
+    }
+
+    /// Whether this live allocation is still waiting for its pre-handoff NIC firmware check.
+    /// `Ready` includes the interval between the allocation commit and controller pickup.
+    ///
+    /// # Arguments
+    /// * `instance` - Allocation whose request and identity are compared with the host state.
+    pub fn awaiting_tenant_nic_firmware(&self, instance: &InstanceSnapshot) -> bool {
+        instance.deleted.is_none()
+            && instance
+                .nic_firmware_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.check_before_handoff)
+            && match self {
+                Self::Assigned {
+                    instance_state: InstanceState::CheckingNicFirmware { instance_id, .. },
+                } => *instance_id == instance.id,
+                _ => self.precedes_tenant_nic_firmware_check(),
+            }
+    }
+
     /// Whether any DPU is waiting for DPF provisioning or handling its requested reboot.
     /// Site Explorer must stay paused until every DPU leaves these states.
     pub fn suppresses_exploration_for_dpf(&self) -> bool {
@@ -3021,6 +3060,13 @@ pub struct RetryInfo {
 #[serde(tag = "state", rename_all = "lowercase")]
 pub enum InstanceState {
     Init, // Instance is created but not picked by state machine yet.
+    /// Check the allocated host's NIC firmware before tenant provisioning continues.
+    CheckingNicFirmware {
+        /// Instance that owns this preparation and its eventual firmware operation.
+        instance_id: InstanceId,
+        /// Pending inventory, selected targets and lockdown observations for this check.
+        preparation: nic_firmware::initial::NicFirmwarePreparation,
+    },
     // In case of vpc_prefix based interface config, state machine should wait until network
     // segment reaches to Ready state.
     WaitingForNetworkSegmentToBeReady,
@@ -3308,7 +3354,11 @@ impl Display for MachineState {
 
 impl Display for InstanceState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self, f)
+        match self {
+            // Keep the public state label stable across inventory and lockdown observations.
+            Self::CheckingNicFirmware { .. } => f.write_str("CheckingNicFirmware"),
+            _ => std::fmt::Debug::fmt(self, f),
+        }
     }
 }
 
@@ -3786,10 +3836,22 @@ pub fn state_sla(
         return StateSla::no_sla();
     }
 
-    let time_in_state = chrono::Utc::now()
-        .signed_duration_since(state_version.timestamp())
-        .to_std()
-        .unwrap_or(std::time::Duration::from_secs(60 * 60 * 24));
+    // Inventory and lockdown observations advance the state version during a single check.
+    let time_in_state = match state {
+        ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { preparation },
+        }
+        | ManagedHostState::Assigned {
+            instance_state: InstanceState::CheckingNicFirmware { preparation, .. },
+        } => Utc::now()
+            .signed_duration_since(preparation.requested_at)
+            .to_std()
+            .unwrap_or_default(),
+        _ => Utc::now()
+            .signed_duration_since(state_version.timestamp())
+            .to_std()
+            .unwrap_or(std::time::Duration::from_secs(60 * 60 * 24)),
+    };
 
     match state {
         ManagedHostState::ConfigureAstra { .. } => {
@@ -3831,14 +3893,6 @@ pub fn state_sla(
         }
         ManagedHostState::HostInit { machine_state } => match machine_state {
             MachineState::Init => StateSla::no_sla(),
-            MachineState::CheckingNicFirmware { preparation } => {
-                // A new inventory report or wait diagnostic still belongs to the original check.
-                let age = Utc::now()
-                    .signed_duration_since(preparation.requested_at)
-                    .to_std()
-                    .unwrap_or_default();
-                StateSla::with_sla(slas::HOST_INIT, age)
-            }
             _ => StateSla::with_sla(slas::HOST_INIT, time_in_state),
         },
         ManagedHostState::Ready => StateSla::no_sla(),
@@ -6824,13 +6878,30 @@ mod tests {
         assert_eq!(sla.sla, Some(slas::HOST_INIT));
         assert!(sla.time_in_state_above_sla);
 
-        // A newly requested check is not overdue merely because it uses this state.
         let ManagedHostState::HostInit {
             machine_state: MachineState::CheckingNicFirmware { preparation },
         } = &mut state
         else {
             panic!("decoded initial firmware check");
         };
+        // The same observations during tenant assignment must preserve the original SLA age.
+        let assigned = ManagedHostState::Assigned {
+            instance_state: InstanceState::CheckingNicFirmware {
+                instance_id: InstanceId::nil(),
+                preparation: preparation.clone(),
+            },
+        };
+        let assigned_sla = state_sla(
+            &crate::test_support::machine_snapshot::host_machine_id().into(),
+            &assigned,
+            &ConfigVersion::initial(),
+            &health_report_with_alerts(vec![]),
+            &slas::MachineSlaConfig::default(),
+        );
+        assert_eq!(assigned_sla.sla, Some(slas::ASSIGNED));
+        assert!(assigned_sla.time_in_state_above_sla);
+
+        // A newly requested check starts within its SLA.
         preparation.requested_at = chrono::Utc::now();
         let fresh = state_sla(
             &crate::test_support::machine_snapshot::host_machine_id().into(),

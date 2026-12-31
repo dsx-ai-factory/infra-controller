@@ -111,6 +111,7 @@ pub async fn capture(
             (
                 row.id,
                 InstanceNicFirmwareSnapshot {
+                    check_before_handoff: false,
                     tenant_organization_id: row.tenant_organization_id,
                     tenant: row.tenant.map(|tenant| tenant.0),
                     machine_config_version: row.machine_config_version,
