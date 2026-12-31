@@ -16,7 +16,7 @@ Ensure you have the following prerequisites met before ingesting machines:
 1. For the remaining REST parity gaps, you have `nico-admin-cli` and direct access to the NICo site. See the next section for details.
 1. The NICo API service is running at IP address `NICo_API_EXTERNAL`. It is recommended that you add this IP address to your trusted list.
 1. DHCP requests from all managed host IPMI networks have been forwarded to the NICo service running at IP address `NICo_DHCP_EXTERNAL`.
-1. Complete the [DHCP Cutover Checklist](ip-and-network-configuration.md#dhcp-cutover-checklist). Configure reservations for each DPU BMC or DPU OS interface that uses a Fixed allocation policy. Dynamic and Retained policies allocate addresses through DHCP without a predefined reservation only on segments with `allocation_strategy = "dynamic"`. On segments with `allocation_strategy = "reserved"`, [reserve an address for each requested family](expected-machine-interfaces.md#allow-only-reserved-addresses) before the interface requests a lease in that family.
+1. Complete the [DHCP Cutover Checklist](ip-and-network-configuration.md#dhcp-cutover-checklist). Configure reservations for each DPU BMC or DPU OS interface that uses Fixed allocation. Dynamic, Retained, and Preserved can learn a new address only on a segment with `allocation_strategy = "dynamic"`. A segment with `allocation_strategy = "reserved"` requires an [existing reservation for the requested address family](expected-machine-interfaces.md#allow-only-reserved-addresses). A parked address meets this requirement when the MAC still selects Preserved and the address fits the selected segment and any segment-type guard.
 1. Configure the [Site-wide Credentials](../getting-started/quick-start.md#set-site-wide-credentials) before starting discovery.
 1. You have the following information for all hosts that need to be ingested:
 
@@ -355,26 +355,16 @@ per-host fields and compatibility controls. It reads a snake_case
 - **`default_pause_ingestion_and_poweron`** (bool): Pause ingestion and power-on for this host.
 - **`sku_id`** (string, optional): SKU ID that NICo assigns to the host when it creates the machine. Refer to
   [Assign a SKU through the expected machine](sku-validation.md#assign-a-sku-through-the-expected-machine).
-- **`interfaces`** (array): Configure Host, DPU OS, DPU BMC, and Host BMC
-  interface roles and their Dynamic, Fixed, or Retained IP allocation policies.
-  See [Configure Expected Machine Interfaces](expected-machine-interfaces.md).
+- **`interfaces`** (array): Configure Host, DPU OS, DPU BMC, and Host BMC interfaces. Their allocation policies are Dynamic, Fixed, Retained, and Preserved. To keep a DHCP address for the same MAC after interface deletion, refer to [Preserve a DHCP Address](expected-machine-interfaces.md#preserve-a-dhcp-address).
 - **`bmc_ip_address`** (string, optional): Compatibility top-level Host BMC
   address. With the top-level `Auto` policy, its presence infers Fixed
   allocation. NICo rejects an unspecified, multicast, or IPv4
   limited-broadcast address, including the IPv4-mapped IPv6 form of each.
-- **`bmc_ip_allocation`** (`"Unspecified"` | `"Auto"` | `"Dynamic"` |
-  `"Fixed"` | `"Retained"`, default `"Auto"`): Compatibility Host BMC policy
-  in the whole-table JSON consumed by `em replace-all`. For the top-level
-  compatibility form, `Auto` resolves to `Fixed` when `bmc_ip_address` is
-  present and `Retained` otherwise; `Unspecified` resets to `Auto`. For precedence
-  when both forms are present, refer to [Configure Host BMC Allocation](expected-machine-interfaces.md#configure-host-bmc-allocation).
-  `Dynamic` and `Retained` cannot be combined with
-  `bmc_ip_address`; use `Fixed` or `Auto` with an address. The
-  corresponding `em add` and `em patch` flag values are lowercase. See
-  [Host BMC compatibility fields](ip-and-network-configuration.md#host-bmc-compatibility-fields)
-  for field interactions and the supported shared HostInband topology.
+- **`bmc_ip_allocation`** (optional): Set the Host BMC policy in the manifest. Accepted names are `"Unspecified"`, `"Auto"`, `"Dynamic"`, `"Fixed"`, `"Retained"`, and `"Preserved"`. When you configure a new machine using only top-level BMC fields, the default is `"Auto"`: it selects Fixed if you supply `bmc_ip_address` and Retained otherwise. `"Unspecified"` resets the policy to Auto. Do not supply `bmc_ip_address` with Dynamic, Retained, or Preserved. The corresponding `em add` and `em patch` flag values are lowercase. For precedence and examples, refer to [Configure Host BMC Allocation](expected-machine-interfaces.md#configure-host-bmc-allocation).
 - **`host_lifecycle_profile.disable_lockdown`** (bool, default `false`): When `true`, the state machine does not lock down the host during lifecycle management, which suits automation workflows that keep lockdown disabled.
-- **`host_lifecycle_profile.retain_hbn_config_on_boot`** (bool, default `false`): When `true`, designates the machine to retain its HBN config on boot. A designated machine must declare a `dpu_bmc` and a `dpu_os` interface, and must use a `Fixed` or `Retained` `ip_allocation` on the host BMC and on both DPU interfaces; the API rejects the designation otherwise. Declaring the DPU interfaces is required because an undeclared one gets a DHCP address. A machine whose `dpu_policy` attaches no DPU declares neither. Host data interfaces are not restricted. This allows the machine to boot while NICO's DHCP and gRPC services are unavailable.
+- **`host_lifecycle_profile.retain_hbn_config_on_boot`** (bool, default `false`): Set to `true` to designate the machine for offline boot. On `em patch`, `--retain-hbn-config-on-boot false` removes the designation. Omitting the flag preserves it. Configure Host-Based Networking (HBN) persistence separately. The host BMC and each declared DPU management interface must use Fixed, Retained, or Preserved. Declare both `dpu_bmc` and `dpu_os` unless this machine explicitly sets `dpu_policy` to `"ignore"`. Inheriting the site setting does not waive this requirement. Preserved DPU management entries require MAC addresses. The designation does not restrict host data interfaces.
+
+Before an offline boot, use `machine-interfaces show-addresses` to check each management interface. The `Type` must be `static` for each address the machine needs during offline boot. Check IPv4 and IPv6 separately if it uses both. The designation validates inventory, not live addresses. DHCP needs a MAC to match a learned policy, and changing the policy does not convert an existing `dhcp` address, even on renewal. For an interface that still shows `dhcp`, refer to [Address Allocation Lifetime](expected-machine-interfaces.md#address-allocation-lifetime).
 
 The previous `host_nics` manifest key and `--host_nics` CLI option remain
 aliases for `interfaces` and `--interfaces`. Existing manifests do not need

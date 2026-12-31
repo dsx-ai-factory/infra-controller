@@ -11,11 +11,9 @@ After decommissioning begins, the hardware performs a series of cleanup steps
 and reaches the terminal state `Decommissioning/Decommissioned`. NICo then
 performs no further decommissioning actions.
 
-NICo suppresses discovery and responses from its own DHCP service for the
-device's associated interfaces until you remove the suppressions with force-delete.
-Endpoints can remain reachable if they use static IP addresses or receive an
-address from an external DHCP server. Complete any required network changes or
-physical hardware removal before force-deleting the device records.
+NICo suppresses Site Explorer discovery for the device's BMC. For a managed host, NICo suppresses DHCP for host and DPU BMC MACs and for non-BMC Underlay interfaces on the host and its DPUs. It does not suppress DHCP for a HostInband data port solely because it belongs to that host. For a switch, DHCP suppression covers the NVOS and BMC MACs; for a power shelf, it covers the BMC MAC.
+
+Suppression does not free an attached address or prevent an endpoint from using a static IP or an external DHCP server. Complete any required network changes or physical hardware removal before force-deleting the device records.
 
 After cleaning up, use [force-delete](#force-delete-after-decommissioning) to remove a decommissioned device and its records from NICo.
 
@@ -47,13 +45,7 @@ wait to complete:
 - Every interface for that MAC has a current `static` allocation.
 - No current address on those interfaces falls within any configured network prefix.
 
-External fixed addresses normally use the `static-assignments` network segment,
-but the wait checks address containment rather than segment membership. Managed
-fixed or retained addresses, missing interfaces, and interfaces without a current
-static allocation still require acknowledgement. An interface with an external
-address in one address family and a managed address in the other also requires
-acknowledgement. If acknowledgement is required and no DHCP request reaches the
-NICo API, the controller remains in its DHCP wait state.
+External fixed addresses normally use the `static-assignments` network segment, but the wait checks the addresses against configured prefixes, not the segment name or allocation policy. Even one address in a configured prefix requires acknowledgement, including a Preserved address or a managed address in the other family. If acknowledgement is required and no DHCP request reaches the NICo API, the controller remains in its DHCP wait state.
 
 Verify that the endpoint sends DHCP requests to NICo's DHCP service and that
 the service can reach the NICo API. Restore connectivity where either path
@@ -95,9 +87,7 @@ Before force-deleting a managed host, complete the
 [post-decommissioning verification](hosts.md#after-decommissioning),
 including any required sanitization and hardware checks.
 
-Use these commands when you are removing decommissioned hardware from a
-site. They remove records associated with the device:
-interfaces, suppressions, and retained boot entries where those exist.
+The commands below remove the decommissioned device and its interface records. They also remove the decommissioning suppressions so that NICo can respond to the device again.
 
 Switch and power-shelf force deletion also removes the explored endpoints for
 all addresses on their associated BMC interfaces, including IPv4 and IPv6.
@@ -106,7 +96,7 @@ fresh exploration instead of reusing a completed exploration record. Endpoints
 matching an expected power shelf skip pre-ingestion because power shelves use
 manual setup.
 
-Host:
+**Host:** For re-ingestion at the same site, run the command as shown. It removes the interfaces but keeps any Preserved addresses reserved for their MACs. If the host is leaving permanently and you want to free **all** Preserved addresses attached to the interfaces being deleted, add `--release-preserved-addresses`. To free only selected addresses, leave that flag out, then [inspect and release the parked addresses](../provisioning/expected-machine-interfaces.md#preserve-a-dhcp-address) by MAC and IP after deletion.
 
 ```bash
 nico-admin-cli -a <api-url> machine force-delete \
@@ -135,5 +125,4 @@ nico-admin-cli -a <api-url> power-shelf force-delete \
   --delete-bmc-suppressions
 ```
 
-**Expected result**: Control-plane records for that device are removed. If the
-hardware is still present, Site Explorer can ingest it from the reset state.
+**Expected result:** NICo removes the device record. Parked addresses remain reserved until restored, superseded, or explicitly released. If the hardware is still present, discovery can resume; power shelves still require manual setup.

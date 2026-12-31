@@ -108,7 +108,9 @@ During DPU matching, every nonempty serial in `fallbackDPUSerialNumbers` must be
 
 `hostLifecycleProfile` is also JSON-only. Set `disableLockdown` to `true` only when the host must remain unlocked during lifecycle management. When the profile is omitted or `disableLockdown` is `false`, NICo applies UEFI lockdown during `HostInit`.
 
-Set `retainHbnConfigOnBoot` to `true` to designate the machine to retain its HBN config on boot. This requires the machine to declare a DpuBmc and a DpuOs interface, and enforces a Fixed or Retained IpAllocation configuration for its HostBmc and both DPU management addresses. Declaring the DPU interfaces is required because an undeclared one gets a DHCP address. A machine whose dpuPolicy attaches no DPU declares neither. This allows the machine to boot while NICO's DHCP and gRPC services are unavailable.
+Set `hostLifecycleProfile.retainHbnConfigOnBoot` to `true` to designate the machine for offline boot. Setting it to `false` removes the designation. An omitted or null value preserves the designation on PATCH and leaves the machine undesignated on create or full replacement. Configure Host-Based Networking (HBN) persistence separately. The host BMC and each declared DPU management interface must use `Fixed`, `Retained`, or `Preserved`. Declare both `DpuBmc` and `DpuOs` unless this machine explicitly sets `dpuPolicy` to `"Ignore"`. Inheriting a site-wide `Ignore` does not waive this requirement. Each `Preserved` DPU management entry requires a MAC.
+
+The designation checks inventory, not live addresses. Before an offline boot, check that each management address the machine needs reads back as `static`. Check IPv4 and IPv6 separately if it uses both. DHCP cannot match a name-only DPU declaration, and an active `dhcp` lease does not become `static` on renewal. For inspection and address changes, refer to [Address Allocation Lifetime](expected-machine-interfaces.md#address-allocation-lifetime).
 
 `retainBmcCredentials` set to `true` makes Site Explorer keep the factory-default
 BMC credentials instead of rotating them to the site-wide credential. On create
@@ -126,6 +128,18 @@ credentials, which leaves the BMC on its factory-default password. If NICo
 rotated the password before the value changed to `true`, NICo still holds the
 rotated password after the reset, so Site Explorer can no longer log in to the
 BMC and waits for an operator.
+
+#### Preserve the Host BMC Address
+
+Before setting the host BMC policy to Preserved, check the [Core and CLI requirements](expected-machine-interfaces.md#ip-allocation-policies). On create or full replacement, set the top-level `bmcIpAllocation` to `"Preserved"` and omit `bmcIpAddress` to keep the BMC's DHCP address across interface deletion. No `HostBmc` entry is required. Changing the policy does not convert an existing lease.
+
+Use `nico-admin-cli` to list or release parked addresses. REST exposes the allocation policy but has no endpoint for either operation. For commands and supported interfaces, refer to [Preserve a DHCP Address](expected-machine-interfaces.md#preserve-a-dhcp-address).
+
+For PATCH, omit the top-level `bmcIpAllocation` field. REST rejects it even if you send `null`. Set `ipAllocation` to `"Preserved"` on the `HostBmc` entry in `interfaces` and omit its `fixedIp`. If you need to add the entry, set its `role` to `"HostBmc"` and its `identifier.macAddress` to the machine's `bmcMacAddress`. Include every physical interface and its settings that you want to keep. If the BMC has a configured address, also send `bmcIpAddress: ""` to clear it.
+
+The PATCH response can still show the previous top-level policy. Before you export or reuse this inventory, wait for the site inventory to synchronize and confirm that a GET returns `bmcIpAllocation: "Preserved"`.
+
+If an existing `Host` entry uses the BMC MAC, do not add a `HostBmc` entry with PATCH. Core rejects two physical roles for that MAC. To keep the existing `Host` entry, change only the BMC policy with the [Core admin CLI](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/expected-machine/expected-machine-patch.md) or send a complete Expected Machine inventory replacement for the same site through REST. For REST, leave the `Host` entry unchanged and set the top-level `bmcIpAllocation`, not the `Host` entry's `ipAllocation`. You cannot create that shared-MAC `Host` entry on a new site.
 
 #### DPU Policy
 
