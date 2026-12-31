@@ -67,7 +67,6 @@ func (handler CreateMachineValidationTestHandler) Handle(c echo.Context) error {
 	if dbUser == nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
-	siteID := c.Param("siteID")
 
 	// Validate org
 	ok, err := auth.ValidateOrgMembership(dbUser, org)
@@ -100,6 +99,11 @@ func (handler CreateMachineValidationTestHandler) Handle(c echo.Context) error {
 	if verr != nil {
 		logger.Warn().Err(verr).Msg("error validating MachineValidationTest creation request data")
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating MachineValidationTest creation request data", verr)
+	}
+	siteID, err := machineValidationTestSiteID(c, apiRequest.SiteID)
+	if err != nil {
+		logger.Warn().Err(err).Msg("error reading Site ID from request")
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
 	}
 
 	// Check that infrastructureProvider exists in org
@@ -167,8 +171,7 @@ func (handler CreateMachineValidationTestHandler) Handle(c echo.Context) error {
 
 	// get newly created test
 	createdTest, err := getMachineValidationTest(ctx, c, logger, temporalClient, createProtoResponse.GetTestId(), createProtoResponse.GetVersion())
-	if err != nil {
-		logger.Error().Err(err).Msg("failed to synchronously execute Temporal workflow to get MachineValidationTest")
+	if createdTest == nil {
 		return err
 	}
 
@@ -215,7 +218,6 @@ func (handler UpdateMachineValidationTestHandler) Handle(c echo.Context) error {
 	if dbUser == nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
-	siteID := c.Param("siteID")
 
 	// Validate org
 	ok, err := auth.ValidateOrgMembership(dbUser, org)
@@ -249,6 +251,11 @@ func (handler UpdateMachineValidationTestHandler) Handle(c echo.Context) error {
 		logger.Warn().Err(err).Msg("error binding request data into API model")
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data, potentially invalid structure", nil)
 	}
+	siteID, err := machineValidationTestSiteID(c, apiRequest.SiteID)
+	if err != nil {
+		logger.Warn().Err(err).Msg("error reading Site ID from request")
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
+	}
 
 	// Check that infrastructureProvider exists in org
 	ip, err := common.GetInfrastructureProviderForOrg(ctx, nil, handler.dbSession, org)
@@ -273,6 +280,12 @@ func (handler UpdateMachineValidationTestHandler) Handle(c echo.Context) error {
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to retrieve Temporal client for Site")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
+	}
+
+	if apiRequest.EnablementOnly() {
+		return proxyMachineValidationTestRevisionUpdate(ctx, c, logger, temporalClient, site.ID.String(),
+			corev1.Forge_MachineValidationTestEnableDisableTest_FullMethodName,
+			&corev1.MachineValidationTestEnableDisableTestRequest{TestId: testID, Version: testVersion, IsEnabled: *apiRequest.IsEnabled})
 	}
 
 	// create workflow
@@ -314,8 +327,7 @@ func (handler UpdateMachineValidationTestHandler) Handle(c echo.Context) error {
 
 	// get updated test
 	updatedTest, err := getMachineValidationTest(ctx, c, logger, temporalClient, updateProtoResponse.GetTestId(), updateProtoResponse.GetVersion())
-	if err != nil {
-		logger.Error().Err(err).Msg("failed to synchronously execute Temporal workflow to get MachineValidationTest")
+	if updatedTest == nil {
 		return err
 	}
 
@@ -542,7 +554,6 @@ func (handler GetMachineValidationTestHandler) Handle(c echo.Context) error {
 	if dbUser == nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
-	siteID := c.Param("siteID")
 
 	// Validate org
 	ok, err := auth.ValidateOrgMembership(dbUser, org)
@@ -560,6 +571,12 @@ func (handler GetMachineValidationTestHandler) Handle(c echo.Context) error {
 	if !ok {
 		logger.Warn().Msg("user does not have Provider Admin role, access denied")
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "User does not have Provider Admin role with org", nil)
+	}
+
+	siteID, err := machineValidationTestSiteID(c, c.QueryParam("siteId"))
+	if err != nil {
+		logger.Warn().Err(err).Msg("error reading Site ID from request")
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
 	}
 
 	// get ID of the test
@@ -644,6 +661,20 @@ func (handler GetMachineValidationTestHandler) Handle(c echo.Context) error {
 	// Create response
 	logger.Info().Msg("finishing API handler")
 	return c.JSON(http.StatusOK, model.NewAPIMachineValidationTest(getProtoResponse.Tests[0]))
+}
+
+func machineValidationTestSiteID(c echo.Context, requestSiteID string) (string, error) {
+	pathSiteID := c.Param("siteID")
+	switch {
+	case pathSiteID == "" && requestSiteID == "":
+		return "", errors.New("siteId is required")
+	case pathSiteID == "":
+		return requestSiteID, nil
+	case requestSiteID != "" && requestSiteID != pathSiteID:
+		return "", errors.New("siteId must match the Site in the path")
+	default:
+		return pathSiteID, nil
+	}
 }
 
 func getMachineForValidation(ctx context.Context, logger zerolog.Logger, dbSession *cdb.Session, provider *cdbm.InfrastructureProvider, machineID string) (*cdbm.Machine, *cutil.APIError) {

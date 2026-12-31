@@ -392,6 +392,36 @@ func TestManageMachineValidation_AddMachineValidationTestOnSite(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name: "test add machine validation test success for a plugin without Command or Args",
+			fields: fields{
+				coreGrpcAtomicClient: coreGrpcAtomicClient,
+			},
+			args: args{
+				request: &corev1.MachineValidationTestAddRequest{
+					Name: "test-1",
+					Plugin: &corev1.MachineValidationPlugin{
+						Image:      "example.com/plugin@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+						Entrypoint: []string{"/plugin"},
+					},
+				},
+			},
+			wantID:  "test-id-1",
+			wantErr: false,
+		},
+		{
+			name: "test add machine validation test fails on a plugin missing Image",
+			fields: fields{
+				coreGrpcAtomicClient: coreGrpcAtomicClient,
+			},
+			args: args{
+				request: &corev1.MachineValidationTestAddRequest{
+					Name:   "test-1",
+					Plugin: &corev1.MachineValidationPlugin{Entrypoint: []string{"/plugin"}},
+				},
+			},
+			wantErr: true,
+		},
+		{
 			name: "test add machine validation test fails on missing request",
 			fields: fields{
 				coreGrpcAtomicClient: coreGrpcAtomicClient,
