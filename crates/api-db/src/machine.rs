@@ -10921,4 +10921,158 @@ mod test {
         txn.commit().await?;
         Ok(())
     }
+
+    const FORCE_DELETE_ASSOCIATION_MIGRATION: &str =
+        include_str!("../migrations/20261228202339_force_delete_clears_interface_association.sql");
+
+    /// Seeds one interface per `(owner, association_type, mac)` and returns the
+    /// segment they share.
+    async fn seed_interfaces(
+        txn: &mut sqlx::PgConnection,
+        name: &str,
+        rows: &[(Option<MachineId>, &str, mac_address::MacAddress)],
+    ) -> Result<NetworkSegmentId, Box<dyn std::error::Error>> {
+        let segment_id: NetworkSegmentId = sqlx::query_scalar(
+            "INSERT INTO network_segments (name, version) VALUES ($1, 'V1-T0') RETURNING id",
+        )
+        .bind(name)
+        .fetch_one(&mut *txn)
+        .await?;
+        for (owner, association_type, mac) in rows {
+            sqlx::query(
+                "INSERT INTO machine_interfaces \
+                    (machine_id, association_type, segment_id, mac_address, \
+                     primary_interface, hostname, interface_type) \
+                 VALUES ($1, $2::association_type, $3, $4, false, $5, 'Data')",
+            )
+            .bind(owner)
+            .bind(association_type)
+            .bind(segment_id)
+            .bind(mac)
+            .bind(format!("{name}-{mac}").replace(':', ""))
+            .execute(&mut *txn)
+            .await?;
+        }
+        Ok(segment_id)
+    }
+
+    async fn interface_owners(
+        txn: &mut sqlx::PgConnection,
+    ) -> Result<Vec<(String, Option<MachineId>, String)>, Box<dyn std::error::Error>> {
+        Ok(sqlx::query_as(
+            "SELECT mac_address::text, machine_id, association_type::text \
+             FROM machine_interfaces ORDER BY mac_address",
+        )
+        .fetch_all(&mut *txn)
+        .await?)
+    }
+
+    /// Force-delete keeps the machine's interfaces unless asked to delete them,
+    /// and leaves them unowned: no machine and `association_type` `None`.
+    #[crate::sqlx_test]
+    async fn force_cleanup_releases_the_interfaces_it_keeps(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use mac_address::MacAddress;
+
+        let deleted = machine_id(50, MachineType::Host);
+        let kept = machine_id(51, MachineType::Host);
+        let mut txn = pool.txn_begin().await?;
+        for id in [deleted, kept] {
+            super::create(
+                txn.as_mut(),
+                None,
+                &id,
+                ManagedHostState::Ready,
+                None,
+                model::machine::CURRENT_STATE_MODEL_VERSION,
+            )
+            .await?;
+        }
+        let [first, second, other] =
+            [1, 2, 3].map(|suffix| MacAddress::new([0x02, 0, 0, 0, 0x50, suffix]));
+        seed_interfaces(
+            txn.as_mut(),
+            "force-cleanup",
+            &[
+                (Some(deleted), "Machine", first),
+                (Some(deleted), "Machine", second),
+                (Some(kept), "Machine", other),
+            ],
+        )
+        .await?;
+
+        super::force_cleanup(txn.as_mut(), &deleted).await?;
+
+        assert_eq!(
+            interface_owners(txn.as_mut()).await?,
+            vec![
+                (first.to_string().to_lowercase(), None, "None".to_string()),
+                (second.to_string().to_lowercase(), None, "None".to_string()),
+                (
+                    other.to_string().to_lowercase(),
+                    Some(kept),
+                    "Machine".to_string()
+                ),
+            ]
+        );
+        Ok(())
+    }
+
+    /// The migration resets the `Machine` rows earlier force-deletes left with
+    /// no owner, and leaves owned and unowned rows as they are.
+    #[crate::sqlx_test]
+    async fn migration_releases_interfaces_left_by_force_delete(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use mac_address::MacAddress;
+
+        let owner = machine_id(52, MachineType::Host);
+        let mut txn = pool.txn_begin().await?;
+        super::create(
+            txn.as_mut(),
+            None,
+            &owner,
+            ManagedHostState::Ready,
+            None,
+            model::machine::CURRENT_STATE_MODEL_VERSION,
+        )
+        .await?;
+        let [leftover, owned, unowned] =
+            [1, 2, 3].map(|suffix| MacAddress::new([0x02, 0, 0, 0, 0x52, suffix]));
+        seed_interfaces(
+            txn.as_mut(),
+            "force-cleanup-leftovers",
+            &[
+                (None, "Machine", leftover),
+                (Some(owner), "Machine", owned),
+                (None, "None", unowned),
+            ],
+        )
+        .await?;
+
+        // The harness applied the migration to an empty database; replay it on
+        // the predecessor rows.
+        sqlx::raw_sql(FORCE_DELETE_ASSOCIATION_MIGRATION)
+            .execute(txn.as_mut())
+            .await?;
+
+        assert_eq!(
+            interface_owners(txn.as_mut()).await?,
+            vec![
+                (
+                    leftover.to_string().to_lowercase(),
+                    None,
+                    "None".to_string()
+                ),
+                (
+                    owned.to_string().to_lowercase(),
+                    Some(owner),
+                    "Machine".to_string()
+                ),
+                (unowned.to_string().to_lowercase(), None, "None".to_string()),
+            ]
+        );
+        Ok(())
+    }
 }
