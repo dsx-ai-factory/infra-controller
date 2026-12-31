@@ -569,7 +569,7 @@ type ApiGetAllInstanceRequest struct {
 	networkSecurityGroupId   *[]string
 }
 
-// Filter by Infrastructure Provider ID. Deprecated: Instances will no longer be filtered by Infrastructure Provider; results are scoped to the org&#39;s Tenant. Use the siteId parameter to scope results to a specific Infrastructure Provider&#39;s Sites.
+// Filter by Infrastructure Provider ID. Deprecated: its removal was scheduled for October 10th, 2026 0:00 UTC; that date has passed and the parameter still filters by Infrastructure Provider. Use the siteId parameter to scope results to a specific Infrastructure Provider&#39;s Sites.
 // Deprecated
 func (r ApiGetAllInstanceRequest) InfrastructureProviderId(infrastructureProviderId string) ApiGetAllInstanceRequest {
 	r.infrastructureProviderId = &infrastructureProviderId

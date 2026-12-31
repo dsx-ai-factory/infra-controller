@@ -492,7 +492,7 @@ func NewDeleteMachineInstanceTypeHandler(dbSession *cdb.Session, tc temporalClie
 
 // Handle godoc
 // @Summary Delete a Machine/InstanceType association
-// @Description Delete a Machine/InstanceType association for Instance Type. The `{id}` path parameter accepts either a `machineId` or the deprecated Machine/InstanceType association ID, which will be removed on July 9th, 2026 0:00 UTC.
+// @Description Delete a Machine/InstanceType association for Instance Type. The `{id}` path parameter accepts either a `machineId` or the deprecated Machine/InstanceType association ID, whose removal was scheduled for July 9th, 2026 0:00 UTC and which is still accepted.
 // @Tags machineinstancetype
 // @Accept json
 // @Produce json
