@@ -494,6 +494,7 @@ section Per-pod Services). NICo dials each BMC IP directly, with no
 | `machine-a-tron-scale.yaml` | 100 hosts x 2 DPUs in one pod |
 | `machine-a-tron-multipod.yaml` | 2 pods x 100 hosts x 2 DPUs |
 | `machine-a-tron-10racks.yaml` | 10 GB200 NVL72 racks, one per pod, behind the protocol gateway (180 hosts x 2 DPUs, 90 switches, 80 power shelves) |
+| `machine-a-tron-50racks.yaml` | 50 GB200 NVL72 racks, 5 per pod across 10 pods, behind the protocol gateway, for the scale-test runner `ingestion` command (900 hosts x 2 DPUs, 450 switches, 400 power shelves) |
 | `machine-a-tron-250racks.yaml` | 250 GB200 NVL72 racks, 25 per pod across 10 pods, behind the protocol gateway (4,500 hosts x 2 DPUs, 2,250 switches, 2,000 power shelves) |
 | `machine-a-tron-556racks.yaml` | 556 GB200 NVL72 racks, 24 or 25 per pod across 23 pods, behind the protocol gateway with per-pod Services (10,008 hosts x 2 DPUs, 5,004 switches, 4,448 power shelves). Core values: `nico-core-10k-hosts.yaml` |
 | `machine-a-tron-1112racks.yaml` | 1,112 GB200 NVL72 racks, 24 or 25 per pod across 45 pods, behind the protocol gateway with per-pod Services and two BMC segments (20,016 hosts x 2 DPUs, 10,008 switches, 8,896 power shelves). Core values: `nico-core-20k-hosts.yaml`. Needs the cluster changes in [20,000-Host Simulated Fleet](machine-a-tron-scale-testing.md#cluster-prerequisites) |
@@ -623,6 +624,44 @@ The Core side needs `nico-api.rms.apiUrl` pointed at the gateway Service, as
 described under [Deploying a 250-Rack Site](#deploying-a-250-rack-site). The
 nico-api chart ships the `GB200_NVL72R1_C2G4_WIWYNN` profile that nico-api
 derives for these racks, so the site needs no profile override.
+
+### Deploying a 50-Rack Ingestion Test
+
+`machine-a-tron-50racks.yaml` serves 50 GB200 NVL72 racks, 5 per pod across 10
+pods, for the `ingestion` command of the scale-test runner in
+`dev/k8s/scale-test`. It sets `machineATron.registerExpectedMachines: false`,
+so machine-a-tron serves the expected records but does not register them. The
+runner registers them and times each kind to Ready. Its fleet-up check rejects
+a pod that registers its own records.
+
+Without registration each pod opens its Redfish port within seconds, so the
+file sets a 5-minute `startupProbe`. The chart's default resources, a 4Gi
+memory limit per pod, cover 355 BMCs per pod.
+
+The 3,550 BMCs fit the shipped `simulated-oob` prefix. The Core side needs
+`nico-api.rms.apiUrl` pointed at the gateway Service. Refer to
+[Machine-a-tron RMS Mock](machine-a-tron-rms-mock.md#pointing-nico-at-it).
+Before you install, check that the file has only racks. The first two commands
+must print 0:
+
+```bash
+render=$(helm template nico-machine-a-tron helm/charts/nico-machine-a-tron \
+  -f helm-prereqs/values/machine-a-tron-50racks.yaml)
+printf '%s\n' "$render" | grep -c '^ *\[machines\.' || true
+python3 helm-prereqs/check-mat-service-cidr.py helm-prereqs/values/machine-a-tron-50racks.yaml \
+  --site-config helm-prereqs/values/nico-core-simulation.yaml &&
+helm upgrade --install nico-machine-a-tron helm/charts/nico-machine-a-tron \
+  -n nico-mat --create-namespace --qps 15 --burst-limit 30 \
+  --set createNamespace=false \
+  --set image.repository="${NICO_IMAGE_REGISTRY}/machine-a-tron" \
+  --set image.tag="${TAG}" \
+  --set mat-k8s-controller.image.repository="${NICO_IMAGE_REGISTRY}/mat-k8s-controller" \
+  --set mat-k8s-controller.image.tag="${CONTROLLER_TAG}" \
+  -f helm-prereqs/values/machine-a-tron-50racks.yaml
+```
+
+The runner needs a site with no expected records. Before a rerun, clear the
+inventory as described in [Inventory Reset](#inventory-reset).
 
 ### Deploying a 250-Rack Site
 

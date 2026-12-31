@@ -186,6 +186,9 @@ pods:
     def test_shipped_values_pairs(self):
         """Resolve every relay of a shipped machine-a-tron profile against the Core values it is paired with."""
         cases = [
+            # Registration-free 50 racks relay to the shared simulation segments.
+            ("50 racks", "machine-a-tron-50racks.yaml", "nico-core-simulation.yaml",
+             ["10.200.0.0/18", "10.201.0.0/18"]),
             # One BMC segment and the underlay segment that carries the switch NVOS leases.
             ("556 racks", "machine-a-tron-556racks.yaml", "nico-core-10k-hosts.yaml",
              ["10.200.0.0/16", "10.201.0.0/17"]),

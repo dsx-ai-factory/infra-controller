@@ -1,0 +1,208 @@
+# machine-a-tron-50racks.yaml - 50 GB200 NVL72 racks, 5 racks per pod
+# across ten pods (Controller Mode with the protocol gateway).
+#
+# mat-0 simulates rack-001 to rack-005 through mat-9 simulating rack-046 to
+# rack-050. Each rack expands to 18 compute trays (one host with 2 DPUs
+# each), 9 NVLink switch trays and 8 power shelves: 71 BMCs and 54 NICo
+# machines per rack, so each pod serves 355 BMCs and 270 machines. The
+# mat-k8s-controller publishes every BMC as a Service externalIP, and its
+# protocol gateway serves one RMS mock and one UFM API for all ten pods.
+#
+# registerExpectedMachines is false: machine-a-tron serves the expected
+# records but does not register them. The scale-test runner `ingestion`
+# command registers them and times each kind to Ready, and its fleet-up
+# check rejects a pod that registers its own records. Without registration
+# each pod opens its Redfish port within seconds, so a short startupProbe is
+# enough. The chart's default resources (4Gi limit) cover 355 BMCs per pod.
+#
+# Install order:
+#   1. nico-core with helm-prereqs/values/nico-core-simulation.yaml. Its /18
+#      simulated-oob segment (3,550 BMCs) and simulated-underlay segment are
+#      the relay targets below. Point nico-api.rms.apiUrl at the gateway
+#      Service (refer to docs/development/machine-a-tron-rms-mock.md):
+#      https://nico-machine-a-tron-mat-k8s-controller-gateway.nico-mat.svc.cluster.local:8443
+#   2. The labeled nico-mat namespace and the machine-a-tron-pull Secret
+#      (Cluster Prerequisites in docs/development/machine-a-tron-deployment.md).
+#   3. helm upgrade --install nico-machine-a-tron helm/charts/nico-machine-a-tron \
+#        -n nico-mat --qps 15 --burst-limit 30 --set createNamespace=false \
+#        -f helm-prereqs/values/machine-a-tron-50racks.yaml
+#
+# The site credentials Secret sets the BMC root password. After ingestion
+# NICo has 50 racks, 900 hosts, 1,800 DPUs, 450 switches, 400 power shelves.
+#
+# The runner declares each rack's group (NVLINK_V5, gb200_nvl72r1_c2g4)
+# before the rack, and nico-api derives GB200_NVL72R1_C2G4_WIWYNN from it.
+# The runner checks that rack_profile_id names that profile before it sends
+# any record. The nico-api chart ships the profile.
+
+# REQUIRED: the machine-a-tron image. Set it here or on the command line with
+# --set image.repository=<registry>/machine-a-tron --set image.tag=<tag>.
+image:
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+
+global:
+  # Pre-created with the nico.nvidia.com/managed label (install step 2).
+  namespaceOverride: nico-mat
+  imagePullSecrets:
+    - name: machine-a-tron-pull
+
+certificate:
+  uris:
+    - spiffe://nico.local/nico-system/sa/machine-a-tron
+
+extraEnv:
+  - name: RUST_LOG
+    value: info
+
+machineATron:
+  configureBmcProxyHost: ""  # Not used in controller mode
+  # The chart reads the site root password from the site credentials Secret
+  # and pins every mock BMC to it. hostBmcPassword/dpuBmcPassword override it.
+  nicoApiUrl: https://nico-api.nico-system.svc.cluster.local:1079
+  registerExpectedMachines: false
+
+# Per-pod MAC pools: pod N gets 02:00:0N and 02:01:0N, so MACs and the UFM
+# inventory id derived from the range base stay unique across pods.
+macAddressPool:
+  enabled: true
+  basePrefix: "02:00"
+
+hwMacAddressRanges:
+  enabled: true
+  basePrefix: "02:01"
+
+# No registration, so the pod opens the redfish port soon after it reaches
+# nico-api. 10 x 30s = 5 min covers a short nico-api outage at startup.
+startupProbe:
+  tcpSocket:
+    port: redfish
+  periodSeconds: 30
+  failureThreshold: 10
+  successThreshold: 1
+  timeoutSeconds: 10
+
+# Controller mode: one Service per BMC with the BMC IP as externalIP, plus the
+# protocol gateway in the controller pod fronting all ten instances.
+mat-k8s-controller:
+  enabled: true
+  # REQUIRED: the mat-k8s-controller image, which also carries the gateway
+  # binary. Set it here or on the command line with
+  #   --set mat-k8s-controller.image.repository=<registry>/mat-k8s-controller
+  #   --set mat-k8s-controller.image.tag=<tag>
+  image:
+    repository: ""
+    tag: ""
+  config:
+    insecureSkipVerify: true  # For self-signed certs
+  gateway:
+    enabled: true
+    # Ten sources to poll and route: limits twice the subchart defaults.
+    resources:
+      limits:
+        cpu: "2"
+        memory: 2Gi
+      requests:
+        cpu: 500m
+        memory: 512Mi
+
+# Rack groups use the chart's snake_case keys. bmc_dhcp_relay_address is the
+# simulated-oob gateway. underlay_dhcp_relay_address is the simulated-underlay
+# gateway: NICo predicts DPU OOB on an underlay segment, so DPU OOB and switch
+# NVOS DHCP relay there (both segments in nico-core-simulation.yaml).
+# mat-1 to mat-9 declare no machine groups. machines: {} makes the chart
+# render the bare [machines] table the binary requires.
+pods:
+  mat-0:
+    machines:
+      # the chart's own mat-0 example deep-merges in without this
+      rack-machines: null
+    racks:
+      gb200:
+        type: wiwynn_gb200_nvl72
+        rack_profile_id: GB200_NVL72R1_C2G4_WIWYNN
+        ids: [rack-001, rack-002, rack-003, rack-004, rack-005]
+        bmc_dhcp_relay_address: "10.200.0.1"
+        underlay_dhcp_relay_address: "10.201.0.1"
+  mat-1:
+    machines: {}
+    racks:
+      gb200:
+        type: wiwynn_gb200_nvl72
+        rack_profile_id: GB200_NVL72R1_C2G4_WIWYNN
+        ids: [rack-006, rack-007, rack-008, rack-009, rack-010]
+        bmc_dhcp_relay_address: "10.200.0.1"
+        underlay_dhcp_relay_address: "10.201.0.1"
+  mat-2:
+    machines: {}
+    racks:
+      gb200:
+        type: wiwynn_gb200_nvl72
+        rack_profile_id: GB200_NVL72R1_C2G4_WIWYNN
+        ids: [rack-011, rack-012, rack-013, rack-014, rack-015]
+        bmc_dhcp_relay_address: "10.200.0.1"
+        underlay_dhcp_relay_address: "10.201.0.1"
+  mat-3:
+    machines: {}
+    racks:
+      gb200:
+        type: wiwynn_gb200_nvl72
+        rack_profile_id: GB200_NVL72R1_C2G4_WIWYNN
+        ids: [rack-016, rack-017, rack-018, rack-019, rack-020]
+        bmc_dhcp_relay_address: "10.200.0.1"
+        underlay_dhcp_relay_address: "10.201.0.1"
+  mat-4:
+    machines: {}
+    racks:
+      gb200:
+        type: wiwynn_gb200_nvl72
+        rack_profile_id: GB200_NVL72R1_C2G4_WIWYNN
+        ids: [rack-021, rack-022, rack-023, rack-024, rack-025]
+        bmc_dhcp_relay_address: "10.200.0.1"
+        underlay_dhcp_relay_address: "10.201.0.1"
+  mat-5:
+    machines: {}
+    racks:
+      gb200:
+        type: wiwynn_gb200_nvl72
+        rack_profile_id: GB200_NVL72R1_C2G4_WIWYNN
+        ids: [rack-026, rack-027, rack-028, rack-029, rack-030]
+        bmc_dhcp_relay_address: "10.200.0.1"
+        underlay_dhcp_relay_address: "10.201.0.1"
+  mat-6:
+    machines: {}
+    racks:
+      gb200:
+        type: wiwynn_gb200_nvl72
+        rack_profile_id: GB200_NVL72R1_C2G4_WIWYNN
+        ids: [rack-031, rack-032, rack-033, rack-034, rack-035]
+        bmc_dhcp_relay_address: "10.200.0.1"
+        underlay_dhcp_relay_address: "10.201.0.1"
+  mat-7:
+    machines: {}
+    racks:
+      gb200:
+        type: wiwynn_gb200_nvl72
+        rack_profile_id: GB200_NVL72R1_C2G4_WIWYNN
+        ids: [rack-036, rack-037, rack-038, rack-039, rack-040]
+        bmc_dhcp_relay_address: "10.200.0.1"
+        underlay_dhcp_relay_address: "10.201.0.1"
+  mat-8:
+    machines: {}
+    racks:
+      gb200:
+        type: wiwynn_gb200_nvl72
+        rack_profile_id: GB200_NVL72R1_C2G4_WIWYNN
+        ids: [rack-041, rack-042, rack-043, rack-044, rack-045]
+        bmc_dhcp_relay_address: "10.200.0.1"
+        underlay_dhcp_relay_address: "10.201.0.1"
+  mat-9:
+    machines: {}
+    racks:
+      gb200:
+        type: wiwynn_gb200_nvl72
+        rack_profile_id: GB200_NVL72R1_C2G4_WIWYNN
+        ids: [rack-046, rack-047, rack-048, rack-049, rack-050]
+        bmc_dhcp_relay_address: "10.200.0.1"
+        underlay_dhcp_relay_address: "10.201.0.1"
