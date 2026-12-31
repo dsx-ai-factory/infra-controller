@@ -242,13 +242,20 @@ GET /redfish/v1/UpdateService/FirmwareInventory
 GET /redfish/v1/UpdateService/FirmwareInventory/{id}  (for each item)
 ```
 
-Each firmware item's name and version is exported as a Prometheus gauge metric with labels:
+Each firmware item that reports a `Version` becomes a firmware event; items
+without one are skipped. Only these sinks record it:
 
-- `serial_number` — Machine chassis serial
-- `machine_id` — NICo machine UUID
-- `bmc_mac` — BMC MAC address
-- `firmware_name` — Component name (e.g., "BMC_Firmware", "DPU_NIC")
-- `version` — Firmware version string
+- **Tracing sink** (`[sinks.tracing]`) — logs a `Firmware info event` line with
+  `endpoint`, `collector`, `firmware_name` (the item's `Name`), and `version`.
+- **OTLP sink** (`[sinks.otlp]`) — exports a log record with the body
+  `<Name>: <Version>` and the single attribute `event.type=firmware`; the record
+  has no `firmware_name` or `version` attribute. Each target queues one pending
+  record per endpoint and `Name`, so when two items on an endpoint share a
+  `Name`, or a newer event arrives before the queue drains, the later event
+  replaces the queued one and only its version is exported.
+
+Both sinks are disabled by default. The Prometheus sink does not export firmware
+versions, so `/telemetry` has no firmware series.
 
 ### Sensor Collection
 

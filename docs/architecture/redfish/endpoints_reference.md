@@ -389,7 +389,7 @@ Site Explorer needs enough information in a successful Service Root response to 
 |-------|-----------|---------------|
 | `Id` | Required | Component ID — matched against firmware config regex. Vendor-specific IDs: NVIDIA DPU=`DPU_NIC`/`DPU_UEFI`, Supermicro=`CPLD_Backplane_1`/`CPLD_Motherboard`, GBx00=`EROT_BIOS_0`/`HGX_FW_BMC_0`/`HostBMC_0` |
 | `Version` | Required | Firmware version — used for upgrade decisions. DPU versions: trim, lowercase, remove "bf-" prefix. |
-| `Name` | Required | Component name — exported as Prometheus metric label `firmware_name` |
+| `Name` | Required | Component name — logged as `firmware_name` by the hardware-health tracing sink; the OTLP sink puts it in the record body as `<Name>: <Version>` |
 | `ReleaseDate` | Optional | Informational |
 
 **Sample response** (`GET /redfish/v1/UpdateService/FirmwareInventory/{id}`):
