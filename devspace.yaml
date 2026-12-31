@@ -191,8 +191,9 @@ images:
     image: localhost:5000/nico-rest-site-manager
     tags:
       - ${DEVSPACE_GIT_COMMIT}-${DEVSPACE_TIMESTAMP}
-    dockerfile: rest-api/docker/local/Dockerfile.nico-rest-site-manager
-    context: rest-api
+    # Rust crate: builds from the repository root, where the cargo workspace lives.
+    dockerfile: crates/rest-site-manager/Dockerfile
+    context: .
     buildKit: {}
     skipPush: true
   nico-rest-site-agent:

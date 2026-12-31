@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 .PHONY: test postgres-up postgres-down ensure-postgres postgres-wait clean check-source-headers fix-source-headers check-command-bundle
-.PHONY: build docker-build docker-build-local
+.PHONY: build ensure-local-registry docker-build docker-build-site-manager docker-build-local
 .PHONY: test-ipam test-site-agent test-site-manager test-workflow test-db test-api test-auth test-common test-cert-manager test-cli-commands test-site-workflow test-cli test-flow test-powershelf-manager test-nvswitch-manager test-proto test-sdk-simple test-mcp migrate core-mock-server-build core-mock-server-start core-mock-server-stop flow-mock-server-build flow-mock-server-start flow-mock-server-stop
 .PHONY: validate-openapi preview-openapi generate-client
 .PHONY: core-proto core-proto-clean core-proto-fetch core-proto-fmt core-protogen flow-proto flow-protogen ipam-protogen tools-build tools-clean
@@ -26,9 +26,14 @@ VERSION ?= dev
 DOCKERFILE_DIR := docker/production
 DOCKER_ARCHES := amd64 arm64
 LOCAL_REGISTRY_CONTAINER := nico-build-registry
-REST_IMAGES := nico-rest-api nico-rest-workflow nico-rest-site-manager \
+REST_IMAGES := nico-rest-api nico-rest-workflow \
 	nico-rest-site-agent nico-rest-db nico-rest-cert-manager nico-flow \
 	nico-psm nico-nsm nico-mcp
+# Site Manager is a Rust crate, so it builds from the repository root, where the
+# cargo workspace lives, rather than from this directory like the Go services.
+SITE_MANAGER_IMAGE := nico-rest-site-manager
+SITE_MANAGER_CONTEXT := ..
+SITE_MANAGER_DOCKERFILE := ../crates/rest-site-manager/Dockerfile
 
 IPAM_TEST_PACKAGES ?= ./...
 
@@ -310,7 +315,7 @@ nico-mcp:
 	go build -o $(INSTALL_DIR)/nico-mcp ./mcp/cmd/nico-mcp
 	@echo "Installed nico-mcp to $(INSTALL_DIR)/nico-mcp"
 
-docker-build:
+ensure-local-registry:
 	@if [ "$(IMAGE_REGISTRY)" = "localhost:5000" ] && ! curl -fsS http://localhost:5000/v2/ >/dev/null 2>&1; then \
 		if docker inspect $(LOCAL_REGISTRY_CONTAINER) >/dev/null 2>&1; then \
 			docker start $(LOCAL_REGISTRY_CONTAINER); \
@@ -318,6 +323,8 @@ docker-build:
 			docker run -d --rm --name $(LOCAL_REGISTRY_CONTAINER) -p 5000:5000 registry:2; \
 		fi; \
 	fi
+
+docker-build: ensure-local-registry
 	@set -e; \
 	for image in $(REST_IMAGES); do \
 		tags=""; \
@@ -332,6 +339,20 @@ docker-build:
 		done; \
 		docker buildx imagetools create -t $(IMAGE_REGISTRY)/$$image:$(IMAGE_TAG) $$tags; \
 	done
+	$(MAKE) docker-build-site-manager
+
+docker-build-site-manager: ensure-local-registry
+	@set -e; \
+	tags=""; \
+	for arch in $(DOCKER_ARCHES); do \
+		tag=$(IMAGE_REGISTRY)/$(SITE_MANAGER_IMAGE):$(IMAGE_TAG)-$$arch; \
+		docker buildx build --platform linux/$$arch --push \
+			--build-arg VERSION=$(VERSION) \
+			-t $$tag \
+			-f $(SITE_MANAGER_DOCKERFILE) $(SITE_MANAGER_CONTEXT); \
+		tags="$$tags $$tag"; \
+	done; \
+	docker buildx imagetools create -t $(IMAGE_REGISTRY)/$(SITE_MANAGER_IMAGE):$(IMAGE_TAG) $$tags
 
 core-proto:
 	$(MAKE) core-proto-clean
@@ -441,7 +462,7 @@ LOCAL_CORE_CERTS_DIR ?= ../dev/certs/localhost
 docker-build-local:
 	docker build -t $(IMAGE_REGISTRY)/nico-rest-api:$(IMAGE_TAG) -f $(LOCAL_DOCKERFILE_DIR)/Dockerfile.nico-rest-api .
 	docker build -t $(IMAGE_REGISTRY)/nico-rest-workflow:$(IMAGE_TAG) -f $(LOCAL_DOCKERFILE_DIR)/Dockerfile.nico-rest-workflow .
-	docker build -t $(IMAGE_REGISTRY)/nico-rest-site-manager:$(IMAGE_TAG) -f $(LOCAL_DOCKERFILE_DIR)/Dockerfile.nico-rest-site-manager .
+	docker build -t $(IMAGE_REGISTRY)/$(SITE_MANAGER_IMAGE):$(IMAGE_TAG) -f $(SITE_MANAGER_DOCKERFILE) $(SITE_MANAGER_CONTEXT)
 	docker build -t $(IMAGE_REGISTRY)/nico-rest-site-agent:$(IMAGE_TAG) -f $(LOCAL_DOCKERFILE_DIR)/Dockerfile.nico-rest-site-agent .
 	@if [ "$(LOCAL_CORE)" != "true" ]; then \
 		docker build -t $(IMAGE_REGISTRY)/nico-rest-mock-core:$(IMAGE_TAG) -f $(LOCAL_DOCKERFILE_DIR)/Dockerfile.nico-rest-mock-core . ; \
@@ -889,6 +910,10 @@ test-pki:
 # Run Temporal mTLS and rotation tests
 test-temporal-e2e:
 	./scripts/test-temporal.sh all
+
+# Run Site Manager E2E tests against the local kind cluster
+test-site-manager-e2e:
+	./scripts/test-site-manager.sh
 
 # =============================================================================
 # Generated Go API Client
