@@ -108,8 +108,11 @@ server:
           while true; do
             ca_updated=$(date +'%s' -r /vault/userconfig/nicoca-vault/ca.crt)
             if [ "$ca_updated" -gt "$last_ca_updated" ]; then
-              if [ ! -z "$(pidof vault)" ]; then
-                kill -s HUP $(pidof vault)
+              # The server only: SIGHUP ends a vault CLI command run in the
+              # server container (operator init, unseal).
+              servers=$(pgrep -f '^vault server ')
+              if [ -n "$servers" ]; then
+                kill -s HUP $servers
                 echo "SIGHUP sent to Vault — reloading TLS certificates."
                 last_ca_updated=$ca_updated
               fi
