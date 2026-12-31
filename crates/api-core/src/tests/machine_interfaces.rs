@@ -1003,7 +1003,7 @@ async fn network_config_swaps(pool: &sqlx::PgPool) -> Result<i64, sqlx::Error> {
 }
 
 #[crate::sqlx_test]
-async fn reconcile_admin_addresses_allows_non_dpu_primary_admin_interface(
+async fn non_dpu_primary_admin_nic_keeps_its_address_and_both_dpus_report_secondary(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = create_test_env(pool).await;
@@ -1071,6 +1071,19 @@ async fn reconcile_admin_addresses_allows_non_dpu_primary_admin_interface(
     }
 
     txn.commit().await?;
+
+    for dpu_id in mh.dpu_ids {
+        let config = env
+            .api
+            .get_managed_host_network_config(tonic::Request::new(
+                rpc::forge::ManagedHostNetworkConfigRequest {
+                    dpu_machine_id: Some(dpu_id),
+                },
+            ))
+            .await?
+            .into_inner();
+        assert!(!config.is_primary_dpu, "API marked DPU {dpu_id} as primary");
+    }
 
     Ok(())
 }

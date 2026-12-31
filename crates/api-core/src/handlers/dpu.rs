@@ -559,19 +559,9 @@ async fn render_network_config(
         None
     };
 
-    let primary_dpu_snapshot = snapshot
-        .host_snapshot
-        .status
-        .interfaces
-        .iter()
-        .find(|x| x.primary_interface)
-        .ok_or_else(|| CarbideError::internal("primary interface is missing".to_string()))?;
-
-    let primary_dpu = db::machine_interface::find_one(&mut txn, primary_dpu_snapshot.id).await?;
-    let is_primary_dpu = primary_dpu
-        .attached_dpu_machine_id
-        .map(|x| x == dpu_snapshot.id)
-        .unwrap_or(false);
+    // Use the same snapshot for the DPU role and the host admin address.
+    let is_primary_dpu =
+        snapshot.host_snapshot.primary_attached_dpu_machine_id() == Some(dpu_machine_id);
 
     let loopback_ip = match dpu_snapshot.loopback_ip() {
         Some(ip) => ip,
