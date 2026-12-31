@@ -2059,8 +2059,9 @@ fn reject_partial_dpf_deployment_migration_request_set(
         .dpu_snapshots
         .iter()
         .filter(|dpu| {
+            // A host ID, stable or predicted, targets every attached DPU.
             let request_targets_dpu =
-                machine_id.machine_type().is_host() || dpu.id.as_machine_id() == machine_id;
+                !machine_id.machine_type().is_dpu() || dpu.id.as_machine_id() == machine_id;
             if request_targets_dpu {
                 mode == rpc::dpu_reprovisioning_request::Mode::Set
             } else {
@@ -2424,9 +2425,10 @@ pub(crate) async fn trigger_dpu_reprovisioning(
             }
         }
         Mode::Restart => {
-            // Restart case.
-            // Restart is valid only for host_id.
-            if !machine_id.machine_type().is_host() {
+            // Restart is valid only for a host ID, which restarts every DPU
+            // together. A predicted host is a host whose hardware Scout has not
+            // reported yet, the usual state while its DPUs are first brought up.
+            if machine_id.machine_type().is_dpu() {
                 return Err(CarbideError::InvalidArgument("A restart has to be triggered for all DPUs together. only host_id is accepted for restart operation".to_string()).into());
             }
 
