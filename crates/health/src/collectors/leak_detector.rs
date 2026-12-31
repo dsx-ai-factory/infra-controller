@@ -16,13 +16,18 @@
  */
 
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nv_redfish::ServiceRoot;
-use nv_redfish::core::{Bmc, EntityTypeRef, ODataId, ToSnakeCase};
+use nv_redfish::core::{
+    Bmc, BmcError as _, BmcErrorClass, EdmGuid, EntityTypeRef, ODataId, Repair, ToSnakeCase,
+};
 use nv_redfish::resource::State;
+use nv_redfish::schema::chassis::Chassis;
 use nv_redfish::schema::leak_detector::{DetectorState, LeakDetector};
+use serde_json::Value;
 
 use crate::HealthError;
 use crate::bmc::is_connection_bmc_source_error;
@@ -51,6 +56,44 @@ pub struct LeakDetectorCollector<B: Bmc> {
 struct LeakDetectorCollectorState {
     detector_ids: Vec<ODataId>,
     last_detector_refresh: Instant,
+}
+
+struct LeakChassisUuidRepair<'a> {
+    bmc_address: IpAddr,
+    resource_uri: &'a ODataId,
+}
+
+impl Repair for LeakChassisUuidRepair<'_> {
+    fn repair(&self, document: &mut Value) {
+        let Some(uuid) = document.get_mut("UUID") else {
+            return;
+        };
+        if uuid
+            .as_str()
+            .is_some_and(|uuid| EdmGuid::parse_str(uuid).is_err())
+        {
+            *uuid = Value::Null;
+            tracing::warn!(
+                bmc_address = %self.bmc_address,
+                resource_uri = %self.resource_uri,
+                field = "UUID",
+                "Ignoring malformed chassis UUID during leak detector discovery"
+            );
+        }
+    }
+}
+
+fn is_uuid_decode_error<B: Bmc>(error: &nv_redfish::Error<B>) -> bool {
+    // Inline members can lose the nested field path when the navigation property
+    // reports the decode failure. The UUID parser's message survives that wrap.
+    const UUID_PARSE_ERROR: &str = "UUID parsing failed:";
+    match error {
+        nv_redfish::Error::Decode(error) => error.inner().to_string().starts_with(UUID_PARSE_ERROR),
+        nv_redfish::Error::Bmc(error) if error.error_class() == BmcErrorClass::ResponseParse => {
+            error.to_string().contains(UUID_PARSE_ERROR)
+        }
+        _ => false,
+    }
 }
 
 /// Redfish `Id`s of aggregate leak detectors, which roll up the other
@@ -254,16 +297,12 @@ where
 
     async fn discover_leak_detectors(&self) -> Result<DiscoveredDetectors, HealthError> {
         let service_root = ServiceRoot::new(self.bmc.clone()).await?;
-        let Some(chassis_collection) = service_root.chassis().await? else {
-            return Ok(DiscoveredDetectors::default());
-        };
-
         let mut chassis_detectors = Vec::new();
-        for chassis in chassis_collection.members().await? {
+        for chassis in self.read_chassis_for_discovery(&service_root).await? {
             // These are optional Redfish navigation properties. Each link must
             // be fetched before the next one exists, so this stays as an
             // explicit step-by-step walk instead of an Option chain.
-            let Some(thermal_subsystem_ref) = &chassis.raw().thermal_subsystem else {
+            let Some(thermal_subsystem_ref) = &chassis.thermal_subsystem else {
                 continue;
             };
             let thermal_subsystem = thermal_subsystem_ref
@@ -298,6 +337,58 @@ where
             .into_iter()
             .map(|detectors| self.aggregate_detector_ids.split(detectors))
             .collect())
+    }
+
+    async fn read_chassis_for_discovery(
+        &self,
+        root: &ServiceRoot<B>,
+    ) -> Result<Vec<Arc<Chassis>>, HealthError> {
+        let read = async {
+            let Some(collection) = root.chassis().await? else {
+                return Ok(Vec::new());
+            };
+            Ok(collection
+                .members()
+                .await?
+                .iter()
+                .map(|chassis| chassis.raw())
+                .collect())
+        };
+        let original_error = match read.await {
+            Ok(chassis) => return Ok(chassis),
+            Err(error) if is_uuid_decode_error(&error) => error,
+            Err(error) => return Err(error.into()),
+        };
+
+        tracing::warn!(
+            bmc_address = %self.event_context.addr.ip,
+            field = "UUID",
+            "Retrying leak detector discovery with individual chassis reads"
+        );
+        let Some(links) = root
+            .chassis_links()
+            .await?
+            .filter(|links| !links.is_empty())
+        else {
+            return Err(original_error.into());
+        };
+        let bmc = root.compat();
+        let mut chassis = Vec::with_capacity(links.len());
+        for link in links {
+            let id = link.odata_id();
+            let repair = LeakChassisUuidRepair {
+                bmc_address: self.event_context.addr.ip,
+                resource_uri: id,
+            };
+            // CompatBmc decodes a private copy of the raw response with this
+            // extra repair, keeping the shared decoder and its results strict.
+            let member = bmc
+                .get_repaired::<Chassis>(id, &repair)
+                .await
+                .map_err(|error| HealthError::BmcError(Box::new(error)))?;
+            chassis.push(member);
+        }
+        Ok(chassis)
     }
 
     /// Fetches every discovered detector.
@@ -461,6 +552,7 @@ mod tests {
     use axum::response::{IntoResponse, Response};
     use bmc_mock::test_support::TestBmc;
     use bmc_mock::test_support::axum_http_client::AxumRouterHttpClient;
+    use carbide_instrument::testing::capture_logs_async;
     use carbide_test_support::Outcome::Yields;
     use carbide_test_support::{Case, Check, check_cases_async, check_values};
     use mac_address::MacAddress;
@@ -980,7 +1072,11 @@ mod tests {
         State(bodies): State<Arc<HashMap<String, String>>>,
         OriginalUri(uri): OriginalUri,
     ) -> Response {
-        match bodies.get(uri.path()) {
+        let body = uri
+            .path_and_query()
+            .and_then(|path| bodies.get(path.as_str()))
+            .or_else(|| bodies.get(uri.path()));
+        match body {
             Some(body) => (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/json")],
@@ -1194,6 +1290,71 @@ mod tests {
         .into_iter()
         .map(|(path, body)| (path, body.to_string()))
         .collect()
+    }
+
+    #[tokio::test]
+    async fn chassis_uuid_recovery_is_local_to_leak_discovery() {
+        for expanded in [false, true] {
+            let mut bodies = wiwynn_tray_with_offline_detectors();
+            let mut chassis: Value =
+                serde_json::from_str(&bodies[WIWYNN_CHASSIS_PATH]).expect("chassis fixture");
+            chassis["UUID"] = json!("N/A");
+            bodies.insert(WIWYNN_CHASSIS_PATH.to_string(), chassis.to_string());
+            if expanded {
+                let mut root: Value =
+                    serde_json::from_str(&bodies["/redfish/v1"]).expect("service root fixture");
+                root["ProtocolFeaturesSupported"] = json!({ "ExpandQuery": { "NoLinks": true } });
+                bodies.insert("/redfish/v1".to_string(), root.to_string());
+                let mut collection: Value = serde_json::from_str(&bodies["/redfish/v1/Chassis"])
+                    .expect("chassis collection fixture");
+                collection["Members"] = json!([chassis]);
+                bodies.insert(
+                    "/redfish/v1/Chassis?$expand=.".to_string(),
+                    collection.to_string(),
+                );
+            }
+            let bmc = router_bmc(bodies);
+            let sink = Arc::new(ReportCapturingSink::default());
+            let mut collector = LeakDetectorCollector::new_runner(
+                bmc.clone(),
+                Arc::new(test_endpoint(mac("42:9e:b1:bd:9d:dd"))),
+                LeakDetectorCollectorConfig {
+                    data_sink: Some(sink.clone()),
+                    state_refresh_interval: Duration::from_secs(60),
+                    aggregate_detector_ids: BTreeSet::from(["leakage_aggr".to_string()]).into(),
+                },
+            )
+            .expect("leak detector collector should build");
+            let (result, logs) = capture_logs_async(collector.run_iteration()).await;
+            assert_eq!(
+                result.expect("recover leak discovery").entity_count,
+                Some(2)
+            );
+            assert!(logs.iter().any(|log| {
+                log.message == "Ignoring malformed chassis UUID during leak detector discovery"
+                    && log.field("resource_uri") == Some(WIWYNN_CHASSIS_PATH)
+                    && log.field("field") == Some("UUID")
+            }));
+            {
+                let reports = sink.reports.lock().expect("report sink");
+                assert_eq!(reports.len(), 1);
+                assert_eq!(reports[0].source, ReportSource::BmcLeakDetectors);
+            }
+
+            let root = ServiceRoot::new(bmc).await.expect("read service root");
+            let ordinary_read = async {
+                root.chassis()
+                    .await?
+                    .expect("chassis collection")
+                    .members()
+                    .await
+            };
+            let error = ordinary_read
+                .await
+                .err()
+                .expect("ordinary Chassis read stays strict");
+            assert!(is_uuid_decode_error(&error));
+        }
     }
 
     #[tokio::test]
