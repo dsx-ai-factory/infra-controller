@@ -104,11 +104,12 @@ async fn operator_requests_drive_domain_maintenance(pool: PgPool) {
             scope: Some(sot_scope),
             flag: None,
             check: |after| {
+                super::firmware::assert_failed_machine(after, "rack-a", host(1));
                 failed_with(
                     after,
                     "rack rack-a maintenance access token is not available",
                 ) && after.config.value.maintenance_requested.is_none()
-                    && after.firmware_upgrade_jobs.is_empty()
+                    && after.firmware_upgrade_jobs.len() == 1
             },
         },
     ];
@@ -220,6 +221,13 @@ async fn deletion_withdraws_maintenance_and_removes_the_domain(pool: PgPool) {
 #[carbide_macros::sqlx_test]
 async fn termination_keeps_finished_rack_jobs(pool: PgPool) {
     let domain = fixture(&pool, vec![member(0, 1)]).await;
+    // An unknown device state must not prevent operator termination.
+    insert_host(&pool, host(1), "rack-a", 1, ManagedHostState::Ready).await;
+    sqlx::query(r#"UPDATE machines SET controller_state='{"state":"future-state"}' WHERE id=$1"#)
+        .bind(host(1))
+        .execute(&pool)
+        .await
+        .unwrap();
     set_state(
         &pool,
         &domain.id,
@@ -263,6 +271,8 @@ async fn termination_keeps_finished_rack_jobs(pool: PgPool) {
     while tasks.join_next().await.is_some() {}
     let after = snapshot(&pool, &domain.id).await;
     assert!(failed_with(&after, "terminated by operator"), "{after:?}");
+    assert!(after.config.maintenance_requested.is_none());
+    assert!(!after.config.maintenance_termination_requested);
     let status = |rack| {
         after.firmware_upgrade_jobs[&carbide_uuid::rack::RackId::new(rack)]
             .status

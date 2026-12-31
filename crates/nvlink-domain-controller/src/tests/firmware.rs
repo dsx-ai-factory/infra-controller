@@ -275,3 +275,78 @@ async fn power_blocked_host_fails_its_rack_after_other_racks_finish(pool: PgPool
         Some(FirmwareProgressState::Completed)
     );
 }
+
+async fn failed_start(pool: &PgPool, machine_ids: Vec<HostMachineId>) -> NvLinkDomainSnapshot {
+    use model::rack::{MaintenanceActivity, MaintenanceScope};
+
+    let domain = fixture(pool, vec![member(0, 1), member(1, 1)]).await;
+    for (id, rack, slot) in [
+        (host(1), "rack-a", 1),
+        (host(2), "rack-b", 1),
+        (host(3), "rack-a", 2),
+    ] {
+        insert_host(pool, id, rack, slot, ManagedHostState::Ready).await;
+    }
+    let rack_id = RackId::new("rack-a");
+    set_state(
+        pool,
+        &domain.id,
+        NvLinkDomainState::Maintenance {
+            maintenance_state: RackMaintenanceState::FirmwareUpgrade {
+                rack_firmware_upgrade: FirmwareUpgradeState::Start,
+            },
+        },
+        Some(MaintenanceScope {
+            machine_ids,
+            requested_rack_id: Some(rack_id),
+            requested_at: Some(chrono::Utc::now()),
+            activities: vec![MaintenanceActivity::FirmwareUpgrade {
+                firmware_version: Some("{}".into()),
+                components: vec![],
+                force_update: false,
+            }],
+            ..Default::default()
+        }),
+    )
+    .await;
+    let mut tasks = JoinSet::new();
+    let mut controller = super::controller(pool, &mut tasks).await;
+    controller.run_single_iteration().await;
+    let after = snapshot(pool, &domain.id).await;
+    assert!(
+        matches!(after.controller_state.value, NvLinkDomainState::Error { ref cause } if cause.contains("rack profile is missing"))
+    );
+    assert!(after.config.maintenance_requested.is_none());
+    after
+}
+
+pub(super) fn assert_failed_machine(
+    after: &NvLinkDomainSnapshot,
+    rack: &str,
+    machine_id: HostMachineId,
+) {
+    let job = &after.firmware_upgrade_jobs[&RackId::new(rack)];
+    assert_eq!(job.status, Some(FirmwareProgressState::Failed));
+    assert!(job.started_at.is_some() && job.completed_at.is_some());
+    assert_eq!(job.machines.len(), 1);
+    assert_eq!(job.machines[0].node_id, machine_id.to_string());
+    assert_eq!(job.machines[0].status, FirmwareProgressState::Failed);
+    assert!(job.job_id.is_none() && job.batch_job_ids.is_empty());
+    assert!(job.machines[0].job_id.is_none());
+    assert!(job.machines[0].parent_job_id.is_none());
+}
+
+#[carbide_macros::sqlx_test]
+async fn failed_firmware_start_retains_requested_machine_after_cleanup(pool: PgPool) {
+    let after = failed_start(&pool, vec![host(1)]).await;
+    assert_eq!(after.firmware_upgrade_jobs.len(), 1);
+    assert_failed_machine(&after, "rack-a", host(1));
+}
+
+#[carbide_macros::sqlx_test]
+async fn failed_full_rack_start_retains_only_domain_members_across_racks(pool: PgPool) {
+    let after = failed_start(&pool, vec![]).await;
+    assert_eq!(after.firmware_upgrade_jobs.len(), 2);
+    assert_failed_machine(&after, "rack-a", host(1));
+    assert_failed_machine(&after, "rack-b", host(2));
+}

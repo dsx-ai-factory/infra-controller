@@ -1019,6 +1019,64 @@ fn finish_jobs(jobs: &mut BTreeMap<RackId, FirmwareUpgradeJob>, failed_racks: &H
     }
 }
 
+/// Keep failed compute requests visible after clearing the maintenance scope.
+pub(crate) async fn retain_compute_failure(
+    txn: &mut PgConnection,
+    state: &mut NvLinkDomainSnapshot,
+) -> Result<(), StateHandlerError> {
+    let Some(scope) = state.config.maintenance_requested.as_ref() else {
+        return Ok(());
+    };
+    if !scope.should_run(&firmware_activity()) {
+        return Ok(());
+    }
+
+    let targets = if scope.is_full_rack() {
+        members::compute_ids_by_rack(txn, &state.domain).await?
+    } else if let Some(rack_id) = &scope.requested_rack_id
+        && !scope.machine_ids.is_empty()
+    {
+        BTreeMap::from([(rack_id.clone(), scope.machine_ids.clone())])
+    } else {
+        return Ok(());
+    };
+
+    let now = chrono::Utc::now();
+    let mut changed = false;
+    for (rack_id, machine_ids) in targets {
+        let job = state.firmware_upgrade_jobs.entry(rack_id).or_default();
+        if job.status == Some(FirmwareProgressState::Completed) {
+            continue;
+        }
+        // A dispatched job owns its device list even if inventory has changed.
+        if job.machines.is_empty() && job.job_id.is_none() && job.batch_job_ids.is_empty() {
+            for id in machine_ids {
+                fail_machine(
+                    job,
+                    &id,
+                    "Domain firmware upgrade failed before device status was recorded".into(),
+                );
+            }
+        } else if job.status == Some(FirmwareProgressState::Failed) {
+            continue;
+        }
+        job.status = Some(FirmwareProgressState::Failed);
+        job.started_at.get_or_insert(now);
+        job.completed_at.get_or_insert(now);
+        changed = true;
+    }
+    if !changed {
+        return Ok(());
+    }
+    db::nvlink_domain::lifecycle::update_firmware_upgrade_jobs(
+        txn,
+        &state.domain.id,
+        &state.firmware_upgrade_jobs,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Records `machine_id` as failed in its rack job, adding it when the backend
 /// did not report it, and returns the recorded device.
 fn fail_machine(

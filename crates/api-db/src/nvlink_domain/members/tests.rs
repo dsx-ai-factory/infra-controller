@@ -92,6 +92,12 @@ async fn fixture(pool: &sqlx::PgPool) -> NvLinkDomain {
 async fn resolves_actual_inventory_preserving_missing_positions(pool: sqlx::PgPool) {
     let domain = fixture(&pool).await;
     let mut reader = PgPoolReader::from(pool);
+    let hosts = compute_ids_by_rack(&mut reader, &domain).await.unwrap();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(
+        hosts[&RackId::new("rack-a")],
+        [HostMachineId::try_from(machine(1, MachineType::Host)).unwrap()]
+    );
     let resolved = resolve_domain_members(&mut reader, &domain).await.unwrap();
     assert_eq!(
         resolved
@@ -164,6 +170,12 @@ async fn rejects_ambiguous_inventory_and_invalid_rack_indexes(pool: sqlx::PgPool
     .execute(&mut *txn)
     .await
     .unwrap();
+    assert!(
+        compute_ids_by_rack(&mut txn, &domain)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(matches!(
         resolve_domain_members(&mut txn, &domain).await,
         Err(DatabaseError::FailedPrecondition(_))

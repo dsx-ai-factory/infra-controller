@@ -243,6 +243,16 @@ pub(crate) async fn finish_request(
         }
     };
     let mut txn = txn;
+    if failed
+        && matches!(
+            controller_state,
+            NvLinkDomainState::Maintenance {
+                maintenance_state: RackMaintenanceState::FirmwareUpgrade { .. },
+            }
+        )
+    {
+        crate::firmware::retain_compute_failure(&mut txn, state).await?;
+    }
     state.config.maintenance_requested = None;
     state.config.maintenance_termination_requested = false;
     state.config.maintenance_credentials_pending = false;
