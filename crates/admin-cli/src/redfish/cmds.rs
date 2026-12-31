@@ -21,11 +21,12 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use eyre::{Context, eyre};
+use libredfish::model::LinkStatus;
 use libredfish::model::oem::nvidia_dpu::NicMode;
 use libredfish::model::software_inventory::SoftwareInventory;
+use libredfish::model::storage::Drives;
 use libredfish::model::task::{Task, TaskState};
 use libredfish::model::update_service::{ComponentType, TransferProtocolType};
-use libredfish::model::{LinkStatus, ResourceStatus};
 use libredfish::{
     Boot, Chassis, EnabledDisabled, EthernetInterface, NetworkDeviceFunction, NetworkPort, Redfish,
     RedfishError, RoleId, SystemPowerControl,
@@ -194,61 +195,7 @@ pub(crate) async fn action(action: RedfishAction) -> color_eyre::Result<()> {
             table.printstd();
         }
         LocalStorage => {
-            let mut table = Table::new();
-            table.set_titles(row![
-                "ID",
-                "Manufacturer",
-                "Name",
-                "model",
-                "capacity(GiB)",
-                "revision",
-                "Serial",
-                "PredictFail",
-                "PredictLife",
-                "Status",
-            ]);
-            for dev in redfish.get_drives_metrics().await? {
-                let status = dev.status.unwrap_or(ResourceStatus {
-                    health: Some(libredfish::model::ResourceHealth::Ok),
-                    health_rollup: Some(libredfish::model::ResourceHealth::Ok),
-                    state: Some(libredfish::model::ResourceState::Unknown),
-                });
-                let mut predictlife = 100;
-                if let Some(ref _pred_fail) = dev.failure_predicted
-                    && *_pred_fail
-                {
-                    predictlife = 1;
-                }
-                if dev.predicted_media_life_left_percent.is_none() {
-                    // supermicro has percentage_drive_life_used in oem...
-                    if let Some(oem) = dev.oem
-                        && let Some(supermicro) = oem.supermicro
-                    {
-                        predictlife =
-                            100 - (supermicro.percentage_drive_life_used.unwrap_or(0.0) as i32);
-                    }
-                }
-                table.add_row(row![
-                    dev.id.unwrap_or_default(),
-                    dev.manufacturer.unwrap_or_default(),
-                    dev.name.unwrap_or_default(),
-                    dev.model.unwrap_or_default(),
-                    dev.capacity_bytes.unwrap_or(0) / 1024 / 1024 / 1024,
-                    dev.revision.unwrap_or_default(),
-                    dev.serial_number.unwrap_or_default(),
-                    dev.failure_predicted.unwrap_or(true),
-                    predictlife,
-                    format!(
-                        "{} {}",
-                        status.health.unwrap_or_default(),
-                        status
-                            .state
-                            .unwrap_or(libredfish::model::ResourceState::Unknown)
-                    ),
-                ]);
-            }
-            table.set_format(*prettytable::format::consts::FORMAT_NO_LINESEP_WITH_TITLE);
-            table.printstd();
+            local_storage_table(redfish.get_drives_metrics().await?).printstd();
         }
         Pending => {
             let pending = redfish.pending().await?;
@@ -708,6 +655,62 @@ async fn show_all_fws(redfish: Box<dyn Redfish>, f: FwFilter) -> Result<(), Redf
     Ok(())
 }
 
+fn local_storage_table(drives: Vec<Drives>) -> Table {
+    fn cell(value: Option<impl ToString>) -> String {
+        value.map(|value| value.to_string()).unwrap_or_default()
+    }
+
+    let mut table = Table::new();
+    table.set_titles(row![
+        "ID",
+        "Manufacturer",
+        "Name",
+        "model",
+        "capacity(GiB)",
+        "revision",
+        "Serial",
+        "PredictFail",
+        "PredictLife",
+        "Status",
+    ]);
+    for dev in drives {
+        let status = dev.status.unwrap_or_default();
+        let health = cell(status.health);
+        let state = cell(status.state);
+
+        // FailurePredicted and the percentage of life remaining are independent.
+        let valid_percent = |value: &f64| (0.0..=100.0).contains(value);
+        let remaining = dev
+            .predicted_media_life_left_percent
+            .filter(valid_percent)
+            .or_else(|| {
+                let used = dev
+                    .oem?
+                    .supermicro?
+                    .percentage_drive_life_used
+                    .filter(valid_percent)?;
+                Some(100.0 - used)
+            });
+        let life = remaining
+            .map(|value| format!("{value:.2}"))
+            .unwrap_or_default();
+        table.add_row(row![
+            dev.id.unwrap_or_default(),
+            dev.manufacturer.unwrap_or_default(),
+            dev.name.unwrap_or_default(),
+            dev.model.unwrap_or_default(),
+            cell(dev.capacity_bytes.map(|bytes| bytes / 1024 / 1024 / 1024)),
+            dev.revision.unwrap_or_default(),
+            dev.serial_number.unwrap_or_default(),
+            cell(dev.failure_predicted),
+            life.trim_end_matches('0').trim_end_matches('.'),
+            format!("{health} {state}").trim(),
+        ]);
+    }
+    table.set_format(*prettytable::format::consts::FORMAT_NO_LINESEP_WITH_TITLE);
+    table
+}
+
 fn convert_fws_to_nice_table(fws: Vec<SoftwareInventory>) -> Box<Table> {
     let mut table = Table::new();
     table.add_row(row!["Id", "Version"]);
@@ -1015,7 +1018,105 @@ fn convert_chassis_to_nice_table(chassis_vec: Vec<Chassis>) -> Box<Table> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_bmc_firmware_id;
+    use libredfish::model::storage::{Drives, Oem, OemSmc};
+    use serde_json::json;
+
+    use super::{is_bmc_firmware_id, local_storage_table};
+
+    #[test]
+    fn local_storage_shows_reported_values_and_leaves_missing_cells_empty() {
+        let drive = |id: &str| -> Drives {
+            serde_json::from_value(json!({
+                "@odata.id": format!("/redfish/v1/Chassis/1/Drives/{id}"),
+                "@odata.type": "#Drive.v1_17_0.Drive",
+                "Id": id,
+            }))
+            .unwrap()
+        };
+        let wear = |used| {
+            Some(Oem {
+                supermicro: Some(OemSmc {
+                    temperature: None,
+                    percentage_drive_life_used: used,
+                }),
+            })
+        };
+
+        let mut reported = drive("reported");
+        reported.capacity_bytes = Some(3 * 1024 * 1024 * 1024);
+        reported.failure_predicted = Some(false);
+        reported.predicted_media_life_left_percent = Some(57.25);
+        reported.oem = wear(Some(12.0));
+        reported.status =
+            Some(serde_json::from_value(json!({"Health":"OK","State":"Enabled"})).unwrap());
+
+        let mut exhausted = drive("exhausted");
+        exhausted.capacity_bytes = Some(0);
+        exhausted.failure_predicted = Some(true);
+        exhausted.predicted_media_life_left_percent = Some(0.0);
+        exhausted.oem = wear(Some(0.0));
+
+        let mut fallback = drive("fallback");
+        fallback.oem = wear(Some(23.75));
+        fallback.status = Some(serde_json::from_value(json!({"State":"Enabled"})).unwrap());
+
+        let mut warning = drive("warning");
+        warning.failure_predicted = Some(true);
+        warning.oem = wear(None);
+
+        let mut invalid = drive("invalid");
+        invalid.predicted_media_life_left_percent = Some(-1.0);
+        invalid.oem = wear(Some(101.0));
+
+        let output = local_storage_table(vec![
+            reported,
+            exhausted,
+            fallback,
+            warning,
+            invalid,
+            drive("missing"),
+        ])
+        .to_string();
+        let rows: Vec<Vec<_>> = output
+            .lines()
+            .filter(|line| line.starts_with('|'))
+            .map(|line| line.trim_matches('|').split('|').map(str::trim).collect())
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                [
+                    "ID",
+                    "Manufacturer",
+                    "Name",
+                    "model",
+                    "capacity(GiB)",
+                    "revision",
+                    "Serial",
+                    "PredictFail",
+                    "PredictLife",
+                    "Status"
+                ],
+                [
+                    "reported",
+                    "",
+                    "",
+                    "",
+                    "3",
+                    "",
+                    "",
+                    "false",
+                    "57.25",
+                    "Ok Enabled"
+                ],
+                ["exhausted", "", "", "", "0", "", "", "true", "0", ""],
+                ["fallback", "", "", "", "", "", "", "", "76.25", "Enabled"],
+                ["warning", "", "", "", "", "", "", "true", "", ""],
+                ["invalid", "", "", "", "", "", "", "", "", ""],
+                ["missing", "", "", "", "", "", "", "", "", ""],
+            ]
+        );
+    }
 
     #[test]
     fn is_bmc_firmware_id_matches_bf3_and_bf4_only() {
