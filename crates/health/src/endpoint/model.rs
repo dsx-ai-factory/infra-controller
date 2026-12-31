@@ -199,6 +199,19 @@ impl BmcEndpoint {
         }
     }
 
+    /// Returns whether discovery should ask the service root for `Systems`.
+    ///
+    /// Power shelves have no `ComputerSystems`. Some vendors omit the `Systems`
+    /// link from a power shelf's service root, and nv-redfish guesses
+    /// `/redfish/v1/Systems` in that case, so asking would turn every discovery
+    /// pass into a 404. Entity discovery skips the same collection for shelves.
+    pub(crate) fn serves_systems(&self) -> bool {
+        !matches!(
+            self.metadata.as_ref(),
+            Some(EndpointMetadata::PowerShelf(_))
+        )
+    }
+
     pub fn bmc(&self) -> &Arc<BmcClient> {
         &self.bmc
     }
