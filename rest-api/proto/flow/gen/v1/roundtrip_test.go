@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	flow "github.com/NVIDIA/infra-controller/rest-api/proto/flow/gen/v1"
@@ -89,6 +90,39 @@ func TestGetEffectiveEventRuleRequest_MarshalRoundTrip(t *testing.T) {
 			require.True(t, proto.Equal(tc.request, &decoded))
 			require.IsType(t, tc.request.GetTarget(), decoded.GetTarget())
 			require.Equal(t, tc.externalID, decoded.GetRackExternalId())
+		})
+	}
+}
+
+func TestEventHandling_MarshalRoundTrip(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		payload *string
+	}{
+		{name: "unavailable payload"},
+		{name: "empty object", payload: new("{}")},
+		{name: "JSON null", payload: new("null")},
+		{name: "source JSON", payload: new(`{"value":9223372036854775807}`)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			original := &flow.EventHandling{SourceName: "collector", SourceKey: "resource/occurrence", PayloadJson: test.payload}
+			for _, encoding := range []struct {
+				name      string
+				marshal   func(proto.Message) ([]byte, error)
+				unmarshal func([]byte, proto.Message) error
+			}{
+				{name: "binary", marshal: proto.Marshal, unmarshal: proto.Unmarshal},
+				{name: "Temporal JSON", marshal: protojson.Marshal, unmarshal: protojson.Unmarshal},
+			} {
+				t.Run(encoding.name, func(t *testing.T) {
+					wire, err := encoding.marshal(original)
+					require.NoError(t, err)
+					var decoded flow.EventHandling
+					require.NoError(t, encoding.unmarshal(wire, &decoded))
+					require.True(t, proto.Equal(original, &decoded))
+					require.Equal(t, test.payload, decoded.PayloadJson)
+				})
+			}
 		})
 	}
 }

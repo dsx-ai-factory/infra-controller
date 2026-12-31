@@ -4,6 +4,7 @@
 package dao
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -36,13 +37,15 @@ func TestEventRoundTrip(t *testing.T) {
 		name       string
 		observedAt time.Time
 		rackID     uuid.UUID
+		payload    json.RawMessage
 	}{
-		{name: "source observation timestamp and captured Rack", observedAt: now.Add(-time.Minute), rackID: uuid.New()},
+		{name: "source observation timestamp, captured Rack, and payload", observedAt: now.Add(-time.Minute), rackID: uuid.New(), payload: json.RawMessage(`{"alerts":[]}`)},
 		{name: "older record without observation timestamp"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			event.FirstObservedAt = test.observedAt
 			event.RackID = test.rackID
+			event.Payload = test.payload
 			persisted, err := EventTo(event)
 			require.NoError(t, err)
 			if test.rackID == uuid.Nil {

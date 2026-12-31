@@ -56,6 +56,9 @@ func TestFlowServerImpl_CreateEventRule(t *testing.T) {
 		{name: "creates initially enabled atomically", enabled: new(true), wantCalls: 1},
 		{name: "Rack-only policy", enabled: new(true), kinds: []pb.EventResourceType{pb.EventResourceType_EVENT_RESOURCE_TYPE_RACK}, wantKinds: []eventrule.ResourceKind{eventrule.ResourceKindRack}, wantCalls: 1},
 		{name: "Component-only policy", kinds: []pb.EventResourceType{pb.EventResourceType_EVENT_RESOURCE_TYPE_COMPONENT}, wantKinds: []eventrule.ResourceKind{eventrule.ResourceKindComponent}, wantCalls: 1},
+		{name: "critical severity is supported", mutate: func(r *pb.CreateEventRuleRequest) {
+			r.Actions[0].Condition = &pb.EventRuleActionCondition{Severities: []pb.EventRuleSeverity{pb.EventRuleSeverity_EVENT_RULE_SEVERITY_CRITICAL}}
+		}, wantCalls: 1},
 		{name: "unknown resource kind", kinds: []pb.EventResourceType{999}, wantCode: codes.InvalidArgument},
 		{name: "unspecified resource kind", kinds: []pb.EventResourceType{pb.EventResourceType_EVENT_RESOURCE_TYPE_UNSPECIFIED}, wantCode: codes.InvalidArgument},
 		{name: "NUL name rejected before creation", mutate: func(r *pb.CreateEventRuleRequest) { r.Name = "A\x00B" }, wantCode: codes.InvalidArgument},
@@ -1707,6 +1710,8 @@ func TestFlowServerImpl_ListEventHandlings(t *testing.T) {
 			manager := &mockEventRuleManager{handlingErr: tc.managerErr, handlingTotal: total, handling: []eventrule.Handling{{
 				ID: eventID, EventType: eventrule.Type(eventType), EventSummary: "Leak detected", AppliedPolicy: policy,
 				AppliedRuleID: policyID, FirstObservedAt: handledAt.Add(-time.Minute),
+				Key:        eventrule.EventKey{SourceName: "collector", SourceKey: "observation-1"},
+				Payload:    json.RawMessage(`{"value":42}`),
 				Executions: []eventrule.HandlingExecution{{ID: eventID, ActionName: "record", Status: eventrule.ExecutionStatusDeferred, Reason: eventrule.ExecutionReasonAttemptInterrupted}},
 				ResourceID: resourceID, ResourceType: resourceType, HandledAt: handledAt,
 			}}}
@@ -1772,6 +1777,10 @@ func TestFlowServerImpl_ListEventHandlings(t *testing.T) {
 			require.Equal(t, handledAt, item.GetHandledAt().AsTime())
 			require.Equal(t, handledAt.Add(-time.Minute), item.GetEventFirstObservedAt().AsTime())
 			require.Equal(t, "Leak detected", item.GetEventSummary())
+			require.Equal(t, "collector", item.GetSourceName())
+			require.Equal(t, "observation-1", item.GetSourceKey())
+			require.NotNil(t, item.PayloadJson)
+			require.JSONEq(t, `{"value":42}`, item.GetPayloadJson())
 			require.Equal(t, resourceID, item.GetResourceId())
 			wantResourceType := pb.EventResourceType_EVENT_RESOURCE_TYPE_COMPONENT
 			if resourceType == eventrule.ResourceKindRack {

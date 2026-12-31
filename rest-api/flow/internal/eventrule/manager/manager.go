@@ -16,6 +16,7 @@ import (
 	eventscheduler "github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule/scheduler"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule/target"
 	inventoryresolver "github.com/NVIDIA/infra-controller/rest-api/flow/internal/inventory/resolver"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	identifier "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/Identifier"
 	"github.com/google/uuid"
 )
@@ -109,22 +110,26 @@ func newBuiltInRulesRegistry(
 	targets *target.Registry,
 ) (*builtInRegistry, error) {
 	// Register the built-in rule for each supported event type here.
-	rules := []*eventrule.Rule{
-		leakage.DefaultRule(),
+	registrations := []struct {
+		rule           *eventrule.Rule
+		validateAction func(eventrule.Action) error
+	}{
+		{rule: leakage.DefaultRule(), validateAction: leakage.ValidateAction},
 	}
 
 	builtIns := &builtInRegistry{
-		byID:        make(map[uuid.UUID]eventrule.Rule, len(rules)),
-		byEventType: make(map[eventrule.Type]uuid.UUID, len(rules)),
+		byID:             make(map[uuid.UUID]eventrule.Rule, len(registrations)),
+		byEventType:      make(map[eventrule.Type]uuid.UUID, len(registrations)),
+		actionValidators: make(map[eventrule.Type]func(eventrule.Action) error, len(registrations)),
 	}
 
-	for _, rule := range rules {
-		if err := builtIns.addRule(rule); err != nil {
+	for _, registration := range registrations {
+		rule := registration.rule
+		err := builtIns.addRule(rule, registration.validateAction)
+		if err != nil {
 			return nil, err
 		}
-	}
 
-	for _, rule := range rules {
 		if err := executors.ValidateActions(rule.Actions); err != nil {
 			return nil, fmt.Errorf("validate built-in event rule executors: %w", err)
 		}
@@ -313,6 +318,10 @@ func (m *Manager) Create(
 	input eventrule.RuleCreate,
 ) (*eventrule.Rule, error) {
 	if err := input.Validate(); err != nil {
+		return nil, invalidRuleInput(err)
+	}
+	err := m.validatePolicySemantics(input.EventType, input.Policy)
+	if err != nil {
 		return nil, invalidRuleInput(err)
 	}
 
@@ -517,6 +526,30 @@ func (m *Manager) rejectBuiltInID(ctx context.Context, id uuid.UUID) error {
 		return err
 	}
 
+	return nil
+}
+
+// validatePolicySemantics applies current requirements at policy admission.
+// Stored rules and captured policies retain their historical read semantics.
+func (m *Manager) validatePolicySemantics(eventType eventrule.Type, policy eventrule.Policy) error {
+	err := m.validateSupportedEventType(eventType)
+	if err != nil {
+		return err
+	}
+	for i, action := range policy.Actions {
+		err = m.builtIns.validateAction(eventType, action)
+		if err != nil {
+			return fmt.Errorf("actions[%d] %w", i, err)
+		}
+		submit, ok := action.Spec.(*eventrule.SubmitTask)
+		if !ok {
+			continue
+		}
+		err = operations.ValidateForSubmission(submit.Operation)
+		if err != nil {
+			return fmt.Errorf("actions[%d] %w", i, err)
+		}
+	}
 	return nil
 }
 

@@ -4,6 +4,7 @@
 package protobuf
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -191,12 +192,13 @@ func TestEventHandlingTo(t *testing.T) {
 		policy          eventrule.Policy
 		executions      []eventrule.HandlingExecution
 		firstObservedAt time.Time
+		payload         json.RawMessage
 		wantStatus      pb.EventHandlingStatus
 		wantReason      pb.EventHandlingReason
 		wantMessage     string
 		wantError       bool
 	}{
-		{name: "component snapshot", wantStatus: pb.EventHandlingStatus_EVENT_HANDLING_STATUS_RETRYING, wantReason: pb.EventHandlingReason_EVENT_HANDLING_REASON_ATTEMPT_FAILED, wantMessage: "A handling action failed; another attempt is scheduled.", firstObservedAt: handledAt.Add(-time.Minute), executions: []eventrule.HandlingExecution{{ID: eventID, ActionName: "record", Status: eventrule.ExecutionStatusDeferred, Reason: eventrule.ExecutionReasonAttemptFailed}}, kind: eventrule.ResourceKindComponent, wantKind: pb.EventResourceType_EVENT_RESOURCE_TYPE_COMPONENT, policy: eventrule.Policy{Actions: []eventrule.Action{{Name: "record", Spec: &eventrule.Noop{Reason: "record leakage"}}}}},
+		{name: "component snapshot", payload: json.RawMessage(`{"value":42}`), wantStatus: pb.EventHandlingStatus_EVENT_HANDLING_STATUS_RETRYING, wantReason: pb.EventHandlingReason_EVENT_HANDLING_REASON_ATTEMPT_FAILED, wantMessage: "A handling action failed; another attempt is scheduled.", firstObservedAt: handledAt.Add(-time.Minute), executions: []eventrule.HandlingExecution{{ID: eventID, ActionName: "record", Status: eventrule.ExecutionStatusDeferred, Reason: eventrule.ExecutionReasonAttemptFailed}}, kind: eventrule.ResourceKindComponent, wantKind: pb.EventResourceType_EVENT_RESOURCE_TYPE_COMPONENT, policy: eventrule.Policy{Actions: []eventrule.Action{{Name: "record", Spec: &eventrule.Noop{Reason: "record leakage"}}}}},
 		{name: "rack empty snapshot", wantStatus: pb.EventHandlingStatus_EVENT_HANDLING_STATUS_NO_ACTION, wantMessage: "No action was required by the applied policy.", executions: []eventrule.HandlingExecution{{ID: eventID, ActionName: "failed", Status: eventrule.ExecutionStatusFailed}}, kind: eventrule.ResourceKindRack, wantKind: pb.EventResourceType_EVENT_RESOURCE_TYPE_RACK},
 		{name: "unknown resource", wantStatus: pb.EventHandlingStatus_EVENT_HANDLING_STATUS_NO_ACTION, wantMessage: "No action was required by the applied policy.", kind: "unknown", wantKind: pb.EventResourceType_EVENT_RESOURCE_TYPE_UNSPECIFIED},
 		{name: "invalid policy", policy: eventrule.Policy{Actions: []eventrule.Action{{Name: "invalid", Spec: &eventrule.SubmitTask{}}}}, wantError: true},
@@ -209,6 +211,8 @@ func TestEventHandlingTo(t *testing.T) {
 				EventType:       eventrule.Type("hardware.temperature.high"),
 				EventSummary:    "Temperature exceeded threshold",
 				FirstObservedAt: test.firstObservedAt,
+				Key:             eventrule.EventKey{SourceName: "collector", SourceKey: "observation-1"},
+				Payload:         test.payload,
 				AppliedPolicy:   test.policy,
 				Executions:      test.executions,
 				ResourceID:      "source-17",
@@ -226,6 +230,14 @@ func TestEventHandlingTo(t *testing.T) {
 			require.Equal(t, policyID.String(), converted.GetAppliedRuleId().GetId())
 			require.Equal(t, string(item.EventType), converted.GetEventType())
 			require.Equal(t, item.EventSummary, converted.GetEventSummary())
+			require.Equal(t, item.Key.SourceName, converted.GetSourceName())
+			require.Equal(t, item.Key.SourceKey, converted.GetSourceKey())
+			if len(test.payload) == 0 {
+				require.Nil(t, converted.PayloadJson)
+			} else {
+				require.NotNil(t, converted.PayloadJson)
+				require.JSONEq(t, string(test.payload), converted.GetPayloadJson())
+			}
 			require.Equal(t, test.wantStatus, converted.GetHandlingStatus())
 			require.Equal(t, test.wantReason, converted.GetReason())
 			require.Equal(t, test.wantMessage, converted.GetMessage())

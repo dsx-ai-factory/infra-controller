@@ -99,7 +99,7 @@ type Envelope struct {
 	Type       Type            // Identifies the event family and payload schema.
 	Severity   Severity        // Describes the event's normalized severity.
 	Resource   Resource        // Identifies the resource the event concerns.
-	Payload    json.RawMessage // Contains opaque event-type-specific JSON.
+	Payload    json.RawMessage // Contains source-owned public event-type-specific JSON; nil means unavailable.
 	ObservedAt time.Time       // Records when the source event was observed.
 }
 
@@ -129,10 +129,16 @@ func (e *Envelope) Validate() error {
 	if err := e.Resource.Validate(); err != nil {
 		return err
 	}
-	if len(e.Payload) > 0 && !json.Valid(e.Payload) {
+	return validatePayload(e.Payload)
+}
+
+func validatePayload(payload json.RawMessage) error {
+	if len(payload) == 0 {
+		return nil
+	}
+	if !json.Valid(payload) {
 		return fmt.Errorf("event payload must be valid JSON")
 	}
-
 	return nil
 }
 
@@ -209,6 +215,9 @@ type Event struct {
 	AppliedRuleID   uuid.UUID
 	EffectivePolicy Policy
 	Summary         string
+	// Payload is the source-owned public snapshot captured on first acceptance.
+	// Duplicate observations preserve it; nil means the payload is unavailable.
+	Payload json.RawMessage
 	// FirstObservedAt is the source timestamp captured from the first accepted
 	// observation. Zero means the source timestamp is unavailable.
 	FirstObservedAt time.Time
@@ -221,6 +230,7 @@ type Event struct {
 func (e Event) Clone() Event {
 	cloned := e
 	cloned.EffectivePolicy = e.EffectivePolicy.Clone()
+	cloned.Payload = append(json.RawMessage(nil), e.Payload...)
 
 	return cloned
 }
@@ -251,7 +261,7 @@ func (e Event) ValidateDefinition() error {
 		return fmt.Errorf("event summary exceeds %d characters", maxEventSummaryRunes)
 	}
 
-	return nil
+	return validatePayload(e.Payload)
 }
 
 // Validate checks the complete durable event aggregate.

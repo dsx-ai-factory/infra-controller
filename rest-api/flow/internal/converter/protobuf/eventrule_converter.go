@@ -492,6 +492,11 @@ func EventHandlingTo(item eventrule.Handling) (*pb.EventHandling, error) {
 		eventrule.HandlingReasonTaskFailed:         pb.EventHandlingReason_EVENT_HANDLING_REASON_TASK_FAILED,
 		eventrule.HandlingReasonIncompleteState:    pb.EventHandlingReason_EVENT_HANDLING_REASON_INCOMPLETE_STATE,
 	}[result.Reason]
+	var payloadJSON *string
+	if len(item.Payload) > 0 {
+		payload := string(item.Payload)
+		payloadJSON = &payload
+	}
 	return &pb.EventHandling{
 		HandlingStatus:       handlingStatus,
 		AppliedRuleId:        UUIDTo(item.AppliedRuleID),
@@ -500,6 +505,9 @@ func EventHandlingTo(item eventrule.Handling) (*pb.EventHandling, error) {
 		Id:                   UUIDTo(item.ID),
 		EventType:            string(item.EventType),
 		EventSummary:         item.EventSummary,
+		SourceName:           item.Key.SourceName,
+		SourceKey:            item.Key.SourceKey,
+		PayloadJson:          payloadJSON,
 		EventFirstObservedAt: eventRuleTimestampTo(item.FirstObservedAt),
 		AppliedPolicy:        &pb.EventRulePolicy{Actions: actions},
 		ResourceId:           item.ResourceID,

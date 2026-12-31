@@ -5,6 +5,7 @@ package storetest
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -354,6 +355,7 @@ func testAtomicEventLifecycle(t *testing.T, factory ExecutionFactory) {
 	store := factory(&now)
 	definition := newEventDefinition()
 	definition.FirstObservedAt = now.Add(-time.Minute)
+	definition.Payload = json.RawMessage(`{"value":42}`)
 	plan := newEventPlan()
 
 	missing, err := store.ObserveEvent(ctx, definition.Key)
@@ -366,10 +368,13 @@ func testAtomicEventLifecycle(t *testing.T, factory ExecutionFactory) {
 	require.Equal(t, 1, created.Observations)
 	require.Equal(t, now, created.CreatedAt)
 	require.Equal(t, definition.FirstObservedAt, created.FirstObservedAt)
+	require.JSONEq(t, string(definition.Payload), string(created.Payload))
+	created.Payload[2] = 'x'
 
 	now = now.Add(time.Second)
 	duplicateDefinition := definition.Clone()
 	duplicateDefinition.FirstObservedAt = now
+	duplicateDefinition.Payload = json.RawMessage(`{"value":43}`)
 	duplicate, err := store.CommitEventPlan(ctx, duplicateDefinition, plan)
 	require.NoError(t, err)
 	require.Nil(t, duplicate)
@@ -380,12 +385,15 @@ func testAtomicEventLifecycle(t *testing.T, factory ExecutionFactory) {
 	require.Equal(t, 3, observed.Observations)
 	require.Equal(t, now, observed.LastObservedAt)
 	require.Equal(t, definition.FirstObservedAt, observed.FirstObservedAt)
+	require.JSONEq(t, string(definition.Payload), string(observed.Payload))
 
 	empty := newEventDefinition()
 	empty.EffectivePolicy = eventrule.Policy{}
+	empty.Payload = json.RawMessage{}
 	created, err = store.CommitEventPlan(ctx, empty, nil)
 	require.NoError(t, err)
 	require.NotNil(t, created)
+	require.Nil(t, created.Payload)
 
 	claims, err := claimPendingExecutions(store, ctx, claimRequest("scheduler-1", 10))
 	require.NoError(t, err)

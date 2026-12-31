@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	flowvalidation "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/validation"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -42,7 +41,6 @@ func TestRuleCreate_Validate(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		description string
-		firmware    *operations.FirmwareControlTaskInfo
 		wantErr     string
 	}{
 		{name: "empty description"},
@@ -50,22 +48,12 @@ func TestRuleCreate_Validate(t *testing.T) {
 		{name: "description whitespace", description: "Policy ", wantErr: "leading or trailing whitespace"},
 		{name: "description NUL hides trailing whitespace", description: "A \x00", wantErr: "NUL"},
 		{name: "description invalid UTF-8", description: "A\xffB", wantErr: "UTF-8"},
-		{name: "firmware without window", firmware: &operations.FirmwareControlTaskInfo{Operation: operations.FirmwareOperationUpgrade}},
-		{name: "firmware complete window", firmware: &operations.FirmwareControlTaskInfo{Operation: operations.FirmwareOperationUpgrade, StartTime: 123, EndTime: 456}},
-		{name: "firmware start only", firmware: &operations.FirmwareControlTaskInfo{Operation: operations.FirmwareOperationUpgrade, StartTime: 123}, wantErr: "actions[1] firmware control: start time and end time must be supplied together"},
-		{name: "firmware end only", firmware: &operations.FirmwareControlTaskInfo{Operation: operations.FirmwareOperationUpgrade, EndTime: 456}, wantErr: "actions[1] firmware control: start time and end time must be supplied together"},
-		{name: "firmware reversed window", firmware: &operations.FirmwareControlTaskInfo{Operation: operations.FirmwareOperationUpgrade, StartTime: 456, EndTime: 123}, wantErr: "start time must be before end time"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			input := RuleCreate{
 				Metadata:  RuleMetadata{Name: "Policy", Description: tc.description},
 				EventType: "test.event",
 				Policy:    Policy{Actions: []Action{{Name: "record", Spec: &Noop{}}}},
-			}
-			if tc.firmware != nil {
-				input.Policy.Actions = append(input.Policy.Actions, Action{Name: "upgrade", Spec: &SubmitTask{
-					Operation: tc.firmware, TargetStrategy: TargetStrategyRack, ConflictStrategy: ConflictStrategyQueue,
-				}})
 			}
 			err := input.Validate()
 			if tc.wantErr != "" {
