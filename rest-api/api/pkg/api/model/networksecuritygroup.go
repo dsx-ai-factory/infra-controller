@@ -133,7 +133,7 @@ type APINetworkSecurityGroupCreateRequest struct {
 	SiteID string `json:"siteId"`
 	// Rules is the list of NetworkSecurityGroupRuleAttributes for the NetworkSecurityGroup
 	Rules []APINetworkSecurityGroupRule `json:"rules"`
-	// StatefulEgress defines whether a NetworkSecurityGroup's egress rules will be automatically stateful
+	// When true, IPv4 permit rules without a source port track TCP, UDP and ICMP connections in both directions, so replies to them need no rule of their own. Replies for other protocols, including those an Any permit allows, still need a rule. For IPv6, only egress TCP and UDP permits with a destination port are tracked.
 	StatefulEgress bool `json:"statefulEgress"`
 	// Labels to be associated with the NetworkSecurityGroup
 	Labels map[string]string `json:"labels"`
@@ -192,7 +192,7 @@ type APINetworkSecurityGroupUpdateRequest struct {
 	Name *string `json:"name"`
 	// Description is the description of the NetworkSecurityGroup
 	Description *string `json:"description"`
-	// StatefulEgress defines whether a NetworkSecurityGroup's egress rules will be automatically stateful
+	// When true, IPv4 permit rules without a source port track TCP, UDP and ICMP connections in both directions, so replies to them need no rule of their own. Replies for other protocols, including those an Any permit allows, still need a rule. For IPv6, only egress TCP and UDP permits with a destination port are tracked.
 	StatefulEgress *bool `json:"statefulEgress"`
 	// Rules is the list of NetworkSecurityGroupRuleAttributes for the NetworkSecurityGroup
 	Rules []APINetworkSecurityGroupRule `json:"rules"`
@@ -265,7 +265,7 @@ type APINetworkSecurityGroup struct {
 	Status string `json:"status"`
 	// StatusHistory is the status detail records for the site over time
 	StatusHistory []APIStatusDetail `json:"statusHistory"`
-	// StatefulEgress defines whether a NetworkSecurityGroup's egress rules will be automatically stateful
+	// When true, IPv4 permit rules without a source port track TCP, UDP and ICMP connections in both directions, so replies to them need no rule of their own. Replies for other protocols, including those an Any permit allows, still need a rule. For IPv6, only egress TCP and UDP permits with a destination port are tracked.
 	StatefulEgress bool `json:"statefulEgress"`
 	// Rules is the list of NetworkSecurityGroupRuleAttributes for the NetworkSecurityGroup
 	Rules []*APINetworkSecurityGroupRule `json:"rules"`
@@ -641,7 +641,7 @@ type APINetworkSecurityGroupSummary struct {
 	Description *string `json:"description"`
 	// Status is the status of the NetworkSecurityGroup
 	Status string `json:"status"`
-	// StatefulEgress defines whether a NetworkSecurityGroup's egress rules will be automatically stateful
+	// When true, IPv4 permit rules without a source port track TCP, UDP and ICMP connections in both directions, so replies to them need no rule of their own. Replies for other protocols, including those an Any permit allows, still need a rule. For IPv6, only egress TCP and UDP permits with a destination port are tracked.
 	StatefulEgress bool `json:"statefulEgress"`
 	// RuleCount hold the count of the number of rules in the NetworkSecurityGroup
 	RuleCount int `json:"ruleCount"`
