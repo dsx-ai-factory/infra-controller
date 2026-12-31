@@ -6,6 +6,12 @@ tags: ["unreleased", "deployment", "dpu", "health", "networking", "nvlink", "pro
 
 These notes cover changes available in builds that contain the linked pull requests. For shipped changes, refer to the numbered release notes.
 
+### JSON Lines for nico-api logs
+
+[PR #10936](https://github.com/dsx-ai-factory/infra-controller/pull/10936)
+
+To ingest structured API logs as JSON, set `log_format = "json"` at the top level of the API configuration and restart nico-api. The default remains `logfmt`. See [Logging](../../docs/observability/logging.md#json-lines-for-nico-api) for collector settings and field names.
+
 ### Device login overrides for tray power control
 
 [PR #10289](https://github.com/dsx-ai-factory/infra-controller/pull/10289)

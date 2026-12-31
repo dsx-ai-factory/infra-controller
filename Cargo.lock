@@ -1256,6 +1256,7 @@ dependencies = [
  "http",
  "ipnetwork",
  "logfmt",
+ "logjson",
  "metrics-endpoint",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -7564,6 +7565,18 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "serde",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "logjson"
+version = "0.1.0"
+dependencies = [
+ "logfmt",
+ "logging-layer",
+ "serde",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
 ]

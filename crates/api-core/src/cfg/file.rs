@@ -1094,6 +1094,11 @@ pub struct CarbideConfig {
     #[serde(default, rename = "web_ui_logs_link_template", skip_serializing)]
     pub deprecated_web_ui_logs_link_template: Option<String>,
 
+    /// Format for structured events and completed spans on stdout. Defaults to
+    /// logfmt. Changes take effect on restart and do not affect the admin UI.
+    #[serde(default)]
+    pub log_format: LogFormat,
+
     /// In-memory log history for the admin web live log viewer
     /// (`/admin/logs`): how much recent log data to keep for
     /// replay-on-connect and scrollback, and how many lines to send
@@ -1799,6 +1804,17 @@ pub struct ToolLink {
     pub display_name: String,
     /// Absolute URL the link points to.
     pub url: String,
+}
+
+/// Encoding for the API's standard output log records.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// Space-separated logfmt key-value pairs.
+    #[default]
+    Logfmt,
+    /// One flat JSON object per line.
+    Json,
 }
 
 /// In-memory log history for the admin web live log viewer
@@ -9004,6 +9020,28 @@ priority = 1
 type = "integer"
 backend = "local"
 ranges = [{ start = "10000", end = "19999" }]"# => Yields(()),
+            }
+        );
+    }
+
+    #[test]
+    fn log_format_selects_stdout_encoding() {
+        scenarios!(
+            run = |input| Figment::new()
+                .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+                .merge(Toml::string(input))
+                .extract::<CarbideConfig>()
+                .map(|config| config.log_format)
+                .map_err(|error| error.to_string());
+
+            "supported settings" {
+                "" => Yields(LogFormat::Logfmt),
+                r#"log_format = "logfmt""# => Yields(LogFormat::Logfmt),
+                r#"log_format = "json""# => Yields(LogFormat::Json),
+            }
+
+            "unknown formats are rejected" {
+                r#"log_format = "xml""# => Fails,
             }
         );
     }
