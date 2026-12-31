@@ -12,9 +12,12 @@ use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::rack::{RackGroupId, RackId};
 use carbide_uuid::switch::SwitchId;
 use config_version::{ConfigVersion, Versioned};
+use mac_address::MacAddress;
 use model::expected_rack_group::ExpectedRackGroup;
 use model::machine::ManagedHostState;
-use model::nvlink_domain::{NvLinkDomain, NvLinkDomainMember, NvLinkDomainMemberType};
+use model::nvlink_domain::{
+    NvLinkDomain, NvLinkDomainMember, NvLinkDomainMemberSource, NvLinkDomainMemberType,
+};
 use model::switch::SwitchControllerState;
 use sqlx::types::Json;
 
@@ -107,10 +110,15 @@ struct TrayPosition {
     slot_index: u32,
 }
 
+/// Label on an expected machine or switch that holds its slot number.
+const EXPECTED_SLOT_LABEL: &str = "slot_id";
+
 /// What inventory holds at one position of one component type.
 enum Occupant {
-    Tray(NvLinkDomainTray),
-    /// More than one live tray of the type claims the position.
+    /// One tray claims the position. With expected inventory, `None` is an
+    /// expected tray whose actual tray has not been discovered.
+    Tray(Option<NvLinkDomainTray>),
+    /// More than one tray of the type claims the position.
     Ambiguous,
 }
 
@@ -118,11 +126,21 @@ enum Occupant {
 struct Inventory {
     compute: HashMap<Position, Occupant>,
     switches: HashMap<Position, Occupant>,
+    /// Why a rack's expected trays of a type cannot be placed: one of them
+    /// has a slot label that is not a slot number.
+    invalid_slots: HashMap<(NvLinkDomainMemberType, RackId), String>,
 }
 
 impl Inventory {
-    /// The tray at `position`, `None` when undiscovered, or the reason the position is ambiguous.
+    /// The tray at `position`, `None` when undiscovered, or the reason the
+    /// position is ambiguous or its rack has an invalid expected slot.
     fn get(&self, position: &TrayPosition) -> Result<Option<NvLinkDomainTray>, String> {
+        if let Some(reason) = self
+            .invalid_slots
+            .get(&(position.component_type.clone(), position.rack_id.clone()))
+        {
+            return Err(reason.clone());
+        }
         let key = (position.rack_id.clone(), i64::from(position.slot_index));
         let occupant = match position.component_type {
             NvLinkDomainMemberType::Compute => self.compute.get(&key),
@@ -130,10 +148,10 @@ impl Inventory {
         };
         match occupant {
             None => Ok(None),
-            Some(Occupant::Tray(tray)) => Ok(Some(tray.clone())),
+            Some(Occupant::Tray(tray)) => Ok(tray.clone()),
             Some(Occupant::Ambiguous) => Err(format!(
-                "multiple actual trays of the same type occupy rack {} slot {}",
-                position.rack_id, position.slot_index
+                "multiple {} trays occupy rack {} slot {}",
+                position.component_type, position.rack_id, position.slot_index
             )),
         }
     }
@@ -153,16 +171,27 @@ fn positions(
 fn insert(
     inventory: &mut HashMap<Position, Occupant>,
     rack_id: RackId,
-    slot_number: i32,
-    tray: NvLinkDomainTray,
+    slot_number: i64,
+    tray: Option<NvLinkDomainTray>,
 ) {
     inventory
-        .entry((rack_id, i64::from(slot_number)))
+        .entry((rack_id, slot_number))
         .and_modify(|occupant| *occupant = Occupant::Ambiguous)
         .or_insert(Occupant::Tray(tray));
 }
 
 async fn load_inventory<DB: AsDbReader>(
+    db: &mut DB,
+    members: &[TrayPosition],
+    source: NvLinkDomainMemberSource,
+) -> DatabaseResult<Inventory> {
+    match source {
+        NvLinkDomainMemberSource::Actual => load_actual_inventory(db, members).await,
+        NvLinkDomainMemberSource::Expected => load_expected_inventory(db, members).await,
+    }
+}
+
+async fn load_actual_inventory<DB: AsDbReader>(
     db: &mut DB,
     members: &[TrayPosition],
 ) -> DatabaseResult<Inventory> {
@@ -196,11 +225,11 @@ async fn load_inventory<DB: AsDbReader>(
             insert(
                 &mut inventory.compute,
                 rack_id,
-                slot_number,
-                NvLinkDomainTray::Compute {
+                i64::from(slot_number),
+                Some(NvLinkDomainTray::Compute {
                     machine_id,
                     controller_state: Box::new(Versioned::new(state, version)),
-                },
+                }),
             );
         }
     }
@@ -225,11 +254,145 @@ async fn load_inventory<DB: AsDbReader>(
             insert(
                 &mut inventory.switches,
                 rack_id,
-                slot_number,
-                NvLinkDomainTray::Switch {
+                i64::from(slot_number),
+                Some(NvLinkDomainTray::Switch {
                     switch_id,
                     controller_state: Box::new(Versioned::new(state.0, version)),
-                },
+                }),
+            );
+        }
+    }
+    Ok(inventory)
+}
+
+/// Distinct racks holding a declared position of `component_type`.
+fn position_racks(members: &[TrayPosition], component_type: NvLinkDomainMemberType) -> Vec<String> {
+    let mut racks: Vec<String> = members
+        .iter()
+        .filter(|member| member.component_type == component_type)
+        .map(|member| member.rack_id.to_string())
+        .collect();
+    racks.sort();
+    racks.dedup();
+    racks
+}
+
+/// Places every expected tray with a slot label in the declared racks, and
+/// follows each to the actual tray with the same BMC MAC address. A rack with
+/// a label that is not a slot number is recorded as invalid for its type.
+fn place_expected(
+    inventory: &mut Inventory,
+    component_type: NvLinkDomainMemberType,
+    rack_id: RackId,
+    slot: &str,
+    bmc_mac_address: MacAddress,
+    tray: Option<NvLinkDomainTray>,
+) {
+    match slot.trim().parse::<u32>() {
+        Ok(slot_number) => {
+            let trays = match component_type {
+                NvLinkDomainMemberType::Compute => &mut inventory.compute,
+                NvLinkDomainMemberType::Switch => &mut inventory.switches,
+            };
+            insert(trays, rack_id, i64::from(slot_number), tray);
+        }
+        Err(_) => {
+            let reason = format!(
+                "expected {component_type} tray with BMC MAC {bmc_mac_address} in rack {rack_id} \
+                 has {EXPECTED_SLOT_LABEL} label {slot:?}, which is not a slot number"
+            );
+            inventory
+                .invalid_slots
+                .entry((component_type, rack_id))
+                .or_insert(reason);
+        }
+    }
+}
+
+/// An expected tray's rack, slot label and BMC MAC address, with the ID,
+/// state and state version of the actual tray at that MAC, if discovered.
+type ExpectedRow<Id, State> = (
+    RackId,
+    String,
+    MacAddress,
+    Option<Id>,
+    Option<Json<State>>,
+    Option<ConfigVersion>,
+);
+
+async fn load_expected_inventory<DB: AsDbReader>(
+    db: &mut DB,
+    members: &[TrayPosition],
+) -> DatabaseResult<Inventory> {
+    let mut inventory = Inventory::default();
+    let rack_ids = position_racks(members, NvLinkDomainMemberType::Compute);
+    if !rack_ids.is_empty() {
+        // A host's BMC interface carries the host machine ID once it is discovered.
+        let query = "SELECT em.rack_id, em.metadata_labels->>$2, em.bmc_mac_address,
+                m.id, m.controller_state, m.controller_state_version
+            FROM expected_machines em
+            LEFT JOIN machine_interfaces mi ON mi.mac_address = em.bmc_mac_address
+                AND mi.interface_type = 'Bmc' AND mi.machine_id IS NOT NULL
+            LEFT JOIN machines m ON m.id = mi.machine_id
+            WHERE em.rack_id = ANY($1) AND em.metadata_labels ? $2";
+        let rows: Vec<ExpectedRow<MachineId, serde_json::Value>> = sqlx::query_as(query)
+            .bind(rack_ids)
+            .bind(EXPECTED_SLOT_LABEL)
+            .fetch_all(db.as_db_reader())
+            .await
+            .map_err(|e| DatabaseError::query(query, e))?;
+        for (rack_id, slot, bmc_mac_address, id, state, version) in rows {
+            let tray = match (id, state, version) {
+                (Some(id), Some(state), Some(version)) if id.machine_type().is_host() => {
+                    let machine_id = HostMachineId::try_from(id)
+                        .map_err(|e| DatabaseError::new(query, sqlx::Error::Decode(e.into())))?;
+                    let state = serde_json::from_value(state.0)
+                        .map_err(|e| DatabaseError::new(query, sqlx::Error::Decode(e.into())))?;
+                    Some(NvLinkDomainTray::Compute {
+                        machine_id,
+                        controller_state: Box::new(Versioned::new(state, version)),
+                    })
+                }
+                _ => None,
+            };
+            place_expected(
+                &mut inventory,
+                NvLinkDomainMemberType::Compute,
+                rack_id,
+                &slot,
+                bmc_mac_address,
+                tray,
+            );
+        }
+    }
+    let rack_ids = position_racks(members, NvLinkDomainMemberType::Switch);
+    if !rack_ids.is_empty() {
+        let query = "SELECT es.rack_id, es.metadata_labels->>$2, es.bmc_mac_address,
+                s.id, s.controller_state, s.controller_state_version
+            FROM expected_switches es
+            LEFT JOIN switches s ON s.bmc_mac_address = es.bmc_mac_address AND s.deleted IS NULL
+            WHERE es.rack_id = ANY($1) AND es.metadata_labels ? $2";
+        let rows: Vec<ExpectedRow<SwitchId, SwitchControllerState>> = sqlx::query_as(query)
+            .bind(rack_ids)
+            .bind(EXPECTED_SLOT_LABEL)
+            .fetch_all(db.as_db_reader())
+            .await
+            .map_err(|e| DatabaseError::query(query, e))?;
+        for (rack_id, slot, bmc_mac_address, id, state, version) in rows {
+            let tray = match (id, state, version) {
+                (Some(switch_id), Some(state), Some(version)) => Some(NvLinkDomainTray::Switch {
+                    switch_id,
+                    controller_state: Box::new(Versioned::new(state.0, version)),
+                }),
+                _ => None,
+            };
+            place_expected(
+                &mut inventory,
+                NvLinkDomainMemberType::Switch,
+                rack_id,
+                &slot,
+                bmc_mac_address,
+                tray,
             );
         }
     }
@@ -237,8 +400,11 @@ async fn load_inventory<DB: AsDbReader>(
 }
 
 /// Resolve every Domain member, using RackGroup only to map rack index to rack ID.
-/// Device identity and state come from actual inventory, matched by slot_number (SlotID).
-/// Missing trays remain None; invalid rack indexes and ambiguous inventory are errors.
+/// `source` selects how a position finds its tray: by the slot_number (SlotID)
+/// actual trays report, or by the `slot_id` label of expected trays, followed
+/// to the actual tray with the same BMC MAC address. Device identity and state
+/// always come from actual inventory. Missing trays remain None; invalid rack
+/// indexes, ambiguous positions and non-numeric expected slot labels are errors.
 /// Inventory is read in one batch per device type with declared positions.
 ///
 /// Each query borrows the supplied [`AsDbReader`]; no transaction is started here.
@@ -246,6 +412,7 @@ async fn load_inventory<DB: AsDbReader>(
 pub async fn resolve_domain_members<DB: AsDbReader>(
     db: &mut DB,
     domain: &NvLinkDomain,
+    source: NvLinkDomainMemberSource,
 ) -> DatabaseResult<Vec<ResolvedNvLinkDomainMember>> {
     let group =
         crate::expected_rack_group::find_by_rack_group_id(db.as_db_reader(), &domain.rack_group_id)
@@ -256,7 +423,7 @@ pub async fn resolve_domain_members<DB: AsDbReader>(
             })?;
     let mut members = member_racks(domain, &group).map_err(DatabaseError::FailedPrecondition)?;
     let positions = tray_positions(&members);
-    let inventory = load_inventory(db, &positions).await?;
+    let inventory = load_inventory(db, &positions, source).await?;
     attach_trays(&mut members, &positions, &inventory)
         .map_err(DatabaseError::FailedPrecondition)?;
     Ok(members)
@@ -301,9 +468,10 @@ async fn place_domains<DB: AsDbReader>(
 /// and inventory queries.
 pub async fn resolve_all_domain_members<DB: AsDbReader>(
     db: &mut DB,
+    source: NvLinkDomainMemberSource,
 ) -> DatabaseResult<ResolvedNvLinkDomains> {
     let domains = super::find_not_deleted(db.as_db_reader()).await?;
-    resolve_domains_members(db, domains).await
+    resolve_domains_members(db, domains, source).await
 }
 
 /// Resolve the given Domains in one inventory pass, as
@@ -312,6 +480,7 @@ pub async fn resolve_all_domain_members<DB: AsDbReader>(
 pub async fn resolve_domains_members<DB: AsDbReader>(
     db: &mut DB,
     domains: Vec<NvLinkDomain>,
+    source: NvLinkDomainMemberSource,
 ) -> DatabaseResult<ResolvedNvLinkDomains> {
     let mut result = ResolvedNvLinkDomains::default();
     let mut pending: Vec<(ResolvedNvLinkDomain, Vec<TrayPosition>)> = Vec::new();
@@ -339,7 +508,7 @@ pub async fn resolve_domains_members<DB: AsDbReader>(
         .iter()
         .flat_map(|(_, positions)| positions.iter().cloned())
         .collect();
-    let inventory = load_inventory(db, &all_positions).await?;
+    let inventory = load_inventory(db, &all_positions, source).await?;
     for (mut domain, positions) in pending {
         match attach_trays(&mut domain.members, &positions, &inventory) {
             Ok(()) => result.resolved.push(domain),
@@ -519,7 +688,7 @@ pub async fn find_tray<DB: AsDbReader>(
         slot_index,
         component_type,
     };
-    let inventory = load_inventory(db, std::slice::from_ref(&position)).await?;
+    let inventory = load_actual_inventory(db, std::slice::from_ref(&position)).await?;
     inventory
         .get(&position)
         .map_err(DatabaseError::FailedPrecondition)

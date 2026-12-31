@@ -110,7 +110,8 @@ pub(crate) async fn member_targets(
         .acquire()
         .await
         .map_err(|e| generic(format!("failed to acquire database connection: {e}")))?;
-    let members = members::resolve_domain_members(&mut *conn, &state.domain).await?;
+    let members =
+        members::resolve_domain_members(&mut *conn, &state.domain, services.member_source).await?;
     if members.iter().any(|member| member.tray.is_none()) {
         return Ok(None);
     }

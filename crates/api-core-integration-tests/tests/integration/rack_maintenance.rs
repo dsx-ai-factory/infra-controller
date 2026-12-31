@@ -18,6 +18,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use carbide_api_core::cfg::file::CarbideConfig;
+use carbide_api_core::test_support::default_config;
 use carbide_secrets::credentials::{
     CredentialKey, CredentialReader, CredentialWriter, Credentials,
 };
@@ -35,8 +37,8 @@ use db::{TransactionVending as _, rack as db_rack};
 use model::expected_switch::{ExpectedNvosInterface, ExpectedSwitch};
 use model::metadata::Metadata;
 use model::nvlink_domain::{
-    NvLinkDomain, NvLinkDomainMember, NvLinkDomainMemberType, NvLinkDomainSnapshot,
-    NvLinkDomainState,
+    NvLinkDomain, NvLinkDomainMember, NvLinkDomainMemberSource, NvLinkDomainMemberType,
+    NvLinkDomainSnapshot, NvLinkDomainState,
 };
 use model::rack::{FirmwareUpgradeState, MaintenanceActivity, RackConfig, RackMaintenanceState};
 use tonic::Request;
@@ -89,10 +91,18 @@ struct TestEnv {
 }
 
 async fn environment(pool: PgPool) -> TestEnv {
+    environment_with_config(pool, default_config::get()).await
+}
+
+async fn environment_with_config(pool: PgPool, config: CarbideConfig) -> TestEnv {
     let credentials = Arc::new(TestCredentialManager::default());
     let api_credentials = credentials.clone();
     let harness = TestHarness::builder(pool.clone())
-        .with_api_builder_fn(move |builder| builder.with_credential_manager(api_credentials))
+        .with_api_builder_fn(move |builder| {
+            builder
+                .with_credential_manager(api_credentials)
+                .with_runtime_config(Arc::new(config))
+        })
         .build()
         .await;
     let domain = harness.test_domain().await;
@@ -455,8 +465,21 @@ async fn test_on_demand_rack_maintenance_defaults_missing_access_token_to_noauth
 async fn test_terminate_rack_maintenance_latches_request_and_cleans_access_token(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let env = environment(pool.clone()).await;
+    let mut config = default_config::get();
+    config.nvlink_domain_member_source = NvLinkDomainMemberSource::Expected;
+    let env = environment_with_config(pool.clone(), config).await;
     let (rack_id, _) = create_ready_rack_with_switch(&env, &pool).await?;
+    // A slot label that is not a slot number keeps the Domain's members from
+    // resolving. Termination must not depend on member resolution.
+    sqlx::query(
+        "INSERT INTO expected_machines (serial_number, bmc_mac_address, bmc_username,
+            bmc_password, metadata_labels, rack_id)
+        VALUES ('unresolvable', '02:00:00:00:10:01', 'user', 'password',
+            '{\"slot_id\": \"first\"}', $1)",
+    )
+    .bind(&rack_id)
+    .execute(&pool)
+    .await?;
     let request = || {
         Request::new(rpc::forge::RackMaintenanceTerminateRequest {
             rack_id: Some(rack_id.clone()),

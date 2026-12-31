@@ -50,6 +50,7 @@ pub(crate) fn test_services(db_pool: sqlx::PgPool) -> NvLinkDomainStateHandlerSe
         nvos_update_manager: None,
         component_manager: None,
         switch_mtls_services: Vec::new(),
+        member_source: Default::default(),
     }
 }
 

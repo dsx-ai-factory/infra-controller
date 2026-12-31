@@ -173,6 +173,19 @@ impl fmt::Display for NvLinkDomainMemberType {
     }
 }
 
+/// The inventory a declared member's rack and slot are matched against to
+/// find its tray. Configured with the lowercase names `actual` and `expected`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NvLinkDomainMemberSource {
+    /// The rack and slot number each tray reports.
+    #[default]
+    Actual,
+    /// The rack and `slot_id` label of each expected machine or switch,
+    /// followed to the tray with the same BMC MAC address.
+    Expected,
+}
+
 /// Persisted Domain lifecycle using the Rack controller's state organization.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]

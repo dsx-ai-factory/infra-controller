@@ -133,6 +133,7 @@ pub(crate) async fn find_by_ids(
     let resolved = db::nvlink_domain::members::resolve_domains_members(
         &mut PgPoolReader::from(api.pg_pool().clone()),
         records.iter().map(|record| record.domain.clone()).collect(),
+        api.runtime_config.nvlink_domain_member_source,
     )
     .await
     .map_err(CarbideError::from)?;
@@ -160,6 +161,7 @@ async fn with_members(
     let resolved = match db::nvlink_domain::members::resolve_domain_members(
         &mut PgPoolReader::from(api.pg_pool().clone()),
         &record.domain,
+        api.runtime_config.nvlink_domain_member_source,
     )
     .await
     {

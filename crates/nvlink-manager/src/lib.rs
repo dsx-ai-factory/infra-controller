@@ -76,6 +76,7 @@ use model::machine::nvlink::{MachineNvLinkGpuStatusObservation, MachineNvLinkSta
 use model::machine::{HostHealthConfig, LoadSnapshotOptions, ManagedHostStateSnapshot};
 use model::nvl_logical_partition::{LogicalPartition, MulticastGroupsLimitScope};
 use model::nvl_partition::{NvlPartition, NvlPartitionName};
+use model::nvlink_domain::NvLinkDomainMemberSource;
 use rack_alert::{RackAlertAction, RackUnreachableTracker, nmxc_unreachable_report};
 use sqlx::PgPool;
 #[cfg(feature = "test-support")]
@@ -1615,6 +1616,8 @@ pub struct NvlPartitionMonitor {
     /// Consecutive checked passes each physical partition row was missing
     /// from NMX-C, for the debounced removal of stale rows.
     stale_partitions: Mutex<StalePartitionTracker>,
+    /// Inventory declared Domain members are matched against.
+    domain_member_source: NvLinkDomainMemberSource,
 }
 
 pub struct NvLinkManager {
@@ -1626,6 +1629,7 @@ pub struct NvLinkManager {
     host_health: HostHealthConfig,
     component_manager: Option<Arc<ComponentManager>>,
     work_lock_manager_handle: WorkLockManagerHandle,
+    domain_member_source: NvLinkDomainMemberSource,
 }
 
 pub struct NvLinkManagerArgs {
@@ -1638,6 +1642,8 @@ pub struct NvLinkManagerArgs {
     pub host_health: HostHealthConfig,
     pub component_manager: Option<Arc<ComponentManager>>,
     pub work_lock_manager_handle: WorkLockManagerHandle,
+    /// Inventory declared Domain members are matched against.
+    pub domain_member_source: NvLinkDomainMemberSource,
 }
 
 impl NvLinkManager {
@@ -1652,6 +1658,7 @@ impl NvLinkManager {
             host_health: args.host_health,
             component_manager: args.component_manager,
             work_lock_manager_handle: args.work_lock_manager_handle,
+            domain_member_source: args.domain_member_source,
         }
     }
 
@@ -1669,6 +1676,7 @@ impl NvLinkManager {
             self.work_lock_manager_handle.clone(),
             self.instrumentation.clone(),
         )
+        .with_domain_member_source(self.domain_member_source)
         .start(join_set, cancel_token.clone())?;
 
         if self.config.switch_reachability_enabled() {
@@ -1828,7 +1836,14 @@ impl NvlPartitionMonitor {
             group_states: Mutex::new(HashMap::new()),
             rack_unreachable: Mutex::new(RackUnreachableTracker::default()),
             stale_partitions: Mutex::new(StalePartitionTracker::default()),
+            domain_member_source: NvLinkDomainMemberSource::default(),
         }
+    }
+
+    /// Matches declared Domain members against `source` instead of actual inventory.
+    pub fn with_domain_member_source(mut self, source: NvLinkDomainMemberSource) -> Self {
+        self.domain_member_source = source;
+        self
     }
 
     pub fn start(
@@ -2392,9 +2407,10 @@ impl NvlPartitionMonitor {
     /// member switch is the rack primary, its hosts are intentionally not
     /// reconciled through the rack endpoint.
     async fn load_declared_domains(&self) -> Vec<ResolvedNvLinkDomain> {
-        match db::nvlink_domain::members::resolve_all_domain_members(&mut PgPoolReader::from(
-            self.db_pool.clone(),
-        ))
+        match db::nvlink_domain::members::resolve_all_domain_members(
+            &mut PgPoolReader::from(self.db_pool.clone()),
+            self.domain_member_source,
+        )
         .await
         {
             Ok(domains) => {
