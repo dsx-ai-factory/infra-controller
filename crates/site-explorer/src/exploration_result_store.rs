@@ -76,6 +76,7 @@ pub(super) enum ExplorationWrite<'a> {
         version: ConfigVersion,
         error: &'a EndpointExplorationError,
         latency: Duration,
+        report_with_last_firmware: Option<&'a EndpointExplorationReport>,
     },
 }
 
@@ -192,14 +193,29 @@ impl ExplorationResultStore {
                     version,
                     error,
                     latency,
+                    report_with_last_firmware,
                     ..
                 } => {
-                    let applied = db::explored_endpoints::try_update_last_exploration_error(
-                        address, version, error, latency, &mut txn,
-                    )
-                    .await?;
+                    let applied = match report_with_last_firmware {
+                        Some(report) => {
+                            db::explored_endpoints::try_update(
+                                address, version, report, true, &mut txn,
+                            )
+                            .await?
+                        }
+                        None => {
+                            db::explored_endpoints::try_update_last_exploration_error(
+                                address, version, error, latency, &mut txn,
+                            )
+                            .await?
+                        }
+                    };
                     stats.error_update_attempts += 1;
-                    matches!(applied, ConditionalWrite::Applied(()))
+                    let applied = matches!(applied, ConditionalWrite::Applied(()));
+                    if applied && let Some(report) = report_with_last_firmware {
+                        attester_inventory::record(report, &mut txn, &self.instrumentation).await?;
+                    }
+                    applied
                 }
                 ExplorationWrite::Insert {
                     report,

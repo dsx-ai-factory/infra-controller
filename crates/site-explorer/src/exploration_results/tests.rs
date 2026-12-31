@@ -46,6 +46,7 @@ fn applied_writes_select_only_their_own_refreshes_and_remediation() {
         details: "test redfish failure".to_string(),
         response_body: None,
         response_code: None,
+        firmware_inventory_only: false,
     };
     let errors = [
         None,                                         // .1: accepted report
@@ -71,6 +72,7 @@ fn applied_writes_select_only_their_own_refreshes_and_remediation() {
                     Some(error) => Err(EndpointProbeFailure {
                         error,
                         latency: Duration::from_millis(3),
+                        report_with_last_firmware: None,
                     }),
                     None => Ok(report.clone()),
                 },

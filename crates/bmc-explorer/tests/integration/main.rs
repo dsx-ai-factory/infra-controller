@@ -21,6 +21,7 @@ mod common;
 mod component_integrity_explore;
 mod dell_poweredge_r750_explore;
 mod dgx_gb300_explore;
+mod firmware_inventory_explore;
 mod generic_supermicro_explore;
 mod giga_computing_ami_explore;
 mod http_boot_explore;

@@ -72,6 +72,7 @@ impl<'a> ExplorationResults<'a> {
                     version: previous.report_version,
                     error: &failure.error,
                     latency: failure.latency,
+                    report_with_last_firmware: failure.report_with_last_firmware.as_ref(),
                 },
                 (None, result) => ExplorationWrite::Insert {
                     address,
@@ -107,7 +108,7 @@ impl<'a> ExplorationResults<'a> {
             refreshed: self
                 .results
                 .iter()
-                .filter(|r| r.result.is_ok() && applied.contains(&r.endpoint.target.ip()))
+                .filter(|r| r.fresh_report().is_some() && applied.contains(&r.endpoint.target.ip()))
                 .map(|r| r.endpoint.target.ip())
                 .collect(),
         }

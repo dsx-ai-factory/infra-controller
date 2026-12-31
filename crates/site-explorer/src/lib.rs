@@ -910,7 +910,8 @@ impl SiteExplorer {
                 // endpoint information available. There might even be an ingested
                 // Machine that corresponds to that endpoint.
 
-                let transient_timeout = match e {
+                let allocatable = match e {
+                    _ if e.is_firmware_inventory_only() => true,
                     EndpointExplorationError::ConnectionTimeout {
                         consecutive_count, ..
                     } => {
@@ -929,7 +930,7 @@ impl SiteExplorer {
                         in_alert_since: None,
                         message: format!("Endpoint exploration failed: {e}"),
                         tenant_message: None,
-                        classifications: if transient_timeout {
+                        classifications: if allocatable {
                             vec![]
                         } else {
                             vec![health_report::HealthAlertClassification::prevent_allocations()]
@@ -2064,15 +2065,16 @@ impl SiteExplorer {
             }
         }
 
-        if exploration_results.iter().any(|probe| probe.result.is_ok()) {
+        let fresh_reports: Vec<_> = exploration_results
+            .iter_mut()
+            .filter_map(|probe| probe.fresh_report_mut())
+            .collect();
+        if !fresh_reports.is_empty() {
             let firmware = self
                 .endpoint_exploration_service
                 .firmware_config_snapshot()
                 .await?;
-            for report in exploration_results
-                .iter_mut()
-                .filter_map(|probe| probe.result.as_mut().ok())
-            {
+            for report in fresh_reports {
                 enrich_endpoint_exploration_report(report, &firmware);
             }
         }

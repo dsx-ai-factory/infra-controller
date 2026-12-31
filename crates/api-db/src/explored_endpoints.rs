@@ -1960,6 +1960,7 @@ mod tests {
         let timeout = EndpointExplorationError::ConnectionTimeout {
             details: "deadline exceeded".to_string(),
             consecutive_count: 1,
+            firmware_inventory_only: false,
         };
         let latency = std::time::Duration::from_secs(2);
         assert_eq!(
