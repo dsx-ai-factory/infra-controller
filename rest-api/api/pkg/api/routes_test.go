@@ -84,6 +84,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"sku":                       5,
 		"task":                      3,
 		"rule":                      5,
+		"automation":                11,
 		"run":                       8,
 		"domain":                    13,
 		"rack":                      20,
@@ -230,6 +231,11 @@ func TestNewAPIRoutes(t *testing.T) {
 				{"firmware update rack named task", http.MethodPatch, "/rack/task/firmware", apiHandler.NewUpdateRackFirmwareHandler(tt.args.dbSession, tc, scp, cfg)},
 				// A valid task lookup continues to reach the original task handler.
 				{"rack task lookup", http.MethodGet, "/rack/task/00000000-0000-4000-8000-000000000001", apiHandler.NewGetTaskHandler(tt.args.dbSession, tc, scp, cfg)},
+				{"list automation bindings", http.MethodGet, "/task/automation/rule/binding", apiHandler.NewGetAllAutomationRuleBindingHandler(tt.args.dbSession, scp, cfg)},
+				{"create automation binding", http.MethodPost, "/task/automation/rule/binding", apiHandler.NewCreateAutomationRuleBindingHandler(tt.args.dbSession, scp, cfg)},
+				{"update automation binding", http.MethodPatch, "/task/automation/rule/binding", apiHandler.NewUpdateAutomationRuleBindingHandler(tt.args.dbSession, scp, cfg)},
+				{"delete automation binding", http.MethodDelete, "/task/automation/rule/binding", apiHandler.NewDeleteAutomationRuleBindingHandler(tt.args.dbSession, scp, cfg)},
+				{"effective Rack rule", http.MethodGet, "/task/automation/rule/rack/rack-17", apiHandler.NewGetRackAutomationRuleHandler(tt.args.dbSession, scp, cfg)},
 			} {
 				t.Run(selection.name, func(t *testing.T) {
 					request := httptest.NewRequest(selection.method, "/org/test-org/"+cfg.GetAPIName()+selection.path, nil)
@@ -253,6 +259,11 @@ func TestNewAPIRoutes(t *testing.T) {
 					}
 				})
 			}
+			removedBindingRequest := httptest.NewRequest(http.MethodPut, "/org/test-org/"+cfg.GetAPIName()+"/task/automation/rule/binding", nil)
+			removedBindingResponse := httptest.NewRecorder()
+			router.ServeHTTP(removedBindingResponse, removedBindingRequest)
+			assert.Equal(t, http.StatusMethodNotAllowed, removedBindingResponse.Code)
+
 			trayPowerPath := "/org/:orgName/" + cfg.GetAPIName() + "/tray/:id/power"
 			assertRouteExists(t, got, http.MethodPost, "/org/:orgName/"+cfg.GetAPIName()+"/tray/:id/factory-reset")
 			assertRouteExists(t, got, http.MethodPost, "/org/:orgName/"+cfg.GetAPIName()+"/domain/nvlink/:id/factory-reset")
@@ -317,6 +328,25 @@ func TestNewAPIRoutes(t *testing.T) {
 			taskPath := "/org/:orgName/" + cfg.GetAPIName() + "/task"
 			assertRouteExists(t, got, http.MethodGet, taskPath)
 			assertRouteBefore(t, got, http.MethodGet, taskPath, http.MethodGet, taskPath+"/:id")
+			automationPath := "/org/:orgName/" + cfg.GetAPIName() + "/task/automation"
+			for _, path := range []string{"/rule", "/rule/binding", "/rule/rack/:rackId", "/rule/:ruleId", "/execution"} {
+				assertRouteExists(t, got, http.MethodGet, automationPath+path)
+			}
+			assertRouteBefore(t, got, http.MethodGet, automationPath+"/rule/binding", http.MethodGet, automationPath+"/rule/:ruleId")
+			assertRouteBefore(t, got, http.MethodGet, automationPath+"/rule/rack/:rackId", http.MethodGet, automationPath+"/rule/:ruleId")
+			assertRouteExists(t, got, http.MethodPost, automationPath+"/rule")
+			assertRouteExists(t, got, http.MethodPatch, automationPath+"/rule/:ruleId")
+			assertRouteExists(t, got, http.MethodDelete, automationPath+"/rule/:ruleId")
+			assertRouteExists(t, got, http.MethodPost, automationPath+"/rule/binding")
+			assertRouteExists(t, got, http.MethodPatch, automationPath+"/rule/binding")
+			assertRouteBefore(t, got, http.MethodPatch, automationPath+"/rule/binding", http.MethodPatch, automationPath+"/rule/:ruleId")
+			assertRouteExists(t, got, http.MethodDelete, automationPath+"/rule/binding")
+			for _, route := range got {
+				assert.NotContains(t, route.Path, "/leakage/")
+				assert.NotContains(t, route.Path, "/task/automation/execution/task")
+				assert.NotContains(t, route.Path, "/task/automation/execution/pause")
+				assert.NotContains(t, route.Path, "/task/automation/execution/resume")
+			}
 			tenantPath := "/org/:orgName/" + cfg.GetAPIName() + "/tenant"
 			assertRouteExists(t, got, http.MethodGet, tenantPath+"/current/routing-profile")
 			assertRouteExists(t, got, http.MethodGet, tenantPath+"/:id/routing-profile")

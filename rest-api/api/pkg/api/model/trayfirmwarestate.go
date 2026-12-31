@@ -710,9 +710,6 @@ func (s *APIFirmwareJobState) FromProto(p corev1.ComponentFirmwareActiveJobState
 	}
 }
 
-// APIFirmwareTaskOperation names the firmware operation requested through Flow.
-type APIFirmwareTaskOperation string
-
 // APIFirmwareTargetKind distinguishes an explicit version or manifest from the
 // updater's configured default and unavailable request metadata.
 type APIFirmwareTargetKind string
@@ -907,20 +904,6 @@ func (d *APIFirmwareTaskWaitingContext) FromProto(p *flowv1.FirmwareTaskWaitingC
 		entry := APITaskSummary{}
 		entry.FromProto(task)
 		d.EarlierWaiting = append(d.EarlierWaiting, entry)
-	}
-}
-
-// FromProto maps recorded firmware operations; unrecognized operations become `Unknown`.
-func (o *APIFirmwareTaskOperation) FromProto(p flowv1.FirmwareControlOperation) {
-	switch p {
-	case flowv1.FirmwareControlOperation_FIRMWARE_CONTROL_OPERATION_UPGRADE:
-		*o = "Upgrade"
-	case flowv1.FirmwareControlOperation_FIRMWARE_CONTROL_OPERATION_DOWNGRADE:
-		*o = "Downgrade"
-	case flowv1.FirmwareControlOperation_FIRMWARE_CONTROL_OPERATION_ROLLBACK:
-		*o = "Rollback"
-	default:
-		*o = "Unknown"
 	}
 }
 

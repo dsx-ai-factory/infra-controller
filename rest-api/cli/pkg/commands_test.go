@@ -318,6 +318,14 @@ func TestDetectPrimaryResource(t *testing.T) {
 			want: "allocation",
 		},
 		{
+			name: "equal count and length use lexical order",
+			opIDs: []string{
+				"get-tray", "delete-tray",
+				"get-rack", "delete-rack",
+			},
+			want: "rack",
+		},
+		{
 			name: "instance wins with more operations",
 			opIDs: []string{
 				"get-all-instance", "create-instance", "get-instance", "update-instance", "delete-instance",
@@ -487,6 +495,32 @@ func TestGeneratedCommandInfos(t *testing.T) {
 					}
 				}
 				require.Empty(t, expected)
+			},
+		},
+		{
+			name: "firmware target choices from shared schema",
+			run: func(t *testing.T) {
+				spec, err := ParseSpec(openapi.Spec)
+				require.NoError(t, err)
+				operations := make(map[string]GeneratedCommandInfo)
+				for _, info := range GeneratedCommandInfos(spec) {
+					operations[info.OperationID] = info
+				}
+				for _, operationID := range []string{"firmware-update-rack", "firmware-update-tray", "firmware-update-racks", "firmware-update-trays"} {
+					t.Run(operationID, func(t *testing.T) {
+						operation, ok := operations[operationID]
+						require.True(t, ok)
+						for _, field := range operation.BodyFormFields {
+							if field.JSONName == "targets" {
+								assert.Equal(t, SchemaType("array"), field.Type)
+								assert.Equal(t, SchemaType("string"), field.ItemType)
+								assert.Equal(t, []string{"bmc", "cpld", "bios", "nvos", "pmc", "psu", "dpu", "cec", "nic", "cpld_mb", "cpld_pdb", "hgx_bmc", "combined_bmc_uefi", "gpu", "cx7"}, field.ItemEnum)
+								return
+							}
+						}
+						t.Fatal("missing firmware targets form field")
+					})
+				}
 			},
 		},
 		{
@@ -2540,6 +2574,7 @@ func testNewApp_MachineValidationReadCommandsExecuteRESTRequests(t *testing.T) {
 	}
 }
 
+// TestNewApp covers the generated command tree and its REST requests.
 func TestNewApp(t *testing.T) {
 	clearAllNicoEnv(t)
 	previousConfigPath := configOverridePath
@@ -2574,6 +2609,8 @@ func TestNewApp(t *testing.T) {
 		{name: "tray power credential data file", run: testNewAppTrayPowerCredentialDataFile},
 		{name: "firmware commands", run: testNewAppFirmwareCommands},
 		{name: "attestation list pagination flags", run: testNewAppAttestationListPaginationFlags},
+		{name: "automation requests", run: testNewAppAutomationRequests},
+		{name: "partial automation execution pages", run: testNewAppPartialAutomationExecutionPages},
 		{
 			name: "array enum values in help",
 			run:  testNewAppArrayEnumHelp,
@@ -2585,65 +2622,32 @@ func TestNewApp(t *testing.T) {
 	}
 }
 
-func testNewAppPowerCommands(t *testing.T) {
+func testNewAppAutomationRequests(t *testing.T) {
 	const siteID = "550e8400-e29b-41d4-a716-446655440000"
-	const trayID = "aa:bb:cc:dd:ee:ff"
 	tests := []struct {
 		name      string
 		command   []string
 		args      []string
 		method    string
+		wantPath  string
 		wantQuery string
 		wantBody  string
-		wantPath  string
 	}{
-		{
-			// The OpenAPI getter must produce an executable command with a
-			// site selector in the query, without a mutation request body.
-			name:      "read power state",
-			command:   []string{"tray", "power-state", "get"},
-			args:      []string{"--site-id", siteID, trayID},
-			method:    http.MethodGet,
-			wantQuery: "siteId=" + siteID,
-			wantPath:  "/v2/org/test-org/nico/tray/" + trayID + "/power",
-		},
-		{
-			// Adding a getter at the same REST path must preserve the
-			// existing power command's PATCH method and body flags.
-			name:     "change power",
-			command:  []string{"tray", "power"},
-			args:     []string{"--site-id", siteID, "--state", "On", trayID},
-			method:   http.MethodPatch,
-			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","state":"On"}`,
-			wantPath: "/v2/org/test-org/nico/tray/" + trayID + "/power",
-		},
-		{
-			// The rack getter must execute the new operation from the embedded OpenAPI spec.
-			name:      "read rack power state",
-			command:   []string{"rack", "power-state", "get"},
-			args:      []string{"--site-id", siteID, "rack-01"},
-			method:    http.MethodGet,
-			wantQuery: "siteId=" + siteID,
-			wantPath:  "/v2/org/test-org/nico/rack/rack-01/power",
-		},
-		{
-			// The existing rack power alias must keep sending PATCH after GET is added.
-			name:     "change rack power",
-			command:  []string{"rack", "power"},
-			args:     []string{"--site-id", siteID, "--state", "On", "rack-01"},
-			method:   http.MethodPatch,
-			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","state":"On"}`,
-			wantPath: "/v2/org/test-org/nico/rack/rack-01/power",
-		},
-		{
-			// The DPU Machine alias must send the Site in the body, not the query.
-			name:     "change DPU Machine power",
-			command:  []string{"dpu-machine", "power"},
-			args:     []string{"--site-id", siteID, "--action", "ForceRestart", "dpu-01"},
-			method:   http.MethodPatch,
-			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","action":"ForceRestart"}`,
-			wantPath: "/v2/org/test-org/nico/dpu/dpu-01/power",
-		},
+		{name: "list rules", command: []string{"task", "automation", "rule", "list"}, args: []string{"--site-id", "550e8400-e29b-41d4-a716-446655440000"}, method: http.MethodGet, wantPath: "/task/automation/rule", wantQuery: "siteId=550e8400-e29b-41d4-a716-446655440000"},
+		{name: "filter bindings", command: []string{"task", "automation", "rule", "binding", "list"}, args: []string{"--site-id", "550e8400-e29b-41d4-a716-446655440000", "--scope-type", "Rack", "--trigger", "HardwareLeak", "--rule-id", "550e8400-e29b-41d4-a716-446655440000"}, method: http.MethodGet, wantPath: "/task/automation/rule/binding", wantQuery: "ruleId=550e8400-e29b-41d4-a716-446655440000&scopeType=Rack&siteId=550e8400-e29b-41d4-a716-446655440000&trigger=HardwareLeak"},
+		{name: "effective Rack rule", command: []string{"task", "automation", "rule", "rack", "get"}, args: []string{"--site-id", "550e8400-e29b-41d4-a716-446655440000", "--trigger", "HardwareLeak", "rack-17"}, method: http.MethodGet, wantPath: "/task/automation/rule/rack/rack-17", wantQuery: "siteId=550e8400-e29b-41d4-a716-446655440000&trigger=HardwareLeak"},
+		{name: "create Site binding", command: []string{"task", "automation", "rule", "binding", "create"}, args: []string{"--data", "{\"siteId\":\"550e8400-e29b-41d4-a716-446655440000\",\"trigger\":\"HardwareLeak\",\"ruleId\":\"550e8400-e29b-41d4-a716-446655440000\",\"scopeType\":\"Site\"}"}, method: http.MethodPost, wantPath: "/task/automation/rule/binding", wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","trigger":"HardwareLeak","ruleId":"550e8400-e29b-41d4-a716-446655440000","scopeType":"Site"}`},
+		{name: "update Site binding", command: []string{"task", "automation", "rule", "binding", "update"}, args: []string{"--data", "{\"siteId\":\"550e8400-e29b-41d4-a716-446655440000\",\"trigger\":\"HardwareLeak\",\"ruleId\":\"550e8400-e29b-41d4-a716-446655440000\",\"scopeType\":\"Site\",\"expectedRevision\":\"7\"}"}, method: http.MethodPatch, wantPath: "/task/automation/rule/binding", wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","trigger":"HardwareLeak","ruleId":"550e8400-e29b-41d4-a716-446655440000","scopeType":"Site","expectedRevision":"7"}`},
+		{name: "delete Site binding", command: []string{"task", "automation", "rule", "binding", "delete"}, args: []string{"--data", "{\"siteId\":\"550e8400-e29b-41d4-a716-446655440000\",\"trigger\":\"HardwareLeak\",\"ruleId\":\"550e8400-e29b-41d4-a716-446655440000\",\"scopeType\":\"Site\",\"expectedRevision\":\"7\"}"}, method: http.MethodDelete, wantPath: "/task/automation/rule/binding", wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","trigger":"HardwareLeak","ruleId":"550e8400-e29b-41d4-a716-446655440000","scopeType":"Site","expectedRevision":"7"}`},
+		{name: "create Rack binding", command: []string{"task", "automation", "rule", "binding", "create"}, args: []string{"--data", "{\"siteId\":\"550e8400-e29b-41d4-a716-446655440000\",\"trigger\":\"HardwareLeak\",\"ruleId\":\"550e8400-e29b-41d4-a716-446655440000\",\"scopeType\":\"Rack\",\"rackId\":\"rack-17\"}"}, method: http.MethodPost, wantPath: "/task/automation/rule/binding", wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","trigger":"HardwareLeak","ruleId":"550e8400-e29b-41d4-a716-446655440000","scopeType":"Rack","rackId":"rack-17"}`},
+		{name: "update Rack binding", command: []string{"task", "automation", "rule", "binding", "update"}, args: []string{"--data", "{\"siteId\":\"550e8400-e29b-41d4-a716-446655440000\",\"trigger\":\"HardwareLeak\",\"ruleId\":\"550e8400-e29b-41d4-a716-446655440000\",\"scopeType\":\"Rack\",\"rackId\":\"rack-17\",\"expectedRevision\":\"7\"}"}, method: http.MethodPatch, wantPath: "/task/automation/rule/binding", wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","trigger":"HardwareLeak","ruleId":"550e8400-e29b-41d4-a716-446655440000","scopeType":"Rack","rackId":"rack-17","expectedRevision":"7"}`},
+		{name: "delete Rack binding", command: []string{"task", "automation", "rule", "binding", "delete"}, args: []string{"--data", "{\"siteId\":\"550e8400-e29b-41d4-a716-446655440000\",\"trigger\":\"HardwareLeak\",\"ruleId\":\"550e8400-e29b-41d4-a716-446655440000\",\"scopeType\":\"Rack\",\"rackId\":\"rack-17\",\"expectedRevision\":\"7\"}"}, method: http.MethodDelete, wantPath: "/task/automation/rule/binding", wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","trigger":"HardwareLeak","ruleId":"550e8400-e29b-41d4-a716-446655440000","scopeType":"Rack","rackId":"rack-17","expectedRevision":"7"}`},
+		{name: "disable rule", command: []string{"task", "automation", "rule", "update"}, args: []string{"--site-id", "550e8400-e29b-41d4-a716-446655440000", "--enabled", "false", "550e8400-e29b-41d4-a716-446655440000"}, method: http.MethodPatch, wantPath: "/task/automation/rule/550e8400-e29b-41d4-a716-446655440000", wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","enabled":false}`},
+		{name: "update description", command: []string{"task", "automation", "rule", "update"}, args: []string{"--data", "{\"siteId\":\"550e8400-e29b-41d4-a716-446655440000\",\"properties\":{\"description\":\"Updated\"}}", "550e8400-e29b-41d4-a716-446655440000"}, method: http.MethodPatch, wantPath: "/task/automation/rule/550e8400-e29b-41d4-a716-446655440000", wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","properties":{"description":"Updated"}}`},
+		{name: "list executions", command: []string{"task", "automation", "execution", "list"}, args: []string{"--site-id", "550e8400-e29b-41d4-a716-446655440000", "--rule-id", "550e8400-e29b-41d4-a716-446655440000"}, method: http.MethodGet, wantPath: "/task/automation/execution", wantQuery: "ruleId=550e8400-e29b-41d4-a716-446655440000&siteId=550e8400-e29b-41d4-a716-446655440000"},
+		{name: "filter task list", command: []string{"task", "list"}, args: []string{"--site-id", "550e8400-e29b-41d4-a716-446655440000", "--automation-rule-id", "550e8400-e29b-41d4-a716-446655440000", "--trigger", "HardwareLeak", "--automation-triggered-only=true"}, method: http.MethodGet, wantPath: "/task", wantQuery: "automationRuleId=550e8400-e29b-41d4-a716-446655440000&automationTriggeredOnly=true&siteId=550e8400-e29b-41d4-a716-446655440000&trigger=HardwareLeak"},
+		{name: "filter rack task get", command: []string{"rack", "task", "get"}, args: []string{"--site-id", "550e8400-e29b-41d4-a716-446655440000", "--automation-rule-id", "550e8400-e29b-41d4-a716-446655440000", "--trigger", "HardwareLeak", "--automation-triggered-only=true", "rack-17"}, method: http.MethodGet, wantPath: "/rack/rack-17/task", wantQuery: "automationRuleId=550e8400-e29b-41d4-a716-446655440000&automationTriggeredOnly=true&siteId=550e8400-e29b-41d4-a716-446655440000&trigger=HardwareLeak"},
+		{name: "filter tray task get", command: []string{"tray", "task", "get"}, args: []string{"--site-id", "550e8400-e29b-41d4-a716-446655440000", "--automation-rule-id", "550e8400-e29b-41d4-a716-446655440000", "--trigger", "HardwareLeak", "--automation-triggered-only=true", "tray-17"}, method: http.MethodGet, wantPath: "/tray/tray-17/task", wantQuery: "automationRuleId=550e8400-e29b-41d4-a716-446655440000&automationTriggeredOnly=true&siteId=550e8400-e29b-41d4-a716-446655440000&trigger=HardwareLeak"},
 	}
 
 	for _, test := range tests {
@@ -2651,7 +2655,7 @@ func testNewAppPowerCommands(t *testing.T) {
 			var requestCount atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 				assert.Equal(t, test.method, request.Method)
-				assert.Equal(t, test.wantPath, request.URL.Path)
+				assert.Equal(t, "/v2/org/test-org/nico"+test.wantPath, request.URL.Path)
 				assert.Equal(t, test.wantQuery, request.URL.RawQuery)
 				body, err := io.ReadAll(request.Body)
 				assert.NoError(t, err)
@@ -2662,7 +2666,13 @@ func testNewAppPowerCommands(t *testing.T) {
 				}
 				requestCount.Add(1)
 				w.Header().Set("Content-Type", "application/json")
-				_, err = w.Write([]byte(`{}`))
+				if test.method == http.MethodDelete {
+					w.WriteHeader(http.StatusNoContent)
+				} else if test.method == http.MethodGet && (test.wantPath == "/task/automation/rule" || test.wantPath == "/task/automation/rule/binding" || strings.HasPrefix(test.wantPath, "/task/automation/execution")) {
+					_, err = w.Write([]byte(`[]`))
+				} else {
+					_, err = w.Write([]byte(`{}`))
+				}
 				assert.NoError(t, err)
 			}))
 			t.Cleanup(server.Close)
@@ -2872,6 +2882,202 @@ func testNewAppFirmwareCommands(t *testing.T) {
 			require.NoError(t, err)
 			assert.EqualValues(t, 1, calls.Load())
 			assert.JSONEq(t, tc.response, output)
+		})
+	}
+}
+
+func testNewAppPowerCommands(t *testing.T) {
+	const siteID = "550e8400-e29b-41d4-a716-446655440000"
+	const trayID = "aa:bb:cc:dd:ee:ff"
+	tests := []struct {
+		name      string
+		command   []string
+		args      []string
+		method    string
+		wantQuery string
+		wantBody  string
+		wantPath  string
+	}{
+		{
+			// The OpenAPI getter must produce an executable command with a
+			// site selector in the query, without a mutation request body.
+			name:      "read power state",
+			command:   []string{"tray", "power-state", "get"},
+			args:      []string{"--site-id", siteID, trayID},
+			method:    http.MethodGet,
+			wantQuery: "siteId=" + siteID,
+			wantPath:  "/v2/org/test-org/nico/tray/" + trayID + "/power",
+		},
+		{
+			// Adding a getter at the same REST path must preserve the
+			// existing power command's PATCH method and body flags.
+			name:     "change power",
+			command:  []string{"tray", "power"},
+			args:     []string{"--site-id", siteID, "--state", "On", trayID},
+			method:   http.MethodPatch,
+			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","state":"On"}`,
+			wantPath: "/v2/org/test-org/nico/tray/" + trayID + "/power",
+		},
+		{
+			// The rack getter must execute the new operation from the embedded OpenAPI spec.
+			name:      "read rack power state",
+			command:   []string{"rack", "power-state", "get"},
+			args:      []string{"--site-id", siteID, "rack-01"},
+			method:    http.MethodGet,
+			wantQuery: "siteId=" + siteID,
+			wantPath:  "/v2/org/test-org/nico/rack/rack-01/power",
+		},
+		{
+			// The existing rack power alias must keep sending PATCH after GET is added.
+			name:     "change rack power",
+			command:  []string{"rack", "power"},
+			args:     []string{"--site-id", siteID, "--state", "On", "rack-01"},
+			method:   http.MethodPatch,
+			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","state":"On"}`,
+			wantPath: "/v2/org/test-org/nico/rack/rack-01/power",
+		},
+		{
+			// The DPU Machine alias must send the Site in the body, not the query.
+			name:     "change DPU Machine power",
+			command:  []string{"dpu-machine", "power"},
+			args:     []string{"--site-id", siteID, "--action", "ForceRestart", "dpu-01"},
+			method:   http.MethodPatch,
+			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","action":"ForceRestart"}`,
+			wantPath: "/v2/org/test-org/nico/dpu/dpu-01/power",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var requestCount atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				assert.Equal(t, test.method, request.Method)
+				assert.Equal(t, test.wantPath, request.URL.Path)
+				assert.Equal(t, test.wantQuery, request.URL.RawQuery)
+				body, err := io.ReadAll(request.Body)
+				assert.NoError(t, err)
+				if test.wantBody == "" {
+					assert.Empty(t, body)
+				} else {
+					assert.JSONEq(t, test.wantBody, string(body))
+				}
+				requestCount.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, err = w.Write([]byte(`{}`))
+				assert.NoError(t, err)
+			}))
+			t.Cleanup(server.Close)
+
+			app, err := NewApp(openapi.Spec)
+			require.NoError(t, err)
+			children := app.Commands
+			var command *cli.Command
+			for _, name := range test.command {
+				command = nil
+				for _, candidate := range children {
+					if candidate.HasName(name) {
+						command = candidate
+						break
+					}
+				}
+				require.NotNilf(t, command, "missing command %q", name)
+				children = command.Subcommands
+			}
+			require.NotNil(t, command.Action, "the command must execute, not only appear in help")
+
+			args := []string{
+				"nicocli", "--base-url", server.URL, "--org", "test-org", "--token", "test-token",
+			}
+			args = append(args, test.command...)
+			args = append(args, test.args...)
+			err = app.Run(args)
+
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, requestCount.Load(), "each command must send exactly one request")
+		})
+	}
+}
+
+// sortStrings is a tiny stable sort used by the order-independence test so it
+// stays self-contained and does not pull in sort.Strings (which is already
+// used elsewhere; this just keeps the test readable).
+
+func testNewAppPartialAutomationExecutionPages(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		all        bool
+		emptyFirst bool
+	}{
+		{name: "single page reports omissions"},
+		{name: "all continues after short page", all: true},
+		{name: "all continues after empty page", all: true, emptyFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				requests++
+				query := request.URL.Query()
+				assert.Equal(t, "/v2/org/test-org/nico/task/automation/execution", request.URL.Path)
+				assert.Equal(t, "true", query.Get("allowPartial"))
+				assert.Equal(t, "550e8400-e29b-41d4-a716-446655440000", query.Get("siteId"))
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Pagination", fmt.Sprintf(`{"pageNumber":%d,"pageSize":100,"total":101}`, requests))
+				w.Header().Set("X-Skipped-Count", "0")
+				body := `[{"id":"last","status":"Failed"}]`
+				if requests == 1 {
+					body = `[{"id":"first","status":"Failed"}]`
+					w.Header().Set("X-Skipped-Count", "99")
+					if tc.emptyFirst {
+						body = `[]`
+						w.Header().Set("X-Skipped-Count", "100")
+					}
+				} else {
+					assert.Equal(t, "2", query.Get("pageNumber"))
+				}
+				_, err := io.WriteString(w, body)
+				require.NoError(t, err)
+			}))
+			t.Cleanup(server.Close)
+
+			app, err := NewApp(openapi.Spec)
+			require.NoError(t, err)
+			args := []string{"nicocli", "--base-url", server.URL, "--org", "test-org", "--token", "test-token", "task", "automation", "execution", "list", "--site-id", "550e8400-e29b-41d4-a716-446655440000", "--allow-partial=true", "--page-size", "100", "--output", "json"}
+			if tc.all {
+				args = append(args, "--all")
+			}
+
+			previousStderr := os.Stderr
+			reader, writer, err := os.Pipe()
+			require.NoError(t, err)
+			os.Stderr = writer
+			t.Cleanup(func() {
+				os.Stderr = previousStderr
+				_ = reader.Close()
+				_ = writer.Close()
+			})
+			output := captureStdout(t, func() { err = app.Run(args) })
+			require.NoError(t, writer.Close())
+			os.Stderr = previousStderr
+			require.NoError(t, err)
+			diagnostics, err := io.ReadAll(reader)
+			require.NoError(t, err)
+			require.Contains(t, string(diagnostics), "execution records that could not be converted")
+
+			var rows []map[string]any
+			require.NoError(t, json.Unmarshal([]byte(output), &rows))
+			if tc.all {
+				require.Equal(t, 2, requests)
+				require.Equal(t, "last", rows[len(rows)-1]["id"])
+				if tc.emptyFirst {
+					require.Len(t, rows, 1)
+				} else {
+					require.Len(t, rows, 2)
+				}
+				require.Contains(t, string(diagnostics), "matching records")
+			} else {
+				require.Equal(t, 1, requests)
+				require.Len(t, rows, 1)
+			}
 		})
 	}
 }

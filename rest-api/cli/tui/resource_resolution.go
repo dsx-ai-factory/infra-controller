@@ -33,6 +33,8 @@ type GeneratedResourceDescriptor struct {
 	// AllowUnlistedID gives an exact listed rack ID precedence. If the
 	// typed ID is unlisted, firmware can still use it or a rack matched by name.
 	AllowUnlistedID bool
+	// BindableRulesOnly excludes read-only task automation rules from binding selectors.
+	BindableRulesOnly bool
 }
 
 // CanonicalGeneratedResourceType derives the resolver key for an OpenAPI
@@ -67,6 +69,11 @@ func CanonicalGeneratedResourceType(commandName, parameter string) string {
 		return "tray-component"
 	case "run":
 		return "task-run"
+	case "rule":
+		if strings.HasPrefix(commandName, "task automation ") {
+			return "automation-rule"
+		}
+		return resourceType
 	case "vpc1", "vpc2", "secondary-vpc", "service-vpc":
 		return "vpc"
 	default:
@@ -116,7 +123,8 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 		descriptor.ParentParameter = "machineId"
 	}
 
-	if descriptor.ResourceType == "rule" || descriptor.ResourceType == "task-run" || descriptor.ResourceType == "domain" || descriptor.ResourceType == "dpu-machine" {
+	if descriptor.ResourceType == "rule" || descriptor.ResourceType == "task-run" || descriptor.ResourceType == "domain" || descriptor.ResourceType == "dpu-machine" || descriptor.ResourceType == "automation-rule" ||
+		(strings.HasPrefix(commandName, "task automation ") && descriptor.ResourceType == "rack") {
 		descriptor.ScopeParameter = "siteId"
 	}
 	if descriptor.ResourceType == "task" {
@@ -360,19 +368,43 @@ func (s *Session) GeneratedResourceItems(
 		siteID := strings.TrimSpace(resolvedValues[descriptor.ScopeParameter])
 		if siteID == "" {
 			siteID = strings.TrimSpace(s.Scope.SiteID)
-		}
-		if siteID == "" {
-			return nil, true, fmt.Errorf("siteId must be resolved before operation rules")
+			if siteID == "" {
+				return nil, true, fmt.Errorf("siteId must be resolved before operation rules")
+			}
 		}
 		items, err := s.fetchRulesForSite(ctx, siteID)
 		return items, true, err
+	case "automation-rule":
+		siteID := strings.TrimSpace(resolvedValues[descriptor.ScopeParameter])
+		if siteID == "" {
+			siteID = strings.TrimSpace(s.Scope.SiteID)
+			if siteID == "" {
+				return nil, true, fmt.Errorf("siteId must be resolved before task automation rules")
+			}
+		}
+		items, err := s.fetchAutomationRulesForSite(ctx, siteID)
+		if err != nil || !descriptor.BindableRulesOnly {
+			return items, true, err
+		}
+		eligible := make([]NamedItem, 0, len(items))
+		for _, item := range items {
+			raw, _ := item.Raw.(map[string]any)
+			readOnly, _ := raw["readOnly"].(bool)
+			if !readOnly {
+				eligible = append(eligible, item)
+			}
+		}
+		if len(eligible) == 0 {
+			return nil, true, fmt.Errorf("no bindable task automation rules available; create a rule before binding")
+		}
+		return eligible, true, nil
 	case "task-run":
 		siteID := strings.TrimSpace(resolvedValues[descriptor.ScopeParameter])
 		if siteID == "" {
 			siteID = strings.TrimSpace(s.Scope.SiteID)
-		}
-		if siteID == "" {
-			return nil, true, fmt.Errorf("siteId must be resolved before task runs")
+			if siteID == "" {
+				return nil, true, fmt.Errorf("siteId must be resolved before task runs")
+			}
 		}
 		items, err := s.fetchRunsForSite(ctx, siteID)
 		return items, true, err
@@ -380,9 +412,9 @@ func (s *Session) GeneratedResourceItems(
 		siteID := strings.TrimSpace(resolvedValues[descriptor.ScopeParameter])
 		if siteID == "" {
 			siteID = strings.TrimSpace(s.Scope.SiteID)
-		}
-		if siteID == "" {
-			return nil, true, fmt.Errorf("siteId must be resolved before NVLink domains")
+			if siteID == "" {
+				return nil, true, fmt.Errorf("siteId must be resolved before NVLink domains")
+			}
 		}
 		items, err := s.fetchNVLinkDomainsForSite(ctx, siteID)
 		return items, true, err

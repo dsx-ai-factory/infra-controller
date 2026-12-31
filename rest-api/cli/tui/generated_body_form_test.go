@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	appcli "github.com/NVIDIA/infra-controller/rest-api/cli/pkg"
@@ -712,7 +713,7 @@ func TestGeneratedBodyFormTrayFilterResourceMappings(t *testing.T) {
 	}
 }
 
-func TestGeneratedBodyFormRuleSelectorIsSupported(t *testing.T) {
+func testGeneratedBodyFormRuleSelectorIsSupported(t *testing.T) {
 	info := generatedCommandInfoByName(t, "tray power-control-trays power-control-trays")
 	field := requireGeneratedBodyFormField(t, info, "ruleId")
 	session := &Session{Resolver: NewResolver(NewCache())}
@@ -978,4 +979,77 @@ func testGeneratedBodyFormSensitiveNestedArrays(t *testing.T) {
 	require.Empty(t, prompter.secrets)
 	require.Empty(t, prompter.texts)
 	require.Empty(t, prompter.choices)
+}
+
+func testGeneratedBodyFieldResourceDescriptor_AutomationRuleBinding(t *testing.T) {
+	const siteID = "550e8400-e29b-41d4-a716-446655440000"
+	const policyID = "63f1c140-81c9-4711-8c3a-1664aaed2cd9"
+	builtIn := map[string]any{"id": "builtin-policy", "name": "Built-in policy", "enabled": true, "readOnly": true}
+	disabled := map[string]any{"id": policyID, "name": "Staged policy", "enabled": false, "readOnly": false}
+	enabled := map[string]any{"id": policyID, "name": "Active policy", "enabled": true, "readOnly": false}
+	for _, test := range []struct {
+		name     string
+		command  string
+		policies []map[string]any
+		wantErr  string
+	}{
+		{name: "Site binding permits disabled persisted policy", command: "task automation rule binding create", policies: []map[string]any{builtIn, disabled}},
+		{name: "Binding update permits disabled persisted policy", command: "task automation rule binding update", policies: []map[string]any{builtIn, disabled}},
+		{name: "Rack binding permits enabled persisted policy", command: "task automation rule binding create", policies: []map[string]any{builtIn, enabled}},
+		{name: "built-in only", command: "task automation rule binding create", policies: []map[string]any{builtIn}, wantErr: "no bindable task automation rules available; create a rule before binding"},
+		{name: "empty catalog", command: "task automation rule binding create", policies: []map[string]any{}, wantErr: "no bindable task automation rules available; create a rule before binding"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var requests atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				assert.Equal(t, "/v2/org/acme/nico/task/automation/rule", r.URL.Path)
+				assert.Equal(t, siteID, r.URL.Query().Get("siteId"))
+				assert.False(t, r.URL.Query().Has("enabled"))
+				w.Header().Set("Content-Type", "application/json")
+				assert.NoError(t, json.NewEncoder(w).Encode(test.policies))
+			}))
+			defer server.Close()
+			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
+			session.Scope.SiteID = "another-site"
+			session.Cache.Set("automation-rule", []NamedItem{{ID: "stale-policy", Name: "Staged policy"}})
+			info := generatedCommandInfoByName(t, test.command)
+			field := requireGeneratedBodyFormField(t, info, "ruleId")
+			values := map[string]string{"siteId": siteID}
+			descriptor, supported := generatedBodyFieldResourceDescriptor(session, info, field.JSONName, values)
+			require.True(t, supported)
+			assert.Equal(t, "automation-rule", descriptor.ResourceType)
+			assert.Equal(t, "siteId", descriptor.ScopeParameter)
+			assert.True(t, descriptor.BindableRulesOnly)
+			var value any
+			var set bool
+			var err error
+			_ = captureStdout(func() {
+				value, set, err = promptGeneratedBodyField(session, info, field, values, &queuedGeneratedBodyPrompter{})
+			})
+			assert.Equal(t, int64(1), requests.Load())
+			assert.Equal(t, "another-site", session.Scope.SiteID)
+			if test.wantErr != "" {
+				require.EqualError(t, err, test.wantErr)
+				assert.False(t, set)
+				assert.Nil(t, value)
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, set)
+			assert.Equal(t, policyID, value)
+		})
+	}
+}
+
+func TestGeneratedBodyFieldResourceDescriptor(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "operation rule", run: testGeneratedBodyFormRuleSelectorIsSupported},
+		{name: "task automation rule uses body Site", run: testGeneratedBodyFieldResourceDescriptor_AutomationRuleBinding},
+	} {
+		t.Run(test.name, test.run)
+	}
 }
