@@ -24,11 +24,7 @@ use anyhow::{Context, Result, bail};
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 
 fn main() -> Result<()> {
-    println!("cargo:rerun-if-changed=build.rs");
-
-    let manifest_dir =
-        PathBuf::from(env::var("CARGO_MANIFEST_DIR").context("CARGO_MANIFEST_DIR is not set")?);
-    let crd_dir = manifest_dir.join("crds");
+    let crd_dir = Path::new("crds");
     if !crd_dir.is_dir() {
         bail!("CRD directory does not exist: {}", crd_dir.display());
     }
@@ -38,7 +34,7 @@ fn main() -> Result<()> {
     let out_dir = PathBuf::from(env::var("OUT_DIR").context("OUT_DIR is not set")?).join("crds");
     fs::create_dir_all(&out_dir).context("failed to create output CRD directory")?;
 
-    let crd_paths = discover_yaml_files(&crd_dir)?;
+    let crd_paths = discover_yaml_files(crd_dir)?;
     if crd_paths.is_empty() {
         bail!("no CRD YAML files found in {}", crd_dir.display());
     }
@@ -58,9 +54,6 @@ fn main() -> Result<()> {
     let mut generated_modules = BTreeSet::new();
 
     for crd_path in crd_paths {
-        // Watch each file so in-place content edits also retrigger generation.
-        println!("cargo:rerun-if-changed={}", crd_path.display());
-
         let content = fs::read_to_string(&crd_path)
             .with_context(|| format!("failed to read {}", crd_path.display()))?;
         let crd: CustomResourceDefinition = serde_yaml::from_str(&content)

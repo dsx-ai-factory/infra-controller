@@ -34,7 +34,7 @@
 #include <dhcp/option_string.h>
 
 #include "carbide_logger.h"
-#include "carbide_rust.h"
+#include <carbide_rust.h>
 #include <dhcp/option_custom.h>
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #include <dhcp/option_int.h>

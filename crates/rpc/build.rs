@@ -34,10 +34,11 @@ const PROTO_FILES: &[&str] = &[
     "proto/fmds.proto",
 ];
 const INCLUDE_PATHS: &[&str] = &["proto"];
+const AGENT_LOCAL_PROTO: &str = "../agent/proto/agent_local.proto";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto");
-    println!("cargo:rerun-if-changed=../agent/proto");
+    println!("cargo:rerun-if-changed={AGENT_LOCAL_PROTO}");
     println!("cargo:rerun-if-changed=../libmlx/proto");
 
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
@@ -59,7 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
-        .compile_protos(&["../agent/proto/agent_local.proto"], &["../agent/proto"])?;
+        .compile_protos(&[AGENT_LOCAL_PROTO], &["../agent/proto"])?;
 
     // The per-card supervisor is another local service outside Core reflection.
     // Reuse the shared messages generated below instead of emitting duplicates.
