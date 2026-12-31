@@ -92,6 +92,8 @@ pub struct MachineCreator {
 /// creation transaction can recheck them under lock.
 struct HostDpuResources<'a> {
     existing_host: Option<HostMachineId>,
+    /// Hosts DPU discovery created for these DPUs, which creation replaces.
+    self_registered_hosts: Option<Vec<PredictedHostMachineId>>,
     reservations: Vec<DpuLoopbackReservation>,
     reservations_by_dpu: HashMap<DpuMachineId, usize>,
     loopbacks: Vec<PreparedDpuLoopback<'a>>,
@@ -304,9 +306,15 @@ impl MachineCreator {
             .iter()
             .map(|dpu| dpu.machine_id_if_valid_report())
             .collect::<Result<Vec<_>, _>>()?;
-        let existing_host = db::machine::DpuHostAssociations::load(pool, &dpu_ids)
-            .await?
-            .common_host_machine_id()?;
+        // Hosts DPU discovery created are replaced like absent ones.
+        let self_registered_hosts = db::machine::find_self_registered_hosts(pool, &dpu_ids).await?;
+        let existing_host = if self_registered_hosts.is_some() {
+            None
+        } else {
+            db::machine::DpuHostAssociations::load(pool, &dpu_ids)
+                .await?
+                .common_host_machine_id()?
+        };
         let host_dpu_policy = HostDpuPolicy::resolve(
             Some(expected_machine.data.dpu_policy),
             self.config.dpu_policy,
@@ -419,6 +427,7 @@ impl MachineCreator {
         .await;
         let mut resources = HostDpuResources {
             existing_host,
+            self_registered_hosts,
             reservations,
             reservations_by_dpu,
             loopbacks: Vec::with_capacity(preparations.len()),
@@ -640,10 +649,20 @@ impl MachineCreator {
             dpu_ids.push(dpu_machine_id);
         }
 
-        let host_associations = db::machine::DpuHostAssociations::load(&mut txn, &dpu_ids).await?;
-        let existing_host = host_associations.common_host_machine_id()?;
-        // An attempt that skipped ingestion intent must not become a creation.
-        if resources.existing_host.is_some() && resources.existing_host != existing_host {
+        let self_registered_hosts =
+            db::machine::find_self_registered_hosts(&mut txn, &dpu_ids).await?;
+        let existing_host = if self_registered_hosts.is_some() {
+            None
+        } else {
+            db::machine::DpuHostAssociations::load(&mut txn, &dpu_ids)
+                .await?
+                .common_host_machine_id()?
+        };
+        // An attempt that skipped ingestion intent must not become a creation,
+        // and released hosts must be the ones preparation planned for.
+        if (resources.existing_host.is_some() && resources.existing_host != existing_host)
+            || resources.self_registered_hosts != self_registered_hosts
+        {
             return Err(SiteExplorerError::internal(
                 "DPU host attachments changed during preparation; retry creation".to_string(),
             ));
@@ -674,6 +693,16 @@ impl MachineCreator {
             }
         }
 
+        // DPUs whose discovery created their own hosts keep their machines;
+        // the host created below replaces those hosts.
+        if let Some(host_ids) = &self_registered_hosts {
+            db::machine::release_self_registered_hosts(&mut txn, &dpu_ids, host_ids).await?;
+            tracing::info!(
+                ?host_ids,
+                "Replacing hosts created by DPU discovery with the explored host"
+            );
+        }
+
         for (dpu_report, dpu_machine_id) in
             managed_host.explored_host.dpus.iter().zip(dpu_ids.iter())
         {
@@ -681,14 +710,14 @@ impl MachineCreator {
                 .reservations_by_dpu
                 .get(dpu_machine_id)
                 .map(|&index| &resources.reservations[index]);
-            self.create_dpu(&mut txn, dpu_report)
-                .await?
-                .ok_or_else(|| {
-                    SiteExplorerError::internal(format!(
-                        "BUG: DPU machine {} was already found, but we already verified that it did not exist?",
-                        dpu_machine_id,
-                    ))
-                })?;
+            let created = self
+                .create_dpu(&mut txn, dpu_report, self_registered_hosts.is_some())
+                .await?;
+            if !created && self_registered_hosts.is_none() {
+                return Err(SiteExplorerError::internal(format!(
+                    "BUG: DPU machine {dpu_machine_id} was already found, but we already verified that it did not exist?",
+                )));
+            }
 
             // Creating a DPU leaves an already-owned interface alone. Before
             // committing a reservation, require the same ownership as a restore.
@@ -1022,21 +1051,26 @@ impl MachineCreator {
     // `attach_dpu_to_host` wires the host link in `machine_interfaces`; only
     // then can `try_update_network_config` observe both siblings and keep their
     // versions equal.
+    //
+    // Returns whether the DPU machine was created. With `adopt_existing`, an
+    // existing DPU machine, which DPU discovery created, gets the same
+    // interface ownership and BMC link as a new one.
     async fn create_dpu(
         &self,
         txn: &mut PgConnection,
         explored_dpu: &ExploredDpu,
-    ) -> SiteExplorerResult<Option<AnyMachine>> {
-        if let Some(dpu_machine) = self.create_dpu_machine(txn, explored_dpu).await? {
+        adopt_existing: bool,
+    ) -> SiteExplorerResult<bool> {
+        let created = self.create_dpu_machine(txn, explored_dpu).await?.is_some();
+        if created || adopt_existing {
             Self::ensure_dpu_oob_interface_ownership(txn, explored_dpu).await?;
             let dpu_machine_id: &MachineId = explored_dpu.report.machine_id.as_ref().unwrap();
             let dpu_bmc_info = explored_dpu.bmc_info();
             let dpu_hw_info = explored_dpu.hardware_info()?;
             self.update_machine_topology(txn, dpu_machine_id, dpu_bmc_info, dpu_hw_info)
                 .await?;
-            return Ok(Some(dpu_machine));
         }
-        Ok(None)
+        Ok(created)
     }
 
     // 1) Create a machine for this host using the passed machine_id
