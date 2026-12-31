@@ -205,10 +205,11 @@ nico-dhcp:
       ## libdhcp hook parameters — these are the IPs the DHCP server
       ## advertises to PXE clients (DPUs / bare-metal hosts).
       ## CRITICAL: replace each placeholder with a real IP the client
-      ## can reach (typically MetalLB LoadBalancer IPs of nico-dns /
-      ## site NTP / nico-pxe). Leaving 127.0.0.1 breaks DPU pre-ingestion.
+      ## can reach (typically MetalLB LoadBalancer IPs of a recursive
+      ## resolver such as Unbound / site NTP / nico-pxe). Leaving
+      ## 127.0.0.1 breaks DPU pre-ingestion.
       hookParameters:
-        nameservers: "10.0.0.20"           # EXAMPLE — replace with nico-dns LB IP
+        nameservers: "10.0.0.20"           # EXAMPLE — replace with recursive resolver IP, not nico-dns
         ntpServer: "10.0.0.30"             # EXAMPLE — replace with site NTP IP(s), comma-separated for multi
         provisioningServer: "10.0.0.40"    # EXAMPLE — replace with nico-pxe LB IP
         # nicoApiUrl: ""                   # leave empty to derive https://<apiServiceName>.<ns>.svc.cluster.local:1079

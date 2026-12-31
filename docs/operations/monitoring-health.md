@@ -86,15 +86,15 @@ nico-hardware-health:
     scrapeTimeout: 25s
 ```
 
-By default, the chart exposes hardware health metrics on port `9009`. Log
-collection is disabled by default:
+By default, the chart exposes hardware health metrics on port `9009`. It
+also enables log collection. To disable log collection, set this in the site's
+Helm values:
 
 ```yaml
-env:
-  NICO_HEALTH__COLLECTORS__LOGS__ENABLED: "false"
+nico-hardware-health:
+  env:
+    NICO_HEALTH__COLLECTORS__LOGS__ENABLED: "false"
 ```
-
-Enable log collection only through the target site's deployment values.
 
 #### Configuration File
 
