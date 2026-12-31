@@ -310,7 +310,9 @@ site-explorer logs into each BMC with its factory default, rotates the password
 to the site root value, then proceeds. Using the wrong factory password (or a
 site root equal to factory) yields `401 Unauthorized`, which latches a
 self-perpetuating `AvoidLockout` (NICO-SITEEXPLORER-144) until an operator
-clears it (`nico-admin-cli site-explorer refresh <bmc-ip>`).
+clears it with `nico-admin-cli site-explorer clear-error <bmc-ip>`.
+`nico-admin-cli site-explorer refresh <bmc-ip>` does not clear it: the next
+exploration finds the stored `Unauthorized` and records `AvoidLockout` again.
 
 ## Deploying the Helm Chart
 
@@ -1182,7 +1184,7 @@ the simulator and its `DPFOperatorConfig`, so repeat
 | Problem | Root cause | Fix |
 |---------|------------|-----|
 | `--load` fails for cross-platform builds | Docker limitation | Use `--push` directly to registry |
-| All endpoints latch `AvoidLockout` (NICO-SITEEXPLORER-144) after a cred fix | A previous Unauthorized is self-perpetuating in the exploration report | `nico-admin-cli site-explorer refresh <bmc-ip>` per endpoint. Pinned passwords (the site root read from the site credentials Secret) prevent the latch |
+| All endpoints latch `AvoidLockout` (NICO-SITEEXPLORER-144) after a cred fix | A previous Unauthorized is self-perpetuating in the exploration report | `nico-admin-cli site-explorer clear-error <bmc-ip>` per endpoint; `refresh` records `AvoidLockout` again. Pinned passwords (the site root read from the site credentials Secret) prevent the latch |
 | `client error (Connect)` or `BadSignature` on every nico-api call after a reprovision | Client cert signed by the old CA | Delete the `<release>-<pod>-tls` Secrets by label `controller.cert-manager.io/fao=true` so cert-manager reissues from the current CA. ESO resyncs `nico-roots` |
 | `DiscoverDhcp`: `no rows ... expected to return at least one row` | `machine_interfaces_deletion` singleton (id=1) deleted; breaks `machine_dhcp_records` view | `INSERT INTO machine_interfaces_deletion (id) VALUES (1) ON CONFLICT DO NOTHING;` and never hand-delete lease rows |
 | DPU explorations stuck at `403 Factory-default password must be changed` | Site root password equals the factory password, so the rotation is a no-op | Leave `siteCredentials.bmcRoot.password` empty so helm-prereqs generates it, or set a value distinct from both factory defaults |

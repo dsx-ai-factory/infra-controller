@@ -856,8 +856,8 @@ re-cleared `AvoidLockout` and `Unauthorized` latches (they are one-way by
 design) and unparked healthy endpoints. With pinned BMC passwords the latch
 clearing was a no-op for the whole stage-3 run, so the chart path carries no
 equivalent. An operator clears a latched endpoint with
-`nico-admin-cli site-explorer refresh <bmc-ip>` or
-`nico-admin-cli site-explorer clear-error <bmc-ip>`.
+`nico-admin-cli site-explorer clear-error <bmc-ip>`. `refresh` alone does not
+clear it: the next exploration records `AvoidLockout` again.
 
 ## Results by Stage
 
