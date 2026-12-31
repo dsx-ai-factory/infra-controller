@@ -466,14 +466,16 @@ pub async fn serial_for_machine(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
-/// Search the topologyfor a string anywhere in the JSON.
-/// Used by the serial number finder for non-exact matches
+/// Search the topology for a string anywhere in the JSON, ignoring case.
+/// Used by the serial number finder for non-exact matches.
+///
+/// The text is matched literally: `%` and `_` in `to_find` are not wildcards.
 pub async fn find_freetext(
     txn: impl DbReader<'_>,
     to_find: &str,
 ) -> Result<Vec<MachineId>, DatabaseError> {
-    let query =
-        "SELECT machine_id FROM machine_topologies WHERE topology::text ilike '%' || $1 || '%'";
+    let query = "SELECT machine_id FROM machine_topologies \
+                 WHERE strpos(lower(topology::text), lower($1)) > 0";
     sqlx::query_as::<_, MachineId>(query)
         .bind(to_find)
         .fetch_all(txn)
@@ -593,6 +595,57 @@ mod tests {
 
         // Guard against both sides agreeing only because both are empty.
         assert_eq!(batch.len(), 2);
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    /// The non-exact serial search takes its text literally and ignores case:
+    /// `%` and `_` are not wildcards.
+    #[crate::sqlx_test]
+    async fn find_freetext_matches_the_text_literally(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let machine_id = MachineId::new(
+            MachineIdSource::ProductBoardChassisSerial,
+            [7; 32],
+            MachineType::Host,
+        );
+        crate::machine::create(
+            txn.as_mut(),
+            None,
+            &machine_id,
+            ManagedHostState::Ready,
+            None,
+            1,
+        )
+        .await?;
+        sqlx::query("INSERT INTO machine_topologies (machine_id, topology) VALUES ($1, $2::jsonb)")
+            .bind(machine_id)
+            .bind(r#"{"board_serial": "HostBoard123", "note": "50%_off"}"#)
+            .execute(txn.as_mut())
+            .await?;
+
+        for (to_find, matches) in [
+            ("tBoard12", true),
+            ("hostboard123", true),
+            ("50%_off", true),
+            ("%", true),
+            ("_", true),
+            // Each of these matches "HostBoard123" only as a LIKE pattern.
+            ("Host%", false),
+            ("Host_oard", false),
+            ("HostBoard12_", false),
+            ("%%%", false),
+        ] {
+            let found = find_freetext(txn.as_mut(), to_find).await?;
+            assert_eq!(
+                found == vec![machine_id],
+                matches,
+                "{to_find:?} -> {found:?}"
+            );
+        }
 
         txn.rollback().await?;
         Ok(())
