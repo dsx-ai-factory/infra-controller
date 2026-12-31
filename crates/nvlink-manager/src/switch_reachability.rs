@@ -666,7 +666,7 @@ impl SwitchReachabilityMonitor {
                             target,
                             since = %since,
                             reason,
-                            "Switch service unreachable; raising alert"
+                            "Writing switch reachability alert"
                         );
                     }
                     AlertAction::Clear => {
