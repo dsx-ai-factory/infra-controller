@@ -242,6 +242,7 @@ The tables below summarize the keys that must be set per site.
 | `siteName` | `"TMP_SITE"` | **Yes** | Site identifier, injected into postgres pods as `TMP_SITE` |
 | `imagePullSecrets.ngcNicoPull` | `""` | No (auto) | Pull secret for NICo Core images. Set automatically by `setup.sh` from `REGISTRY_PULL_SECRET` when provided. |
 | `vault.enabled` | `true` | No | Render the chart's Vault resources: the `vault-nico-issuer` ClusterIssuer, the cert-manager Vault-auth ServiceAccount, the `vault-pki-config` Job, the `nico-vault-token` and `nico-vault-approle-tokens` Secrets, the `vault-cluster-info` ConfigMap, and the Vault TLS bootstrap Certificates. Running `setup.sh --skip-vault` sets it to `false` through `values/nico-prereqs-dynamic.yaml.gotmpl`. The finer `vault.*` toggles below only apply while it is `true`. Setting it to `false` never uninstalls Vault. While any consumer in the cluster still references Vault (a Deployment in `nico-system` whose environment has `VAULT_ADDR` or whose pod references the Vault Secrets or ConfigMap, or a cert-manager Certificate issued by `vault-nico-issuer`), `setup.sh --skip-vault` keeps the release's Vault resources and removes them at the end of a run that leaves no such consumer; a direct `helm upgrade` that sets it to `false` removes them immediately, while those consumers still rely on them. Refer to [Installing without Vault](#installing-without-vault). |
+| `certManager.siteRoot.create` | `true` | No | Create the `site-root` CA (a self-signed Certificate) in the cert-manager namespace. Set `false` to supply your own CA: before the first `setup.sh`, create the Secret `site-root` there with the CA certificate in `tls.crt` (for an intermediate CA, followed by its chain up to the root), its private key in `tls.key` and the trust bundle in `ca.crt` (`nico-roots` copies `ca.crt`). `setup.sh` stops if a key is missing, a Certificate named `site-root` exists, or the Secret has the `cert-manager.io/certificate-name` annotation, which marks one that cert-manager issued. `clean.sh` keeps the cert-manager namespace, and with it the Secret. Replacing the CA of an installed site also requires reissuing every certificate the previous CA signed. For admin CLI certificates, see [Admin CLI credential without Vault](#admin-cli-credential-without-vault). |
 | `certManager.siteIssuer.create` | `true` | No | Create the `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the `site-root` Secret in the cert-manager namespace. It issues the Vault TLS bootstrap certificates, the RMS certificate with or without Vault, and, with `--skip-vault`, the Core, Flow, and site-agent service certificates. On a Vault site it renders only while `vault.tls.create` is also `true`, so a site that manages its own `site-issuer` keeps that opt-out; with `vault.enabled: false` it renders regardless of `vault.tls.create`. With `false`, `setup.sh` leaves the issuer out of its phase 2 bootstrap render, and a ClusterIssuer named `site-issuer` that signs with the `site-root` CA must exist before the RMS and Core releases. The issuer is a Helm hook with `before-hook-creation`, so each `nico-prereqs` sync deletes and recreates it; a certificate issued or renewed in that brief window waits for cert-manager's retry. |
 | `vault.nicoCliClientRole.enabled` | `true` | No | Create the Vault PKI role for short-lived NICo CLI client certificates. This only defines the certificate profile; issuance access must be granted separately. |
 | `vault.nicoCliClientRole.name` | `"nico-cli-client"` | No | Vault role name, and the certificate `SubjectOU` when `ou` is empty. |
@@ -608,10 +609,11 @@ With `--skip-vault`:
 
 - Phase 2, labeled `[2/6] cert-manager + site CA bootstrap`, installs
   cert-manager and the CRDs, renders `templates/site-root-certificate.yaml`
-  and `templates/site-issuer.yaml` with `--set vault.enabled=false`, so that
+  (while `certManager.siteRoot.create` is `true`) and
+  `templates/site-issuer.yaml` with `--set vault.enabled=false`, so that
   `site-issuer` renders even when `vault.tls.create` is `false`, and waits for
-  the `site-root` Certificate. It creates no `vault` namespace and no Vault TLS
-  Certificates.
+  the `site-root` Certificate it rendered. It creates no `vault` namespace and
+  no Vault TLS Certificates.
 - Phase 3 prints
   `=== [3/6] vault === Skipped (Vault disabled via --skip-vault / NICO_SKIP_VAULT / NICO_INSTALL_VAULT=false)`
   and installs no `vault` release. An existing `vault` release is left alone.
@@ -908,9 +910,13 @@ describes, or create a cert-manager `Certificate` with an `issuerRef` of
 identity as the Subject CN, following the requirements on that page. Its
 issuer CN is `site-root`, which `values/nico-core.yaml` already lists in
 `nico-api.auth.additionalIssuerCns`, so the API authorizes it as an admin CLI
-identity without a ConfigMap change. Pass the issued `tls.crt` and `tls.key`
-to the CLI, and the `ca.crt` from the same Secret, which is the site CA, as
-`--root-ca-path`.
+identity without a ConfigMap change. With a supplied site-root CA
+(`certManager.siteRoot.create: false`), use an operator-managed admin PKI and
+keep the supplied CA's subject CN out of that list, removing the default
+`site-root` entry if they match: other clients whose certificates a listed CA
+issued without a SPIFFE identity get admin access too. Pass the issued
+`tls.crt` and `tls.key` to the CLI, and the site CA, `ca.crt` in the Secret
+`nico-roots`, as `--root-ca-path`. An admin PKI's CA does not replace it.
 
 ### Health check and teardown
 
@@ -971,7 +977,9 @@ ConfigMap it references, for the first
 Deployment found, `certificate/<namespace>/<name> is issued by vault-nico-issuer`
 for the first such Certificate, or, when no Deployment exists or the
 Deployment list failed, `vault-cluster-info exists in <namespace>`.
-The `selfsigned-bootstrap` and `site-issuer` issuers are always checked. No
+The `site-issuer` issuer is always checked, and `selfsigned-bootstrap` unless
+the `site-root` Secret is a supplied one, without the
+`cert-manager.io/certificate-name` annotation. No
 change is needed in `clean.sh`: every Vault step tolerates an absent Vault.
 
 ### Moving an existing Vault site
@@ -2146,6 +2154,11 @@ checks for the `app.kubernetes.io/part-of: nico` label from
 upstream Contour's default release name and namespace and so cannot distinguish
 the two. An unlabelled Contour keeps running, along with its namespace,
 IngressClass, and RBAC.
+
+`clean.sh` keeps the cert-manager namespace while its `site-root` Secret is a
+supplied one, without the `cert-manager.io/certificate-name` annotation, or
+cannot be read. It still removes the cert-manager release and CRDs, and with
+them every cert-manager resource.
 
 The final step reclaims the on-disk PV data under `/opt/local-path-provisioner`
 on every node. `local-path-persistent` PVs use `reclaimPolicy: Retain`, so their
