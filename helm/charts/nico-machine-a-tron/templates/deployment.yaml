@@ -84,14 +84,21 @@ spec:
             {{- toYaml $root.Values.command | nindent 12 }}
           args:
             - "/app/mat.toml"
-          {{- if $root.Values.ufmMock.enabled }}
           env:
+            {{- range $key, $value := $root.Values.env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- if $root.Values.ufmMock.enabled }}
             - name: UFM_MOCK_AUTH_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ $root.Values.ufmMock.existingAuthSecret | default (printf "%s-ufm-mock-auth" $baseName) | quote }}
                   key: token
-          {{- end }}
+            {{- end }}
+            {{- with $root.Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           ports:
             - name: redfish
               containerPort: {{ $root.Values.service.bmcMock.port }}
