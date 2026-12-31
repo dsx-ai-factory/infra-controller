@@ -8,8 +8,10 @@ Requirement: [#10319](https://github.com/dsx-ai-factory/infra-controller/issues/
 
 ## Summary
 
+A tenant in an FNN VPC cannot ask NICo for a public address on an instance or for internet egress. Today that takes a gateway the operator builds by hand and imports through a routing profile, or a public VPC prefix, which spends a public address on every instance and ties each address to one instance's lifetime. This design makes both NICo objects, translated on DPUs that NICo configures.
+
 - A `PublicIp` is one public address reserved in one VPC. It can name a target instance, and it then translates 1:1 to that instance's address in the VPC. Without a target it is a reservation.
-- The site chooses where public IPs are translated with `public_ip_placement`. With `gw`, the default, the GW DPUs (gateway DPUs) of the VPC's GW group translate them on the VPC's internet slot and announce them to the border over the slot's BGP session. A VPC lives on one group, and a GW DPU carries at most `gw_max_vpcs_per_dpu` VPCs and `gw_max_nat_rules_per_dpu` NAT rules. With `tray`, the DPU in front of the target instance translates them on an internet link toward the leaf.
+- The site chooses where public IPs are translated with `public_ip_placement`. With `gw`, the default, the GW DPUs (gateway DPUs) of the VPC's GW group translate them on the VPC's internet slot and announce them to the border over the slot's BGP session. A VPC's internet slot is on one group whose GW DPUs list internet slots, and a GW DPU carries at most `gw_max_vpcs_per_dpu` VPCs and `gw_max_nat_rules_per_dpu` NAT rules. With `tray`, the DPU in front of the target instance translates them on an internet link toward the leaf.
 - Internet egress for instances without a public IP is a `NatGateway`. A gateway without an address is distributed egress: each tray DPU translates its own instance to an egress address of its own. A gateway with an address, and load balancing, are separate objects described in `vpc-load-balancer.md`.
 - In tray placement the DPU reaches the internet over a VLAN sub-interface of one uplink, in the VPC's VRF, with an eBGP session to an internet VRF on the leaf. The link, the public /32s and the leaf's default never enter the VPC's routes in EVPN, so nothing a host does on the internet is visible to any other DPU.
 - A public IP is `pending`, `ready`, `error` or `deleting`, with a message that gives the reason. It is `ready` when every DPU that renders it reports its rules staged in hardware. A deleted public IP reads `deleting` until those DPUs dropped it. Its address is held from other VPCs until they dropped it and a reuse delay passed.
@@ -25,6 +27,8 @@ The discussion on [#8988](https://github.com/dsx-ai-factory/infra-controller/iss
 This design answers that with the DPU. Translation for a bare-metal host runs on a DPU that NICo configures: a GW DPU that carries the VPC next to the border, or the DPU in front of the host. Consumers can run their own workloads on a DPU as extension services, but only NICo configures HBN, the uplinks and what the DPU announces to its neighbors, and translation needs all three. On a DPU platform the translation itself is therefore the primitive. What a consumer builds on top, such as which instances get an address, how they scale, or their DNS names, stays with the consumer.
 
 ### 1.1 Purpose
+
+To give a tenant a public address and an internet path without a hand-built gateway, the design adds:
 
 1. An operator-defined public address pool, `public_ip_pool`.
 2. A tenant `PublicIp` object: one address in one VPC, with an optional target instance.
@@ -42,7 +46,7 @@ Everything is additive. A site with no GW DPUs and no `[tray_internet]` section 
 - **Target instance.** The instance a public IP translates to. The private side is the IPv4 address of the instance's interface in the VPC, the physical interface first when the instance has several there.
 - **Placement.** Which DPU translates public IPs: `gw` or `tray`.
 - **GW DPU (gateway DPU).** The DPU of a server that runs no tenant instance, listed in `[[gw_dpus]]`. NICo configures it through DPF and HBN like any other DPU. It carries each VPC of its group in the VPC's own routing instance and runs the services that need a fixed address or a session with something outside the site: public IPs in GW placement, NAT gateways with an address, and interconnects.
-- **GW group.** The GW DPUs that share a `group` name in `[[gw_dpus]]`, typically two. They back each other up. A VPC that uses GW DPUs lives on one group: all its slots are on that group's GW DPUs, and only they render it.
+- **GW group.** The GW DPUs that share a `group` name in `[[gw_dpus]]`, typically two. They back each other up. A group serves internet traffic when its GW DPUs list internet slots, and interconnect traffic when they list interconnect slots. A VPC holds at most one group per function, and the same group may serve both. Only the GW DPUs of a VPC's groups render it. The VPC's internet group and interconnect group hold those slots, and in this document the VPC's group is its internet group.
 - **Internet slot.** A VLAN sub-interface of a GW DPU's uplink toward the border, listed in site configuration and assigned to one VPC. A VPC with a public IP in GW placement or a NAT gateway with an address holds one on every GW DPU of its group.
 - **Internet link.** A VLAN sub-interface of a tray DPU's uplink, in the VPC's VRF, with an eBGP session to the leaf's internet VRF. A DPU has one for each VPC of its instance that needs one.
 - **Internet VRF.** A VRF on each tray-facing leaf that holds the internet links of its tray ports and reaches the internet through the site's border.
@@ -54,7 +58,7 @@ In scope: IPv4, the `PublicIp` object with both placements, distributed egress, 
 
 An internet link renders in an FNN VPC's routing instance on a DPU that carries the instance, and never while the host is on the admin network. Translation needs the DPU's HBN uplinks marked for it. [#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796) marks them in NICo's DPF flavors.
 
-Out of scope: IPv6 translation (open question 6), tenant-owned public blocks (open question 5), hosts without a DPU, and the load balancer and the NAT gateway with an address of its own, which `vpc-load-balancer.md` covers. A public IP with an IPv6 address is accepted and, once it has a target, stays `pending` with the message "only IPv4 public IPs are rendered".
+Out of scope: IPv6 translation (open question 6), tenant-owned public blocks (open question 5), hosts without a DPU, and the load balancer and the NAT gateway with an address of its own, which `vpc-load-balancer.md` covers. Reaching a public IP of a VPC from inside that VPC is not supported in v1, and instances in the same VPC use each other's private addresses. A public IP with an IPv6 address is accepted and, once it has a target, stays `pending` with the message "only IPv4 public IPs are rendered".
 
 #### 1.3.1 Assumptions, Constraints, Dependencies
 
@@ -144,7 +148,28 @@ The VPC service designs use one tenant, `acme`:
 - `batch-1` has `10.20.2.7` and leaves through NAT gateway `acme-egress`, which has the address `203.0.113.50` and covers `10.20.2.0/24` (`vpc-load-balancer.md`).
 - `web-1`, `web-2` and `web-3` (`10.20.1.11` to `.13`) serve HTTPS behind `203.0.113.40` (`vpc-load-balancer.md`).
 - An office network, `172.16.0.0/16` behind AS 65010, connects to `prod` (the interconnect design).
-- The site uses tray placement, and GW group `a` with GW DPUs `gw-a` and `gw-b`. `public_ip_pool` is `203.0.113.0/25`, `egress_pool` is `203.0.113.128/25`, `link_pool` is `100.127.0.0/24`, and the leaf's internet VRF has AS 65100.
+- The site uses tray placement, and GW group `a` with GW DPUs `gw-a` and `gw-b`, which list internet and interconnect slots, so `a` serves both. `public_ip_pool` is `203.0.113.0/25`, `egress_pool` is `203.0.113.128/25`, `link_pool` is `100.127.0.0/24`, and the leaf's internet VRF has AS 65100.
+
+End to end, bastion-1's public IP takes five steps:
+
+1. **Request.** The tenant creates public IP `203.0.113.25` in `prod` with `bastion-1` as its target (section 3.2).
+2. **Allocation.** Core gives bastion-1's DPU an internet link for `prod`: VLAN 2994 on `p0_if` and `100.127.0.0/31`, with the leaf on `.0` and the DPU on `.1`. The NAT gateway adds the egress address `203.0.113.128` to the same link. db-1's DPU gets VLAN 2994, `100.127.0.2/31` and `203.0.113.129`.
+3. **Rendering.** bastion-1's DPU receives the `TrayInternetLink` below (section 3.8). The agent renders it as the sub-interface, rules 1 and 60000 to 60002, the leaf session and the EVPN exclusion of sections 3.5 and 3.6. db-1's link has no `public_ips`, and its `nat_gateway` translates `10.20.1.20/32` to `203.0.113.129`.
+4. **Packets.** A client at `198.51.100.7` sends to `203.0.113.25:22`. bastion-1's DPU rewrites the destination to `10.20.1.5`, and the reply leaves as `203.0.113.25`. db-1 opens a connection from `10.20.1.20` to `198.51.100.7:443` and leaves as `203.0.113.129` with a translated port (section 3.7).
+5. **Status.** The public IP reads `ready` once bastion-1's DPU reports an `applied_gw_config_version` equal to the version Core sends it, with `GW_OBJECT_STATE_READY` for the public IP (section 3.9).
+
+The link of step 3, with ids left out:
+
+```text
+vpc_id: "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10"
+vni: 2024501
+slot { uplink: "p0_if" vlan_id: 2994 address: "100.127.0.1/31" gateway: "100.127.0.0" }
+peer_asn: 65100
+public_ips { public_address: "203.0.113.25" private_address: "10.20.1.5" }
+nat_gateway { source_prefixes: "10.20.1.5/32" translate_address: "203.0.113.128" }
+```
+
+At a site with `public_ip_placement = "gw"`, step 2 takes an internet slot of `prod` on `gw-a` and on `gw-b`, such as VLAN 3001 with `198.51.100.1/31` toward the border at `198.51.100.0` on `gw-a` (section 3.1). Step 3 sends each of them the VPC's `GwVpc` with its own slot and the same mapping, the packets of step 4 cross the preferred GW DPU, and step 5 waits for both GW DPUs.
 
 ### 2.4 Layers
 
@@ -245,13 +270,19 @@ asn = 65000
 
 Each slot is a sub-interface the operator provisions once, with a matching sub-interface on the border. A VPC with a public IP holds one internet slot on every GW DPU of its group, in the VPC's routing instance there. The GW DPU peers with the border on the slot, with `border_asn` as the border's AS. It accepts exactly `internet_routes` from the border and exports what it learned to the VPC's other DPUs, so the VPC's hosts send outside traffic to the GW DPU. It holds no static route for them, so a GW DPU whose border session is down exports nothing. The export goes under the VPC's GW route target, `<gw_route_target.asn>:<vni>`, which a peered VPC never imports (section 3.3 of the interconnect design, [#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)). Core refuses to start when `[[gw_dpus]]` lists a GW DPU and `[gw_route_target]` is absent. Toward the border the GW DPU announces the VPC's public /32s and gateway addresses, each through a static route that holds only while a tray DPU of the VPC is reachable (section 3.11.2 of `vpc-load-balancer.md`). Each VPC has its own slot, so only an announcement tells the border which slot holds an address. Core refuses to start when a GW DPU has internet slots and no `border_asn`, or a `border_asn` of 0. Core checks each slot when it is used: a VLAN from 1 to 4094, a gateway inside the slot's subnet that differs from the slot's address, and no VLAN twice on one uplink.
 
-**GW groups.** Each `[[gw_dpus]]` entry has an optional `group`, a name of 1 to 32 letters, digits, `-` or `_`, and `default` when absent. GW DPUs with the same group back each other up, and a group is typically two GW DPUs. A VPC that uses GW DPUs lives on exactly one group: its internet slot and its interconnect slots are on that group's GW DPUs, and only they render it. For a VPC's internet slot, one GW DPU of the group is preferred and the others are standby: a standby exports the slot's routes with a longer AS path, so the VPC's DPUs send outside traffic to the preferred one while it is there (section 3.11 of `vpc-load-balancer.md`). Core chooses the group when the VPC takes its first GW slot. It takes the group with the fewest VPCs among those where every GW DPU carries fewer than `gw_max_vpcs_per_dpu` VPCs, has room for the VPC's NAT rules under `gw_max_nat_rules_per_dpu`, and has a free slot of the kind needed, the first by name among equals. The VPC stays on that group until its last GW slot is released. Each slot assignment records the group it was taken in, and the VPC's group is the one on its assignments.
+**GW groups.** Each `[[gw_dpus]]` entry has an optional `group`, a name of 1 to 32 letters, digits, `-` or `_`, and `default` when absent. GW DPUs with the same group back each other up, and a group is typically two GW DPUs. A group serves internet traffic when its GW DPUs list internet slots, and interconnect traffic when they list interconnect slots. Core refuses to start when the GW DPUs of one group list different slot kinds, and names the group.
 
-`gw_max_vpcs_per_dpu` is a site setting from 1 to 1000 that bounds the routing instances one GW DPU carries. The default of 20 matches the number of routing instances the DPU software is validated for, and a site whose DPU software is validated for more raises it. When every group has a GW DPU at that number, a create that needs a VPC's first GW slot is refused with `RESOURCE_EXHAUSTED`, and the message says a GW group must be added. When a group has room but one of its GW DPUs has no free slot, the create is refused with `FAILED_PRECONDITION`, "GW DPU fm100ds... has no free internet slot".
+A VPC holds at most one group per function, and the same group may serve both: its internet slot is on the GW DPUs of one group that serves internet traffic, its interconnect slots on those of one group that serves interconnects, and only those GW DPUs render it. For a VPC's internet slot, one GW DPU of the group is preferred and the others are standby: a standby exports the slot's routes with a longer AS path, so the VPC's DPUs send outside traffic to the preferred one while it is there (section 3.11 of `vpc-load-balancer.md`).
 
-`gw_max_nat_rules_per_dpu` is a site setting from 1 to 10000 that bounds the NAT rules one GW DPU carries, 360 by default. The time the DPU software takes to apply a configuration grows with the number of NAT rules and the size of the rest of the configuration together, and the agent gives each apply a fixed time. The default keeps an apply well inside it, and a site raises the setting when its DPU software applies large rule sets faster, or when it keeps `gw_max_vpcs_per_dpu` low. A GW DPU counts two rules for each public IP of its VPCs in GW placement, and three for each source prefix of a NAT gateway with an address, one per protocol (section 3.10 of `vpc-load-balancer.md`). A gateway without source prefixes counts each private prefix of its VPC. Every GW DPU of a group carries the same rules. A create that adds rules to a VPC already on a group is refused with `RESOURCE_EXHAUSTED` when a GW DPU of the group would go over the setting, and the message names the GW DPU. The VPC stays on its group. A create for a VPC that holds no GW slot yet goes to a group with room, and is refused with `RESOURCE_EXHAUSTED` when no group has it. Lowering the setting below what a GW DPU carries removes nothing; it only refuses further rules there.
+Core chooses a VPC's group for a function when the VPC takes its first slot of that kind. When the VPC's group for the other function serves this one too and has room, Core keeps the VPC there. Otherwise it takes the group with the fewest VPCs among those that serve the function, where every GW DPU carries fewer than `gw_max_vpcs_per_dpu` VPCs, has a free slot of the kind needed and, for internet slots, has room for the VPC's NAT rules under `gw_max_nat_rules_per_dpu`, the first by name among equals. The VPC stays on that group for the function until its last slot of that kind is released, and each slot assignment records the group it was taken in, so the VPC's group for a function is the one on its assignments of that kind.
 
-A site grows by adding a group: two more GW DPUs with their slots. Existing VPCs do not move. With groups `a` and `b` of two GW DPUs each and `gw_max_vpcs_per_dpu = 20`, the first VPC that needs GW DPUs goes to `a`, the second to `b`, and so on. The site carries 40 such VPCs, and the create for the 41st is refused until the operator adds group `c`. A site that sets no `group` has one group, `default`, and every GW DPU carries every VPC that uses GW DPUs, up to that number.
+Single-function groups are recommended. The agent applies a GW DPU's whole configuration as one NVUE revision. NAT rule churn therefore adds long applies that every VPC on the GW DPU waits behind, and a revision the GW DPU refuses holds back changes for all of them, interconnect VPCs included. With one group for each function, interconnect sessions stay off the GW DPUs that carry NAT rules.
+
+`gw_max_vpcs_per_dpu` is a site setting from 1 to 1000 that bounds the routing instances one GW DPU carries. The default of 20 matches the number of routing instances the DPU software is validated for, and a site whose DPU software is validated for more raises it. When every group that serves the function has a GW DPU at that number, a create that needs a VPC's first slot of that kind is refused with `RESOURCE_EXHAUSTED`, and the message says a GW group must be added. When a group has room but one of its GW DPUs has no free slot, the create is refused with `FAILED_PRECONDITION`, "GW DPU fm100ds... has no free internet slot".
+
+`gw_max_nat_rules_per_dpu` is a site setting from 1 to 10000 that bounds the NAT rules one GW DPU carries, 360 by default. The time the DPU software takes to apply a configuration grows with the number of NAT rules and the size of the rest of the configuration together, and the agent gives each apply a fixed time. The default keeps an apply well inside it, and a site raises the setting when its DPU software applies large rule sets faster, or when it keeps `gw_max_vpcs_per_dpu` low. A GW DPU counts two rules for each public IP of its VPCs in GW placement, and three for each source prefix of a NAT gateway with an address, one per protocol (section 3.10 of `vpc-load-balancer.md`). A gateway without source prefixes counts each private prefix of its VPC. Every GW DPU of a group carries the same rules. A create that adds rules to a VPC already on a group is refused with `RESOURCE_EXHAUSTED` when a GW DPU of the group would go over the setting, and the message names the GW DPU. The VPC stays on its group. A create for a VPC that holds no internet slot yet goes to a group with room, and is refused with `RESOURCE_EXHAUSTED` when no group has it. Lowering the setting below what a GW DPU carries removes nothing; it only refuses further rules there.
+
+A site grows by adding a group: two more GW DPUs with their slots. Existing VPCs do not move. With groups `a` and `b` of two GW DPUs each, both listing internet slots only, and `gw_max_vpcs_per_dpu = 20`, the first VPC that needs GW DPUs goes to `a`, the second to `b`, and so on. The site carries 40 such VPCs, and the create for the 41st is refused until the operator adds group `c`. A site that sets no `group` has one group, `default`, and every GW DPU carries every VPC that uses GW DPUs, up to that number.
 
 GW DPUs join and leave groups as section 3.1.1 of the interconnect design ([#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)) describes. A DPU added to a group takes slots for the group's VPCs when Core starts. A DPU that leaves keeps its slots until it reports or is fenced. Core refuses to start when a DPU that holds slots is configured under another group.
 
@@ -287,7 +318,7 @@ nico-admin-cli public-ip create --vpc-id 9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10 \
 4. The address is held by another public IP, a NAT gateway or a load balancer, or lies in `egress_pool` or `link_pool`. Two objects with one address would both be announced. The address `192.0.0.8` is refused too: the GW DPUs route NAT gateway addresses through it (section 3.11.2 of `vpc-load-balancer.md`).
 5. Another VPC released the address a short while ago and its hold has not ended (section 3.10).
 6. `release_with_instance` is set without a target.
-7. In GW placement, the site has no GW DPU, a GW DPU of the VPC's group has no free internet slot (`FAILED_PRECONDITION`), the VPC holds no GW slot yet and every GW group is at `gw_max_vpcs_per_dpu` (`RESOURCE_EXHAUSTED`), the public IP would take a GW DPU of the VPC's group over `gw_max_nat_rules_per_dpu` (`RESOURCE_EXHAUSTED`), the VPC is not an FNN VPC, or the VPC shares address space with another VPC. Every public IP of a VPC needs the VPC's slot, with or without a target.
+7. In GW placement, the site has no GW DPU with internet slots, a GW DPU of the VPC's group has no free internet slot (`FAILED_PRECONDITION`), the VPC holds no internet slot yet and every group that serves internet traffic is at `gw_max_vpcs_per_dpu` (`RESOURCE_EXHAUSTED`), the public IP would take a GW DPU of the VPC's group over `gw_max_nat_rules_per_dpu` (`RESOURCE_EXHAUSTED`), the VPC is not an FNN VPC, or the VPC shares address space with another VPC. Every public IP of a VPC needs the VPC's slot, with or without a target.
 8. The VPC's routing profile is not in `internet_routing_profiles`, or the VPC overrides its route-target imports (`FAILED_PRECONDITION`, section 3.5).
 
 A public IP without a target is a reservation. It is `pending` with the message "not attached to an instance", for as long as the tenant keeps it.
@@ -439,6 +470,28 @@ If these leaked, every other DPU in `prod`, and every DPU of a peered VPC, would
 
 ### 3.7 Packet Walks
 
+In tray placement, bastion-1's DPU is the only hop that rewrites an address. The border and the leaf route the public address, and bastion-1 receives the packet on its private address.
+
+```mermaid
+%%{init: {"sequence": {"actorMargin": 24, "width": 120}}}%%
+sequenceDiagram
+    participant C as Client<br/>198.51.100.7
+    participant B as Border
+    participant L as Leaf<br/>internet VRF
+    participant D as bastion-1's DPU<br/>p0_if.2994
+    participant H as bastion-1<br/>10.20.1.5
+    C->>B: dst 203.0.113.25
+    B->>L: dst 203.0.113.25
+    L->>D: dst 203.0.113.25<br/>on VLAN 2994
+    Note over D: inbound ACL, rule 1<br/>dst to 10.20.1.5
+    D->>H: dst 10.20.1.5
+    H->>D: src 10.20.1.5
+    Note over D: outbound ACL, rule 1<br/>src to 203.0.113.25
+    D->>L: src 203.0.113.25
+    L->>B: src 203.0.113.25
+    B->>C: src 203.0.113.25
+```
+
 Inbound to bastion-1, tray placement:
 
 1. A client at `198.51.100.7` sends to `203.0.113.25:22`. The border and the leaf route it to `100.127.0.1`, bastion-1's DPU, which announced the /32.
@@ -538,7 +591,7 @@ flowchart TB
     deleting -->|"every DPU dropped<br/>the address"| gone(["row removed"])
 ```
 
-A DPU reports the version it applied and a status per object. A public IP is `ready` when every DPU that has to render it reported it `ready`: every GW DPU of the VPC's group in GW placement, the target instance's DPU in tray placement. An error from any of them wins. GW DPUs of other groups do not render the VPC and are not waited for, and a change to a VPC in one group does not change the GW config or its version on a GW DPU of another group. The leaf session does not gate `ready`: a leaf or border outage is not a configuration problem.
+A DPU reports the version it applied and a status per object. A public IP is `ready` when every DPU that has to render it reported it `ready`: every GW DPU of the VPC's group in GW placement, the target instance's DPU in tray placement. An error from any of them wins. GW DPUs of other groups, including the VPC's interconnect group when that is another group, do not render the public IP and are not waited for, and a change to the public IP does not change the GW config or its version on them. The leaf session does not gate `ready`: a leaf or border outage is not a configuration problem.
 
 What the tenant reads in `status`:
 
@@ -586,10 +639,11 @@ On instance delete, Core releases the instance's links and deletes the public IP
 | Public pool empty | Creating a public IP without an address is refused with `RESOURCE_EXHAUSTED`. |
 | No free VLAN on the DPU, or `link_pool` empty | Creating a public IP with that target is refused with `FAILED_PRECONDITION`. |
 | No egress address or link left for a DPU | The VPC's NAT gateway reads `error` and names the DPU. Core tries again with the DPU's next config request. |
-| A GW DPU of the VPC's group has no free internet slot | In GW placement, creating a public IP in a VPC that has no slot yet is refused with `FAILED_PRECONDITION`. |
-| Every GW group is at `gw_max_vpcs_per_dpu` | In GW placement, creating a public IP in a VPC that holds no GW slot is refused with `RESOURCE_EXHAUSTED` until a GW group is added. VPCs already placed are unaffected. |
-| A GW DPU is at `gw_max_nat_rules_per_dpu` | In GW placement, a public IP or NAT gateway that adds rules to a VPC on that GW DPU's group is refused with `RESOURCE_EXHAUSTED`, naming the GW DPU. Existing rules stay, and a VPC that holds no GW slot goes to another group. |
+| A GW DPU of the VPC's group has no free internet slot | In GW placement, creating a public IP in a VPC that has no internet slot yet is refused with `FAILED_PRECONDITION`. |
+| Every group that serves internet traffic is at `gw_max_vpcs_per_dpu` | In GW placement, creating a public IP in a VPC that holds no internet slot is refused with `RESOURCE_EXHAUSTED` until a GW group is added. VPCs already placed are unaffected. |
+| A GW DPU is at `gw_max_nat_rules_per_dpu` | In GW placement, a public IP or NAT gateway that adds rules to a VPC on that GW DPU's group is refused with `RESOURCE_EXHAUSTED`, naming the GW DPU. Existing rules stay, and a VPC that holds no internet slot goes to another group. |
 | One GW DPU of a group fails | The other GW DPU of the group keeps translating the public IPs of the group's VPCs. The border uses its announcements once the failed GW DPU's are gone, and the VPCs whose preferred GW DPU failed send their outside traffic to the other one. The 1:1 rules keep no state, so open connections survive. A NAT gateway with an address fails over as section 3.11 of `vpc-load-balancer.md` describes. VPCs of other groups are unaffected. |
+| A GW DPU refuses a revision, or applies slowly under NAT rule churn | Every VPC on that GW DPU waits for the next revision it applies, including interconnect VPCs when its group serves both functions (section 3.1). |
 
 ### 3.12 Routable Site Prefixes
 
@@ -658,7 +712,7 @@ Each check belongs to the milestone that introduces the behavior:
 - **V8.** Public IPs in two VPCs of one instance translate independently on their own links.
 - **V9.** In GW placement, a public IP is reachable through every GW DPU of its VPC's group, and is `ready` only when all of them report it.
 - **V11.** In GW placement, the border learns each public /32 from every GW DPU of the VPC's group, the standby's with a longer AS path. A GW DPU that reaches no tray DPU of the VPC withdraws it, and a host of the VPC that sends to the address is dropped on its own DPU.
-- **V10.** With two GW groups, a VPC is rendered only on the GW DPUs of its group, and a change to it leaves the GW config version of the other group's DPUs unchanged.
+- **V10.** With two GW groups that list internet slots only, a VPC is rendered only on the GW DPUs of its group, and a change to it leaves the GW config version of the other group's DPUs unchanged.
 
 ### 3.15 Compatibility and Migration
 
@@ -671,10 +725,11 @@ Each step is one or more pull requests. Each pull request touches at most two of
 1. This document.
 2. Schema: every table the later steps use, so they need no migration of their own: public IPs, internet links, slot assignments, address holds, and each DPU's GW config version and object reports.
 3. Core: `PublicIp`, pool allocation, RPCs, RBAC and admin-cli.
-4. Core: site configuration, placement, slot and link allocation, and the network config fields. This milestone also brings what the interconnect and load balancer designs share: GW groups with `group`, `gw_max_vpcs_per_dpu` and `gw_max_nat_rules_per_dpu`, group placement, joining and leaving a group, `GwVpc` with the L3 VNI VLAN from `gw_l3vni_vlans`, and the GW config version. `[gw_route_target]`, its startup checks, the GW route target on `GwVpc` and the extra import on the VPC's other DPUs follow in a pull request of their own before milestone 6, so no GW DPU renders a VPC without them. Another one before milestone 6 brings the order of a group's GW DPUs per VPC with `gw_standby_prepend`, and the NAT anchor with the VPC's public IPs in GW placement in the tray DPU's network config (section 3.11 of `vpc-load-balancer.md`), so a GW DPU announces a public /32 only while a tray DPU of the VPC is reachable.
+4. Core: site configuration, placement, slot and link allocation, and the network config fields. This milestone also brings what the interconnect and load balancer designs share: GW groups with `group`, `gw_max_vpcs_per_dpu` and `gw_max_nat_rules_per_dpu`, group placement per function, the startup check that a group's GW DPUs list the same slot kinds, joining and leaving a group, `GwVpc` with the L3 VNI VLAN from `gw_l3vni_vlans`, and the GW config version. `[gw_route_target]`, its startup checks, the GW route target on `GwVpc` and the extra import on the VPC's other DPUs follow in a pull request of their own before milestone 6, so no GW DPU renders a VPC without them. Another one before milestone 6 brings the order of a group's GW DPUs per VPC with `gw_standby_prepend`, and the NAT anchor with the VPC's public IPs in GW placement in the tray DPU's network config (section 3.11 of `vpc-load-balancer.md`), so a GW DPU announces a public /32 only while a tray DPU of the VPC is reachable.
 5. Core: the shared lifecycle, storing what each DPU reports, address holds, `public_address_reuse_delay`, `gw_report_stale_after` and `dpu fenced`, which the interconnect and load balancer designs reuse. Checks V7, V9, V10. It comes before any DPU renders a public IP, so Core never hands out an address a DPU may still announce.
 6. Agent: on a tray DPU the link, its rules, session, announcements and EVPN exclusion, and the anchor with a local /32 for each public IP in GW placement; on a GW DPU the GW VPC, its internet slot, the same rules, the border session with the standby prepend and the announced /32s; on both the status report. Golden files go under `crates/agent/templates/tests` like the existing FNN renderings. Checks V1, V4, V5, V6, V8, V11.
 7. Agent and Core: distributed egress on the tray link. It needs the `NatGateway` object and is the same step as milestone 4 of `vpc-load-balancer.md`. Checks V2, V3.
+8. REST: tenant endpoints under `/v2` for `PublicIp` and `NatGateway`, routed like VPC peering: `POST` and `GET` on `/v2/org/{org}/nico/public-ip`, `GET` and `DELETE` on `/v2/org/{org}/nico/public-ip/{publicIpId}`, and the same four under `nat-gateway` with `{natGatewayId}`. The list filters by `siteId`, `vpcId` and `status`, and there is no `PATCH` because neither object has an update. Each create and delete runs a site workflow, such as `CreatePublicIp`, that calls Core's RPC and waits for its answer, so REST refuses what Core refuses, with the matching HTTP status and Core's message. An inventory workflow, like `DiscoverVpcPeeringInventory`, copies each object's state and message from Core, so a tenant reads the same `pending`, `ready`, `error` or `deleting` and the same reason as through gRPC.
 
 ## 4. Technical Considerations
 
@@ -701,7 +756,7 @@ Per public IP and NAT gateway: the state and the message, which names the DPU an
 - Egress addresses: one per tray DPU and VPC with distributed egress. About 4,000 hosts in one such VPC need a /20 of egress space.
 - The leaf holds one /32 per public IP and per egress address on its ports.
 - Core: a DPU's report writes only its time unless it applied a new version, so steady reports from every DPU cost one row update each. Building a DPU's GW config takes a few queries per VPC and per segment in use, whatever the number of public IPs.
-- GW placement: a GW DPU carries at most `gw_max_vpcs_per_dpu` routing instances for GW VPCs, and every public IP of those VPCs up to `gw_max_nat_rules_per_dpu` NAT rules. The site's GW VPC capacity is `gw_max_vpcs_per_dpu` times the number of groups, and its GW public IP capacity at most half of `gw_max_nat_rules_per_dpu` times the number of groups. A VPC with a public IP takes one internet slot on each GW DPU of its group, so the slots of a GW DPU need only cover the VPCs of one group.
+- GW placement: a GW DPU carries at most `gw_max_vpcs_per_dpu` routing instances for GW VPCs, and every public IP of those VPCs up to `gw_max_nat_rules_per_dpu` NAT rules. The site's capacity for VPCs with an internet slot is `gw_max_vpcs_per_dpu` times the number of groups that serve internet traffic, and its GW public IP capacity at most half of `gw_max_nat_rules_per_dpu` times that number. A VPC with a public IP takes one internet slot on each GW DPU of its group, so the slots of a GW DPU need only cover the VPCs of one group.
 
 ### 4.4 Acceptance Criteria
 
@@ -713,13 +768,15 @@ Per public IP and NAT gateway: the state and the message, which names the DPU an
 6. Deleting an instance releases its links and deletes the public IPs created with `release_with_instance`. A released link's /31 goes to no other DPU until the old DPU reports a config without it.
 7. A VPC with a public IP or NAT gateway cannot be deleted.
 8. Sites without a public pool, GW DPUs or `[tray_internet]` behave as before, and existing FNN tests pass unchanged.
-9. In GW placement at a site with two GW groups, VPCs that first need GW DPUs are placed on the groups alternately, and only the GW DPUs of a VPC's group render its public IPs. When every group is at `gw_max_vpcs_per_dpu`, a create for a further VPC is refused with `RESOURCE_EXHAUSTED`. With `gw_max_nat_rules_per_dpu = 4`, a VPC's second public IP is accepted and its third is refused with `RESOURCE_EXHAUSTED` naming a GW DPU of its group.
+9. In GW placement at a site with two GW groups that list internet slots only, VPCs that first need GW DPUs are placed on the groups alternately, and only the GW DPUs of a VPC's group render its public IPs. When every group is at `gw_max_vpcs_per_dpu`, a create for a further VPC is refused with `RESOURCE_EXHAUSTED`. With `gw_max_nat_rules_per_dpu = 4`, a VPC's second public IP is accepted and its third is refused with `RESOURCE_EXHAUSTED` naming a GW DPU of its group.
 10. A supplied address that a NAT gateway or load balancer holds, that lies in `egress_pool` or `link_pool`, or that is `192.0.0.8`, is refused, and so is a second public IP that targets the same instance in one VPC.
 11. A public IP deleted and created again in the same VPC for another instance stays `pending` until the old DPU reports a config without it, and only the new instance answers on the address afterwards.
 12. A public IP or NAT gateway in a VPC whose routing profile is not in `internet_routing_profiles` is refused. Core refuses to start when a pool overlaps a VPC prefix. While the VPC has either, moving it to a profile that is not listed or overriding its route-target imports is refused.
 13. A DPU that stops reporting keeps its address and link holds after its machine is removed from the site, until `dpu fenced` is run for it.
 14. A create that names a VPC or target instance of another organization is refused. A delete waits for no DPU that has never reported an applied GW config version.
 15. In GW placement with two GW DPUs in a group, a VPC's outside traffic goes to its preferred GW DPU, and to the other one while the preferred one is gone. The border learns each public /32 from both, and a public IP stays reachable through either.
+16. Core refuses to start when the GW DPUs of one group list different slot kinds, and names the group.
+17. At a site with group `a` listing internet slots only and group `b` listing interconnect slots only, a VPC with a public IP and an interconnect attachment holds its internet slot on `a` and its interconnect slots on `b`, and only `a`'s GW DPUs render its public IPs. When `a` lists interconnect slots too and has room, a VPC that took its internet slot on `a` first takes its interconnect slots on `a` as well.
 
 ## 5. Alternatives Considered
 
@@ -750,7 +807,7 @@ Per public IP and NAT gateway: the state and the message, which names the DPU an
 - **[#9307](https://github.com/dsx-ai-factory/infra-controller/pull/9307) and `SitePrefixRoutingScope`.** Not needed for public IPs (section 3.12).
 - **Service-VPC slots.** The precedent for a fixed per-DPU inventory and /31 link prefixes.
 - **VPC load balancers and the NAT gateway with an address (`vpc-load-balancer.md`).** A load balancer is rendered on the internet link of each backend's DPU, next to that DPU's public IPs, and shares the address hold and the lifecycle described here.
-- **VPC interconnect.** Interconnect attachments hold interconnect slots on the GW DPUs of the same group as the VPC's internet slot, and follow the same lifecycle.
+- **VPC interconnect.** Interconnect attachments hold interconnect slots on the GW DPUs of the VPC's interconnect group (section 3.1), which can be its internet group, and follow the same lifecycle.
 
 ## 7. Open Questions
 
@@ -776,6 +833,5 @@ Per public IP and NAT gateway: the state and the message, which names the DPU an
 - Startup checks that the pools overlap no site prefix or anycast prefix.
 - A check that a supplied address lies in an operator pool.
 - Changing a public IP's target or metadata in place.
-- REST endpoints under `/v2` for public IPs and NAT gateways.
 - Metrics for public IPs not `ready`, time to `ready` and pool use.
 - Moving a VPC from one GW group to another.
