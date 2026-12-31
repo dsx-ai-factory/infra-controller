@@ -99,8 +99,11 @@ Override values on the existing release, for example. Use
 `--reset-then-reuse-values` (Helm 3.14 or newer) rather than `--reuse-values`,
 which would also reuse the previous chart's defaults and drop any value the
 newer chart added. On Helm 4, add `--force-conflicts` when the chart version
-changes, because objects created outside Helm (the `flow` Namespace, and
-Certificates pre-applied by `setup.sh`) otherwise reject the new chart label:
+changes and Helm applies the release server-side, because objects created
+outside Helm (the `flow` Namespace, and Certificates pre-applied by `setup.sh`)
+otherwise reject the new chart label. `helm get metadata flow -n flow` reports
+the apply method in the `APPLY_METHOD` line. Helm rejects the flag for a
+release that it applies client-side.
 
 ```bash
 helm upgrade flow ./helm/nico-flow \
@@ -110,8 +113,8 @@ helm upgrade flow ./helm/nico-flow \
   --set flowConfig.disableInventory=true
 ```
 
-On Helm 4, add `--force-conflicts` after `--reset-then-reuse-values` when the
-chart version changes.
+On Helm 4 with a release that Helm applies server-side, add `--force-conflicts`
+after `--reset-then-reuse-values` when the chart version changes.
 
 Overrides applied this way do not survive a `helm-prereqs/setup.sh` re-run.
 Every run resets the release to the chart defaults plus the image and
