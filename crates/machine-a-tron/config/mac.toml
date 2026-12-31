@@ -26,8 +26,8 @@ carbide_api_url = "https://127.0.0.1:1079"
 # Logs will be written here.
 log_file = "/tmp/mat.log"
 
-# Log format can be "compact" (the default) or "logfmt". Kubernetes deployments
-# use logfmt on stdout so log collectors can preserve structured tracing fields.
+# Log format can be "compact" (the default), "logfmt", or "json" (JSON Lines).
+# Kubernetes deployments use logfmt on stdout to preserve structured fields.
 log_format = "compact"
 
 # Set use_pxe_api to true if you want to avoid running a PXE server and instead

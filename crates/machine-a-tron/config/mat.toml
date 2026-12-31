@@ -25,8 +25,8 @@ carbide_api_url = "https://carbide-api.forge:443"
 # Logs will be written here.
 log_file = "/tmp/mat.log"
 
-# Log format can be "compact" (the default) or "logfmt". Kubernetes deployments
-# use logfmt on stdout so log collectors can preserve structured tracing fields.
+# Log format can be "compact" (the default), "logfmt", or "json" (JSON Lines).
+# Kubernetes deployments use logfmt on stdout to preserve structured fields.
 log_format = "compact"
 
 # DHCP uses the Carbide API directly by default. To exercise the DHCP server's

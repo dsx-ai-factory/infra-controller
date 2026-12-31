@@ -488,12 +488,17 @@ impl DpuFirmwareVersions {
     }
 }
 
+/// Encoding for Machine-a-tron logs on stdout or in the configured log file.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum LogFormat {
+    /// Human-readable tracing output, used by default.
     #[default]
     Compact,
+    /// Space-separated logfmt key-value pairs.
     Logfmt,
+    /// One flat JSON object per line.
+    Json,
 }
 
 /// Host TPM simulation. `GET /tpm/ca` returns the lab CA certificate in DER.
@@ -2034,8 +2039,13 @@ machines = {{}}
                     expect: Some(LogFormat::Logfmt),
                 },
                 Check {
-                    scenario: "unknown format",
+                    scenario: "JSON format",
                     input: r#"log_format = "json""#,
+                    expect: Some(LogFormat::Json),
+                },
+                Check {
+                    scenario: "unknown format",
+                    input: r#"log_format = "xml""#,
                     expect: None,
                 },
             ],
