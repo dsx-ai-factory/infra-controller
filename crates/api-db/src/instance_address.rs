@@ -845,18 +845,23 @@ impl<ID: MachineIdSubtypeTrait> AssignIpsFrom<(&Machine<ID>, &NetworkPrefix)>
             })
             .collect::<Vec<_>>();
 
-        if host_interfaces_in_instance_segment.len() > 1 {
-            return Err(DatabaseError::InvalidConfiguration(
-                ConfigValidationError::InvalidValue(format!(
-                    "machine {} has multiple host interfaces on network segment {}; cannot choose a MAC/IP for the instance",
-                    machine.id, network_prefix.segment_id,
-                )),
-            ));
-        }
-
-        let Some(inband_host_interface) = host_interfaces_in_instance_segment.into_iter().next()
-        else {
-            return Ok(Vec::new());
+        // Several host NICs can share one segment. The host boots and installs through its
+        // primary NIC, so that is the one the instance uses.
+        let inband_host_interface = match host_interfaces_in_instance_segment.as_slice() {
+            [] => return Ok(Vec::new()),
+            [interface] => *interface,
+            interfaces => interfaces
+                .iter()
+                .copied()
+                .find(|interface| interface.primary_interface)
+                .ok_or_else(|| {
+                    DatabaseError::InvalidConfiguration(ConfigValidationError::InvalidValue(
+                        format!(
+                            "machine {} has multiple host interfaces on network segment {} and none is primary; cannot choose a MAC/IP for the instance",
+                            machine.id, network_prefix.segment_id,
+                        ),
+                    ))
+                })?,
         };
 
         let matching_addresses = inband_host_interface
