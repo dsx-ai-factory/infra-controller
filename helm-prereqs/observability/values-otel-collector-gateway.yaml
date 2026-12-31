@@ -91,6 +91,7 @@ config:
           tls:
             cert_file: /etc/otel/tls/tls.crt
             key_file: /etc/otel/tls/tls.key
+            reload_interval: 1h                          # unset = never: the renewed cert would wait for a pod restart
             client_ca_file: /etc/otel/tls/ca.crt         # verify the DPU client cert against site-root (the cert secret's own ca.crt)
     prometheus/local-telemetry:
       config:
