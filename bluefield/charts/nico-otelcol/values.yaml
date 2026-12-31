@@ -99,3 +99,13 @@ securityContext:
       - NET_RAW
       - NET_BIND_SERVICE
 tolerations: []
+
+### Replacement for the DPF opentelemetry-collector ###
+# Off by default. When enabled this collector also ships the Kubernetes pod logs, kubelet metrics
+# and OTLP traffic that the DPF opentelemetry-collector DPUService collects, so that component can
+# be disabled. Needs an image built with the kubeletstats receiver and the k8sattributes processor.
+dpfCollector:
+  enabled: false
+  # Name of the Service that exposes OTLP (4317 gRPC, 4318 HTTP) to pods in the release namespace.
+  # sfc-controller looks for "opentelemetry-collector" unless tracing.endpoint is set.
+  serviceName: opentelemetry-collector

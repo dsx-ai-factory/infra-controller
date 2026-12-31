@@ -1,0 +1,77 @@
+{{- if .Values.dpfCollector.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "nico-otelcol.fullname" . }}-dpf-collector
+  labels:
+    {{- include "nico-otelcol.labels" . | nindent 4 }}
+data:
+  dpf-collector.yaml: |
+    {{- .Files.Get "files/dpf_collector.yaml" | nindent 4 }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "nico-otelcol.fullname" . }}
+  labels:
+    {{- include "nico-otelcol.labels" . | nindent 4 }}
+---
+# Read access for the k8sattributes processor and the kubelet stats receiver.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "nico-otelcol.fullname" . }}
+  labels:
+    {{- include "nico-otelcol.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "namespaces", "nodes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["nodes/stats"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets", "deployments", "daemonsets", "statefulsets"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "nico-otelcol.fullname" . }}
+  labels:
+    {{- include "nico-otelcol.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "nico-otelcol.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "nico-otelcol.fullname" . }}
+    namespace: {{ .Release.Namespace }}
+---
+# OTLP endpoint for pods on the node, the name sfc-controller expects.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Values.dpfCollector.serviceName }}
+  labels:
+    {{- include "nico-otelcol.labels" . | nindent 4 }}
+spec:
+  ipFamilyPolicy: PreferDualStack
+  type: ClusterIP
+  internalTrafficPolicy: Local
+  selector:
+    {{- include "nico-otelcol.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: otlp-grpc
+      protocol: TCP
+      port: 4317
+      targetPort: 4317
+    - name: otlp-http
+      protocol: TCP
+      port: 4318
+      targetPort: 4318
+{{- end }}

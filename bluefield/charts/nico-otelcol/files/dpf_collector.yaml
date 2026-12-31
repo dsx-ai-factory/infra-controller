@@ -1,0 +1,132 @@
+# Collector config fragment that does what the DPF opentelemetry-collector DPUService does
+# (pod logs, kubelet metrics, OTLP ingest for sfc-controller and DOCA services), so a DPU runs one
+# collector instead of two. It is rendered only when dpfCollector.enabled is true and is loaded by
+# otelcol-wrapper as a second --config, which merges it into otel_config.yaml. Everything leaves
+# through the otlp/site exporter defined there.
+receivers:
+  # sfc-controller exports its spans to http://<serviceName>.<namespace>.svc:4318. Bind to the node
+  # address, not 0.0.0.0, so the ports are not exposed on every DPU interface.
+  otlp/dpf:
+    protocols:
+      grpc:
+        endpoint: ${env:K8S_NODE_IP}:4317
+      http:
+        endpoint: ${env:K8S_NODE_IP}:4318
+
+  kubeletstats/dpf:
+    collection_interval: 30s
+    auth_type: serviceAccount
+    endpoint: https://${env:K8S_NODE_IP}:10250
+    insecure_skip_verify: true
+    metric_groups: [container, pod, node]
+
+  # Every pod log on the node except the ones another receiver already reads (nico-dpu-agent and
+  # its LLDP sidecar) and this pod's own containers.
+  filelog/dpf-pods:
+    include:
+      - /var/log/pods/*/*/*.log
+    exclude:
+      - /var/log/pods/*/nico-dpu-agent/*.log
+      - /var/log/pods/*/nico-lldp-sidecar/*.log
+      - /var/log/pods/*/otelcol-contrib/*.log
+      - /var/log/pods/*/punt-stats-helper/*.log
+      - /var/log/pods/*/node-exporter/*.log
+      - /var/log/pods/*/transceiver-exporter/*.log
+    include_file_name: false
+    include_file_path: true
+    start_at: end
+    storage: file_storage/cursors
+    operators:
+      - type: container
+        max_log_size: 102400
+
+processors:
+  k8sattributes/dpf:
+    auth_type: serviceAccount
+    passthrough: false
+    # Only watch the pods of this node.
+    filter:
+      node_from_env_var: K8S_NODE_NAME
+    pod_association:
+      - sources:
+          - from: resource_attribute
+            name: k8s.pod.uid
+      - sources:
+          - from: resource_attribute
+            name: k8s.pod.ip
+      - sources:
+          - from: connection
+    extract:
+      metadata:
+        - k8s.namespace.name
+        - k8s.deployment.name
+        - k8s.statefulset.name
+        - k8s.daemonset.name
+        - k8s.cronjob.name
+        - k8s.job.name
+        - k8s.node.name
+        - k8s.pod.name
+        - k8s.pod.uid
+        - k8s.pod.start_time
+      labels:
+        - tag_name: app
+          key: app.kubernetes.io/name
+          from: pod
+        - tag_name: component
+          key: app.kubernetes.io/component
+          from: pod
+  # Same attribute names as the DPF collector, so existing queries keep working.
+  resource/dpf:
+    attributes:
+      - key: cluster
+        value: ${env:CLUSTER_NAME}
+        action: upsert
+      - key: cluster_namespace
+        value: ${env:CLUSTER_NAMESPACE}
+        action: upsert
+      - key: k8s.node.name
+        value: ${env:K8S_NODE_NAME}
+        action: upsert
+
+service:
+  pipelines:
+    logs/dpf-pods:
+      receivers: [filelog/dpf-pods]
+      processors:
+        - memory_limiter
+        - resourcedetection
+        - fileresource
+        - k8sattributes/dpf
+        - resource/dpf
+        - batch/logs
+      exporters: [otlp/site]
+    logs/dpf-otlp:
+      receivers: [otlp/dpf]
+      processors:
+        - memory_limiter
+        - resourcedetection
+        - fileresource
+        - k8sattributes/dpf
+        - resource/dpf
+        - batch/logs
+      exporters: [otlp/site]
+    metrics/dpf:
+      receivers: [kubeletstats/dpf, otlp/dpf]
+      processors:
+        - memory_limiter
+        - resourcedetection
+        - fileresource
+        - k8sattributes/dpf
+        - resource/dpf
+        - batch/metrics
+      exporters: [otlp/site]
+    traces/dpf:
+      receivers: [otlp/dpf]
+      processors:
+        - memory_limiter
+        - resourcedetection
+        - fileresource
+        - k8sattributes/dpf
+        - resource/dpf
+        - batch/traces
+      exporters: [otlp/site]
