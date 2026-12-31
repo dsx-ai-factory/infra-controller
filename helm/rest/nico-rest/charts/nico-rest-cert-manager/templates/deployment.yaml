@@ -81,12 +81,26 @@ spec:
               value: {{ include "nico-rest-cert-manager.allowedIdentities" . | fromYamlArray | join "," | quote }}
             - name: CERT_AUTH_CLIENT_CA_FILE
               value: {{ ternary "/etc/pki/client-ca/ca.crt" .Values.authorization.clientCaFile (not (empty .Values.authorization.clientCaSecretName)) | quote }}
-          {{- with .Values.extraEnv }}
-            {{- range $k, $v := . }}
+            {{- $extraEnv := .Values.extraEnv | default dict }}
+            {{- /* A null GOMEMLIMIT counts as unset. */}}
+            {{- if kindIs "invalid" (get $extraEnv "GOMEMLIMIT") }}
+            {{- $extraEnv = omit $extraEnv "GOMEMLIMIT" }}
+            {{- end }}
+            {{- range $k, $v := $extraEnv }}
             - name: {{ $k }}
               value: {{ $v | quote }}
             {{- end }}
-          {{- end }}
+            {{- /* A GOMEMLIMIT in extraEnv replaces the one derived from the memory limit. */}}
+            {{- if hasKey $extraEnv "GOMEMLIMIT" }}
+            {{- if not (kindIs "string" (get $extraEnv "GOMEMLIMIT")) }}
+            {{- fail "extraEnv.GOMEMLIMIT must be a quoted string, for example \"1500MiB\" or \"off\"" }}
+            {{- end }}
+            {{- else }}
+            {{- with include "nico-rest-cert-manager.goMemLimit" .Values.resources }}
+            - name: GOMEMLIMIT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
           volumeMounts:
             {{- if .Values.authorization.clientCaSecretName }}
             - name: client-ca

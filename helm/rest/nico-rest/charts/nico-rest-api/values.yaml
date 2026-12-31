@@ -96,6 +96,7 @@ ingress:
       encoding: PKCS1
       size: 2048
 
+# -- Container resources. limits.memory also sets GOMEMLIMIT. Refer to extraEnv.
 resources:
   requests:
     memory: "128Mi"
@@ -231,6 +232,10 @@ config:
 # Mainly for OTEL_* variables. CONFIG_FILE_PATH is chart-managed and rejected.
 # SSL_CERT_FILE is chart-managed and rejected only when caBundle is set; with an
 # empty caBundle it can be set here.
+# The chart sets GOMEMLIMIT to 85 percent of resources.limits.memory, rounded
+# down to whole MiB, only when that limit is a whole number of Mi or Gi. A
+# GOMEMLIMIT key here replaces it and must be a quoted string, for example
+# "1500MiB", or "off" for no limit.
 extraEnv: {}
 
 ## caBundle is a PEM-encoded CA certificate (or concatenated bundle) that the API

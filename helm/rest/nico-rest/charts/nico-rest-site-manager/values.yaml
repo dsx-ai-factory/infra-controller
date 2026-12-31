@@ -62,6 +62,7 @@ credsManagerCa:
   secretName: ca-signing-secret
   key: tls.crt
 
+# -- Container resources. limits.memory also sets GOMEMLIMIT. Refer to extraEnv.
 resources:
   requests:
     memory: "64Mi"
@@ -128,6 +129,10 @@ authorization:
 # -- Extra container environment, name->value. Mainly for OTEL_* variables:
 # the binary exports traces when OTEL_EXPORTER_OTLP_ENDPOINT (or the traces
 # specific endpoint) is set and otherwise only forwards trace context.
+# The chart sets GOMEMLIMIT to 85 percent of resources.limits.memory, rounded
+# down to whole MiB, only when that limit is a whole number of Mi or Gi. A
+# GOMEMLIMIT key here replaces it and must be a quoted string, for example
+# "1500MiB", or "off" for no limit.
 extraEnv: {}
 
 # A standing client identity for operator tooling that reaches the Site routes

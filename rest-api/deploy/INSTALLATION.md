@@ -298,6 +298,8 @@ Add `--admin-user <name>` before `--password-stdin` when the admin user is not t
 | `base/cert-manager/service.yaml` | ClusterIP Service — ports 8000 (https) and 8001 (http) |
 | `base/cert-manager/rbac.yaml` | ServiceAccount with API token mounting disabled; no Kubernetes API permissions |
 
+The `nico-rest-cert-manager` Helm chart also sets `GOMEMLIMIT` on this Deployment, which the Kustomize base does not. Refer to [GOMEMLIMIT Defaults in the Helm Charts](#gomemlimit-defaults-in-the-helm-charts).
+
 ### CLI flags (set in `deployment.yaml`)
 
 | Flag | Default | Description |
@@ -543,6 +545,8 @@ kubectl wait --for=condition=complete job/nico-rest-db-migration -n nico-rest --
 | `base/site-manager/certificate.yaml` | cert-manager `Certificate` `site-manager-tls` — TLS cert for the HTTPS server |
 | `base/site-manager/rbac.yaml` | ServiceAccount + Role/RoleBinding + ClusterRole/ClusterRoleBinding |
 | `base/site-manager/service.yaml` | ClusterIP Service on port 8100 — DNS: `nico-rest-site-manager.nico-rest` |
+
+The `nico-rest-site-manager` Helm chart also sets `GOMEMLIMIT` on this Deployment, which the Kustomize base does not. Refer to [GOMEMLIMIT Defaults in the Helm Charts](#gomemlimit-defaults-in-the-helm-charts).
 
 ### Site CRD (`sites.forge.nvidia.io`)
 
@@ -822,6 +826,8 @@ The main NICo REST API server. It is the northbound interface for all NICo opera
 | `base/api/deployment.yaml` | Deployment `nico-rest-api` |
 | `base/api/configmap.yaml` | ConfigMap `nico-rest-api-config` — full application `config.yaml` |
 | `base/api/service.yaml` | ClusterIP Service on `:8388` + NodePort `30388` for external access |
+
+The `nico-rest-api` Helm chart also sets `GOMEMLIMIT` on this Deployment, which the Kustomize base does not. Refer to [GOMEMLIMIT Defaults in the Helm Charts](#gomemlimit-defaults-in-the-helm-charts).
 
 ### Application configuration (`base/api/configmap.yaml`)
 
@@ -1134,6 +1140,31 @@ Deleting the pod applies the new configuration right away. A `kubectl rollout re
 kubectl kustomize --load-restrictor LoadRestrictionsNone \
   deploy/kustomize/overlays/site-agent | kubectl apply -f -
 ```
+
+---
+
+## GOMEMLIMIT Defaults in the Helm Charts
+
+At startup, the Go runtime reads `GOMEMLIMIT` as a soft memory limit. The `nico-rest-api`, `nico-rest-site-manager`, `nico-rest-cert-manager`, and `nico-mcp` Helm charts set it on the container to 85 percent of `resources.limits.memory`, rounded down to whole MiB. The limits in each chart's `values.yaml` are defaults, and the derived value follows the limit you set.
+
+| Chart | Default `resources.limits.memory` | Derived `GOMEMLIMIT` |
+|---|---|---|
+| `nico-rest-api` | `512Mi` | `435MiB` |
+| `nico-rest-site-manager` | `256Mi` | `217MiB` |
+| `nico-rest-cert-manager` | `256Mi` | `217MiB` |
+| `nico-mcp` | `256Mi` | `217MiB` |
+
+The chart sets no `GOMEMLIMIT` when the memory limit is absent, when its format differs from a whole number of `Mi` or `Gi` with at most nine digits, such as `1.5Gi` or `2G`, or when the result is below 1 MiB.
+
+A `GOMEMLIMIT` key in the chart's `extraEnv` wins over the derived value, and the variable renders once. Set it to a quoted string, for example `"1500MiB"`, or `"off"` for no soft limit. A `null` value uses the derived value. Other non-string values, such as an unquoted `off` in a values file or a bare number, fail to render with `extraEnv.GOMEMLIMIT must be a quoted string, for example "1500MiB" or "off"`. On the command line, pass a bare byte count with `--set-string`. The chart passes strings to the Go runtime without validating their format. Refer to [Site Agent resources and sizing](#site-agent-resources-and-sizing) for the formats that the Go runtime accepts.
+
+The `nico-rest` umbrella chart takes these values under the subchart name, for example `nico-rest-api.extraEnv.GOMEMLIMIT`. The `nico-mcp` chart is installed on its own and takes them at the top level.
+
+When the chart derives a value, upgrading an existing release to a chart revision with this default adds `GOMEMLIMIT` to the Deployment's pod template, so its pods restart once. A release that already sets `GOMEMLIMIT` in `extraEnv` keeps its value, and its pod template stays the same.
+
+The Kustomize bases for `nico-rest-api`, `nico-rest-site-manager`, and `nico-rest-cert-manager` set no `GOMEMLIMIT`. To use one with Kustomize, set it in an overlay.
+
+The workflow workers and the Site Agent derive `GOMEMLIMIT` the same way in their own charts, with their own override keys. Refer to [Worker resources and sizing](#worker-resources-and-sizing) and [Site Agent resources and sizing](#site-agent-resources-and-sizing).
 
 ---
 

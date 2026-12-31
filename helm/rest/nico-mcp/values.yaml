@@ -44,6 +44,7 @@ metrics:
   enabled: true
   port: 9360
 
+# -- Container resources. limits.memory also sets GOMEMLIMIT. Refer to extraEnv.
 resources:
   requests:
     memory: "64Mi"
@@ -58,4 +59,8 @@ resources:
 # context, and only when config.baseURL is set.
 # NICO_* names are rejected: configure nico-mcp through the values above,
 # which do not expose tokens.
+# The chart sets GOMEMLIMIT to 85 percent of resources.limits.memory, rounded
+# down to whole MiB, only when that limit is a whole number of Mi or Gi. A
+# GOMEMLIMIT key here replaces it and must be a quoted string, for example
+# "1500MiB", or "off" for no limit.
 extraEnv: {}

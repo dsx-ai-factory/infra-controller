@@ -1,14 +1,17 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-suite: Tracing environment and pod annotations
+suite: Container environment and pod annotations
 templates:
   - deployment.yaml
 tests:
-  - it: renders no container environment or pod annotations by default
+  - it: renders only the derived GOMEMLIMIT and no pod annotations by default
     asserts:
-      - notExists:
+      - equal:
           path: spec.template.spec.containers[0].env
+          value:
+            - name: GOMEMLIMIT
+              value: 217MiB
       - notExists:
           path: spec.template.metadata.annotations
       # The pod keeps the labels the Deployment selects it by.
@@ -31,6 +34,8 @@ tests:
               value: "1000"
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: http://otel-collector:4318
+            - name: GOMEMLIMIT
+              value: 217MiB
   - it: renders podAnnotations on the pod template
     set:
       podAnnotations:
@@ -46,3 +51,49 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "extraEnv must not set NICO_BASE_URL: configure nico-mcp through chart values, which do not expose tokens"
+  - it: renders an extraEnv GOMEMLIMIT once in place of the derived value
+    set:
+      extraEnv:
+        GOMEMLIMIT: "off"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: GOMEMLIMIT
+              value: "off"
+  # An unquoted off in a values file reaches the chart as this boolean.
+  - it: rejects an extraEnv GOMEMLIMIT that is not a string
+    set:
+      extraEnv:
+        GOMEMLIMIT: false
+    asserts:
+      - failedTemplate:
+          errorMessage: extraEnv.GOMEMLIMIT must be a quoted string, for example "1500MiB" or "off"
+  - it: derives GOMEMLIMIT from a limit in Gi when the extraEnv GOMEMLIMIT is null
+    set:
+      resources:
+        limits:
+          memory: 1Gi
+      extraEnv:
+        GOMEMLIMIT: null
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].env
+          value:
+            - name: GOMEMLIMIT
+              value: 870MiB
+  - it: renders no env key for a fractional memory limit
+    set:
+      resources:
+        limits:
+          memory: 1.5Gi
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env
+  - it: renders no env key without a memory limit
+    set:
+      resources:
+        limits: null
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].env
