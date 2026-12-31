@@ -18,7 +18,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -38,12 +37,13 @@ use model::resource_pool::{
 use rpc::forge::forge_server::Forge;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
-use crate::cfg::file::{AuthConfig, CarbideConfig, InitialObjectsConfig, ListenMode};
+use crate::cfg::file::{CarbideConfig, InitialObjectsConfig};
 use crate::cfg::resource_pool::{ResourcePoolBackendConfig, ResourcePoolTlsConfig};
 use crate::tests::common;
 use crate::tests::common::resource_pool::{
     REMOTE_POOL, RemotePool, RemotePoolFixture, with_sql_stall_pool,
 };
+use crate::tests::common::runtime::startup_config as pool_startup_config;
 
 mod postgres;
 mod startup;
@@ -1799,32 +1799,6 @@ pub(super) struct PoolDatabaseSnapshot {
     bindings: Vec<ResourcePoolBinding>,
 }
 
-fn pool_startup_config(env: &TestEnv) -> CarbideConfig {
-    let mut config = (*env.api.runtime_config).clone();
-    config.listen = SocketAddr::from(([127, 0, 0, 1], 0));
-    config.listen_mode = ListenMode::PlaintextHttp2;
-    config.tls = None;
-    config.dpf.enabled = false;
-    config.rms.api_url = None;
-    config.component_manager = None;
-    config.ssh_console_url = None;
-    config.ewethers_config = None;
-    config.enable_admin_ui = true;
-    config.auth = Some(AuthConfig {
-        permissive_mode: false,
-        allow_machineatron_scout_stream: false,
-        casbin_policy_file: None,
-        cli_certs: None,
-        trust: Some(carbide_authn::config::TrustConfig {
-            spiffe_trust_domain: "resource-pool.test".to_owned(),
-            spiffe_service_base_paths: vec!["/services".to_owned()],
-            spiffe_machine_base_path: "/machines".to_owned(),
-            additional_issuer_cns: Vec::new(),
-        }),
-    });
-    config
-}
-
 async fn start_and_stop_runtime(env: &TestEnv, config: CarbideConfig) -> eyre::Result<SocketAddr> {
     start_and_stop_runtime_with_initial_objects(env, config, None).await
 }
@@ -1837,26 +1811,16 @@ async fn start_and_stop_runtime_with_initial_objects(
 ) -> eyre::Result<SocketAddr> {
     let cancel_token = tokio_util::sync::CancellationToken::new();
     let mut join_set = tokio::task::JoinSet::new();
-    let started = Box::pin(crate::start_runtime(crate::bootstrap::RuntimeInputs {
-        carbide_config: Arc::new(config),
+    let started = common::runtime::start_test_runtime(
+        env,
+        config,
         initial_objects,
-        meter: env.test_meter.meter(),
-        instrumentation: env.api.instrumentation.clone(),
-        per_object_metrics: None,
-        join_set: &mut join_set,
-        runtime_prelude: crate::bootstrap::RuntimePrelude {
-            dynamic_settings: env.api.dynamic_settings.clone(),
-        },
-        credential_manager: env.api.credential_manager.clone(),
-        certificate_provider: env.api.certificate_provider.clone(),
-        db_pool: env.pool.clone(),
-        work_lock_manager_handle: env.api.work_lock_manager_handle.clone(),
-        secrets_context: None,
-        admin_ui_routes_builder: Box::new(|_, _| {
+        &mut join_set,
+        cancel_token.clone(),
+        Box::new(|_, _| {
             Ok(tower_http::normalize_path::NormalizePath::trim_trailing_slash(axum::Router::new()))
         }),
-        cancel_token: cancel_token.clone(),
-    }))
+    )
     .await;
     cancel_token.cancel();
     join_set.join_all().await;
