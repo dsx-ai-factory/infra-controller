@@ -131,10 +131,12 @@ struct StageArgs {
     #[command(flatten)]
     common: ChecklistArgs,
     /// Run only the checks of one stage of the bring-up and report the others as deferred:
-    /// `core-installed` is the check that a DHCP request sent to a managed-host gateway is
-    /// forwarded to the NICo DHCP server, after setup.sh phase 6; `all` is the whole table. Without
-    /// a scope the checks that need no Core run and the others are deferred. A check named in
-    /// `--only` that the scope leaves out is an error
+    /// `core-installed` is for after setup.sh phase 6, with Core deployed: the checks that a DHCP
+    /// request sent to a managed-host gateway is forwarded to the NICo DHCP server and that this
+    /// host reaches the NICo API, and the check that this host reaches each managed-host OOB
+    /// gateway, which needs no Core; `all` is the whole table. Without a scope the checks that need
+    /// no Core run and the others are deferred. A check named in `--only` that the scope leaves out
+    /// is an error
     #[arg(long, value_enum)]
     scope: Option<checklists::stage::Scope>,
 }

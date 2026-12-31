@@ -48,10 +48,8 @@ use super::frr::Sections;
 use super::vantage::vantages;
 use crate::harness::{Ctx, Outcome};
 use crate::probe::{self, Runner, Target};
-use crate::sitedef::{SiteController, SiteDef};
+use crate::sitedef::{Namespace, SiteController, SiteDef};
 
-/// The namespace Core is deployed in (`setup.sh`'s default).
-pub(in crate::checklists) const NAMESPACE: &str = "nico-system";
 /// The relay addresses the packets may carry, one of the documentation blocks (TEST-NET-1, -2 and
 /// -3) that no segment of the site is expected to have. The first that no segment of the site
 /// definition contains is used, since Core takes a segment whose prefix contains the relay address
@@ -217,12 +215,18 @@ pub(in crate::checklists) fn random_markers(count: usize) -> Vec<u32> {
     markers
 }
 
-/// The script a site controller runs for the first step: the DHCP pods, then the number of "not
+/// The script a site controller runs for the first step: the DHCP pods of `namespace`, then the
+/// number of "not
 /// UTF-8" lines with index `marker` they logged since `since`. With `settle`
 /// it first waits for the hook to log the packet just sent; without it, it only lists the pods. A
 /// pod whose logs cannot be read is not counted as having none: the `logs` section carries the
 /// failure.
-pub(in crate::checklists) fn reach_script(settle: bool, since: &Since, marker: u32) -> String {
+pub(in crate::checklists) fn reach_script(
+    namespace: &Namespace,
+    settle: bool,
+    since: &Since,
+    marker: u32,
+) -> String {
     let wait = if settle {
         format!("sleep {REACH_SETTLE}\n")
     } else {
@@ -231,13 +235,13 @@ pub(in crate::checklists) fn reach_script(settle: bool, since: &Since, marker: u
     let since = since.shell();
     format!(
         "{since}\n\
-         {wait}out=$(kubectl -n {NAMESPACE} get pods -o name 2>&1); st=$?\n\
+         {wait}out=$(kubectl -n {namespace} get pods -o name 2>&1); st=$?\n\
          echo '@@nico-pre:pods@@'; printf '%s\\nstatus=%s\\n' \"$out\" \"$st\"\n\
          echo '@@nico-pre:since@@'; echo \"$since\"\n\
          [ \"$st\" = 0 ] || exit 0\n\
          n=0; fail=0; why=\n\
          for p in $(printf '%s\\n' \"$out\" | grep -E 'nico-dhcp|carbide-dhcp'); do\n\
-         l=$(kubectl -n {NAMESPACE} logs \"$p\" --since-time=\"$since\" 2>&1); ls=$?\n\
+         l=$(kubectl -n {namespace} logs \"$p\" --since-time=\"$since\" 2>&1); ls=$?\n\
          if [ \"$ls\" != 0 ]; then fail=$ls; why=$(printf '%s' \"$l\" | head -n 1); continue; fi\n\
          c=$(printf '%s\\n' \"$l\" | grep -c -E '{REACH_LINE}.*from index {marker}([^0-9]|$)')\n\
          n=$((n+c))\n\
@@ -248,13 +252,14 @@ pub(in crate::checklists) fn reach_script(settle: bool, since: &Since, marker: u
 }
 
 /// The script a site controller runs for the second step, once the packets are sent: it polls
-/// until every MAC has an error line or [`API_WAIT`] seconds have passed, then prints the DHCP
-/// pods' logs cut to the lines that name one of the MACs, each pod under a `@@nico-pre:` line.
-fn log_script(macs: &[String]) -> String {
+/// until every MAC has an error line or [`API_WAIT`] seconds have passed, then prints the logs of
+/// the DHCP pods of `namespace` cut to the lines that name one of the MACs, each pod under a
+/// `@@nico-pre:` line.
+fn log_script(namespace: &Namespace, macs: &[String]) -> String {
     let pattern = macs.join("|");
     let expected = macs.len();
     format!(
-        "out=$(kubectl -n {NAMESPACE} get pods -o name 2>&1); st=$?\n\
+        "out=$(kubectl -n {namespace} get pods -o name 2>&1); st=$?\n\
          echo '@@nico-pre:pods@@'; printf '%s\\nstatus=%s\\n' \"$out\" \"$st\"\n\
          [ \"$st\" = 0 ] || exit 0\n\
          pods=$(printf '%s\\n' \"$out\" | grep -E 'nico-dhcp|carbide-dhcp')\n\
@@ -262,7 +267,7 @@ fn log_script(macs: &[String]) -> String {
          while [ $i -lt {API_WAIT} ]; do\n\
          n=0\n\
          for p in $pods; do\n\
-         c=$(kubectl -n {NAMESPACE} logs \"$p\" --since=5m 2>&1 | grep -i -E '{pattern}' | grep -c 'machine discovery')\n\
+         c=$(kubectl -n {namespace} logs \"$p\" --since=5m 2>&1 | grep -i -E '{pattern}' | grep -c 'machine discovery')\n\
          n=$((n+c))\n\
          done\n\
          [ \"$n\" -ge {expected} ] && break\n\
@@ -271,7 +276,7 @@ fn log_script(macs: &[String]) -> String {
          fail=0; why=\n\
          for p in $pods; do\n\
          echo \"@@nico-pre:log:$p@@\"\n\
-         l=$(kubectl -n {NAMESPACE} logs \"$p\" --since=5m 2>&1); ls=$?\n\
+         l=$(kubectl -n {namespace} logs \"$p\" --since=5m 2>&1); ls=$?\n\
          if [ \"$ls\" != 0 ]; then fail=$ls; why=$(printf '%s' \"$l\" | head -n 1); continue; fi\n\
          printf '%s\\n' \"$l\" | grep -i -E '{pattern}'\n\
          done\n\
@@ -444,6 +449,7 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
     if controllers.is_empty() {
         return Ok(Outcome::Skip("no site controller stated".to_string()));
     }
+    let namespace = &sd.site.namespace;
     let (vantages, deferred) = vantages(sd);
     if vantages.is_empty() {
         return Ok(Outcome::Skip(format!(
@@ -467,13 +473,13 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
     let (from, first) = read_logs(
         runner,
         controllers,
-        &reach_script(false, &Since::Ago(REACH_WINDOW), 0),
+        &reach_script(namespace, false, &Since::Ago(REACH_WINDOW), 0),
     )
     .map_err(|e| eyre!(e))?;
     let (_, pods) = reach_count(&first);
     if pods == 0 {
         return Ok(Outcome::Fail {
-            observed: format!("no nico-dhcp pod in {NAMESPACE} (read from {from})"),
+            observed: format!("no nico-dhcp pod in {namespace} (read from {from})"),
             fix: "deploy Core (`setup.sh` phase 6) and run this again with the DHCP server up"
                 .to_string(),
         });
@@ -487,7 +493,7 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
         let (_, before) = read_logs(
             runner,
             controllers,
-            &reach_script(false, &Since::Ago(REACH_WINDOW), *marker),
+            &reach_script(namespace, false, &Since::Ago(REACH_WINDOW), *marker),
         )
         .map_err(|e| eyre!(e))?;
         let (seen, _) = reach_count(&before);
@@ -512,7 +518,7 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
         let (_, after) = read_logs(
             runner,
             controllers,
-            &reach_script(true, &Since::At(since), *marker),
+            &reach_script(namespace, true, &Since::At(since), *marker),
         )
         .map_err(|e| eyre!(e))?;
         let (count, _) = reach_count(&after);
@@ -545,7 +551,7 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
         Sections::default()
     } else {
         let all: Vec<String> = sent.iter().flat_map(|s| s.macs.clone()).collect();
-        read_logs(runner, controllers, &log_script(&all))
+        read_logs(runner, controllers, &log_script(namespace, &all))
             .map_err(|e| eyre!(e))?
             .1
     };
@@ -741,8 +747,14 @@ mod tests {
     /// the second step with its limit and the MACs it greps for.
     #[test]
     fn the_scripts_are_what_the_check_means() {
-        let before = reach_script(false, &Since::Ago(60), 7);
-        let after = reach_script(true, &Since::At("2026-12-16T10:00:00Z".to_string()), 7);
+        let namespace = Namespace::default();
+        let before = reach_script(&namespace, false, &Since::Ago(60), 7);
+        let after = reach_script(
+            &namespace,
+            true,
+            &Since::At("2026-12-16T10:00:00Z".to_string()),
+            7,
+        );
         // The read before the packet starts its log 60 seconds back, by the controller's clock; the
         // read after it is given that instant, so both count the same part of the log. The log
         // read keeps its status apart from the count.
@@ -781,10 +793,13 @@ mod tests {
         assert!(!before.contains("sleep"), "{before}");
         assert!(after.contains("\nsleep 3\n"), "{after}");
 
-        let s = log_script(&[
-            "02:aa:bb:cc:dd:ee".to_string(),
-            "02:11:22:33:44:55".to_string(),
-        ]);
+        let s = log_script(
+            &namespace,
+            &[
+                "02:aa:bb:cc:dd:ee".to_string(),
+                "02:11:22:33:44:55".to_string(),
+            ],
+        );
         for want in [
             "kubectl -n nico-system get pods -o name",
             "grep -E 'nico-dhcp|carbide-dhcp'",
@@ -1371,5 +1386,48 @@ mod tests {
 
         let example = Example::new();
         example.with_ctx(|ctx| assert_eq!(relay_address(ctx.sd), Some("192.0.2.1")));
+    }
+
+    /// A site definition that names another namespace: every `kubectl -n` of both steps' scripts
+    /// uses it, the check reads the pods there, and a missing pod is reported in it.
+    #[test]
+    fn another_namespace_is_read() {
+        let namespace = Namespace::try_from("tenant-nico".to_string()).unwrap();
+        for script in [
+            reach_script(&namespace, false, &Since::Ago(60), 7),
+            reach_script(
+                &namespace,
+                true,
+                &Since::At("2026-12-16T10:00:00Z".to_string()),
+                7,
+            ),
+            log_script(&namespace, &["02:aa:bb:cc:dd:ee".to_string()]),
+        ] {
+            let namespaces = crate::fixture::kubectl_namespaces(&script);
+            assert!(
+                namespaces.len() >= 2 && namespaces.iter().all(|n| *n == "tenant-nico"),
+                "{namespaces:?}: {script}"
+            );
+        }
+
+        let example = Example::new();
+        crate::fixture::with_namespace(&example, "tenant-nico");
+        example.with_ctx(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            let (runner, commands) = crate::fixture::recording_ssh(dir.path(), "@@nico-pre:pods@@\nstatus=0\n@@nico-pre:since@@\n2026-12-16T09:59:00Z\n@@nico-pre:reach@@\n0\n@@nico-pre:logs@@\n\nstatus=0");
+            let Outcome::Fail { observed, .. } = check(ctx.sd, &runner).unwrap() else {
+                panic!("not a failure")
+            };
+            assert!(
+                observed.starts_with("no nico-dhcp pod in tenant-nico "),
+                "{observed}"
+            );
+            let scripts = std::fs::read_to_string(commands).unwrap();
+            let namespaces = crate::fixture::kubectl_namespaces(&scripts);
+            assert!(
+                !namespaces.is_empty() && namespaces.iter().all(|n| *n == "tenant-nico"),
+                "{namespaces:?}: {scripts}"
+            );
+        });
     }
 }

@@ -114,6 +114,12 @@ const TEMPLATE: &[Entry] = &[
         sample: "setup",
     },
     Leaf {
+        path: &["site", "namespace"],
+        comment: "the Kubernetes namespace NICo is deployed in; omit for `nico-system`",
+        required: false,
+        sample: "nico-system",
+    },
+    Leaf {
         path: &["site", "description"],
         comment: "free text, never checked",
         required: false,
@@ -2318,11 +2324,12 @@ mod tests {
         assert_eq!(
             a.optional_absent,
             vec![
+                "site.namespace".to_string(),
                 "network.asnLayout".to_string(),
                 "network.forgeServiceVipPrefixV6".to_string(),
                 "network.denyPrefixes".to_string()
             ],
-            "the example omits these three optional keys"
+            "the example omits these four optional keys"
         );
         assert!(!a.optional_absent.iter().any(|k| k == "site.name"));
         assert!(

@@ -33,29 +33,28 @@ use std::collections::BTreeSet;
 
 use eyre::eyre;
 
-use super::dhcp_api_path::NAMESPACE;
 use super::kube;
 use crate::harness::{Ctx, Outcome};
 use crate::probe::{self, Runner, Target};
-use crate::sitedef::{SiteController, SiteDef};
+use crate::sitedef::{Namespace, SiteController, SiteDef};
 
 pub(super) fn run(ctx: &Ctx) -> eyre::Result<Outcome> {
     check(ctx.sd, &probe::shared())
 }
 
-/// The script a site controller runs: the pods of the namespace with their node and phase, then
+/// The script a site controller runs: the pods of `namespace` with their node and phase, then
 /// the nodes of the Service's ready endpoints, then the nodes of the cluster with whether each can
 /// take a pod. The Service is `nico-api`, or `carbide-api` where the legacy name is used. The
 /// endpoints are what `kubectl` prints on stdout, never its warnings or errors: a message about a
 /// Service that is not there, or a deprecation notice, is not a node. A failure reports the first
 /// line of the error instead.
-fn script() -> String {
+fn script(namespace: &Namespace) -> String {
     format!(
-        "out=$(kubectl -n {NAMESPACE} get pods --no-headers -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName,PHASE:.status.phase 2>&1); st=$?\n\
+        "out=$(kubectl -n {namespace} get pods --no-headers -o custom-columns=NAME:.metadata.name,NODE:.spec.nodeName,PHASE:.status.phase 2>&1); st=$?\n\
          echo '@@nico-pre:pods@@'; printf '%s\\nstatus=%s\\n' \"$out\" \"$st\"\n\
          [ \"$st\" = 0 ] || exit 0\n\
-         for svc in nico-api carbide-api; do out=$(kubectl -n {NAMESPACE} get endpoints $svc -o jsonpath='{{range .subsets[*].addresses[*]}}{{.nodeName}}{{\"\\n\"}}{{end}}' 2>/dev/null); st=$?; [ \"$st\" = 0 ] && break; done\n\
-         [ \"$st\" = 0 ] || out=$(kubectl -n {NAMESPACE} get endpoints nico-api 2>&1 >/dev/null | head -n 1)\n\
+         for svc in nico-api carbide-api; do out=$(kubectl -n {namespace} get endpoints $svc -o jsonpath='{{range .subsets[*].addresses[*]}}{{.nodeName}}{{\"\\n\"}}{{end}}' 2>/dev/null); st=$?; [ \"$st\" = 0 ] && break; done\n\
+         [ \"$st\" = 0 ] || out=$(kubectl -n {namespace} get endpoints nico-api 2>&1 >/dev/null | head -n 1)\n\
          echo '@@nico-pre:endpoints@@'; printf '%s\\nstatus=%s\\n' \"$out\" \"$st\"\n\
          out=$(kubectl get nodes --no-headers -o custom-columns=NAME:.metadata.name,UNSCHEDULABLE:.spec.unschedulable 2>&1); st=$?\n\
          echo '@@nico-pre:nodes@@'; printf '%s\\nstatus=%s\\n' \"$out\" \"$st\"\n"
@@ -134,8 +133,9 @@ fn deployment(pod: &str) -> &str {
 fn read_cluster<'a>(
     runner: &Runner,
     controllers: &'a [SiteController],
+    namespace: &Namespace,
 ) -> Result<(&'a str, super::frr::Sections), String> {
-    let script = script();
+    let script = script(namespace);
     let mut unread = Vec::new();
     for sc in controllers {
         let target = Target::Ssh(sc.host_name.clone());
@@ -170,7 +170,8 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
     if controllers.is_empty() {
         return Ok(Outcome::Skip("no site controller stated".to_string()));
     }
-    let (from, sections) = read_cluster(runner, controllers).map_err(|e| eyre!(e))?;
+    let namespace = &sd.site.namespace;
+    let (from, sections) = read_cluster(runner, controllers, namespace).map_err(|e| eyre!(e))?;
     let pods = kube::value(&sections, "pods").map_err(|e| eyre!(e))?;
     // Where the API serves from is the endpoints' nodes: a running pod that is not ready is not an
     // endpoint. Without them placement cannot be established.
@@ -188,12 +189,19 @@ fn check(sd: &SiteDef, runner: &Runner) -> eyre::Result<Outcome> {
         &parse_endpoints(&endpoints),
         nodes.as_deref(),
         from,
+        namespace,
     ))
 }
 
-/// Judges the running `pods` of the namespace, the nodes of the `serving` endpoints of the API
+/// Judges the running `pods` of `namespace`, the nodes of the `serving` endpoints of the API
 /// Service and the `nodes` of the cluster, when known.
-fn judge(pods: &[Pod], serving: &BTreeSet<String>, nodes: Option<&[Node]>, from: &str) -> Outcome {
+fn judge(
+    pods: &[Pod],
+    serving: &BTreeSet<String>,
+    nodes: Option<&[Node]>,
+    from: &str,
+    namespace: &Namespace,
+) -> Outcome {
     let dhcp: Vec<&Pod> = pods.iter().filter(|p| is_dhcp(p)).collect();
     let api: Vec<&Pod> = pods
         .iter()
@@ -201,7 +209,7 @@ fn judge(pods: &[Pod], serving: &BTreeSet<String>, nodes: Option<&[Node]>, from:
         .collect();
     if dhcp.is_empty() {
         return Outcome::Fail {
-            observed: format!("no running nico-dhcp pod in {NAMESPACE} (read from {from})"),
+            observed: format!("no running nico-dhcp pod in {namespace} (read from {from})"),
             fix: "deploy Core (`setup.sh` phase 6) and run this again with the DHCP server and the API up"
                 .to_string(),
         };
@@ -209,7 +217,7 @@ fn judge(pods: &[Pod], serving: &BTreeSet<String>, nodes: Option<&[Node]>, from:
     if serving.is_empty() {
         return Outcome::Fail {
             observed: format!(
-                "no ready nico-api endpoint in {NAMESPACE}: the Service has no pod to serve a request (read from {from})"
+                "no ready nico-api endpoint in {namespace}: the Service has no pod to serve a request (read from {from})"
             ),
             fix: "deploy Core (`setup.sh` phase 6) and run this again with the DHCP server and the API up"
                 .to_string(),
@@ -279,10 +287,10 @@ fn judge(pods: &[Pod], serving: &BTreeSet<String>, nodes: Option<&[Node]>, from:
         steps.push(format!("kubectl cordon {node}"));
     }
     steps.push(format!(
-        "kubectl -n {NAMESPACE} rollout restart deployment/{deployment}"
+        "kubectl -n {namespace} rollout restart deployment/{deployment}"
     ));
     steps.push(format!(
-        "kubectl -n {NAMESPACE} rollout status deployment/{deployment} --timeout=180s, and if it times out, kubectl -n {NAMESPACE} rollout undo deployment/{deployment}{}",
+        "kubectl -n {namespace} rollout status deployment/{deployment} --timeout=180s, and if it times out, kubectl -n {namespace} rollout undo deployment/{deployment}{}",
         if cordoned {
             String::new()
         } else {
@@ -318,6 +326,16 @@ fn judge(pods: &[Pod], serving: &BTreeSet<String>, nodes: Option<&[Node]>, from:
 mod tests {
     use super::*;
     use crate::fixture::Example;
+
+    /// [`super::judge`] for a site in the default namespace.
+    fn judge(
+        pods: &[Pod],
+        serving: &BTreeSet<String>,
+        nodes: Option<&[Node]>,
+        from: &str,
+    ) -> Outcome {
+        super::judge(pods, serving, nodes, from, &Namespace::default())
+    }
 
     fn pod(name: &str, node: &str) -> Pod {
         Pod {
@@ -382,7 +400,7 @@ mod tests {
     /// The script asks for the ready endpoints of the Service, under either name.
     #[test]
     fn the_script_reads_the_ready_endpoints() {
-        let s = script();
+        let s = script(&Namespace::default());
         assert!(s.contains("for svc in nico-api carbide-api; do out=$(kubectl -n nico-system get endpoints $svc -o jsonpath="), "{s}");
         // Only stdout is the node list: the warnings and errors of `kubectl` are kept apart.
         assert!(
@@ -582,6 +600,46 @@ mod tests {
 
             let failing = Runner::default().with_ssh_program("false");
             assert!(check(ctx.sd, &failing).is_err());
+        });
+    }
+
+    /// A site definition that names another namespace: every `kubectl -n` the check runs and
+    /// every one in its fix uses it, and a missing pod is reported in it.
+    #[test]
+    fn another_namespace_is_read_and_printed() {
+        let example = Example::new();
+        crate::fixture::with_namespace(&example, "tenant-nico");
+        example.with_ctx(|ctx| {
+            let dir = tempfile::tempdir().unwrap();
+            let one_node = "@@nico-pre:pods@@\n\
+                            nico-dhcp-aaa-1 sc1 Running\n\
+                            nico-api-bbb-1 sc1 Running\n\
+                            status=0\n\
+                            @@nico-pre:endpoints@@\nsc1\nstatus=0\n\
+                            @@nico-pre:nodes@@\nsc1 <none>\nsc2 <none>\nstatus=0";
+            let (runner, commands) = crate::fixture::recording_ssh(dir.path(), one_node);
+            let Outcome::Warn { fix, .. } = check(ctx.sd, &runner).unwrap() else {
+                panic!("not a warning")
+            };
+            let scripts = std::fs::read_to_string(commands).unwrap();
+            for text in [scripts.as_str(), fix.as_str()] {
+                let namespaces = crate::fixture::kubectl_namespaces(text);
+                assert!(
+                    !namespaces.is_empty() && namespaces.iter().all(|n| *n == "tenant-nico"),
+                    "{namespaces:?}: {text}"
+                );
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let no_pods = "@@nico-pre:pods@@\nstatus=0\n@@nico-pre:endpoints@@\nsc1\nstatus=0";
+            let (runner, _) = crate::fixture::recording_ssh(dir.path(), no_pods);
+            let Outcome::Fail { observed, .. } = check(ctx.sd, &runner).unwrap() else {
+                panic!("not a failure")
+            };
+            assert!(
+                observed.starts_with("no running nico-dhcp pod in tenant-nico "),
+                "{observed}"
+            );
         });
     }
 }
