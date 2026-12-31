@@ -525,6 +525,7 @@ func TestGeneratedCommandInfos(t *testing.T) {
 						operationID,
 					)
 				}
+				assert.NotContains(t, operations, "network-segment or-update-vpc create")
 				for operationID, paths := range additionalCommandPathAliases {
 					for _, path := range paths {
 						assert.Equalf(t,

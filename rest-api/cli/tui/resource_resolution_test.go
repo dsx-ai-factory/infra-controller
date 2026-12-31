@@ -439,6 +439,17 @@ func testRunGeneratedTUICommand_ResourceSelectors(t *testing.T) {
 				"/v2/org/acme/nico/site-explorer/endpoint": `[{"report":{"machineId":"machine-1","chassis":[{"id":"Chassis_0"}]}}]`,
 			},
 		},
+		{
+			// No `/vpc` response: listing VPCs is forbidden for a Provider Admin.
+			name: "network segment bind takes the VPC ID as entered", command: "network-segment bind", method: http.MethodPut,
+			path:        "/v2/org/acme/nico/vpc/vpc-1/network-segment/segment-1",
+			args:        []string{"vpc-1", "host-inband"},
+			scopeSiteID: "site-1",
+			responses: map[string]string{
+				"/v2/org/acme/nico/vpc/vpc-1":       `{"siteId":"site-1"}`,
+				"/v2/org/acme/nico/network-segment": `[{"id":"segment-1","name":"host-inband"}]`,
+			},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			executed := 0

@@ -114,6 +114,8 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 	case strings.HasPrefix(commandName, "machine ") && parameter == "chassisId":
 		descriptor.ResourceType = "machine-chassis"
 		descriptor.ParentParameter = "machineId"
+	case commandName == "network-segment bind" && parameter == "vpcId":
+		descriptor.FreeFormReason = "only a Tenant Admin can list or read VPCs, while binding needs a Provider Admin; enter the VPC ID"
 	case strings.HasPrefix(commandName, "network-segment ") && parameter == "networkSegmentId":
 		descriptor.ResourceType = "network-segment"
 		descriptor.ParentParameter = "vpcId"

@@ -767,6 +767,7 @@ func TestGeneratedPathResourcePolicy_CoversEveryParameter(t *testing.T) {
 		"measured-boot profile remove|id",
 		"measured-boot-trusted-machine delete|id",
 		"measured-boot-trusted-profile delete|id",
+		"network-segment bind|vpcId",
 		"rack health-report delete|source",
 		"tray health-report delete|source",
 		"task cancel|id",

@@ -181,7 +181,6 @@ var commandPathAliases = map[string][]string{
 	"create-or-update-tray-health-report":               {"tray", "health-report", "update"},
 	"create-or-update-tenant-identity-config":           {"tenant-identity", "update"},
 	"create-or-update-tenant-identity-token-delegation": {"tenant-identity", "token-delegation", "update"},
-	"create-or-update-vpc-network-segment":              {"network-segment", "bind"},
 	"create-site-explorer-endpoint-action":              {"site-explorer", "create"},
 	"delete-all-expected-rack":                          {"expected-rack", "delete-all"},
 	"delete-tenant-identity-token-delegation":           {"tenant-identity", "token-delegation", "delete"},
@@ -225,6 +224,7 @@ var commandPathAliases = map[string][]string{
 var commandPathReplacements = map[string][]string{
 	"create-attestation-job-action":         {"attestation", "job", "action"},
 	"create-attestation-profile":            {"attestation", "profile", "create"},
+	"create-or-update-vpc-network-segment":  {"network-segment", "bind"},
 	"delete-attestation-profile":            {"attestation", "profile", "delete"},
 	"get-all-attestation-job":               {"attestation", "job", "list"},
 	"get-all-attestation-profile":           {"attestation", "profile", "list"},
