@@ -291,6 +291,30 @@ To select token authentication explicitly, set `auth = "token"` in the
 [fabric configuration](#nico-api-site-config) and restart Core. Without `auth`,
 a non-empty password already selects token authentication.
 
+###### Verify the token before editing the site configuration
+
+Before changing the NICo site configuration, confirm that the token authenticates
+against UFM. This read-only request returns the UFM release. Record the release
+so that it can be compared with the `ufm_version` that NICo reports after the
+restart in [Verify the fabric monitor](#verify-the-fabric-monitor).
+
+Set `UFM` to the UFM host and port, and `UFM_TOKEN` to the token. The example keeps
+certificate verification enabled and assumes the UFM CA is trusted by the shell.
+For a UFM with a self-signed certificate in a lab, add `-k`.
+
+```bash
+curl -sS -H "Authorization: Basic $UFM_TOKEN" \
+  "https://$UFM/ufmRest/app/ufm_version" | jq '{ufm_release_version}'
+```
+
+```json
+{"ufm_release_version":"6.23.30-3"}
+```
+
+An authentication error here means the stored token is wrong or expired. Correct
+it before continuing, because NICo reports the same failure through
+`fabric_error` after the restart.
+
 ##### Client Authentication (mTLS)
 
 Mutual TLS, or mTLS for short, is a method for mutual authentication. mTLS ensures that the parties at each end of a network connection are who they claim to be by verifying that they both have the correct private key. The information within their respective TLS certificates provides additional verification.
@@ -522,19 +546,43 @@ curl -v -s --cert-type PEM --cacert ca.crt --key tls.key --cert tls.crt -XGET  h
 Update the configmap `nico-api-site-config-files` to configure
 the UFM address/endpoint and the pkey range that is used per fabric as follows.
 
-Infiniband typically expresses `Pkeys` in hex; the available range is `“0x0 ~ 0x7FFF”`.
+InfiniBand expresses P_Keys in hex; the available range is `0x0` to `0x7FFF`.
+Write `start` and `end` in hex with the `0x` prefix, as the
+[partitioning guide](../manuals/networking/infiniband_partitioning.md#ib_fabricsdefault--endpoints-and-p_key-pool)
+does. A value without the prefix is read as decimal. `start` is inclusive and
+`end` is exclusive.
 
 ```toml
 [ib_fabrics.default]
 endpoints = ["https://10.217.161.194:443/"]
 # auth = "token" # Optional: "token" or "client_certificate"; see UFM Credential above.
-pkeys = [{ start = "256", end = "2303" }]
+pkeys = [{ start = "0x100", end = "0x900" }]
 ```
+
+This example provides 2048 keys, `0x100` through `0x8ff`. For an approved range
+of `0x2000` through `0x201f` inclusive, set `end = "0x2020"`, which provides 32
+keys.
 
 Note that currently NICo supports only a single IB fabric. Therefore only
 the fabric ID `default` will be accepted here.
 
 **NOTE**: A pkey will be generated for all partitions that are managed by NICo; ensure the range does not conflict with the existing pkey in UFM (if any).
+
+To choose a range, list the P_Keys that UFM already holds:
+
+```bash
+curl -sS -H "Authorization: Basic $UFM_TOKEN" \
+  "https://$UFM/ufmRest/resources/pkeys" | jq
+```
+
+```json
+["0x7fff","0x76b","0x861","0x365","0x3ba","0x142b","0x191","0x66c","0x584"]
+```
+
+The list shows individual allocations, not reserved boundaries. `0x7fff` is the
+management P_Key. Ask the fabric owner which range is reserved for this site, and
+leave existing partitions intact. Record the list so that the partition count can
+be compared after the restart.
 
 Update the configmap `nico-api-site-config-files` to enable Infiniband features as follows:
 
@@ -549,7 +597,55 @@ enabled = true
 
 #### Restart nico-api
 
-Restart nico-api to enable Infiniband in site-controller.
+Restart nico-api to enable Infiniband in site-controller. In the reference
+installation, run the following command:
+
+```bash
+kubectl -n nico-system rollout restart deployment/nico-api
+kubectl -n nico-system rollout status deployment/nico-api
+```
+
+Where the site configuration persists depends on how it is deployed:
+
+- With `siteConfig.enabled: true` (the chart default), make the change in
+  `siteConfig.nicoApiSiteConfig`, which is `nico-api.siteConfig.nicoApiSiteConfig`
+  in `helm-prereqs/values/nico-core.yaml` in the reference installation, and run
+  `helm upgrade`. The chart hashes this value into the pod template, so the
+  upgrade starts the rollout and a separate restart is not needed.
+- If the `nico-api-site-config-files` ConfigMap is edited directly, restart the
+  Deployment with the command above and carry the same change into the Helm
+  values. A later `helm upgrade` can replace a direct edit.
+
+See [Secrets Storage](../configuration/secrets-storage.md) for the full rollout
+behavior, including an external site ConfigMap.
+
+##### Verify the fabric monitor
+
+After the rollout, find the next `check_ib_fabrics_and_apply_changes` entry in the
+`nico-api` log. The monitor runs every 60 seconds by default.
+
+```bash
+kubectl -n nico-system logs deployment/nico-api | grep check_ib_fabrics_and_apply_changes | tail -n 1
+```
+
+Confirm the following in the entry:
+
+- The `ufm_version` is populated and matches the release returned by the
+  [read-only check](#verify-the-token-before-editing-the-site-configuration).
+- `fabric_error` is empty.
+- `num_partitions` matches the partition count in UFM's current inventory.
+
+The following fields were recorded on a lab site after the rollout. The values are
+shortened and omit credentials and fabric keys.
+
+```text
+span_name=check_ib_fabrics_and_apply_changes
+ufm_version=6.23.30-3   fabric_error=""
+num_partitions=9        default_partition_membership=limited
+```
+
+A populated `fabric_error` points to a UFM connection or authentication failure.
+Check the credential and endpoint before creating tenant partitions.
 
 ### Rollback
 
@@ -691,7 +787,10 @@ root:/# tail $UFM_HOME/files/log/ufm.log
 
 ### How to update pool.pkey?
 
-Did not support updating pool.pkey after configuration.
+A `pkeys` range can be extended at a later restart but never shrunk. Removing or
+narrowing a range under live tenants would orphan allocated partitions, so plan the
+pool with headroom. See
+[`[ib_fabrics.default]` — Endpoints and P_Key Pool](../manuals/networking/infiniband_partitioning.md#ib_fabricsdefault--endpoints-and-p_key-pool).
 
 ## Reference
 

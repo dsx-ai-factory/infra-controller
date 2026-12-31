@@ -483,6 +483,123 @@ All tenant steps use the REST API or `nicocli`; none require TOML or
    `partitionId` and status `Ready`. Inspect the instance's overall `status` for
    readiness beyond IB configuration.
 
+The following subsections expand each step with the commands and the output to
+expect. The examples use these variables: `TENANT_CONFIG` is the `nicocli`
+configuration file, `PARTITION_ID` is the partition's REST `id`, and `INSTANCE_ID`
+is the target instance UUID.
+
+#### Wait for the partition to be Ready (step 1)
+
+The tenant view can lag the controller. A newly created partition can list as
+`Pending` with a null `partitionKey` and `controllerIBPartitionId` before it
+converges. Wait for status `Ready` with a populated `controllerIBPartitionId`
+before attaching interfaces, because an update that references a partition in any
+other state is rejected. Use the partition's REST `id` as `PARTITION_ID`.
+
+```bash
+nicocli --config "$TENANT_CONFIG" infiniband-partition list |
+  jq '.[] | {name,id,status,controllerIBPartitionId,partitionKey}'
+```
+
+The site operator can compare the Core view of the same partition with
+`nico-admin-cli ib-partition show`. On a lab site, the two views read as follows.
+
+| Read | Status | P_Key | Controller ID |
+|---|---|---|---|
+| Core | `READY` | `0x2005` | `<controller-id>` |
+| Tenant, first read | `Pending` | `null` | `null` |
+| Tenant, later read | `Ready` | `0x2005` | `<controller-id>` |
+
+The REST `id` and the controller ID were the same UUID on that site.
+
+#### Build the instance update (step 2)
+
+`nicocli instance update --help` shows `--data` without the interface schema. Read
+the instance first, then construct the update from its current assignments.
+
+```bash
+nicocli --config "$TENANT_CONFIG" instance get "$INSTANCE_ID" |
+  jq '{name,machineId,infinibandInterfaces}'
+```
+
+```json
+{
+  "name": "<instance-name>",
+  "machineId": "<machine-id>",
+  "infinibandInterfaces": []
+}
+```
+
+An empty `infinibandInterfaces` array means the tenant has no assignments on this
+instance. It says nothing about the physical devices. Ask the site operator for the
+exact device name and the active device indices on that machine. The operator runs
+the following command in the shell configured with the site CA and client
+certificate, using the instance's `machineId` as `MACHINE_ID`.
+
+```bash
+nico-admin-cli -f json machine show "$MACHINE_ID" | jq '.capabilities.infiniband'
+```
+
+```json
+[{"name":"MT2910 Family [ConnectX-7]","count":4,
+  "vendor":"Mellanox Technologies","inactive_devices":[]}]
+```
+
+This machine reports four ConnectX-7 devices and no inactive devices, so physical
+devices 0 through 3 can attach to the partition. Each entry in `infinibandInterfaces`
+takes `partitionId`, `device`, `deviceInstance`, and `isPhysical`.
+
+> **Warning:** `instance update` with `infinibandInterfaces` replaces the instance's
+> IB assignments. Run this example only on an instance that has no existing IB
+> assignments. See
+> [Partition Admission Rules and REST Limitations](#partition-admission-rules-and-rest-limitations).
+
+```bash
+IB_CONFIG=$(jq -n --arg id "$PARTITION_ID" '{
+  infinibandInterfaces: [range(0; 4) | {
+    partitionId: $id, device: "MT2910 Family [ConnectX-7]",
+    deviceInstance: ., isPhysical: true
+  }]
+}')
+nicocli --config "$TENANT_CONFIG" \
+  instance update --data "$IB_CONFIG" "$INSTANCE_ID" |
+  jq '{name,status,infinibandInterfaces}'
+```
+
+The update returns before reconciliation completes. Each interface record shows
+status `Pending` and a null `guid`.
+
+```json
+{"deviceInstance":0,"isPhysical":true,"guid":null,"status":"Pending",
+ "partitionId":"<partition-id>"}
+```
+
+Check progress with `instance get`. Do not resubmit the update.
+
+#### Observe reconciliation (step 3)
+
+While Core applies the change, the instance can show `Configuring` and its
+interfaces `Pending` with null GUIDs. Repeat the tenant read until every interface
+is `Ready` on the requested partition.
+
+```bash
+nicocli --config "$TENANT_CONFIG" instance get "$INSTANCE_ID" |
+  jq '{name,status,ports:[.infinibandInterfaces[] | {guid,status,partitionId}]}'
+```
+
+All four interfaces on the lab instance followed the same transition. Port 0 is
+shown here.
+
+| Read | Instance | Port 0 | GUID |
+|---|---|---|---|
+| First | `Configuring` | `Pending` | `null` |
+| Later | `Ready` | `Ready` | `<guid>` |
+
+On the lab site, Core recorded the membership about 21 seconds after the update,
+and the tenant records showed `Ready` 4 minutes 31 seconds after submission.
+Timing varies by site, and the exact time of the `Ready` transition was not
+captured.
+
 ---
 
 ## Verification
@@ -502,11 +619,11 @@ short, repeatable checklist.
    `STATE MACHINE`. The single-partition view shows controller wait or error
    messages. Other results can display "OK" without proving deletion completed.
    Correlate these fields with the API server's controller logs.
-3. **Host is a member of the expected partitions.** Inspect the
-   machine's `infiniband_status_observation` via the machine debug
-   tooling and confirm each managed port reports membership in the
-   intended P_Key. Cross-check with the live UFM partition table for
-   the same partition.
+3. **Host is a member of the expected partitions.** Inspect the machine's
+   InfiniBand status observation and confirm each managed port reports
+   membership in the intended P_Key. Cross-check with the live UFM partition
+   table for the same partition. See
+   [Check host membership in Core and UFM](#check-host-membership-in-core-and-ufm).
 4. **No anomalies in the monitor metrics.**
    `nico_ib_monitor_machines_with_missing_pkeys_count` and
    `nico_ib_monitor_machines_with_unexpected_pkeys_count` should both
@@ -517,6 +634,46 @@ short, repeatable checklist.
    memberships were removed. For hosts whose cleanup was deferred, have the
    operator inspect UFM
    membership as described in [Force-Delete and Cleanup](#force-delete-and-cleanup).
+
+### Check host membership in Core and UFM
+
+The field that exposes the observation depends on the release and the tool. Confirm
+the field name on each supported release before relying on a query. On the lab
+build, `nico-admin-cli -f json machine show` returned the observation as `ib_status`.
+Selecting `.infiniband_status_observation` with `jq` returned `null`, which is also
+the result when a field is absent. The operator runs the following query in the
+shell configured with the site CA and client certificate.
+
+```bash
+nico-admin-cli -f json machine show "$MACHINE_ID" |
+  jq '{state,ports:[.ib_status.ib_interfaces[] | {guid,pkeys:.associated_pkeys.items}]}'
+```
+
+```json
+{"state":"Assigned/Ready","ports":[{"guid":"<guid>","pkeys":["0x2005"]}]}
+```
+
+Core can record membership before the tenant view shows `Ready`. Compare the GUIDs
+and P_Keys in this output with the UFM membership table for the partition. Set
+`PKEY` to the partition's P_Key.
+
+```bash
+curl -sS -H "Authorization: Basic $UFM_TOKEN" \
+  "https://$UFM/ufmRest/resources/pkeys/$PKEY?guids_data=true" |
+  jq '{partition,count:(.guids|length),guids}'
+```
+
+Query the partition after each host attaches. On the lab site, the partition
+`api_pkey_0x2005` reported 4 GUIDs after the first host and 8 after the second, all
+with full membership. The eight UFM GUIDs matched the union of the two Core lists
+exactly.
+
+```json
+{"guid":"<guid>","membership":"full","index0":true}
+```
+
+This check verifies membership only. It does not test host-to-host traffic or
+isolation, which require separate tests.
 
 ---
 
@@ -572,3 +729,4 @@ Workflow errors and controller SLA errors can add text around these fragments:
 | `STATE MACHINE` contains "Waiting for N instance(s) to release IB partition" | Core still has N instance references. Follow steps 1-3 of [Deleting a Partition](#deleting-a-partition) to remove references and verify inventory cleanup |
 | `STATE` is `TERMINATING`, `PKEY` is empty, and `STATE MACHINE` shows "OK" | No stored P_Key is available, so automatic final deletion cannot complete. Collect logs for "IB partition has no pkey while ready" or "IB partition has no pkey while deleting" for the site operator. The log can predate the deletion request |
 | Default partition reports full membership on managed ports | UFM hardening incomplete; revisit `default_membership = limited` in the IB runbook |
+| `nico-admin-cli` panics with `Unknown ROOT_CA_PATH` | The shell has no server root CA configured, for example after switching to another user. See [Unknown ROOT_CA_PATH](../nico-admin-cli.md#unknown-root_ca_path) |
