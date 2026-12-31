@@ -320,14 +320,20 @@ async fn failed_start(pool: &PgPool, machine_ids: Vec<HostMachineId>) -> NvLinkD
     after
 }
 
-fn assert_failed_machine(after: &NvLinkDomainSnapshot, rack: &str, machine_id: HostMachineId) {
+pub(super) fn assert_failed_machine(
+    after: &NvLinkDomainSnapshot,
+    rack: &str,
+    machine_id: HostMachineId,
+) {
     let job = &after.firmware_upgrade_jobs[&RackId::new(rack)];
     assert_eq!(job.status, Some(FirmwareProgressState::Failed));
     assert!(job.started_at.is_some() && job.completed_at.is_some());
     assert_eq!(job.machines.len(), 1);
     assert_eq!(job.machines[0].node_id, machine_id.to_string());
     assert_eq!(job.machines[0].status, FirmwareProgressState::Failed);
+    assert!(job.job_id.is_none() && job.batch_job_ids.is_empty());
     assert!(job.machines[0].job_id.is_none());
+    assert!(job.machines[0].parent_job_id.is_none());
 }
 
 #[carbide_macros::sqlx_test]

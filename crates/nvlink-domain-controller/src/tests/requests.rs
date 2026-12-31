@@ -104,11 +104,12 @@ async fn operator_requests_drive_domain_maintenance(pool: PgPool) {
             scope: Some(sot_scope),
             flag: None,
             check: |after| {
+                super::firmware::assert_failed_machine(after, "rack-a", host(1));
                 failed_with(
                     after,
                     "rack rack-a maintenance access token is not available",
                 ) && after.config.value.maintenance_requested.is_none()
-                    && after.firmware_upgrade_jobs.is_empty()
+                    && after.firmware_upgrade_jobs.len() == 1
             },
         },
     ];
