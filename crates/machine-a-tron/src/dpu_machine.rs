@@ -28,12 +28,13 @@ use carbide_uuid::machine::MachineId;
 use eyre::Context;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 use uuid::Uuid;
 
 use crate::bmc_mock_wrapper::BmcCommand;
 use crate::config::{MachineATronContext, PersistedDpuMachine};
-use crate::dhcp_wrapper::{DhcpRelayResult, DhcpResponseInfo, DpuDhcpRelay, DpuDhcpRelayServer};
+use crate::dhcp_wrapper::{DpuDhcpRelay, DpuDhcpRelayServer};
 use crate::machine_state_machine::{LiveState, MachineStateMachine, OsImage, PersistedMachine};
 use crate::status::{BmcStatus, DeviceKind, DeviceStatus, DeviceStatusConfig, EndpointStatus};
 use crate::{MachineConfig, saturating_add_duration_to_instant};
@@ -58,9 +59,7 @@ impl DpuMachine {
         mat_host: Uuid,
         app_context: Arc<MachineATronContext>,
         config: Arc<MachineConfig>,
-        host_dhcp_request_rx: Option<
-            mpsc::UnboundedReceiver<oneshot::Sender<DhcpRelayResult<DhcpResponseInfo>>>,
-        >,
+        host_dhcp_relay: Option<DpuDhcpRelayServer>,
     ) -> Self {
         let mat_id = persisted_dpu_machine.mat_id;
         let dpu_index = persisted_dpu_machine.dpu_index;
@@ -80,7 +79,7 @@ impl DpuMachine {
             config,
             app_context,
             bmc_control_tx,
-            host_dhcp_request_rx.map(|rx| DpuDhcpRelay::DpuEnd(DpuDhcpRelayServer::new(rx))),
+            host_dhcp_relay.map(DpuDhcpRelay::DpuEnd),
             mat_host,
         );
         DpuMachine {
@@ -103,9 +102,7 @@ impl DpuMachine {
         app_context: Arc<MachineATronContext>,
         config: Arc<MachineConfig>,
         mac_addr_pool: &mut MacAddressPool,
-        host_dhcp_request_rx: Option<
-            mpsc::UnboundedReceiver<oneshot::Sender<DhcpRelayResult<DhcpResponseInfo>>>,
-        >,
+        host_dhcp_relay: Option<DpuDhcpRelayServer>,
     ) -> Self {
         let mat_id = Uuid::new_v4();
         let (bmc_control_tx, bmc_control_rx) = mpsc::unbounded_channel();
@@ -135,7 +132,7 @@ impl DpuMachine {
             app_context,
             bmc_control_tx,
             None,
-            host_dhcp_request_rx.map(|rx| DpuDhcpRelay::DpuEnd(DpuDhcpRelayServer::new(rx))),
+            host_dhcp_relay.map(DpuDhcpRelay::DpuEnd),
             mat_id,
         );
         DpuMachine {
@@ -160,16 +157,24 @@ impl DpuMachine {
         let dpu_index = self.dpu_index;
         let live_state = self.state_machine.live_state.clone();
         let bmc_injection = self.state_machine.bmc_injection_store();
+        let cancellation = CancellationToken::new();
+        let actor_cancellation = cancellation.clone();
         let join_handle = tokio::task::Builder::new()
             .name(&format!("DPU {}", self.mat_id))
             .spawn(async move {
                 loop {
                     // Run the actual iterations in a separate function so that #[instrument] can
                     // create spans with the current values for all fields.
-                    if !self.run_iteration(&mut message_rx).await {
+                    let keep_running = tokio::select! {
+                        biased;
+                        () = actor_cancellation.cancelled() => false,
+                        keep_running = self.run_iteration(&mut message_rx) => keep_running,
+                    };
+                    if !keep_running {
                         break;
                     }
                 }
+                self.state_machine.stop_os().await;
             })
             .unwrap();
 
@@ -180,6 +185,7 @@ impl DpuMachine {
             dpu_info,
             dpu_index,
             bmc_injection,
+            cancellation,
             join_handle: Mutex::new(Some(join_handle)),
         }))
     }
@@ -314,6 +320,7 @@ struct DpuMachineActor {
     dpu_info: DpuMachineInfo,
     dpu_index: u8,
     bmc_injection: Arc<InjectionStore>,
+    cancellation: CancellationToken,
     join_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -399,6 +406,7 @@ impl DpuMachineHandle {
             },
             dpu_index: 0,
             bmc_injection: Arc::new(InjectionStore::new()),
+            cancellation: CancellationToken::new(),
             join_handle: Mutex::new(None),
         }))
     }
@@ -536,13 +544,12 @@ impl DpuMachineHandle {
     }
 
     pub fn abort(&self) {
-        _ = self.abort_task();
+        self.0.cancellation.cancel();
     }
 
     pub(crate) fn abort_task(&self) -> Option<JoinHandle<()>> {
-        let join_handle = self.0.join_handle.lock().unwrap().take()?;
-        join_handle.abort();
-        Some(join_handle)
+        self.0.cancellation.cancel();
+        self.0.join_handle.lock().unwrap().take()
     }
 
     pub async fn abort_and_wait(&self) -> eyre::Result<()> {

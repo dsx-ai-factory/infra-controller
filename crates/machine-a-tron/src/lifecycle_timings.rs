@@ -171,6 +171,9 @@ mod opt_duration_str {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PartialLifecycleTimings {
+    /// Timing overrides for the OS services on this role.
+    #[serde(default, skip_serializing_if = "OsTimingOverrides::is_empty")]
+    pub os: OsTimingOverrides,
     #[serde(
         with = "opt_duration_str",
         default,
@@ -213,6 +216,66 @@ pub struct PartialLifecycleTimings {
         skip_serializing_if = "Option::is_none"
     )]
     pub firmware_upgrade: Option<Duration>,
+}
+
+/// Embedded service timings, applied before the machine's acceleration factor.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OsTimingOverrides {
+    #[serde(
+        with = "opt_duration_str",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scout_poll: Option<Duration>,
+    #[serde(
+        with = "opt_duration_str",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scout_stream_reconnect: Option<Duration>,
+    #[serde(
+        with = "opt_duration_str",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scout_action_retry: Option<Duration>,
+    #[serde(
+        with = "opt_duration_str",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub discovery_retry: Option<Duration>,
+    #[serde(
+        with = "opt_duration_str",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scout_cleanup: Option<Duration>,
+    #[serde(
+        with = "opt_duration_str",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_config_fetch: Option<Duration>,
+    #[serde(
+        with = "opt_duration_str",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_status_active: Option<Duration>,
+    #[serde(
+        with = "opt_duration_str",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_status_idle: Option<Duration>,
+}
+
+impl OsTimingOverrides {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 /// Per-group TOML timing overrides — one [`PartialLifecycleTimings`] for the host
@@ -602,6 +665,7 @@ mod tests {
             bmc_ssh_ready_offset: Some(Duration::from_secs(7)),
             bmc_reset: Some(Duration::from_secs(8)),
             firmware_upgrade: Some(Duration::from_secs(9)),
+            ..Default::default()
         };
         let result = base.with_overrides(&overrides);
         assert_eq!(result.power_on_os_ready, Duration::from_secs(2));
@@ -711,10 +775,18 @@ mod tests {
         let overrides = LifecycleTimingOverrides {
             host: PartialLifecycleTimings {
                 reboot: Some(Duration::from_secs(300)),
+                os: OsTimingOverrides {
+                    scout_cleanup: Some(Duration::from_millis(750)),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             dpu: PartialLifecycleTimings {
                 bmc_reset: Some(Duration::from_secs(60)),
+                os: OsTimingOverrides {
+                    agent_config_fetch: Some(Duration::from_millis(250)),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         };

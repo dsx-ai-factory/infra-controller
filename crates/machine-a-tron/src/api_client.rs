@@ -20,16 +20,15 @@ use std::time::Duration;
 
 use base64::prelude::*;
 use bmc_mock::{DUMMY_FACTORY_PASSWORD, DUMMY_FACTORY_USERNAME, DUMMY_NVOS_USERNAME, MachineInfo};
+use carbide_host_support::registration::DiscoveryRequest;
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::machine::{DpuMachineId, MachineId, MachineInterfaceId};
-use carbide_uuid::machine_validation::MachineValidationId;
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::{RackGroupId, RackId, RackProfileId};
 use carbide_uuid::switch::SwitchId;
 use mac_address::MacAddress;
 use model::expected_machine::HostDpuPolicy;
 use rpc::carbide_tls_client::CarbideClientConfig;
-use rpc::forge::machine_cleanup_info::CleanupStepResult;
 use rpc::forge::{
     ConfigSetting, ExpectedInterface, ExpectedMachine, ExpectedPowerShelf, ExpectedRack,
     ExpectedRackGroup, ExpectedRackGroupRequest, ExpectedRackRequest, ExpectedSwitch,
@@ -313,41 +312,39 @@ impl ApiClient {
             tpm_ek_certificate,
             tpm,
         } = discovery_data;
-        let mut machine_discovery_info = crate::discovery_info::for_machine(machine_info);
-        let boot = match (machine_info, tpm) {
-            (MachineInfo::Host(_), Some(boot)) => {
-                machine_discovery_info.tpm_ek_certificate =
-                    Some(BASE64_STANDARD.encode(boot.ek_certificate_der()));
-                machine_discovery_info.attest_key_info = Some(boot.attest_key_info());
-                machine_discovery_info.tpm_description = Some(boot.description());
-                Some(boot)
-            }
-            (MachineInfo::Host(_), None) => {
-                machine_discovery_info.tpm_ek_certificate =
-                    Some(BASE64_STANDARD.encode(tpm_ek_certificate.ok_or_else(|| {
-                        ClientApiError::ConfigError("no TPM EK certificate was supplied".into())
-                    })?));
-                None
-            }
-            (MachineInfo::Dpu(_), _) => None,
-        };
-        let discovery_reporter = match machine_info {
-            MachineInfo::Host(_) => rpc::MachineDiscoveryReporter::Scout,
-            MachineInfo::Dpu(_) => rpc::MachineDiscoveryReporter::DpuAgent,
-        };
-        let mdi = rpc::forge::MachineDiscoveryInfo {
-            machine_interface_id: Some(machine_interface_id),
-            discovery_data: Some(rpc::DiscoveryData::Info(machine_discovery_info)),
+        let mut request = DiscoveryRequest {
+            machine_interface_id: Some(machine_interface_id.into()),
+            hardware_info: crate::discovery_info::for_machine(machine_info),
             create_machine: true,
-            discovery_reporter: discovery_reporter as i32,
-            ..Default::default()
+            discovery_reporter: match machine_info {
+                MachineInfo::Host(_) => rpc::MachineDiscoveryReporter::Scout,
+                MachineInfo::Dpu(_) => rpc::MachineDiscoveryReporter::DpuAgent,
+            },
+            reporter_version: None,
         };
+        if let MachineInfo::Host(_) = machine_info {
+            if let Some(boot) = tpm {
+                return self.discover_with_tpm(request, boot).await;
+            }
+            request.hardware_info.tpm_ek_certificate =
+                Some(BASE64_STANDARD.encode(tpm_ek_certificate.ok_or_else(|| {
+                    ClientApiError::ConfigError("no TPM EK certificate was supplied".into())
+                })?));
+        }
+        Ok(self.0.discover_machine(request).await?)
+    }
 
+    pub(super) async fn discover_with_tpm(
+        &self,
+        mut request: DiscoveryRequest,
+        boot: BootTpm,
+    ) -> ClientApiResult<rpc::forge::MachineDiscoveryResult> {
+        request.hardware_info.tpm_ek_certificate =
+            Some(BASE64_STANDARD.encode(boot.ek_certificate_der()));
+        request.hardware_info.attest_key_info = Some(boot.attest_key_info());
+        request.hardware_info.tpm_description = Some(boot.description());
         let Self(client, request_timeout) = self;
-        let discover = client.discover_machine(mdi);
-        let Some(boot) = boot else {
-            return Ok(discover.await?);
-        };
+        let discover = client.discover_machine(request);
 
         // The transport only bounds time to headers. This also covers connection
         // acquisition and reading the complete unary response.
@@ -516,51 +513,6 @@ impl ApiClient {
             .await
             .map_err(ClientApiError::InvocationError)?;
         Ok(Some(power_shelf_id))
-    }
-
-    pub async fn machine_validation_complete(
-        &self,
-        machine_id: &MachineId,
-        validation_id: &MachineValidationId,
-    ) -> ClientApiResult<()> {
-        self.0
-            .machine_validation_completed(rpc::forge::MachineValidationCompletedRequest {
-                machine_id: Some(*machine_id),
-                machine_validation_error: None,
-                validation_id: Some(*validation_id),
-            })
-            .await
-            .map_err(ClientApiError::InvocationError)
-            .map(|_| ())
-    }
-
-    pub async fn cleanup_complete(&self, machine_id: &MachineId) -> ClientApiResult<()> {
-        let cleanup_info = rpc::MachineCleanupInfo {
-            machine_id: Some(*machine_id),
-            nvme: Some(CleanupStepResult {
-                result: 0,
-                message: "".to_string(),
-            }),
-            ram: Some(CleanupStepResult {
-                result: 0,
-                message: "".to_string(),
-            }),
-            mem_overwrite: Some(CleanupStepResult {
-                result: 0,
-                message: "".to_string(),
-            }),
-            ib: Some(CleanupStepResult {
-                result: 0,
-                message: "".to_string(),
-            }),
-            ..Default::default()
-        };
-
-        self.0
-            .cleanup_machine_completed(cleanup_info)
-            .await
-            .map_err(ClientApiError::InvocationError)
-            .map(|_| ())
     }
 
     pub async fn configure_bmc_proxy_host(&self, host: String) -> ClientApiResult<()> {

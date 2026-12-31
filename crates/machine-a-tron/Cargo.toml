@@ -71,7 +71,11 @@ nv-redfish = { workspace = true }
 russh = { workspace = true }
 zeroize = { workspace = true }
 
+async-trait = { workspace = true }
+
 # [local-dependencies]
+carbide-host-support = { path = "../host-support" }
+carbide-scout = { path = "../scout" }
 carbide-api-model = { path = "../api-model" }
 carbide-rpc = { path = "../rpc", features = ["model"] }
 bmc-mock = { path = "../bmc-mock" }
@@ -87,7 +91,6 @@ rms-mock = { package = "carbide-rms-mock", path = "../rms-mock" }
 nmxc-mock = { package = "carbide-nmxc-mock", path = "../nmxc-mock" }
 
 [dev-dependencies]
-async-trait = { workspace = true }
 carbide-ipmi = { path = "../ipmi" }
 carbide-test-support = { path = "../test-support" }
 http-body-util = { workspace = true }
