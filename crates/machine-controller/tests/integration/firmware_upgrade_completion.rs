@@ -912,6 +912,7 @@ async fn cold_firmware_download_preserves_request_until_check_completes(pool: Pg
             lockdown_info: model::machine::LockdownInfo {
                 state: model::machine::LockdownState::PollingLockdownStatus,
                 mode: model::machine::LockdownMode::Enable,
+                bios_retry_count: 0,
             },
         },
     };
@@ -977,6 +978,7 @@ async fn missing_firmware_config_reenables_lockdown_before_ready(pool: PgPool) {
             lockdown_info: model::machine::LockdownInfo {
                 state: model::machine::LockdownState::PollingLockdownStatus,
                 mode: model::machine::LockdownMode::Enable,
+                bios_retry_count: 0,
             },
         },
     };
