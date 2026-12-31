@@ -6,6 +6,17 @@ Statements about current behavior describe `main` at commit `aafad9407ad23028144
 
 Requirement: [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843).
 
+## Summary
+
+NICo realizes ETV and FNN VPCs itself, on the DPU in front of each host. `Flat` lets someone else build the network, but NICo gives that someone no contract: nothing tells them when a VPC, segment or interface must exist, which addresses to hand out, or when the host is safe to hand to the next tenant. [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843) asks for a VPC type whose realization NICo delegates to a provider through a contract.
+
+- **Type.** A new `External` VPC virtualization type, with an `External` segment type and a list of External interfaces on the instance's network config next to `interfaces`. It covers host NICs that aren't behind a DPU in DPU mode (sections 3.2 to 3.4).
+- **Provider binding.** Providers are named entries in the Core configuration, and each External VPC names one in `network_provider` for its whole life. The expected machine declares which provider's fabric each interface is cabled to, and allocation refuses a segment of any other provider (sections 3.1, 3.2 and 3.4).
+- **Contract.** A versioned gRPC service with an equivalent Rust trait: `GetCapabilities` plus declarative `Ensure`, `Delete`, `Get` and `List` calls for VPCs, segments and endpoints. The provider chooses prefixes, gateways and attachment addresses, and NICo records them and answers the host's DHCP with them (sections 3.5, 3.7 and 3.8).
+- **Reconcile loop.** One loop per provider is the only code that calls it, working queued changes every `queue_interval` and sweeping for drift and leftovers every `sweep_interval`. State controllers wait on what the loop records, and every `Ensure` and `Delete` carries a generation that only grows (section 3.9).
+- **Safety rules and conformance.** The contract's seven invariants include idempotent calls, ordering by generation, honest reporting and removals first, and a conformance suite checks invariants 3 to 6 against any provider (sections 3.6 and 3.12). A tenant OS boots only after the host's External endpoints are `READY`, and release reboots the host only after every External endpoint is observed `READY` with no attachments (section 3.10).
+- **What stays NICo's.** NICo stays authoritative for tenant objects, ownership, authorization, desired configuration and lifecycle, and keeps serving DHCP, PXE and metadata to External hosts. ETV, FNN and `Flat` are unchanged, and with no providers configured, External VPCs are refused and nothing else changes (sections 1.1 and 3.8).
+
 ## 1. Introduction
 
 NICo's built-in VPC types tie the tenant network lifecycle to NICo's own implementations. ETV and FNN are realized on the DPU in front of each host. `Flat` lets someone else build the network, but NICo gives that someone no contract: nothing tells them when a VPC or segment needs to exist, when an instance interface should join it, which addresses to hand out, or when it is safe to give the host to the next tenant.
@@ -97,6 +108,52 @@ Tenants and operators use the existing NICo APIs. The VPC, segment and instance 
 - **`network-provider`**: the `NetworkProvider` trait, the gRPC client and server, an in-memory provider, the conformance suite, and a reference agent binary that serves the in-memory provider over the contract, for development, CI and adapter authors.
 - **External VPC manager**: a new crate started from `api-core`, in the shape of the InfiniBand and NVLink monitors.
 - **Core changes**: the `External` VPC type, the External segment type, endpoint naming and the External interfaces at allocation on hosts with and without a DPU in DPU mode, readiness, the release check with its power-off path, the force-delete rule with re-ingestion after a power-off, and the DHCP branch described in section 3.
+
+### 2.3 Worked Example
+
+Host h-17 has no DPU in DPU mode, and its expected machine declares one interface, `data0`, marked `primary`, with `fabric-a` as its provider. The operator adds the `fabric-a` entry of section 3.1 to the Core configuration, and the manager's `GetCapabilities` call at startup records that `fabric-a` declares, among others, `ipv4`, `bridged_segments` and `dhcp_relay`. When h-17 is ingested, the manager ensures the `data0` endpoint with no attachments and `idle` set to `PROVISIONING`. The calls of one tenancy on h-17, in order:
+
+```mermaid
+%%{init: {"sequence": {"actorMargin": 24, "width": 120}}}%%
+sequenceDiagram
+    participant T as Tenant org-a
+    participant C as NICo Core
+    participant M as External VPC<br/>manager
+    participant A as Provider agent<br/>fabric-a
+    M->>A: GetCapabilities
+    A-->>M: ipv4, bridged_segments,<br/>dhcp_relay
+    Note over C: h-17 ingested
+    M->>A: EnsureEndpoint(data0,<br/>[], PROVISIONING)
+    A-->>M: READY, no attachments
+    T->>C: CreateVpc(External,<br/>fabric-a)
+    M->>A: EnsureVpc(prod)
+    A-->>M: READY
+    T->>C: CreateSegment(app,<br/>bridged, IPv4, /24)
+    M->>A: EnsureSegment(app)
+    A-->>M: READY, 10.20.0.0/24,<br/>gateway 10.20.0.1
+    T->>C: instance on h-17,<br/>data0 on app, untagged
+    Note over C: use_admin_network<br/>cleared
+    M->>A: EnsureEndpoint(data0,<br/>[app])
+    A-->>M: PENDING
+    M->>A: GetEndpoint(data0)
+    A-->>M: READY: 10.20.0.12/24,<br/>gateway 10.20.0.1, handle
+    Note over C: WaitingForNetworkConfig<br/>clears, tenant OS installs
+    T->>C: instance deleted
+    Note over C: Scout reports over app,<br/>SwitchToAdminNetwork
+    M->>A: EnsureEndpoint(data0,<br/>[], PROVISIONING)
+    A-->>M: READY, no attachments
+    Note over C: WaitingForNetworkReconfig<br/>clears, host reboots
+```
+
+Tenant org-a creates External VPC `prod` with `network_provider` set to `fabric-a`, then segment `app`, bridged, IPv4, with prefix length 24. NICo never allocates from an External segment, so every address here is the provider's (section 3.7). The manager sends `EnsureVpc`, then `EnsureSegment` with `dhcp_relay` set to NICo's DHCP servers and `service_prefixes` to NICo's boot, metadata and API services (section 3.8). `fabric-a` reports the segment `READY` with prefix 10.20.0.0/24 and gateway 10.20.0.1, the manager writes them to `network_prefixes`, and the segment goes from `Provisioning` to `Ready`.
+
+Tenant org-a then creates an instance on h-17 with an empty `interfaces` and one External entry, `data0` on `app`, untagged. Allocation checks that the expected machine maps `data0` to `fabric-a`, that the `primary` interface is on an External segment untagged and that the config has no `auto`, then records the entry as pending. When `WaitingForNetworkSegmentToBeReady` clears `use_admin_network` at its end, the endpoint is wanted with the `app` attachment, and the manager sends `EnsureEndpoint` with it at a new generation. `fabric-a` answers `PENDING`, and a later `GetEndpoint` returns `READY` at that generation with address 10.20.0.12, prefix length 24, gateway 10.20.0.1 and an allocation handle.
+
+NICo checks that 10.20.0.12 lies inside 10.20.0.0/24, records it on the External entry and in `instance_addresses`, and `WaitingForNetworkConfig` clears. The host reboots to install the tenant OS, its DHCP request reaches NICo through the segment's relay, and NICo answers with the provider's allocation for that MAC and relay. The tenant OS boots only once `data0` is on `app`, and the instance then goes on to ready as any instance does.
+
+When tenant org-a deletes the instance, the endpoint keeps the `app` attachment through `BootingWithDiscoveryImage`, so the host reboots into Scout on `app` and Scout reports to Core over it. Before that restart NICo checks that the `primary` endpoint is still `READY` with the `app` attachment, and if it had lost it, NICo would power the host off first (section 3.10). `SwitchToAdminNetwork` then sets `use_admin_network`, and the manager sends `EnsureEndpoint` with an empty list and `idle` set to `PROVISIONING` at a new generation. `fabric-a` removes the attachment, releases 10.20.0.12 and reports `READY` with no attachments once the port is on the provisioning network, so `WaitingForNetworkReconfig` clears, the host reboots there, and the instance is deleted with its allocations.
+
+The next tenant on h-17 gets a new attachment and a new allocation at a higher generation, and a late call left over from org-a's tenancy is refused with `ABORTED` (section 3.6). If org-a then deletes `app` and `prod`, the manager sends `DeleteSegment` and `DeleteVpc` and removes each row once `fabric-a` stops listing it, as the last figure in section 3.10 shows.
 
 ## 3. Detailed Design
 
