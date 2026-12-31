@@ -4038,6 +4038,8 @@ message NetworkSegmentSearchConfig {
 message NetworkSegmentSearchFilter {
   optional string name = 1;
   optional string tenant_org_id = 2;
+  // Return only segments of these types. Empty returns every type.
+  repeated NetworkSegmentType segment_types = 3;
 }
 
 message NetworkSegmentIdList {

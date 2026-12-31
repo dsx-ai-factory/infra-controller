@@ -224,6 +224,7 @@ var commandPathAliases = map[string][]string{
 var commandPathReplacements = map[string][]string{
 	"create-attestation-job-action":         {"attestation", "job", "action"},
 	"create-attestation-profile":            {"attestation", "profile", "create"},
+	"create-or-update-vpc-network-segment":  {"network-segment", "bind"},
 	"delete-attestation-profile":            {"attestation", "profile", "delete"},
 	"get-all-attestation-job":               {"attestation", "job", "list"},
 	"get-all-attestation-profile":           {"attestation", "profile", "list"},

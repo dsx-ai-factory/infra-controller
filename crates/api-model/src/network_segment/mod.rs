@@ -53,6 +53,8 @@ pub const MTU_MAX: i32 = 9000;
 pub struct NetworkSegmentSearchFilter {
     pub name: Option<String>,
     pub tenant_org_id: Option<String>,
+    /// Empty matches every type.
+    pub segment_types: Vec<NetworkSegmentType>,
 }
 
 /// State of a network segment as tracked by the controller

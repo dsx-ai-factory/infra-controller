@@ -26,12 +26,19 @@ use crate::TenantState;
 use crate::errors::RpcDataConversionError;
 use crate::model::{RpcTryFrom, RpcTryInto};
 
-impl From<rpc::forge::NetworkSegmentSearchFilter> for NetworkSegmentSearchFilter {
-    fn from(filter: rpc::forge::NetworkSegmentSearchFilter) -> Self {
-        NetworkSegmentSearchFilter {
+impl TryFrom<rpc::forge::NetworkSegmentSearchFilter> for NetworkSegmentSearchFilter {
+    type Error = RpcDataConversionError;
+    fn try_from(filter: rpc::forge::NetworkSegmentSearchFilter) -> Result<Self, Self::Error> {
+        let segment_types = filter
+            .segment_types
+            .into_iter()
+            .map(NetworkSegmentType::rpc_try_from)
+            .collect::<Result<_, _>>()?;
+        Ok(NetworkSegmentSearchFilter {
             name: filter.name,
             tenant_org_id: filter.tenant_org_id,
-        }
+            segment_types,
+        })
     }
 }
 

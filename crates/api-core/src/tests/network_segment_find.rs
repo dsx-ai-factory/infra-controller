@@ -56,6 +56,7 @@ async fn test_find_network_segment_ids(pool: sqlx::PgPool) {
     let request_all = tonic::Request::new(rpc::NetworkSegmentSearchFilter {
         name: None,
         tenant_org_id: None,
+        ..Default::default()
     });
 
     let ids_all = env
@@ -70,6 +71,7 @@ async fn test_find_network_segment_ids(pool: sqlx::PgPool) {
     let request_name = tonic::Request::new(rpc::NetworkSegmentSearchFilter {
         name: Some("segment_2".to_string()),
         tenant_org_id: None,
+        ..Default::default()
     });
 
     let ids_name = env
@@ -84,6 +86,7 @@ async fn test_find_network_segment_ids(pool: sqlx::PgPool) {
     let request_tenant = tonic::Request::new(rpc::NetworkSegmentSearchFilter {
         name: None,
         tenant_org_id: Some("tenant_org_2".to_string()),
+        ..Default::default()
     });
 
     let ids_tenant = env
@@ -98,6 +101,7 @@ async fn test_find_network_segment_ids(pool: sqlx::PgPool) {
     let request_tenant_name = tonic::Request::new(rpc::NetworkSegmentSearchFilter {
         name: Some("segment_3".to_string()),
         tenant_org_id: Some("tenant_org_2".to_string()),
+        ..Default::default()
     });
 
     let ids_tenant_name = env
@@ -107,6 +111,55 @@ async fn test_find_network_segment_ids(pool: sqlx::PgPool) {
         .map(|response| response.into_inner())
         .unwrap();
     assert_eq!(ids_tenant_name.network_segments_ids.len(), 1);
+
+    // test search by segment type, alone and with tenant_org_id
+    let type_cases = [
+        (vec![rpc::NetworkSegmentType::Underlay], None, 4),
+        (vec![rpc::NetworkSegmentType::Admin], None, 0),
+        (
+            vec![
+                rpc::NetworkSegmentType::Admin,
+                rpc::NetworkSegmentType::Underlay,
+            ],
+            None,
+            4,
+        ),
+        (
+            vec![rpc::NetworkSegmentType::Underlay],
+            Some("tenant_org_2".to_string()),
+            2,
+        ),
+    ];
+    for (segment_types, tenant_org_id, expected) in type_cases {
+        let request = tonic::Request::new(rpc::NetworkSegmentSearchFilter {
+            tenant_org_id,
+            segment_types: segment_types.iter().map(|t| *t as i32).collect(),
+            ..Default::default()
+        });
+        let ids = env
+            .api
+            .find_network_segment_ids(request)
+            .await
+            .map(|response| response.into_inner())
+            .unwrap();
+        assert_eq!(
+            ids.network_segments_ids.len(),
+            expected,
+            "segment_types {segment_types:?}"
+        );
+    }
+
+    // an unknown segment type is rejected
+    let request_unknown_type = tonic::Request::new(rpc::NetworkSegmentSearchFilter {
+        segment_types: vec![99],
+        ..Default::default()
+    });
+    let status = env
+        .api
+        .find_network_segment_ids(request_unknown_type)
+        .await
+        .expect_err("unknown segment type must be rejected");
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
 }
 
 #[crate::sqlx_test]
@@ -140,6 +193,7 @@ async fn test_find_network_segment_by_ids(pool: sqlx::PgPool) {
     let request_ids = tonic::Request::new(rpc::NetworkSegmentSearchFilter {
         name: None,
         tenant_org_id: Some("tenant_org_2".to_string()),
+        ..Default::default()
     });
 
     let ids_list = env
