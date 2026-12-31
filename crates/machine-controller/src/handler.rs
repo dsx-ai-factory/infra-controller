@@ -128,7 +128,7 @@ use crate::context::{MachineStateHandlerContextObjects, MachineStateHandlerServi
 use crate::dpf::DpfOperations;
 use crate::handler::firmware_artifact::ResolvedFirmwareArtifactSource;
 use crate::health_report::{
-    create_host_update_health_report_dpufw, create_host_update_health_report_hostfw,
+    create_host_update_health_report_for_dpu_requests, create_host_update_health_report_hostfw,
 };
 use crate::platform_config::{self, DpuSettings};
 use crate::redfish::{
@@ -1004,7 +1004,7 @@ impl MachineStateHandler {
             txn.as_mut(),
             &current.host_snapshot.id,
             HealthReportApplyMode::Merge,
-            &create_host_update_health_report_dpufw(),
+            &create_host_update_health_report_for_dpu_requests(&current),
             false,
         )
         .await?;
@@ -1818,7 +1818,8 @@ impl MachineStateHandler {
                     if started_before_reset {
                         return Ok(StateHandlerOutcome::transition(next_state));
                     }
-                    let health_override = create_host_update_health_report_dpufw();
+                    let health_override =
+                        create_host_update_health_report_for_dpu_requests(mh_snapshot);
 
                     // Mark the Host as in update.
                     let mut txn = ctx
@@ -10774,7 +10775,8 @@ impl StateHandler for InstanceStateHandler {
                         }
 
                         if reprov_can_be_started {
-                            let health_override = create_host_update_health_report_dpufw();
+                            let health_override =
+                                create_host_update_health_report_for_dpu_requests(mh_snapshot);
                             // Mark the Host as in update.
                             db::machine::insert_health_report(
                                 &mut txn,

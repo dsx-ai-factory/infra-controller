@@ -232,6 +232,7 @@ async fn classic_combined_restart_with_two_links_to_one_dpu(pool: sqlx::PgPool) 
     let saved = dpu.db_machine(&env.pool).await;
     let started = saved.reprovision_requested.unwrap();
     assert!(started.started_at.is_some() && started.combined_route.is_some());
+    host.assert_manual_dpu_update_report(&env).await;
 
     // Settle the first reset so only the operator's new Restart can send a
     // power command. Both links will then load the same persisted DPU request.
