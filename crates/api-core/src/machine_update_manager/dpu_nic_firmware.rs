@@ -141,6 +141,7 @@ impl MachineUpdateModule for DpuNicFirmwareUpdate {
                         &requested_dpus,
                         pool,
                         &self.config.rack_profiles,
+                        &self.config.bluefield_bmc_rules,
                         dpf,
                     ),
                 )

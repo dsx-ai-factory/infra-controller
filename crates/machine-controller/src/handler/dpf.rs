@@ -967,6 +967,7 @@ pub(super) async fn handle_dpf_deployment_migration(
         state,
         &ctx.services.db_pool,
         &ctx.services.site_config.rack_profiles,
+        &ctx.services.site_config.bluefield_bmc_rules,
         dpf_sdk,
         expected_machine.as_ref(),
     )
@@ -1134,6 +1135,7 @@ pub(super) async fn handle_dpf_state(
         state,
         &ctx.services.db_pool,
         &ctx.services.site_config.rack_profiles,
+        &ctx.services.site_config.bluefield_bmc_rules,
         dpf_sdk,
         expected_machine.as_ref(),
     )

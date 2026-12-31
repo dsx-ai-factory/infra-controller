@@ -20,21 +20,28 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use model::DpuModel;
 use model::firmware::{
     Firmware, FirmwareComponent, FirmwareComponentType, FirmwareEntry, HostFirmwareConfig,
 };
-use model::site_explorer::{EndpointExplorationReport, ExploredEndpoint};
+use model::site_explorer::{BlueFieldBmcRules, EndpointExplorationReport, ExploredEndpoint};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug)]
 pub struct FirmwareConfigSnapshot {
     pub(crate) data: HashMap<String, Firmware>,
+    bluefield_bmc_rules: Arc<BlueFieldBmcRules>,
 }
 
 impl FirmwareConfigSnapshot {
+    /// BMC identification rules from the site's startup configuration.
+    pub fn bluefield_bmc_rules(&self) -> &BlueFieldBmcRules {
+        &self.bluefield_bmc_rules
+    }
+
     /// Apply runtime configurations after this catalog's static entries, in
     /// iteration order. This composition performs no filesystem reads.
     pub fn with_overrides(
@@ -90,14 +97,37 @@ impl FirmwareConfigSnapshot {
         report: &EndpointExplorationReport,
     ) -> Option<Firmware> {
         report.vendor.and_then(|vendor| {
+            // Persisted DPU models may have been inferred under different rules.
+            // Recompute from current inventory, preserving explicit System.Model.
+            if report.is_dpu() {
+                return current_report_model(report, &self.bluefield_bmc_rules)
+                    .and_then(|model| self.find(vendor, &model));
+            }
             // Use report.model if it is already filled or use model()
             // function to extract model from the report.
             report
                 .model
                 .as_ref()
                 .and_then(|model| self.find(vendor, model))
-                .or_else(|| report.model().and_then(|model| self.find(vendor, &model)))
+                .or_else(|| {
+                    report
+                        .model(&self.bluefield_bmc_rules)
+                        .and_then(|model| self.find(vendor, &model))
+                })
         })
+    }
+}
+
+// Derived DPU cache values are historical. Both lookup and diagnostics use the
+// current site's inference, while host diagnostics retain their cached model.
+fn current_report_model(
+    report: &EndpointExplorationReport,
+    rules: &BlueFieldBmcRules,
+) -> Option<String> {
+    if report.is_dpu() {
+        report.model(rules)
+    } else {
+        report.model.clone().or_else(|| report.model(rules))
     }
 }
 
@@ -105,15 +135,19 @@ impl FirmwareConfigSnapshot {
 pub struct FirmwareConfig {
     base_map: HashMap<String, Firmware>,
     firmware_directory: PathBuf,
+    #[serde(skip)]
+    bluefield_bmc_rules: Arc<BlueFieldBmcRules>,
     #[cfg(test)]
     test_overrides: Vec<String>,
 }
 
 impl FirmwareConfig {
+    /// Creates a firmware catalog using the site's validated BMC identification rules.
     pub fn new(
         firmware_dir: PathBuf,
         host_models: &HashMap<String, Firmware>,
         dpu_models: &HashMap<String, Firmware>,
+        bluefield_bmc_rules: BlueFieldBmcRules,
     ) -> Self {
         let mut base_map: HashMap<String, Firmware> = Default::default();
         for host in host_models.values() {
@@ -131,9 +165,21 @@ impl FirmwareConfig {
         Self {
             base_map,
             firmware_directory: firmware_dir,
+            bluefield_bmc_rules: Arc::new(bluefield_bmc_rules),
             #[cfg(test)]
             test_overrides: vec![],
         }
+    }
+
+    /// BMC identification rules supplied by the site's startup configuration.
+    pub fn bluefield_bmc_rules(&self) -> &BlueFieldBmcRules {
+        &self.bluefield_bmc_rules
+    }
+
+    /// Resolves a report's model for diagnostics using current DPU rules.
+    /// Non-DPU reports retain their persisted model when one is available.
+    pub fn model_for_report(&self, report: &EndpointExplorationReport) -> Option<String> {
+        current_report_model(report, &self.bluefield_bmc_rules)
     }
 
     pub fn create_snapshot(&self) -> FirmwareConfigSnapshot {
@@ -155,7 +201,10 @@ impl FirmwareConfig {
             }
         }
 
-        FirmwareConfigSnapshot { data }
+        FirmwareConfigSnapshot {
+            data,
+            bluefield_bmc_rules: self.bluefield_bmc_rules.clone(),
+        }
     }
 
     /// Builds an effective catalog by applying runtime configs after the static

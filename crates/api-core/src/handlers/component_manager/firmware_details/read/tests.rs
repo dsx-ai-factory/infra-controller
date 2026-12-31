@@ -892,6 +892,7 @@ fn host_default_projection_distinguishes_absence_and_expiry() {
             ("defaults".into(), with_defaults),
         ]),
         &HashMap::new(),
+        Default::default(),
     );
 
     check_values(

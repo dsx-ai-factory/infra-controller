@@ -22,7 +22,8 @@ use std::net::IpAddr;
 use db::DatabaseError;
 use model::expected_machine::HostDpuPolicy;
 use model::site_explorer::{
-    EndpointType, ExploredEndpoint, ExploredManagedHost, index_dpu_endpoints_by_serial,
+    BlueFieldBmcRules, EndpointType, ExploredEndpoint, ExploredManagedHost,
+    index_dpu_endpoints_by_serial,
 };
 use sqlx::PgPool;
 
@@ -55,6 +56,7 @@ pub async fn match_explored_managed_hosts(
     pool: &PgPool,
     scope: ManagedHostReportScope<'_>,
     config: &SiteExplorerConfig,
+    rules: &BlueFieldBmcRules,
 ) -> Result<Vec<ReportedManagedHost>, DatabaseError> {
     let paged = matches!(scope, ManagedHostReportScope::ByIps(_));
     let endpoints = match scope {
@@ -150,7 +152,7 @@ pub async fn match_explored_managed_hosts(
                     .zip(dpu.endpoint.report.bluefield_operating_mode())
                     .is_some_and(|(target, observed)| target != observed);
                 if !needs_mode_change {
-                    status.record_matched_dpu(dpu, host, None);
+                    status.record_matched_dpu(dpu, host, None, rules);
                 }
             }
             let all_dpus_ready =
