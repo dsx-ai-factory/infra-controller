@@ -54,6 +54,21 @@ DPF provisions managed-host DPUs. Setup enables DPF by default regardless of
 site controller hardware. For deployments that do not use DPF, follow the
 opt-out steps in [Choose Whether to Install DPF](../getting-started/quick-start.md#choose-whether-to-install-dpf).
 
+When DPF is installed separately by the OpenShift DPF automation, set
+`NICO_DPF_EXTERNAL=true` instead. This skips NICo's DPF platform install while
+keeping NICo Core's `[dpf].enabled=true`, DPF RBAC, DPUDevice/DPUNode
+registration, and NICo-owned DPUDeployment, DPUService, and NAD resources.
+Before Core starts, the DPF operator/CRDs, `DPFOperatorConfig`, and `DPUCluster`
+resource must exist. The external automation must provide the shared DPU BMC
+credential and leave NICo-owned DPU service resources to NICo, and image/chart
+repositories must be reachable. The `DPUCluster` may not be Ready until hosted
+cluster bootstrap completes. NICo-owned DPUServiceNADs
+are preserved and checked for compatible bridge, resource type, and IPAM
+settings; their MTU is left unchanged. `NICO_DPF_BMC_ROOT_PASSWORD` seeds
+NICo Core's separate credential Secret; use the same site-wide BMC password
+configured in external DPF automation. Do not combine `NICO_DPF_EXTERNAL=true` with
+`--skip-dpf`, `NICO_SKIP_DPF=true`, or `NICO_INSTALL_DPF=false`.
+
 ```bash
 export NICO_DPF_DPU_INTERFACE=<controller-interface>   # keepalived interface for the DPU cluster VIP
 export NICO_DPF_DPU_CLUSTER_VIP=<vip>                  # VIP the DPUs use to reach their control plane
