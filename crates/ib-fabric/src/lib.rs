@@ -306,6 +306,18 @@ impl IbFabricMonitor {
             }
         }
 
+        // Failed collection cannot establish host port or membership state, so
+        // keep the existing observations and alerts and retry on the next pass.
+        if let Some(fabric) = fabric_data
+            .iter()
+            .find(|(_, data)| data.ports_by_guid.is_none())
+            .map(|(fabric, _)| fabric)
+        {
+            return Err(IbError::IBFabricError(format!(
+                "Port collection unavailable for fabric {fabric}; skipping monitor pass"
+            )));
+        }
+
         let sku_inactive_cache = preload_sku_inactive_devices(&self.db_pool, &snapshots)
             .await
             .unwrap_or_else(|e| {

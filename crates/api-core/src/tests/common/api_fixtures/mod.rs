@@ -797,12 +797,15 @@ impl TestEnv {
     }
 
     pub(in crate::tests) async fn run_ib_fabric_monitor_iteration(&self) {
-        let _num_changes = self
-            .ib_fabric_monitor
-            .run_single_iteration()
-            .boxed()
-            .await
-            .unwrap();
+        let _num_changes = self.try_run_ib_fabric_monitor_iteration().await.unwrap();
+    }
+
+    /// Like `run_ib_fabric_monitor_iteration`, but returns the iteration error
+    /// so tests can assert a skipped pass.
+    pub(in crate::tests) async fn try_run_ib_fabric_monitor_iteration(
+        &self,
+    ) -> Result<usize, carbide_ib_fabric::errors::IbError> {
+        self.ib_fabric_monitor.run_single_iteration().boxed().await
     }
 
     /// Runs the necessary iterations to return an instance back to an Assigned/Ready

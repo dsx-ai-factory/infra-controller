@@ -1100,6 +1100,136 @@ async fn test_ib_port_down_sets_prevent_allocations_alert(
     Ok(())
 }
 
+/// `ib_port_down_ignores_failed_fabric_collection` covers the contract that a
+/// failed UFM collection is not a port observation: it neither sets nor clears
+/// `IbPortDown`, while successful passes still do both.
+#[crate::sqlx_test]
+async fn ib_port_down_ignores_failed_fabric_collection(pool: sqlx::PgPool) {
+    let env = ib_monitor_test_env(pool.clone()).await;
+    let (host_machine_id, _dpu_machine_id) = create_managed_host(&env).await.into();
+    {
+        let mut txn = pool.txn_begin().await.unwrap();
+        let sku = db::sku::generate_sku_from_machine(txn.as_mut(), &host_machine_id)
+            .await
+            .unwrap();
+        db::sku::create(&mut txn, &sku).await.unwrap();
+        db::machine::assign_sku(txn.as_mut(), &host_machine_id, &sku.id)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    let machine = env.find_machine(&host_machine_id).await.remove(0);
+    let guid = machine
+        .status
+        .as_ref()
+        .unwrap()
+        .discovery_info
+        .as_ref()
+        .unwrap()
+        .infiniband_interfaces[0]
+        .guid
+        .clone();
+    let mock = env.ib_fabric_manager.get_mock_manager();
+    // Collection can fail while building the client (unreadable credentials)
+    // or while checking the fabric (UFM error); neither is a port observation.
+    let set_failure = |fail: bool, stage: &str| {
+        if stage == "build_client" {
+            env.ib_fabric_manager.set_new_client_failure(fail);
+        } else {
+            mock.set_health_check_failure(fail);
+        }
+    };
+
+    let has_alert = || async {
+        let machine = env.find_machine(&host_machine_id).await.remove(0);
+        let health = machine.status.unwrap().health.unwrap();
+        health.alerts.iter().any(|alert| alert.id == "IbPortDown")
+    };
+
+    for stage in ["build_client", "health_check"] {
+        // A failed collection does not create an alert for an Active port.
+        set_failure(true, stage);
+        assert!(
+            env.try_run_ib_fabric_monitor_iteration().await.is_err(),
+            "{stage}: failed collection must skip the pass"
+        );
+        assert!(
+            !has_alert().await,
+            "{stage}: failed collection set IbPortDown"
+        );
+
+        // A genuine Down observation sets it.
+        set_failure(false, stage);
+        mock.set_port_state(&guid, false);
+        env.run_ib_fabric_monitor_iteration().await;
+        assert!(
+            has_alert().await,
+            "{stage}: successful pass must set IbPortDown"
+        );
+
+        // A failed collection does not claim recovery, even if the port came back.
+        mock.set_port_state(&guid, true);
+        set_failure(true, stage);
+        assert!(
+            env.try_run_ib_fabric_monitor_iteration().await.is_err(),
+            "{stage}: failed collection must skip the pass"
+        );
+        assert!(
+            has_alert().await,
+            "{stage}: failed collection cleared IbPortDown"
+        );
+
+        // A successful pass clears it.
+        set_failure(false, stage);
+        env.run_ib_fabric_monitor_iteration().await;
+        assert!(
+            !has_alert().await,
+            "{stage}: successful pass must clear IbPortDown"
+        );
+    }
+}
+
+/// `failed_fabric_collection_preserves_stored_observation` covers the
+/// persistence boundary: a failed collection skips the pass and leaves the
+/// stored observation untouched even when UFM state changed meanwhile, and
+/// recovery writes the changed state.
+#[crate::sqlx_test]
+async fn failed_fabric_collection_preserves_stored_observation(pool: sqlx::PgPool) {
+    let env = ib_monitor_test_env(pool.clone()).await;
+    let (host_machine_id, _dpu_machine_id) = create_managed_host(&env).await.into();
+    let stored_observation = || async {
+        let text = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT infiniband_status_observation::text FROM machines WHERE id = $1",
+        )
+        .bind(host_machine_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .expect("observation is stored");
+        let mut observation: serde_json::Value = serde_json::from_str(&text).unwrap();
+        // Only a change in port state is written, not the observation time.
+        observation.as_object_mut().unwrap().remove("observed_at");
+        observation
+    };
+
+    env.run_ib_fabric_monitor_iteration().await;
+    let observed = stored_observation().await;
+    let guid = observed["ib_interfaces"][0]["guid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mock = env.ib_fabric_manager.get_mock_manager();
+    mock.set_health_check_failure(true);
+    mock.set_port_state(&guid, false);
+    assert!(env.try_run_ib_fabric_monitor_iteration().await.is_err());
+    assert_eq!(stored_observation().await, observed);
+
+    mock.set_health_check_failure(false);
+    env.run_ib_fabric_monitor_iteration().await;
+    assert_ne!(stored_observation().await, observed);
+}
+
 /// `test_ib_multiple_ports_down` covers alert counts and partial recovery when
 /// more than one required IB port goes down.
 #[crate::sqlx_test]
