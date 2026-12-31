@@ -912,20 +912,18 @@ async fn set_preingestion(
     state: PreingestionState,
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
-    let query = "UPDATE explored_endpoints SET preingestion_state = $1 WHERE address = $2";
-    sqlx::query(query)
-        .bind(sqlx::types::Json(&state))
-        .bind(address)
-        .execute(txn)
-        .await
-        .map_err(|e| DatabaseError::query(query, e))?;
-    Ok(())
+    set_preingestion_for_addresses(&[address], state, txn).await
 }
 
 /// Set one preingestion state on every explored address for a physical BMC.
 ///
 /// A BMC can have IPv4 and IPv6 endpoint rows. Rack firmware workflow state is
 /// device-scoped, so callers update all known aliases together.
+///
+/// Each endpoint whose stored state differs from `state` also gets a new state
+/// version, whose timestamp records when it entered `state`. Saving the state
+/// an endpoint already has changes nothing. The caller must use a transaction
+/// so that concurrent saves cannot reuse a version.
 pub async fn set_preingestion_for_addresses(
     addresses: &[IpAddr],
     state: PreingestionState,
@@ -935,14 +933,32 @@ pub async fn set_preingestion_for_addresses(
         return Ok(());
     }
 
-    let query = "UPDATE explored_endpoints SET preingestion_state = $1 WHERE address = ANY($2)";
-
-    sqlx::query(query)
-        .bind(sqlx::types::Json(&state))
+    // Compare in SQL so that a stored state this binary cannot decode can still
+    // be replaced. Lock in address order, as `delete_many` does.
+    let query = "SELECT address, preingestion_state_version FROM explored_endpoints
+        WHERE address = ANY($1) AND preingestion_state IS DISTINCT FROM $2
+        ORDER BY address FOR UPDATE";
+    let changed: Vec<(IpAddr, Option<ConfigVersion>)> = sqlx::query_as(query)
         .bind(addresses)
-        .execute(txn)
+        .bind(sqlx::types::Json(&state))
+        .fetch_all(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
+
+    let query = "UPDATE explored_endpoints
+        SET preingestion_state = $1, preingestion_state_version = $2
+        WHERE address = $3";
+    for (address, version) in changed {
+        // Endpoints explored before versions were recorded have none yet.
+        let new_version = version.map_or_else(ConfigVersion::initial, |v| v.increment());
+        sqlx::query(query)
+            .bind(sqlx::types::Json(&state))
+            .bind(new_version)
+            .bind(address)
+            .execute(&mut *txn)
+            .await
+            .map_err(|e| DatabaseError::query(query, e))?;
+    }
 
     Ok(())
 }
@@ -1190,20 +1206,20 @@ pub async fn reset_failed_preingestion(
     address: IpAddr,
     txn: &mut PgConnection,
 ) -> Result<ConditionalWrite<(), PreingestionResetNotApplicable>, DatabaseError> {
-    let query = "
-UPDATE explored_endpoints
-SET preingestion_state = '{\"state\":\"initial\"}'
-WHERE address = $1 AND preingestion_state->>'state' = 'failed'";
-    let result = sqlx::query(query)
+    let query = "SELECT address FROM explored_endpoints
+        WHERE address = $1 AND preingestion_state->>'state' = 'failed'
+        FOR UPDATE";
+    let failed: Option<IpAddr> = sqlx::query_scalar(query)
         .bind(address)
-        .execute(txn)
+        .fetch_optional(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
-    Ok(if result.rows_affected() > 0 {
-        ConditionalWrite::Applied(())
-    } else {
-        ConditionalWrite::NotApplied(PreingestionResetNotApplicable)
-    })
+    if failed.is_none() {
+        return Ok(ConditionalWrite::NotApplied(PreingestionResetNotApplicable));
+    }
+
+    set_preingestion(address, PreingestionState::Initial, txn).await?;
+    Ok(ConditionalWrite::Applied(()))
 }
 
 pub async fn insert(
@@ -1213,12 +1229,13 @@ pub async fn insert(
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
     let query = "
-        INSERT INTO explored_endpoints (address, exploration_report, version, exploration_requested, preingestion_state, pause_ingestion_and_poweron, hardware_class, attester_digest)
-        VALUES ($1, $2::json, $3, false, '{\"state\":\"initial\"}', $4, $5, $6)
+        INSERT INTO explored_endpoints (address, exploration_report, version, exploration_requested, preingestion_state, preingestion_state_version, pause_ingestion_and_poweron, hardware_class, attester_digest)
+        VALUES ($1, $2::json, $3, false, '{\"state\":\"initial\"}', $4, $5, $6, $7)
         ON CONFLICT DO NOTHING";
     sqlx::query(query)
         .bind(address)
         .bind(sqlx::types::Json(&exploration_report))
+        .bind(ConfigVersion::initial())
         .bind(ConfigVersion::initial())
         .bind(pause_ingestion_and_poweron)
         .bind(exploration_report.hardware_class.as_deref())
@@ -1833,6 +1850,7 @@ mod tests {
             state: Option<PreingestionState>,
             expected: ConditionalWrite<(), PreingestionResetNotApplicable>,
             expected_state: Option<PreingestionState>,
+            expected_version_nr: Option<u64>,
         }
 
         let cases = [
@@ -1843,18 +1861,21 @@ mod tests {
                 }),
                 expected: ConditionalWrite::Applied(()),
                 expected_state: Some(PreingestionState::Initial),
+                expected_version_nr: Some(1),
             },
             Case {
                 scenario: "firmware installation stays in progress",
                 state: Some(installing_state()),
                 expected: ConditionalWrite::NotApplied(PreingestionResetNotApplicable),
                 expected_state: Some(installing_state()),
+                expected_version_nr: None,
             },
             Case {
                 scenario: "missing endpoint is not created",
                 state: None,
                 expected: ConditionalWrite::NotApplied(PreingestionResetNotApplicable),
                 expected_state: None,
+                expected_version_nr: None,
             },
         ];
 
@@ -1878,8 +1899,146 @@ mod tests {
                 "{}",
                 case.scenario,
             );
+            assert_eq!(
+                read_state_version(&mut txn, address)
+                    .await
+                    .map(|version| version.version_nr()),
+                case.expected_version_nr,
+                "{}",
+                case.scenario,
+            );
             txn.rollback().await.unwrap();
         }
+    }
+
+    async fn read_state_version(txn: &mut PgConnection, address: IpAddr) -> Option<ConfigVersion> {
+        sqlx::query_scalar::<_, Option<ConfigVersion>>(
+            "SELECT preingestion_state_version FROM explored_endpoints WHERE address = $1",
+        )
+        .bind(address)
+        .fetch_optional(txn)
+        .await
+        .expect("read preingestion_state_version")
+        .flatten()
+    }
+
+    fn set_ntp_servers(attempts: u32) -> PreingestionState {
+        PreingestionState::SetNtpServers {
+            set_at: None,
+            attempts,
+        }
+    }
+
+    /// Both addresses of one BMC are saved together, but each endpoint keeps
+    /// its own version.
+    #[crate::sqlx_test]
+    async fn state_version_advances_only_when_the_state_changes(pool: sqlx::PgPool) {
+        let mut txn = pool.txn_begin().await.unwrap();
+        let explored: IpAddr = "10.0.6.1".parse().unwrap();
+        insert(explored, &Default::default(), false, &mut txn)
+            .await
+            .unwrap();
+        // A row written before versions were recorded.
+        let unversioned: IpAddr = "10.0.6.2".parse().unwrap();
+        seed_endpoint(&mut txn, "10.0.6.2", PreingestionState::Initial).await;
+
+        for (scenario, state, explored_nr, unversioned_nr) in [
+            (
+                "state from the insert",
+                PreingestionState::Initial,
+                Some(1),
+                None,
+            ),
+            ("new state", set_ntp_servers(0), Some(2), Some(1)),
+            ("same state again", set_ntp_servers(0), Some(2), Some(1)),
+            ("new retry count", set_ntp_servers(1), Some(3), Some(2)),
+        ] {
+            let addresses = [unversioned, explored];
+            let mut before = Vec::new();
+            for address in addresses {
+                before.push(read_state_version(&mut txn, address).await);
+            }
+            let saved_at = Utc::now();
+            set_preingestion_for_addresses(&addresses, state.clone(), &mut txn)
+                .await
+                .unwrap();
+
+            for ((address, before), expected_nr) in addresses
+                .into_iter()
+                .zip(before)
+                .zip([unversioned_nr, explored_nr])
+            {
+                let endpoint = find_all_by_ip(address, &mut txn).await.unwrap().remove(0);
+                assert_eq!(endpoint.preingestion_state, state, "{scenario}: {address}");
+                let after = read_state_version(&mut txn, address).await;
+                assert_eq!(
+                    after.map(|version| version.version_nr()),
+                    expected_nr,
+                    "{scenario}: {address}"
+                );
+                assert!(
+                    after == before || after.is_some_and(|v| v.timestamp() >= saved_at),
+                    "{scenario}: {address} records when it entered the state"
+                );
+            }
+        }
+    }
+
+    #[crate::sqlx_test]
+    async fn concurrent_saves_do_not_reuse_a_state_version(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (address, second_state, expected_nr) in [
+            ("10.0.7.1", PreingestionState::Complete, 3),
+            // The first save already entered this state.
+            ("10.0.7.2", set_ntp_servers(0), 2),
+        ] {
+            let address: IpAddr = address.parse()?;
+            let mut first = pool.txn_begin().await?;
+            insert(address, &Default::default(), false, &mut first).await?;
+            first.commit().await?;
+
+            let mut first = pool.txn_begin().await?;
+            let first_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(first.as_mut())
+                .await?;
+            set_preingestion(address, set_ntp_servers(0), &mut first).await?;
+
+            let mut observer = pool.acquire().await?;
+            let second_save = async {
+                let mut second = pool.txn_begin().await?;
+                set_preingestion(address, second_state.clone(), &mut second).await?;
+                second.commit().await?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let finish_first = async {
+                crate::test_support::postgres::wait_for_blocked_query(
+                    &mut *observer,
+                    first_pid,
+                    "explored_endpoints",
+                )
+                .await;
+                first.commit().await?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let (second, first) = tokio::time::timeout(std::time::Duration::from_secs(40), async {
+                tokio::join!(second_save, finish_first)
+            })
+            .await?;
+            second?;
+            first?;
+
+            let endpoint = find_by_ips(&pool, vec![address]).await?.remove(0);
+            assert_eq!(endpoint.preingestion_state, second_state);
+            assert_eq!(
+                read_state_version(&mut observer, address)
+                    .await
+                    .map(|version| version.version_nr()),
+                Some(expected_nr),
+                "{address}"
+            );
+        }
+        Ok(())
     }
 
     #[crate::sqlx_test]
