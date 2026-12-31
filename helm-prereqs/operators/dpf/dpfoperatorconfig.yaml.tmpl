@@ -2,7 +2,7 @@
 # operators/dpf/dpfoperatorconfig.yaml.tmpl — DPFOperatorConfig for NICo
 #
 # Rendered by setup.sh with:
-#   envsubst '${NICO_DPF_K8S_API_VIP} ${NICO_DPF_K8S_API_PORT} ${NICO_DPF_COREDNS_UPSTREAM}'
+#   envsubst '${NICO_DPF_K8S_API_VIP} ${NICO_DPF_K8S_API_PORT} ${NICO_DPF_BFB_REGISTRY_LB} ${NICO_DPF_COREDNS_UPSTREAM}'
 # Only the whitelisted variables are substituted.
 #
 # NICo-specific choices (docs/manuals/dpf.md §3.2):
@@ -27,8 +27,23 @@ spec:
     installInterface:
       installViaRedfish:
         skipDPUNodeDiscovery: true
+    # Explicit BFB-registry address. Without it, the provisioning controller
+    # derives the registry URL from spec.overrides.kubernetesAPIServerVIP and
+    # rejects a DNS name there ("must be a non-empty IP" — startup crash).
+    # Setting loadBalancerAddress decouples the two: the VIP stays the DNS name
+    # the zero-trust dpu-agent TLS bootstrap needs, and the registry keeps a
+    # concrete BMC-reachable address. The port matters: without it the BMC is
+    # sent to port 443 of the node, which on OpenShift is the ingress router —
+    # neither the registry nor a certificate the BMC trusts. setup.sh pins the
+    # HTTPS NodePort via the bfb-registry-nodeport ConfigMap so the derived
+    # default carries it.
+    registry:
+      loadBalancerAddress: "${NICO_DPF_BFB_REGISTRY_LB}"
   overrides:
-    # Host-cluster API server VIP/port that DPUs must be able to reach.
+    # Host-cluster API server VIP/port that DPUs must be able to reach. On
+    # OpenShift the VIP must be the DNS name (api.<cluster>.<domain>): it is
+    # baked into the dpu-agent bootstrap kubeconfig, and kube-apiserver serving
+    # certs carry no IP SAN for the VIP.
     kubernetesAPIServerVIP: "${NICO_DPF_K8S_API_VIP}"
     # Must render as an integer — do not quote.
     kubernetesAPIServerPort: ${NICO_DPF_K8S_API_PORT}
