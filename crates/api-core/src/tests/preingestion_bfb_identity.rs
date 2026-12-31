@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use carbide_preingestion_manager::PreingestionManager;
+use carbide_redfish::libredfish::test_support::RedfishSimAction;
 use carbide_secrets::SecretsError;
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialReader, Credentials,
@@ -31,7 +32,8 @@ use mac_address::MacAddress;
 use model::address_selection_strategy::AddressSelectionStrategy;
 use model::machine_interface::InterfaceType;
 use model::site_explorer::{
-    BlueFieldOperatingMode, EndpointExplorationReport, EndpointType, PreingestionState,
+    BlueFieldOperatingMode, EndpointExplorationError, EndpointExplorationReport, EndpointType,
+    PreingestionState,
 };
 use model::test_support::DpuConfig;
 use rpc::forge::forge_server::Forge;
@@ -360,6 +362,99 @@ async fn bfb_recovery_rechecks_identity_before_external_actions(pool: sqlx::PgPo
             "{boundary}"
         );
     }
+}
+
+/// A DPU exploration failure recorded after the host ForceOff must not strand
+/// the post-install power cycle: the pending host PowerOn still runs, the DPU
+/// return completes the recovery, and the remediation hold is released.
+#[crate::sqlx_test]
+async fn bfb_powercycle_survives_dpu_exploration_failure(pool: sqlx::PgPool) {
+    use model::site_explorer::BfbPlatformPowercyclePhase;
+
+    let env = create_test_env(pool).await;
+    let dpu_ip = seed_pair(&env).await;
+    let mac: MacAddress = DPU_MAC.parse().unwrap();
+
+    // PowerOn connects to the host BMC, which needs a machine interface at its IP.
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    let segments = db::network_segment::admin(&mut txn).await.unwrap();
+    let host_interface = db::machine_interface::create_with_type(
+        &mut txn,
+        &segments,
+        &"02:00:00:00:84:78".parse().unwrap(),
+        false,
+        AddressSelectionStrategy::NextAvailableIp,
+        InterfaceType::Bmc,
+        None,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE machine_interface_addresses SET address = $1 WHERE interface_id = $2")
+        .bind(HOST_BMC_IP)
+        .bind(host_interface.id)
+        .execute(&mut *txn)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    env.api
+        .copy_bfb_to_dpu_rshim(request(dpu_ip, None, false))
+        .await
+        .unwrap();
+
+    // ForceOff succeeded and PowerOn is persisted; then Site Explorer fails.
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    db::explored_endpoints::set_preingestion_bfb_platform_powercycle(
+        dpu_ip,
+        HOST_BMC_IP,
+        BfbPlatformPowercyclePhase::PowerOn,
+        true,
+        Some(mac),
+        &mut txn,
+    )
+    .await
+    .unwrap();
+    let version = fetch(&env, dpu_ip).await.report_version;
+    assert_eq!(
+        db::explored_endpoints::try_update_last_exploration_error(
+            dpu_ip,
+            version,
+            &EndpointExplorationError::ConnectionRefused {
+                details: "connection refused".to_string(),
+            },
+            Duration::from_secs(1),
+            &mut txn,
+        )
+        .await
+        .unwrap(),
+        db::ConditionalWrite::Applied(())
+    );
+    txn.commit().await.unwrap();
+    let errored = fetch(&env, dpu_ip).await;
+    assert!(errored.waiting_for_explorer_refresh);
+    assert!(errored.report.last_exploration_error.is_some());
+
+    let before = env.redfish_sim.timepoint();
+    manager(&env, None).run_single_iteration().await.unwrap();
+    assert!(
+        env.redfish_sim
+            .actions_since(&before)
+            .all_hosts()
+            .contains(&RedfishSimAction::Power(libredfish::SystemPowerControl::On))
+    );
+    assert!(matches!(
+        fetch(&env, dpu_ip).await.preingestion_state,
+        PreingestionState::BfbPlatformPowercycle {
+            phase: BfbPlatformPowercyclePhase::WaitingForDpuBmc,
+            ..
+        }
+    ));
+
+    manager(&env, None).run_single_iteration().await.unwrap();
+    let done = fetch(&env, dpu_ip).await;
+    assert_eq!(done.preingestion_state, PreingestionState::Complete);
+    assert!(done.waiting_for_explorer_refresh);
+    assert!(!fetch(&env, HOST_BMC_IP).await.pause_remediation);
 }
 
 struct CredentialRecorder(tokio::sync::mpsc::UnboundedSender<CredentialKey>);
