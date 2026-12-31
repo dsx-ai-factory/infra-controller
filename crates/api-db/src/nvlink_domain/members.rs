@@ -5,7 +5,7 @@
 
 //! Shared position lookup for Domain ingestion and maintenance.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use carbide_uuid::machine::{HostMachineId, MachineId};
 use carbide_uuid::nvlink::NvLinkDomainId;
@@ -160,6 +160,53 @@ fn insert(
         .entry((rack_id, i64::from(slot_number)))
         .and_modify(|occupant| *occupant = Occupant::Ambiguous)
         .or_insert(Occupant::Tray(tray));
+}
+
+/// Identify discovered compute members for failure cleanup without decoding
+/// device states. Skip missing or ambiguous positions, including during termination.
+pub async fn compute_ids_by_rack<DB: AsDbReader>(
+    db: &mut DB,
+    domain: &NvLinkDomain,
+) -> DatabaseResult<BTreeMap<RackId, Vec<HostMachineId>>> {
+    let mut targets = BTreeMap::<RackId, Vec<HostMachineId>>::new();
+    let Some(group) =
+        crate::expected_rack_group::find_by_rack_group_id(db.as_db_reader(), &domain.rack_group_id)
+            .await?
+    else {
+        return Ok(targets);
+    };
+    let Ok(members) = member_racks(domain, &group) else {
+        return Ok(targets);
+    };
+    let (racks, slots) = positions(&tray_positions(&members), NvLinkDomainMemberType::Compute);
+    if racks.is_empty() {
+        return Ok(targets);
+    }
+    let query = "SELECT id, rack_id, slot_number FROM machines
+        WHERE (rack_id, slot_number) IN (SELECT * FROM unnest($1::text[], $2::bigint[]))";
+    let rows: Vec<(MachineId, RackId, i32)> = sqlx::query_as(query)
+        .bind(racks)
+        .bind(slots)
+        .fetch_all(db.as_db_reader())
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    let mut hosts = BTreeMap::new();
+    for (id, rack, slot) in rows {
+        if id.machine_type().is_host() {
+            let host = HostMachineId::try_from(id)
+                .map_err(|e| DatabaseError::new(query, sqlx::Error::Decode(e.into())))?;
+            hosts
+                .entry((rack, slot))
+                .and_modify(|value| *value = None)
+                .or_insert(Some(host));
+        }
+    }
+    for ((rack, _), host) in hosts {
+        if let Some(id) = host {
+            targets.entry(rack).or_default().push(id);
+        }
+    }
+    Ok(targets)
 }
 
 async fn load_inventory<DB: AsDbReader>(

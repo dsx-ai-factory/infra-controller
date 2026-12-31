@@ -5984,6 +5984,8 @@ fn compute_rack_firmware_status(
     let boundary = job
         .and_then(|job| job.started_at)
         .or_else(|| scope.and_then(|scope| scope.requested_at));
+    // Prefer managed work on ties. PostgreSQL transaction time and API/controller
+    // clocks can differ, so this orders records, not concurrent RMS submissions.
     if let Some(boundary) = boundary
         && direct_created > boundary
     {
