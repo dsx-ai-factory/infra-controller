@@ -16309,7 +16309,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '412':
-          description: The NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
+          description: The NVLink Domain is being deleted, a declared member is not yet discovered by Core or ingested into Flow, or an active task conflict prevents the request from being accepted.
           content:
             application/json:
               schema:
@@ -16959,6 +16959,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '412':
+          description: Precondition failed, including active task conflicts that prevent every selected rack from accepting the request.
+          $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
       tags:
@@ -17089,6 +17092,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '412':
+          description: Precondition failed, including active task conflicts that prevent every selected rack from accepting the request.
+          $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
       tags:
@@ -17144,6 +17150,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '412':
+          description: Precondition failed, including active task conflicts that prevent every selected rack from accepting the request.
+          $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
       tags:
@@ -17280,6 +17289,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '412':
+          description: Precondition failed, including active task conflicts that prevent every selected rack from accepting the request.
+          $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
       tags:
@@ -17339,6 +17351,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '412':
+          description: Precondition failed, including active task conflicts that prevent every selected rack from accepting the request.
+          $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
       tags:
@@ -17394,6 +17409,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '412':
+          description: Precondition failed, including active task conflicts that prevent every selected rack from accepting the request.
+          $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
       tags:
@@ -19026,7 +19044,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '412':
-          description: The NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
+          description: The NVLink Domain is being deleted, a declared member is not yet discovered by Core or ingested into Flow, or an active task conflict prevents the request from being accepted.
           content:
             application/json:
               schema:
@@ -19084,7 +19102,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '412':
-          description: The NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
+          description: The NVLink Domain is being deleted, a declared member is not yet discovered by Core or ingested into Flow, or an active task conflict prevents the request from being accepted.
           content:
             application/json:
               schema:
@@ -19150,7 +19168,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFoundError'
         '412':
-          description: The NVLink Domain is being deleted, or a declared member is not yet discovered by Core or ingested into Flow.
+          description: The NVLink Domain is being deleted, a declared member is not yet discovered by Core or ingested into Flow, or an active task conflict prevents the request from being accepted.
           content:
             application/json:
               schema:
@@ -19782,6 +19800,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '412':
+          description: Precondition failed, including active task conflicts that prevent every selected rack from accepting the request.
+          $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
       tags:
@@ -19909,7 +19930,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '412':
-          description: The identifier matches more than one component.
+          description: The identifier matches more than one component, or task preconditions prevent every selected rack from accepting the request, including active task conflicts.
           $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
@@ -19972,6 +19993,9 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '412':
+          description: Precondition failed, including active task conflicts that prevent every selected rack from accepting the request.
+          $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
       tags:
@@ -20098,7 +20122,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenError'
         '412':
-          description: The identifier matches more than one component.
+          description: The identifier matches more than one component, or task preconditions prevent every selected rack from accepting the request, including active task conflicts.
           $ref: '#/components/responses/GenericHttpError'
         '504':
           $ref: '#/components/responses/GatewayTimeoutError'
