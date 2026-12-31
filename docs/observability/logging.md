@@ -46,7 +46,7 @@ nico-ssh-console is an exception - in addition to stdout, it writes **machine co
 
 | Component | Binary | Log format | Notes |
 |-----------|--------|------------|-------|
-| **nico-api** | `carbide-api` | logfmt | Primary control plane. Supports runtime level changes. |
+| **nico-api** | `carbide-api` | logfmt (default) or JSON Lines | Primary control plane. Supports runtime level changes. |
 | **nico-dns** | `carbide-dns` | logfmt | DNS resolution service. |
 | **nico-dhcp** | Kea + `libdhcp.so` | Kea format | See [Kea DHCP format](#25-kea-dhcp-format-nico-dhcp). |
 | **nico-pxe** | `carbide` | plain text | iPXE boot service. Hand-rolled `println!`, no log levels. |
@@ -60,7 +60,7 @@ nico-ssh-console is an exception - in addition to stdout, it writes **machine co
 `nico-dpu-otel-agent` currently ignores `RUST_LOG` due to a source bug (`fmt().init()` instead of `fmt::init()`). It logs at INFO level only until this is fixed. See [#3151](https://github.com/dsx-ai-factory/infra-controller/issues/3151).
 </Note>
 
-### 2.1 logfmt format
+### 2.1 logfmt and JSON Lines
 
 Most NICo components use [logfmt](https://brandur.org/logfmt) - a line-oriented format of
 space-separated `key=value` pairs, easy for both humans and machines to parse.
@@ -88,13 +88,36 @@ Common fields:
 | `location` | Source file and line number (`file.rs:line`). |
 | `timing_*` | Span timing fields: `timing_elapsed_us`, `timing_busy_ns`, `timing_idle_ns`. |
 
-The logfmt layer is implemented in the `logfmt` crate (`crates/logfmt`). It emits span lifecycle
-events (open/close) as `level=SPAN` lines with timing data - useful for identifying slow operations
-without enabling full distributed tracing.
+The shared `logging-layer` crate tracks span timing and correlation fields. The `logfmt` and
+`logjson` crates encode events and completed spans.
+
+#### JSON Lines for nico-api
+
+To emit one JSON object per line, add this top-level setting before the first table in
+the configuration file for `carbide-api run` and restart the API.
+
+```toml
+log_format = "json"
+```
+
+The environment variable `CARBIDE_API_LOG_FORMAT=json` overrides the file setting.
+The accepted values are `logfmt` (default) and `json`. Other values prevent startup.
+The setting affects structured logs on stdout only. The admin UI log viewer, log levels
+and other services keep their own settings.
+
+Configure the collector to parse JSON for this stream. Event messages use `msg`.
+Numbers and booleans retain their types, and dots in field names remain literal.
+Completed spans carry `"level":"SPAN"`, with the span name in both `span_name` and `msg`.
+
+For example, the startup event that reports the configured log level looks like this.
+
+```json
+{"level":"INFO","location":"crates/api/src/logging.rs:173","component":"nico-api","msg":"current log level","configured_log_level":"info"}
+```
 
 #### The `component` field
 
-On logfmt lines, NICo sets the `component` field to identify the emitting service or subsystem:
+The `component` field identifies the emitting service or subsystem in both formats.
 
 ```text
 nico-api                       — API handlers, DB, startup: anything not in a subsystem below
@@ -678,7 +701,8 @@ processors:
         value: k8s.namespace.name, k8s.pod.name, k8s.container.name
 ```
 
-Query example:
+For the default nico-api format, use the logfmt parser. If you enable JSON Lines,
+replace `| logfmt` with `| json`.
 
 ```text
 {k8s_container_name="nico-api"} | logfmt | level="ERROR"
@@ -701,7 +725,7 @@ Use the Datadog exporter or OTLP endpoint. Datadog automatically parses common l
 |---------|-------|-----|
 | No logs from a component | Container not running, or stdout not captured | `kubectl logs <pod>` to verify. Check container status. |
 | Logs not reaching backend | Collector not running, or exporter misconfigured | Check collector logs: `kubectl logs -l app=opentelemetry-collector`. Verify exporter endpoint. |
-| Missing fields in backend | logfmt not parsed | Add a transform processor to parse logfmt, or use `\| logfmt` operator in Loki queries. |
+| Missing fields in backend | Parser does not match the log format | Parse logfmt or JSON according to the service configuration. In Loki, use `\| logfmt` or `\| json`. |
 | Too many DEBUG logs | `RUST_LOG` set too verbose, or runtime filter left on | Check `RUST_LOG` env var. For nico-api, runtime filter auto-expires; wait or set a less verbose filter. |
 | Log level change didn't take effect | Changed wrong component, or typo in filter | Runtime changes only work for nico-api. Verify filter syntax matches `EnvFilter` rules. |
 | Logs are truncated | Log line too long for collector buffer | Increase `max_log_size` in filelog receiver config. |

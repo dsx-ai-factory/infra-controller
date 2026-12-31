@@ -23,7 +23,7 @@ use carbide_api_core::LogStream;
 use carbide_api_core::bootstrap::{
     ActiveLevel, LogStreamLayer, Logging, ReloadableFilter, dep_log_filter,
 };
-use carbide_api_core::cfg::file::TracingConfig;
+use carbide_api_core::cfg::file::{LogFormat, TracingConfig};
 use eyre::WrapErr;
 use opentelemetry::trace::{Link, SpanKind, TraceContextExt, TracerProvider};
 use opentelemetry::{Context, KeyValue, TraceId, Value, global};
@@ -51,7 +51,8 @@ fn admin_ui_log_stream_layer(
 
 pub(super) fn setup_logging(
     debug: u8,
-    extra_logfmt_event_fields: Vec<String>,
+    log_format: LogFormat,
+    extra_event_fields: Vec<String>,
     override_logging_subscriber: Option<impl SubscriberInitExt>,
     log_history_max_bytes: usize,
     enable_admin_ui: bool,
@@ -62,8 +63,6 @@ pub(super) fn setup_logging(
     // OpenTelemetry's default propagator is a no-op.
     global::set_text_map_propagator(TraceContextPropagator::new());
 
-    // This configures emission of logs in LogFmt syntax
-    // and emission of metrics
     let log_level = match debug {
         0 => LevelFilter::INFO,
         1 => {
@@ -83,20 +82,23 @@ pub(super) fn setup_logging(
         .from_env()?;
     let initial_log_filter = dep_log_filter(initial_log_filter);
 
-    let (logfmt_stdout_filter, logfmt_stdout_reload_handle) =
-        reload::Layer::new(initial_log_filter.clone());
+    let (stdout_filter, stdout_reload_handle) = reload::Layer::new(initial_log_filter.clone());
     let mut event_fields = vec![
         logfmt::EventField::with_default("component", "nico-api"),
         logfmt::EventField::new("trace_id"),
     ];
-    event_fields.extend(
-        extra_logfmt_event_fields
-            .into_iter()
-            .map(logfmt::EventField::new),
-    );
-    let logfmt_stdout_formatter = logfmt::layer()
-        .with_trace_context(trace_propagation::LogTraceContext::default())
-        .with_event_fields(event_fields);
+    event_fields.extend(extra_event_fields.into_iter().map(logfmt::EventField::new));
+    let context = trace_propagation::LogTraceContext::default();
+    let stdout_layer = match log_format {
+        LogFormat::Logfmt => logfmt::layer()
+            .with_trace_context(context)
+            .with_event_fields(event_fields)
+            .boxed(),
+        LogFormat::Json => logjson::layer()
+            .with_trace_context(context)
+            .with_event_fields(event_fields)
+            .boxed(),
+    };
     let spancount_layer = spancounter::layer();
     let spancount_reader = spancount_layer.reader();
     let log_events = carbide_instrument::LogEventsMetric::new("nico-api");
@@ -153,7 +155,7 @@ pub(super) fn setup_logging(
         tracing_subscriber::registry()
             .with(log_events.layer().with_filter(initial_log_filter.clone()))
             .with(spancount_layer.with_filter(log_level))
-            .with(logfmt_stdout_formatter.with_filter(logfmt_stdout_filter))
+            .with(stdout_layer.with_filter(stdout_filter))
             .with(log_stream_layer)
             // Logging consumers must run before OTel removes span context on close.
             .with(maybe_otel_tracing_layer)
@@ -175,7 +177,7 @@ pub(super) fn setup_logging(
         Ok(Logging {
             filter: ActiveLevel::new(
                 initial_log_filter,
-                Some(Box::new(ReloadableFilter::new(logfmt_stdout_reload_handle))),
+                Some(Box::new(ReloadableFilter::new(stdout_reload_handle))),
             )
             .into(),
             tracing_enabled,

@@ -36,6 +36,7 @@ carbide-instrument = { path = "../instrument" }
 clap = { features = ["derive", "env"], workspace = true }
 lazy_static = { workspace = true }
 logfmt = { path = "../logfmt" }
+logjson = { path = "../logjson" }
 tracing = { workspace = true }
 tracing-subscriber = { features = ["env-filter"], workspace = true }
 uuid = { features = ["v4", "v5"], workspace = true }

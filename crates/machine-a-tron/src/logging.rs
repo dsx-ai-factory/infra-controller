@@ -21,11 +21,9 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 use machine_a_tron::LogFormat;
-use tracing::Subscriber;
 use tracing_subscriber::filter::{EnvFilter, LevelFilter};
 use tracing_subscriber::prelude::*;
-use tracing_subscriber::registry::LookupSpan;
-use tracing_subscriber::{fmt, registry};
+use tracing_subscriber::{Layer, Registry, fmt, registry};
 
 #[derive(Clone)]
 enum LogWriter {
@@ -69,36 +67,32 @@ pub(super) fn init_logging(
     filename: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
     let writer = LogWriter::new(filename)?;
-    let env_filter = env_filter();
-
-    match format {
-        LogFormat::Compact => registry()
-            .with(
-                fmt::Layer::default()
-                    .compact()
-                    .with_writer(move || writer.clone()),
-            )
-            .with(env_filter)
-            .try_init()?,
-        LogFormat::Logfmt => registry()
-            .with(logfmt_layer(writer))
-            .with(env_filter)
-            .try_init()?,
-    }
-
+    registry()
+        .with(log_layer(format, writer))
+        .with(env_filter())
+        .try_init()?;
     Ok(())
 }
 
-fn logfmt_layer<S>(writer: LogWriter) -> logfmt::LogFmtLayer<S>
-where
-    S: Subscriber + for<'span> LookupSpan<'span>,
-{
-    logfmt::layer()
-        .with_event_fields([logfmt::EventField::with_default(
-            "component",
-            "nico-machine-a-tron",
-        )])
-        .with_writer(Arc::new(move || Box::new(writer.clone())))
+fn log_layer(format: LogFormat, writer: LogWriter) -> impl Layer<Registry> {
+    let fields = [logfmt::EventField::with_default(
+        "component",
+        "nico-machine-a-tron",
+    )];
+    match format {
+        LogFormat::Compact => fmt::layer()
+            .compact()
+            .with_writer(move || writer.clone())
+            .boxed(),
+        LogFormat::Logfmt => logfmt::layer()
+            .with_event_fields(fields)
+            .with_writer(Arc::new(move || Box::new(writer.clone())))
+            .boxed(),
+        LogFormat::Json => logjson::layer()
+            .with_event_fields(fields)
+            .with_writer(Arc::new(move || Box::new(writer.clone())))
+            .boxed(),
+    }
 }
 
 fn env_filter() -> EnvFilter {
@@ -121,19 +115,33 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn logfmt_output_contains_structured_fields() {
+    fn capture_event(format: LogFormat) -> String {
         let output = NamedTempFile::new().unwrap();
         let writer = LogWriter::new(Some(output.path().to_str().unwrap())).unwrap();
-        let subscriber = registry().with(logfmt_layer(writer));
+        let subscriber = registry().with(log_layer(format, writer));
 
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(answer = 42, "hello from machine-a-tron");
         });
 
-        let output = fs::read_to_string(output.path()).unwrap();
+        fs::read_to_string(output.path()).unwrap()
+    }
+
+    #[test]
+    fn logfmt_output_contains_structured_fields() {
+        let output = capture_event(LogFormat::Logfmt);
         assert!(output.starts_with(
             "level=INFO component=nico-machine-a-tron msg=\"hello from machine-a-tron\" answer=42"
         ));
+    }
+
+    #[test]
+    fn json_output_contains_structured_fields() {
+        let output = capture_event(LogFormat::Json);
+        let event: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(event["level"], "INFO");
+        assert_eq!(event["component"], "nico-machine-a-tron");
+        assert_eq!(event["msg"], "hello from machine-a-tron");
+        assert_eq!(event["answer"], 42);
     }
 }
