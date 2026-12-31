@@ -101,6 +101,8 @@ This file contains the plaintext KEK. Anyone holding it together with a database
 
 ### Back up the databases
 
+Sites using a separate Postgres resource pool database must account for its inventory and reservations in their backup plan. The namespace dumps below cover only the listed instances.
+
 Take the backup **before** the upgrade. Once the new version's migrations run, the prior image tags alone are no longer a working rollback. Dump every PostgreSQL instance in the `postgres` namespace. There are **two** on a Site that still runs the deprecated standalone `postgres` StatefulSet:
 
 ```bash
@@ -1083,6 +1085,8 @@ and the `.nico` service endpoint reference moved to
 
 <Warning>
 Downgrades are **not a supported version move**. The [release policy](../../RELEASE.md#upgrade-and-downgrade-support) tests forward upgrades only, and the supported recovery for a bad release is a forward-fix in the next patch. Treat the following procedure as disaster recovery for a failed upgrade, not as a routine operation.
+
+For sites using Postgres resource pools, restoring Core independently of the provider database can expose stale allocations. Cross-version rollback and independent restore are unsupported. See [Postgres pool recovery](../configuration/postgres-resource-pools.md#recover-an-interrupted-operation).
 </Warning>
 
 `setup.sh` does not have a built-in rollback mechanism. Rollback consists of:

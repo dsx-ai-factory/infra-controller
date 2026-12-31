@@ -27,7 +27,7 @@ Print help
 
 | Subcommand | Description |
 |---|---|
-| [`grow`](./resource-pool-grow.md) | Add capacity to one or more resource pools from a TOML file. See carbide-api admin_grow_resource_pool docs for example TOML. |
+| [`grow`](./resource-pool-grow.md) | Add values to Integrated pools or let a provider allocate from more of its inventory |
 | [`list`](./resource-pool-list.md) | List all resource pools with stats |
 
 ---

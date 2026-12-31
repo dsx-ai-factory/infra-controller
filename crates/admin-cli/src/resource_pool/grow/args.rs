@@ -25,11 +25,18 @@ use clap::{ArgGroup, Parser};
 #[command(after_long_help = "\
 EXAMPLES:
 
-Add capacity to resource pools from a TOML file:
+Grow the pools defined in grow-pools.toml:
     $ nico-admin-cli resource-pool grow --filename ./grow-pools.toml
 
 ")]
 pub(crate) struct Args {
+    /// TOML file with a top-level table for each pool, such as `[vpc-vni]`.
+    ///
+    /// For example, set `type = "integer"` and
+    /// `ranges = [{ start = "11000", end = "12000" }]` for VNIs 11000 through 11999.
+    /// For `ipv4`, `ipv6`, and `ipv6prefix`, use ranges or a `prefix` containing
+    /// a quoted CIDR of the matching family. An `ipv6prefix` table using
+    /// `prefix` also needs `delegate_prefix_len`, the length of each delegated prefix.
     #[clap(short, long)]
     filename: String,
 }
