@@ -3557,6 +3557,7 @@ impl<R: DpuDeviceRepository, L: ResourceLabeler> DpfSdk<R, L> {
 
         tracing::info!(device_name = %cr_name, "Registering DPU device");
 
+        let serial_number = info.serial_number.clone();
         let device = DPUDevice {
             metadata: ObjectMeta {
                 name: Some(cr_name.clone()),
@@ -3628,6 +3629,56 @@ impl<R: DpuDeviceRepository, L: ResourceLabeler> DpfSdk<R, L> {
                 }
                 tracing::debug!(device_name = %cr_name, "DPU device already exists (concurrent create)");
                 Ok(())
+            }
+            // The admission webhook rejects a duplicate `spec.serialNumber` across
+            // *any* DPUDevice name, not just `cr_name`. That only happens when some
+            // other DPUDevice already claims this serial under a different name
+            // (e.g. created outside NICo's own registration path), which the
+            // `is_already_exists`/`is_conflict` arm above cannot catch since the
+            // name it checks for is free. Surface which CR is colliding instead of
+            // the opaque webhook error, so this is diagnosable without a live DB/CR
+            // dump. Match on the duplicate *reason* too: other `spec.serialNumber`
+            // causes (e.g. FieldValueInvalid for an empty serial) are not
+            // collisions and must keep their original error.
+            Err(DpfError::KubeError(kube::Error::Api(ref err)))
+                if err.is_invalid()
+                    && err.details.as_ref().is_some_and(|details| {
+                        details.causes.iter().any(|cause| {
+                            cause.field == "spec.serialNumber"
+                                && cause.reason == "FieldValueDuplicate"
+                        })
+                    }) =>
+            {
+                // The lookup only enriches the diagnosis; if it fails (or
+                // misses the ten-second management deadline), keep the
+                // original admission rejection rather than replacing it with a
+                // lookup error that hides why registration failed.
+                let colliding_name = match bounded_management_request(
+                    "list DPUDevices",
+                    DpuDeviceRepository::list(&*self.repo, &self.namespace),
+                )
+                .await
+                {
+                    Ok(devices) => devices
+                        .into_iter()
+                        .find(|d| d.spec.serial_number == serial_number)
+                        .and_then(|d| d.metadata.name),
+                    Err(list_err) => {
+                        tracing::warn!(
+                            error = %list_err,
+                            device_name = %cr_name,
+                            "duplicate-serial diagnosis failed to list DPUDevices; \
+                             returning the admission webhook error"
+                        );
+                        return Err(DpfError::KubeError(kube::Error::Api(err.clone())));
+                    }
+                };
+                Err(DpfError::InvalidState(format!(
+                    "DPUDevice {cr_name} could not be created: serial number \
+                     {serial_number} is already claimed by DPUDevice {}; remove or \
+                     reconcile that resource before retrying",
+                    colliding_name.as_deref().unwrap_or("<not found via list>"),
+                )))
             }
             Err(e) => Err(e),
         }
@@ -10097,6 +10148,269 @@ mod tests {
         // alone. `.unwrap()` only said no error came back -- assert no second device was
         // created alongside it, which is the whole of what "left alone" means here.
         assert_eq!(mock.devices.read().unwrap().len(), 1);
+    }
+
+    #[derive(Clone, Default)]
+    struct DuplicateSerialDeviceMock {
+        dpu_devices: Arc<RwLock<Vec<DPUDevice>>>,
+        /// When set, `create` returns this (reason, field, message) admission
+        /// rejection instead of the duplicate-serial one.
+        create_override: Option<(&'static str, &'static str, &'static str)>,
+        /// When set, `list` fails (for the best-effort lookup path).
+        list_fails: bool,
+    }
+
+    #[async_trait]
+    impl crate::repository::DpuDeviceRepository for DuplicateSerialDeviceMock {
+        async fn get(&self, name: &str, _ns: &str) -> Result<Option<DPUDevice>, DpfError> {
+            Ok(self
+                .dpu_devices
+                .read()
+                .unwrap()
+                .iter()
+                .find(|device| device.metadata.name.as_deref() == Some(name))
+                .cloned())
+        }
+
+        async fn list(&self, _ns: &str) -> Result<Vec<DPUDevice>, DpfError> {
+            if self.list_fails {
+                Err(DpfError::KubeError(kube::Error::Api(Box::new(
+                    kube::core::Status {
+                        code: 500,
+                        message: "list unavailable in test".to_string(),
+                        ..Default::default()
+                    },
+                ))))
+            } else {
+                Ok(self.dpu_devices.read().unwrap().clone())
+            }
+        }
+
+        async fn create(&self, _device: &DPUDevice) -> Result<DPUDevice, DpfError> {
+            // Simulates the real admission webhook rejecting a duplicate
+            // `spec.serialNumber` claimed by some other, differently-named
+            // DPUDevice -- not the same-name 409 the `is_already_exists`/
+            // `is_conflict` branch already handles.
+            let (reason, field, message) = self.create_override.unwrap_or((
+                "FieldValueDuplicate",
+                "spec.serialNumber",
+                "Duplicate value: \"SN123456\"",
+            ));
+            Err(DpfError::KubeError(invalid_field_error(
+                reason, field, message,
+            )))
+        }
+
+        async fn patch(
+            &self,
+            _name: &str,
+            _ns: &str,
+            _patch: serde_json::Value,
+        ) -> Result<(), DpfError> {
+            Ok(())
+        }
+
+        async fn delete(&self, _name: &str, _ns: &str) -> Result<(), DpfError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl crate::repository::K8sConfigRepository for DuplicateSerialDeviceMock {
+        async fn create_configmap(
+            &self,
+            _name: &str,
+            _ns: &str,
+            _data: BTreeMap<String, String>,
+        ) -> Result<bool, DpfError> {
+            Ok(true)
+        }
+
+        async fn get_configmap(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<BTreeMap<String, String>>, DpfError> {
+            Ok(None)
+        }
+        async fn apply_configmap(
+            &self,
+            _: &str,
+            _: &str,
+            _: BTreeMap<String, String>,
+        ) -> Result<(), DpfError> {
+            Ok(())
+        }
+        async fn get_secret(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<BTreeMap<String, Vec<u8>>>, DpfError> {
+            Ok(None)
+        }
+        async fn create_secret_if_absent(
+            &self,
+            _name: &str,
+            _ns: &str,
+            _data: BTreeMap<String, Vec<u8>>,
+        ) -> Result<(), DpfError> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl crate::repository::DpfOperatorConfigRepository for DuplicateSerialDeviceMock {
+        async fn get_version(&self, _: &str, _: &str) -> Result<String, DpfError> {
+            Ok(crate::sdk::version::test_operator_version())
+        }
+
+        async fn get(
+            &self,
+            _name: &str,
+            _ns: &str,
+        ) -> Result<Option<crate::crds::dpfoperatorconfigs_generated::DPFOperatorConfig>, DpfError>
+        {
+            Ok(None)
+        }
+
+        async fn patch(&self, _: &str, _: &str, _: serde_json::Value) -> Result<(), DpfError> {
+            Ok(())
+        }
+    }
+
+    /// A 422 Invalid rejection from the DPUDevice admission webhook carrying a
+    /// `spec.serialNumber` cause, as the real webhook returns for a duplicate
+    /// serial under a different CR name.
+    fn invalid_field_error(reason: &str, field: &str, message: &str) -> kube::Error {
+        kube::Error::Api(Box::new(kube::core::Status {
+            code: 422,
+            message: "DPUDevice.api: admission webhook denied the request".to_string(),
+            reason: "Invalid".to_string(),
+            details: Some(kube::core::response::StatusDetails {
+                name: String::new(),
+                group: String::new(),
+                kind: String::new(),
+                uid: String::new(),
+                retry_after_seconds: 0,
+                causes: vec![kube::core::response::StatusCause {
+                    reason: reason.to_string(),
+                    message: message.to_string(),
+                    field: field.to_string(),
+                }],
+            }),
+            ..Default::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn test_register_dpu_device_reports_colliding_cr_on_duplicate_serial() {
+        let mock = DuplicateSerialDeviceMock::default();
+        let colliding = DPUDevice {
+            metadata: ObjectMeta {
+                name: Some("mt2501602kvr".to_string()),
+                namespace: Some(TEST_NAMESPACE.to_string()),
+                ..Default::default()
+            },
+            spec: DpuDeviceSpec {
+                bmc_ip: Some("10.0.0.10".to_string()),
+                bmc_port: Some(443),
+                number_of_p_fs: Some(1),
+                opn: None,
+                pf0_name: None,
+                psid: None,
+                serial_number: "SN123456".to_string(),
+                bmc_credential_secret_name: None,
+                cluster: None,
+                nic_device_count: None,
+                values: None,
+                bmc_factory_reset_policy: None,
+            },
+            status: None,
+        };
+        mock.dpu_devices.write().unwrap().push(colliding);
+
+        let sdk = DpfSdkBuilder::new(mock, TEST_NAMESPACE, String::new())
+            .build_without_resources()
+            .await
+            .unwrap();
+
+        // test_dpu_device_info() names a device ("dpu-001" / "SN123456") that does not
+        // collide by CR name with the pre-seeded "mt2501602kvr" -- only by serial number,
+        // which is exactly the gap the is_already_exists/is_conflict branch cannot catch.
+        let err = sdk
+            .register_dpu_device(test_dpu_device_info(), None)
+            .await
+            .unwrap_err();
+        let DpfError::InvalidState(message) = err else {
+            panic!("expected InvalidState naming the colliding CR, got: {err:?}");
+        };
+        assert!(
+            message.contains("mt2501602kvr"),
+            "error should name the colliding DPUDevice: {message}"
+        );
+    }
+
+    /// A `spec.serialNumber` cause that is *not* a duplicate (e.g. the
+    /// FieldValueInvalid the API server returns for an empty serial) must keep
+    /// its original admission error instead of the false-collision diagnosis.
+    #[tokio::test]
+    async fn test_register_dpu_device_keeps_original_error_for_non_duplicate_serial_cause() {
+        let mock = DuplicateSerialDeviceMock {
+            create_override: Some((
+                "FieldValueInvalid",
+                "spec.serialNumber",
+                "Invalid value: \"\": spec.serialNumber in body should be at least 1 chars long",
+            )),
+            ..Default::default()
+        };
+
+        let sdk = DpfSdkBuilder::new(mock, TEST_NAMESPACE, String::new())
+            .build_without_resources()
+            .await
+            .unwrap();
+
+        let err = sdk
+            .register_dpu_device(test_dpu_device_info(), None)
+            .await
+            .unwrap_err();
+        // The admission rejection itself surfaces -- no InvalidState
+        // "already claimed" message for a validation error.
+        assert!(
+            matches!(
+                err,
+                DpfError::KubeError(kube::Error::Api(ref status))
+                    if status.message.contains("admission webhook denied the request")
+            ),
+            "expected the original admission error, got: {err:?}"
+        );
+    }
+
+    /// If the diagnostic lookup fails after a duplicate-serial rejection, the
+    /// admission rejection itself is returned, not the lookup error.
+    #[tokio::test]
+    async fn test_register_dpu_device_returns_admission_error_when_diagnosis_lookup_fails() {
+        let mock = DuplicateSerialDeviceMock {
+            list_fails: true,
+            ..Default::default()
+        };
+
+        let sdk = DpfSdkBuilder::new(mock, TEST_NAMESPACE, String::new())
+            .build_without_resources()
+            .await
+            .unwrap();
+
+        let err = sdk
+            .register_dpu_device(test_dpu_device_info(), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DpfError::KubeError(kube::Error::Api(ref status))
+                    if status.message.contains("admission webhook denied the request")
+            ),
+            "expected the admission error to survive the failed lookup, got: {err:?}"
+        );
     }
 
     #[tokio::test]
