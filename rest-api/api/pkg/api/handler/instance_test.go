@@ -6251,6 +6251,9 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	inst13pfNvl4 := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, inst13PendingFresh.ID, nvllp2.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr("NVIDIA GB200"), 3, cdbm.NVLinkInterfaceStatusPending)
 	assert.NotNil(t, inst13pfNvl4)
 
+	instNVLinkResync := testInstanceBuildInstance(t, dbSession, "test-instance-nvlink-resync", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, &mc5.ID, &os2.ID, nil, cdbm.InstanceStatusReady)
+	resyncBinding := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instNVLinkResync.ID, nvllp1.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr("NVIDIA GB200"), 0, cdbm.NVLinkInterfaceStatusReady)
+
 	// Re-requesting these four assignments creates new bindings and leaves the original rows Deleting.
 	instFourDeletingNVLink := testInstanceBuildInstance(t, dbSession, "test-instance-nvlink-four-all-deleting", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, cutil.GetPtr(mc5.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
 	assert.NotNil(t, instFourDeletingNVLink)
@@ -6263,17 +6266,6 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	assert.NotNil(t, inst4DelNvl2)
 	assert.NotNil(t, inst4DelNvl3)
 	assert.NotNil(t, inst4DelNvl4)
-
-	// Dedicated instances for NVLink Error → re-issue (within grace vs stale Updated).
-	instNvlinkErrorGrace := testInstanceBuildInstance(t, dbSession, "test-instance-nvlink-error-grace", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, cutil.GetPtr(mc5.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
-	assert.NotNil(t, instNvlinkErrorGrace)
-	nvlinkErrGraceIfc := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instNvlinkErrorGrace.ID, nvllp1.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr("NVIDIA GB200"), 0, cdbm.NVLinkInterfaceStatusError)
-	assert.NotNil(t, nvlinkErrGraceIfc)
-
-	instNvlinkErrorStale := testInstanceBuildInstance(t, dbSession, "test-instance-nvlink-error-stale", tn1.ID, ip.ID, st3.ID, &ist4.ID, vpc4.ID, cutil.GetPtr(mc5.ID), &os2.ID, nil, cdbm.InstanceStatusReady)
-	assert.NotNil(t, instNvlinkErrorStale)
-	nvlinkErrStaleIfc := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st3.ID, instNvlinkErrorStale.ID, nvllp1.ID, cutil.GetPtr(uuid.New()), cutil.GetPtr("NVIDIA GB200"), 0, cdbm.NVLinkInterfaceStatusError)
-	assert.NotNil(t, nvlinkErrStaleIfc)
 
 	mc6 := testInstanceBuildMachine(t, dbSession, ip.ID, st2.ID, cutil.GetPtr(false), nil)
 	assert.NotNil(t, mc6)
@@ -10132,72 +10124,33 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 			verifyChildSpanner:          true,
 		},
 		{
-			name: "test Instance update re-issues NVLink when most recent row is Error and Updated within sync grace window",
-			fields: fields{
-				dbSession: dbSession,
-				tc:        tc,
-				scp:       scp,
-				cfg:       cfg,
-			},
+			name:   "unchanged NVLink assignment retains an Error binding past the Pending grace window",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
 			args: args{
 				reqData: &model.APIInstanceUpdateRequest{
-					Name:       cutil.GetPtr("Test Instance NVLink error re-issue grace"),
 					IpxeScript: os2.IpxeScript,
 					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{
 						{NVLinkLogicalPartitionID: nvllp1.ID.String(), DeviceInstance: 0},
 					},
 				},
-				reqInstance:              instNvlinkErrorGrace.ID.String(),
+				reqInstance:              instNVLinkResync.ID.String(),
 				reqOrg:                   tnOrg1,
 				reqUser:                  tnu1,
 				respCode:                 http.StatusOK,
-				nvlinkInterfacesToDelete: []cdbm.NVLinkInterface{*nvlinkErrGraceIfc},
+				retainedNVLinkInterfaces: []*cdbm.NVLinkInterface{resyncBinding},
 				beforeHandle: func(t *testing.T) {
-					recent := time.Now().UTC().Add(-45 * time.Second)
-					_, err := dbSession.DB.Exec(
-						"UPDATE nvlink_interface SET updated = ? WHERE id = ?",
-						recent,
-						nvlinkErrGraceIfc.ID,
-					)
+					row, err := cdbm.NewNVLinkInterfaceDAO(dbSession).Update(t.Context(), nil, cdbm.NVLinkInterfaceUpdateInput{
+						NVLinkInterfaceID: resyncBinding.ID,
+						Status:            cutil.GetPtr(cdbm.NVLinkInterfaceStatusError),
+						ExpectedStatus:    cutil.GetPtr(cdbm.NVLinkInterfaceStatusReady),
+					})
+					require.NoError(t, err)
+					*resyncBinding = *row
+					stale := time.Now().UTC().Add(-2 * NVLinkInterfaceStatusSyncGraceWindow)
+					_, err = dbSession.DB.Exec("UPDATE nvlink_interface SET updated = ? WHERE id = ?", stale, resyncBinding.ID)
 					require.NoError(t, err)
 				},
 			},
-			wantErr:                     false,
-			verifySiteControllerRequest: true,
-			verifyChildSpanner:          true,
-		},
-		{
-			name: "test Instance update re-issues NVLink when most recent row is Error but Updated older than sync grace window",
-			fields: fields{
-				dbSession: dbSession,
-				tc:        tc,
-				scp:       scp,
-				cfg:       cfg,
-			},
-			args: args{
-				reqData: &model.APIInstanceUpdateRequest{
-					Name:       cutil.GetPtr("Test Instance NVLink error re-issue stale"),
-					IpxeScript: os2.IpxeScript,
-					NVLinkInterfaces: []model.APINVLinkInterfaceCreateOrUpdateRequest{
-						{NVLinkLogicalPartitionID: nvllp1.ID.String(), DeviceInstance: 0},
-					},
-				},
-				reqInstance:              instNvlinkErrorStale.ID.String(),
-				reqOrg:                   tnOrg1,
-				reqUser:                  tnu1,
-				respCode:                 http.StatusOK,
-				nvlinkInterfacesToDelete: []cdbm.NVLinkInterface{*nvlinkErrStaleIfc},
-				beforeHandle: func(t *testing.T) {
-					stale := time.Now().UTC().Add(-2 * time.Minute)
-					_, err := dbSession.DB.Exec(
-						"UPDATE nvlink_interface SET updated = ? WHERE id = ?",
-						stale,
-						nvlinkErrStaleIfc.ID,
-					)
-					require.NoError(t, err)
-				},
-			},
-			wantErr:                     false,
 			verifySiteControllerRequest: true,
 			verifyChildSpanner:          true,
 		},

@@ -4694,8 +4694,10 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 				i, found := indexByBinding[key]
 				if found {
 					row := existing[i]
-					// Give a Pending binding time to sync before retrying it.
+					// Inventory marks a binding Error when Core reports its GPU outside the partition.
+					// Core already holds this config, so keep the binding and its ID until it resyncs.
 					if row.Status == cdbm.NVLinkInterfaceStatusReady ||
+						row.Status == cdbm.NVLinkInterfaceStatusError ||
 						(row.Status == cdbm.NVLinkInterfaceStatusPending && row.Updated.After(pendingCutoff)) {
 						retained[i] = true
 						continue

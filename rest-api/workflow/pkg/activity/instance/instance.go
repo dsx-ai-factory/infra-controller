@@ -1349,9 +1349,20 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					continue
 				}
 
-				// Double check if config/status is in sync
 				if nvLinkGpuConfig.LogicalPartitionId.GetValue() != nvLinkGpuStatus.LogicalPartitionId.GetValue() {
 					logger.Warn().Int("Index", idx).Msgf("NVLink Logical Partition ID mismatch. Config: %s, Status: %s", nvLinkGpuConfig.LogicalPartitionId.GetValue(), nvLinkGpuStatus.LogicalPartitionId.GetValue())
+					// Core sends an aligned status with no partition when this GPU is missing.
+					// Keep the binding and its last known GPU identity while it resyncs.
+					if nvlifc.Status == cdbm.NVLinkInterfaceStatusReady {
+						_, updateErr := nvlifcDAO.Update(ctx, nil, cdbm.NVLinkInterfaceUpdateInput{
+							NVLinkInterfaceID: nvlifc.ID,
+							Status:            cwutil.GetPtr(cdbm.NVLinkInterfaceStatusError),
+							ExpectedStatus:    cwutil.GetPtr(cdbm.NVLinkInterfaceStatusReady),
+						})
+						if updateErr != nil && updateErr != cdb.ErrDoesNotExist {
+							slogger.Error().Err(updateErr).Str("NVLink Interface ID", nvlifc.ID.String()).Msg("Failed to update NVLink Interface status")
+						}
+					}
 					continue
 				}
 
@@ -1384,17 +1395,18 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					continue
 				}
 
-				_, serr = nvlifcDAO.Update(
-					ctx,
-					nil,
-					cdbm.NVLinkInterfaceUpdateInput{
-						NVLinkInterfaceID: nvlifc.ID,
-						GpuGUID:           gpuGuid,
-						NVLinkDomainID:    nvLinkDomainID,
-						Status:            status,
-					},
-				)
-				if serr != nil {
+				update := cdbm.NVLinkInterfaceUpdateInput{
+					NVLinkInterfaceID: nvlifc.ID,
+					GpuGUID:           gpuGuid,
+					NVLinkDomainID:    nvLinkDomainID,
+					Status:            status,
+				}
+				recoveringError := status != nil && nvlifc.Status == cdbm.NVLinkInterfaceStatusError
+				if recoveringError {
+					update.ExpectedStatus = &nvlifc.Status
+				}
+				_, serr = nvlifcDAO.Update(ctx, nil, update)
+				if serr != nil && (!recoveringError || serr != cdb.ErrDoesNotExist) {
 					slogger.Error().Err(serr).Str("NVLink Interface ID", nvlifc.ID.String()).Msg("Failed to update NVLink Interface, DB error")
 				}
 			}
