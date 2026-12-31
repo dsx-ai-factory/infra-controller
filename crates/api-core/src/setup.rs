@@ -25,6 +25,7 @@ use bmc_backend::BmcConnector;
 use bmc_runtime::{DriverConnector, DriverPools};
 use carbide_dpa::DpaInfo;
 use carbide_dpa_manager::DpaMonitor;
+use carbide_dpa_manager::config::PartialMultiplane;
 use carbide_dpf::repository::DpuServiceInterfaceRepository;
 use carbide_dpf::{DpfInterceptBridging, DpuDeploymentType, ServiceVpcSlots};
 use carbide_extension_service_controller::context::{
@@ -1227,7 +1228,13 @@ fn build_dpf_init_config(
         .extra_bfcfg_parameters(carbide_config.dpf.resolved_bfcfg_parameters_for(deployment))
         .enable_delay_host_init(deployment.enable_delay_host_init)
         .enable_pci_switch_emulation(carbide_config.dpf.enable_pci_switch_emulation)
-        .partial_multiplane_disabled(!carbide_config.is_partial_multiplane_enabled())
+        .partial_multiplane_enabled(carbide_config.is_partial_multiplane_enabled())
+        .partial_multiplane_plane_ids(carbide_config.ewethers_config.as_ref().and_then(|config| {
+            match &config.partial_multiplane {
+                PartialMultiplane::EnabledPlanes(planes) => Some(planes.clone()),
+                _ => None,
+            }
+        }))
         .deployment_type(deployment_type);
     if let Some(bluefield_software) = bluefield_software {
         builder = builder.bluefield_software(bluefield_software);

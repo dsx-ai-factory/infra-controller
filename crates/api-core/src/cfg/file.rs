@@ -4168,11 +4168,14 @@ impl CarbideConfig {
         conf.svpc_enabled
     }
 
-    /// Whether partial-multiplane maintenance is enabled for this site; defaults to true.
+    /// Whether partial-multiplane maintenance is enabled for this site; defaults to false.
     pub fn is_partial_multiplane_enabled(&self) -> bool {
-        self.ewethers_config
-            .as_ref()
-            .is_none_or(|config| config.partial_multiplane == PartialMultiplane::Enabled)
+        self.ewethers_config.as_ref().is_some_and(|config| {
+            matches!(
+                &config.partial_multiplane,
+                PartialMultiplane::Enabled | PartialMultiplane::EnabledPlanes(_)
+            )
+        })
     }
 
     pub fn is_astra_enabled(&self) -> bool {
@@ -9107,12 +9110,26 @@ enabled = true
 
     #[test]
     fn deserialize_dpa_config() {
-        for (setting, expected) in [
-            ("", PartialMultiplane::Enabled),
-            ("partial-multiplane=\"enabled\"", PartialMultiplane::Enabled),
+        let mut site_config = crate::test_support::default_config::get();
+        site_config.ewethers_config = None;
+        assert!(!site_config.is_partial_multiplane_enabled());
+
+        for (setting, expected, enabled) in [
+            ("", PartialMultiplane::Disabled, false),
+            (
+                "partial-multiplane=\"enabled\"",
+                PartialMultiplane::Enabled,
+                true,
+            ),
             (
                 "partial-multiplane=\"disabled\"",
                 PartialMultiplane::Disabled,
+                false,
+            ),
+            (
+                "partial-multiplane=\"enabled [plane-ids 1, 3, 5]\"",
+                PartialMultiplane::EnabledPlanes(vec![1, 3, 5]),
+                true,
             ),
         ] {
             let config: EwEthersConfig = Figment::new()
@@ -9120,6 +9137,8 @@ enabled = true
                 .extract()
                 .unwrap();
             assert_eq!(config.partial_multiplane, expected);
+            site_config.ewethers_config = Some(config);
+            assert_eq!(site_config.is_partial_multiplane_enabled(), enabled,);
         }
         assert!(
             Figment::new()

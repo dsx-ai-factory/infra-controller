@@ -240,14 +240,59 @@ impl Default for AstraConfig {
 }
 
 /// Site-wide availability of partial-multiplane maintenance, including provisioning initialization.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PartialMultiplane {
-    /// Initialize planes in maintenance mode during provisioning.
-    #[default]
+    /// Initialize all planes in maintenance mode during provisioning.
     Enabled,
+    /// Initialize only the selected planes in maintenance mode.
+    EnabledPlanes(Vec<u8>),
     /// Skip maintenance initialization during provisioning. Runtime maintenance is unaffected.
+    #[default]
     Disabled,
+}
+
+impl<'de> Deserialize<'de> for PartialMultiplane {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        value.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl std::str::FromStr for PartialMultiplane {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim() {
+            "enabled" => Ok(Self::Enabled),
+            "disabled" => Ok(Self::Disabled),
+            _ => {
+                let plane_ids = value
+                    .trim()
+                    .strip_prefix("enabled [plane-ids ")
+                    .and_then(|rest| rest.strip_suffix(']'))
+                    .ok_or_else(|| format!("invalid partial-multiplane setting: {value}"))?;
+
+                let mut planes = Vec::new();
+                for plane_id in plane_ids.split(',') {
+                    let plane = plane_id
+                        .trim()
+                        .parse::<u8>()
+                        .map_err(|_| "plane IDs must be integers from 0 through 7".to_string())?;
+                    if plane > 7 {
+                        return Err("plane IDs must be integers from 0 through 7".to_string());
+                    }
+                    planes.push(plane);
+                }
+                planes.sort_unstable();
+                planes.dedup();
+                Ok(Self::EnabledPlanes(planes))
+            }
+        }
+    }
 }
 
 /// DPA (aka Cluster Interconnect Network) related configuration.
@@ -270,8 +315,8 @@ pub struct EwEthersConfig {
     #[serde(default)]
     pub astra_enabled: bool,
 
-    /// Initialize newly provisioned Astra planes in maintenance mode when `enabled` (default).
-    /// `disabled` skips initialization without restricting runtime requests or observations.
+    /// Initialize newly provisioned Astra planes in maintenance mode when `enabled`.
+    /// Defaults to `disabled`, skipping initialization without restricting runtime requests or observations.
     #[serde(default, rename = "partial-multiplane")]
     pub partial_multiplane: PartialMultiplane,
 
@@ -332,10 +377,73 @@ impl Default for EwEthersConfig {
 
 #[cfg(test)]
 mod tests {
-    use carbide_test_support::{Check, check_values};
+    use carbide_test_support::Outcome::{Fails, Yields};
+    use carbide_test_support::{Check, check_values, scenarios};
     use serde_json::json;
 
-    use super::AstraConfig;
+    use super::{AstraConfig, EwEthersConfig, PartialMultiplane};
+
+    #[test]
+    fn partial_multiplane_deserialization_uses_string_parser() {
+        scenarios!(
+            run = |input| serde_json::from_value::<EwEthersConfig>(input)
+                .map(|config| config.partial_multiplane)
+                .map_err(|error| error.to_string());
+            "omitted setting defaults to disabled" {
+                json!({}) => Yields(PartialMultiplane::Disabled),
+            }
+            "existing string modes" {
+                json!({"partial-multiplane": "enabled"}) => Yields(PartialMultiplane::Enabled),
+                json!({"partial-multiplane": "disabled"}) => Yields(PartialMultiplane::Disabled),
+            }
+            "selected planes use the custom parser" {
+                json!({"partial-multiplane": "enabled [plane-ids 5, 1, 3, 1]"}) => Yields(PartialMultiplane::EnabledPlanes(vec![1, 3, 5])),
+            }
+            "parser errors propagate through Serde" {
+                json!({"partial-multiplane": "enabled [plane-ids 8]"}) => Fails,
+            }
+            "non-string settings are rejected" {
+                json!({"partial-multiplane": [1, 3, 5]}) => Fails,
+            }
+        );
+    }
+
+    #[test]
+    fn partial_multiplane_parses_settings() {
+        scenarios!(
+            run = |value: &str| value.parse::<PartialMultiplane>();
+            "existing modes" {
+                "enabled" => Yields(PartialMultiplane::Enabled),
+                "disabled" => Yields(PartialMultiplane::Disabled),
+            }
+            "selected planes" {
+                "enabled [plane-ids 1, 3, 5]" => Yields(PartialMultiplane::EnabledPlanes(vec![1, 3, 5])),
+                "enabled [plane-ids 0,7]" => Yields(PartialMultiplane::EnabledPlanes(vec![0, 7])),
+                " enabled [plane-ids 6] " => Yields(PartialMultiplane::EnabledPlanes(vec![6])),
+            }
+            "equivalent selections are normalized" {
+                "enabled [plane-ids 5, 1, 5, 3]" => Yields(PartialMultiplane::EnabledPlanes(vec![1, 3, 5])),
+            }
+            "invalid syntax" {
+                "invalid" => Fails,
+                "disabled [plane-ids 1]" => Fails,
+                "enabled [planes 1]" => Fails,
+                "enabled [plane-ids 1" => Fails,
+                "enabled [plane-ids 1] extra" => Fails,
+            }
+            "empty or missing list elements" {
+                "enabled [plane-ids ]" => Fails,
+                "enabled [plane-ids 1,,3]" => Fails,
+                "enabled [plane-ids 1,]" => Fails,
+            }
+            "invalid plane IDs" {
+                "enabled [plane-ids 8]" => Fails,
+                "enabled [plane-ids 256]" => Fails,
+                "enabled [plane-ids -1]" => Fails,
+                "enabled [plane-ids one]" => Fails,
+            }
+        );
+    }
 
     #[test]
     fn astra_config_deserialization_checks_ipv4_limits() {

@@ -1704,12 +1704,12 @@ After changing the DPF status for a host in this way, you should trigger a repro
 ### Site-wide partial-multiplane maintenance
 
 In `carbide.toml`, `partial-multiplane` controls whether Astra provisioning
-initializes all planes in maintenance mode. It defaults to `enabled`. To skip
-initialization of planes in maintenance mode during provisioning, set:
+initializes all planes in maintenance mode. It defaults to `disabled`, which skips
+maintenance initialization. To initialize all planes in maintenance mode, set:
 
 ```toml
 [ewethers_config]
-partial-multiplane = "disabled"
+partial-multiplane = "enabled"
 ```
 
 Core reads this setting at startup. Setting `enabled`
@@ -1724,6 +1724,22 @@ provisioning with either value. Saved requests remain in effect.
 Changing the setting does not change existing plane states. It affects the
 initialization script in newly provisioned Astra flavors, including after
 reingestion or reprovisioning.
+
+Sites that require the previous default maintenance initialization must explicitly
+set `partial-multiplane = "enabled"` before upgrading.
+
+#### Optional plane IDs
+
+To specify plane IDs, include a comma-separated list inside the quoted value:
+
+```toml
+[ewethers_config]
+partial-multiplane = "enabled [plane-ids 1, 3, 5]"
+```
+
+The list must contain at least one plane ID, each from `0` through `7`.
+With `partial-multiplane = "enabled"` and no `plane-ids` list, all planes are
+initialized in maintenance mode.
 
 ## 4. Start carbide-api to create the DPF initialization objects
 

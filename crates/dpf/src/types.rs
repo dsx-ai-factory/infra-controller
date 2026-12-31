@@ -212,8 +212,11 @@ pub struct InitDpfResourcesConfig {
     pub(crate) enable_delay_host_init: bool,
     /// Enables PCI switch emulation for DPU-emulated storage during provisioning.
     pub(crate) enable_pci_switch_emulation: bool,
-    /// Omit partial-multiplane maintenance initialization from Astra provisioning when true.
-    pub(crate) partial_multiplane_disabled: bool,
+    /// Initialize planes in maintenance mode from Astra provisioning when true.
+    pub(crate) partial_multiplane_enabled: bool,
+    /// Set of planes to set in maintenance mode when partial_multiplane is
+    /// enabled. None selects all planes; ignored if partial_multiplane is disabled.
+    pub(crate) partial_multiplane_plane_ids: Option<Vec<u8>>,
     /// Deployment type — determines which DPUFlavor spec to build.
     pub(crate) deployment_type: DpuDeploymentType,
 }
@@ -259,7 +262,8 @@ impl Default for InitDpfResourcesConfig {
             extra_bfcfg_parameters: Vec::new(),
             enable_delay_host_init: false,
             enable_pci_switch_emulation: false,
-            partial_multiplane_disabled: false,
+            partial_multiplane_enabled: false,
+            partial_multiplane_plane_ids: None,
             deployment_type: DpuDeploymentType::Bf3,
         }
     }
