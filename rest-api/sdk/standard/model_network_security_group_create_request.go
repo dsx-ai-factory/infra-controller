@@ -32,7 +32,7 @@ type NetworkSecurityGroupCreateRequest struct {
 	Description NullableString `json:"description,omitempty"`
 	// ID of the Site
 	SiteId string `json:"siteId"`
-	// Permit rules without a source port track connections in both directions, so replies need no rule of their own. For IPv6, only egress TCP and UDP permits with a destination port are tracked.
+	// When true, IPv4 permit rules without a source port track TCP, UDP and ICMP connections in both directions, so replies to them need no rule of their own. Replies for other protocols, including those an Any permit allows, still need a rule. For IPv6, only egress TCP and UDP permits with a destination port are tracked.
 	StatefulEgress *bool `json:"statefulEgress,omitempty"`
 	// Rules that belong to the Network Security Group
 	Rules []NetworkSecurityGroupRule `json:"rules,omitempty"`
