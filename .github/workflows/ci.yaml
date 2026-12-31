@@ -2887,6 +2887,9 @@ jobs:
       - name: Test site-agent Core connection verification
         run: bash helm-prereqs/tests/setup-site-agent-connection_test.sh
 
+      - name: Test NodeLocal DNSCache check
+        run: bash helm-prereqs/tests/setup-nodelocaldns_test.sh
+
       - name: Test Temporal/Keycloak HA Postgres resolution
         run: bash helm-prereqs/tests/preflight-ha-postgres-resolution_test.sh
 
