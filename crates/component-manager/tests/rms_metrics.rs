@@ -245,6 +245,7 @@ async fn firmware_comparison_metrics_count_batches_and_local_timeouts() {
         profile: &profile,
         config_json: "{}",
         components: &[],
+        inventory_associations_deadline: None,
         machines: &[],
         switches: &[],
         power_shelves: &shelves[..2],

@@ -39,17 +39,12 @@ pub struct DesiredFirmwareVersions {
 
 impl From<Firmware> for DesiredFirmwareVersions {
     fn from(value: Firmware) -> Self {
-        // Using a BTreeMap instead of a hash means that this will be sorted by the key
-        let mut versions: DesiredFirmwareVersions = Default::default();
-        for (component_type, component) in value.components {
-            for firmware in component.known_firmware {
-                if firmware.default {
-                    versions.versions.insert(component_type, firmware.version);
-                    break;
-                }
-            }
+        Self {
+            versions: value
+                .default_versions()
+                .map(|(component, version)| (component, version.to_owned()))
+                .collect(),
         }
-        versions
     }
 }
 
@@ -109,6 +104,15 @@ impl From<Firmware> for HostFirmwareConfig {
 }
 
 impl Firmware {
+    /// Yields the first configured default for each component, including drive
+    /// models. Callers that expose these entries choose their display order.
+    pub fn default_versions(&self) -> impl Iterator<Item = (FirmwareComponentType, &str)> {
+        self.components.iter().filter_map(|(&component, config)| {
+            let entry = config.known_firmware.iter().find(|entry| entry.default)?;
+            Some((component, entry.version.as_str()))
+        })
+    }
+
     pub fn matching_version_id(
         &self,
         redfish_id: &str,

@@ -394,6 +394,18 @@ async fn duplicates_share_only_identical_queries() {
             (0..6).map(mac).collect::<Vec<_>>()
         );
         for (slot, result) in results.iter().enumerate() {
+            // Repeated successful slots keep the actual rack/node that was
+            // queried. Conflicting descriptors have no accepted identity.
+            let target = result
+                .rms_target
+                .as_ref()
+                .map(|target| (target.rack_id.as_str(), target.node_id.as_str()));
+            let expected_target = match slot {
+                1 | 4 => Some(("rack-a", "node-001")),
+                5 => Some(("rack-b", "node-000")),
+                _ => None,
+            };
+            assert_eq!(target, expected_target, "slot {slot}");
             assert_eq!(
                 result.inventory,
                 if [0, 2, 3].contains(&slot) {

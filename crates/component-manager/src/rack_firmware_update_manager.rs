@@ -59,6 +59,11 @@ pub struct RackFirmwareExpectationsRequest<'a> {
     /// RMS mappings with `default_apply`.
     pub components: &'a [String],
 
+    /// Request installed names and versions for matching with inventory. RMS uses
+    /// the earlier of this absolute deadline and its own budget for the entire
+    /// read. With no deadline here, it reads only the manifest rows.
+    pub inventory_associations_deadline: Option<tokio::time::Instant>,
+
     /// Compute targets, in caller order, including repeated slots.
     pub machines: &'a [FirmwareUpgradeDeviceInfo],
 
@@ -81,12 +86,22 @@ pub struct DeviceFirmwareExpectations {
     pub expectations: Result<Vec<FirmwareExpectation>, FirmwareExpectationError>,
 }
 
-/// A logical manifest comparison row, without attribution to physical instances.
+/// The inventory name and installed version RMS compared with a manifest entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirmwareComparisonInventory {
+    /// Installed inventory name reported by RMS.
+    pub name: String,
+    /// Installed version RMS reported for this name.
+    pub version: String,
+}
+
+/// A logical manifest comparison row for one device.
 ///
-/// Component/SKU/target evidence is not a physical inventory identifier. No
-/// join with installed inventory, completeness or compliance follows from this row.
-/// Empty protobuf strings become `None`; protobuf does not distinguish an
-/// omitted string from an explicitly empty string.
+/// Component, SKU and target describe the manifest mapping. To associate a row
+/// with inventory, the installed name must be unique within the device's
+/// independently read inventory. Its version must then match exactly.
+/// The adapter maps empty decoded strings, including omitted protobuf strings,
+/// to `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FirmwareExpectation {
     /// Opaque component selector reported by RMS, without normalization.
@@ -100,6 +115,11 @@ pub struct FirmwareExpectation {
     pub reported_target: Option<String>,
     /// RMS's reported comparison classification, including unrecognized wire values.
     pub status: FirmwareExpectationStatus,
+    /// A single installed name and version when inventory associations were
+    /// requested. The comparison must be matched or mismatched, the name must
+    /// appear in only one row on the device, and the installed evidence must
+    /// fit the reader's metadata budget.
+    pub installed: Option<FirmwareComparisonInventory>,
 }
 
 /// Reported RMS classification for one logical row; none verifies physical

@@ -23,6 +23,7 @@ use component_manager::compute_tray_manager::{
 use component_manager::error::ComponentManagerError;
 use component_manager::firmware_inventory::{
     ComponentFirmwareInventoryResult, FirmwareInventorySource, FirmwareReadError,
+    RmsFirmwareInventoryTarget,
 };
 use component_manager::firmware_jobs::{
     ComponentFirmwareJobsResult, FirmwareJobKind, FirmwareJobReadError, FirmwareJobSource,
@@ -31,13 +32,14 @@ use component_manager::firmware_jobs::{
 use component_manager::nv_switch_manager::SwitchEndpoint;
 use component_manager::power_shelf_manager::{PowerShelfEndpoint, PowerShelfVendor};
 use component_manager::{
-    DeviceFirmwareExpectations, FirmwareExpectationError, FirmwareExpectationStatus,
-    RackFirmwareExpectationsRequest, RackFirmwareUpdateManager,
+    DeviceFirmwareExpectations, FirmwareComparisonInventory, FirmwareExpectationError,
+    FirmwareExpectationStatus, RackFirmwareExpectationsRequest, RackFirmwareUpdateManager,
 };
-use futures_util::future::BoxFuture;
-use futures_util::{FutureExt, StreamExt, stream};
+use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, stream};
 use mac_address::MacAddress;
 use model::component_manager::FirmwareState;
+use model::firmware::Firmware;
 use model::machine::{MachineInterfaceSnapshot, ManagedHostState};
 use model::machine_interface::InterfaceType;
 use model::power_shelf::PowerShelfControllerState;
@@ -57,6 +59,8 @@ use super::{FirmwareRequestSource, FirmwareWork, StoredFirmwareActions};
 use crate::CarbideError;
 use crate::api::{Api, log_request_data};
 use crate::handlers::utils::grpc_request_deadline;
+
+mod association;
 
 #[cfg(test)]
 mod tests;
@@ -97,9 +101,43 @@ enum AuthenticatedEndpoint {
 }
 
 /// One prepared target combines stored evidence with independently read sections.
-struct PendingEntry {
+struct PendingEntry<'a> {
     details: rpc::ComponentFirmwareDetails,
     endpoint: Option<ReadEndpoint>,
+    comparison_rack: Option<&'a RackId>,
+    rms_inventory_target: Option<RmsFirmwareInventoryTarget>,
+    association: Option<AssociationSource<'a>>,
+}
+
+/// Evidence used only to connect this device's installed and expected results.
+/// RMS supplies installed_component and installed_version for this check only.
+enum AssociationSource<'a> {
+    Host(&'a Firmware),
+    Rms(Vec<(usize, FirmwareComparisonInventory)>),
+}
+
+/// The installed section stays readable when RMS selected a different managed
+/// target after Core prepared the independent manifest comparison.
+struct InstalledRead {
+    section: rpc::ComponentFirmwareInstalled,
+    rms_target: Option<RmsFirmwareInventoryTarget>,
+}
+
+impl InstalledRead {
+    /// A failed inventory read cannot identify a managed RMS target.
+    fn error(code: ErrorCode, source: Option<Source>) -> Self {
+        Self {
+            section: installed_error(code, source),
+            rms_target: None,
+        }
+    }
+}
+
+/// Holds the expected section together with the source that can identify its
+/// entries when the independently scheduled inventory read completes.
+struct ExpectedRead<'a> {
+    section: rpc::ComponentFirmwareExpected,
+    association: Option<AssociationSource<'a>>,
 }
 
 /// Targets owned by one rack share its profile and one manifest fetch.
@@ -119,9 +157,9 @@ enum FirmwareRole {
 
 /// Associates a completed section with its original public target slot.
 enum ReadUpdate {
-    Installed(usize, rpc::ComponentFirmwareInstalled),
+    Installed(usize, InstalledRead),
     Backend(Vec<(usize, rpc::ComponentFirmwareBackendWork)>),
-    Expected(Vec<(usize, rpc::ComponentFirmwareExpected)>),
+    Expected(Vec<(usize, ExpectedRead<'static>)>),
 }
 
 /// Loads stored facts first, then owns every external read until reply or drop.
@@ -132,8 +170,9 @@ pub(crate) async fn get_component_firmware_details(
 ) -> Result<Response<rpc::GetComponentFirmwareDetailsResponse>, Status> {
     log_request_data(&request);
     let caller_deadline = grpc_request_deadline(&request)?;
+    let request = request.into_inner();
+    let include_indices = request.include_expected_entry_indices;
     let target = request
-        .into_inner()
         .target
         .ok_or(CarbideError::MissingArgument("target is required"))?;
     validate_target(&target)?;
@@ -153,7 +192,7 @@ pub(crate) async fn get_component_firmware_details(
     let mut expected = BTreeMap::<RackId, ExpectedGroup<'_>>::new();
     for entry in &context.entries {
         let index = pending.len();
-        let (prepared, group) = prepare_entry(api, &context, entry, deadline);
+        let (prepared, group) = prepare_entry(api, &context, entry, include_indices, deadline);
         if let Some((rack, profile)) = group
             && let Some(endpoint) = prepared.endpoint.clone()
         {
@@ -173,16 +212,14 @@ pub(crate) async fn get_component_firmware_details(
     // Admit expected work first so a slow series of installed reads cannot
     // consume its whole budget before the first manifest fetch. This single
     // workflow retains at most one bounded manifest at a time.
-    let mut reads: Vec<BoxFuture<'_, ReadUpdate>> = Vec::new();
+    let mut reads: Vec<BoxStream<'_, ReadUpdate>> = Vec::new();
     if !expected.is_empty() {
-        reads.push(
-            async {
-                ReadUpdate::Expected(
-                    read_expected_groups(api, expected.into_values(), deadline).await,
-                )
-            }
-            .boxed(),
-        );
+        // Yield each completed rack so its devices can be linked while the
+        // next rack is fetching its manifest.
+        let comparisons = stream::iter(expected.into_values())
+            .then(move |group| read_expected_group(api, group, include_indices, deadline))
+            .map(ReadUpdate::Expected);
+        reads.push(comparisons.boxed());
     }
     let endpoints = pending
         .iter()
@@ -191,39 +228,59 @@ pub(crate) async fn get_component_firmware_details(
         .collect::<Vec<_>>();
     if !endpoints.is_empty() {
         reads.push(
-            async move { ReadUpdate::Backend(read_backend_batch(api, &endpoints, deadline).await) }
-                .boxed(),
+            stream::once(async move {
+                ReadUpdate::Backend(read_backend_batch(api, &endpoints, deadline).await)
+            })
+            .boxed(),
         );
     }
     for (index, entry) in pending.iter().enumerate() {
         if let Some(endpoint) = entry.endpoint.clone() {
-            reads.push(async move {
-                ReadUpdate::Installed(index, read_actual(api, &endpoint, deadline).await)
-            }.boxed());
+            reads.push(
+                stream::once(async move {
+                    ReadUpdate::Installed(index, read_actual(api, &endpoint, deadline).await)
+                })
+                .boxed(),
+            );
         }
     }
-    let updates = stream::iter(reads)
-        .buffer_unordered(READ_CONCURRENCY)
-        .collect::<Vec<_>>()
-        .await;
-    for update in updates {
-        match update {
-            ReadUpdate::Installed(index, actual) => {
-                pending[index].details.actual = Some(actual);
-            }
-            ReadUpdate::Backend(entries) => {
-                for (index, backend) in entries {
-                    pending[index]
-                        .details
-                        .actions
-                        .as_mut()
-                        .expect("prepare_entry always initializes actions")
-                        .backend = Some(backend);
+    // Each target can return inventory and one rack comparison. The job batch
+    // adds one update. Collect whatever is ready now so optional matching can't
+    // consume another completed reader's remaining time before we poll it.
+    let mut updates = stream::iter(reads)
+        .flatten_unordered(READ_CONCURRENCY)
+        .ready_chunks(2 * pending.len() + 1);
+    while let Some(ready) = updates.next().await {
+        for update in ready {
+            match update {
+                ReadUpdate::Installed(index, actual) => {
+                    let entry = &mut pending[index];
+                    entry.details.actual = Some(actual.section);
+                    entry.rms_inventory_target = actual.rms_target;
+                }
+                ReadUpdate::Backend(entries) => {
+                    for (index, backend) in entries {
+                        pending[index]
+                            .details
+                            .actions
+                            .as_mut()
+                            .expect("prepare_entry always initializes actions")
+                            .backend = Some(backend);
+                    }
+                }
+                ReadUpdate::Expected(entries) => {
+                    for (index, desired) in entries {
+                        let entry = &mut pending[index];
+                        entry.details.desired = Some(desired.section);
+                        entry.association = desired.association;
+                    }
                 }
             }
-            ReadUpdate::Expected(entries) => {
-                for (index, desired) in entries {
-                    pending[index].details.desired = Some(desired);
+        }
+        if include_indices {
+            for entry in &mut pending {
+                if entry.association.is_some() {
+                    association::link_inventory(entry, deadline);
                 }
             }
         }
@@ -275,8 +332,9 @@ fn prepare_entry<'a>(
     api: &Api,
     context: &'a FirmwareReadContext,
     entry: &FirmwareReadEntry,
+    include_indices: bool,
     deadline: Instant,
-) -> (PendingEntry, Option<(&'a Rack, &'a RackProfile)>) {
+) -> (PendingEntry<'a>, Option<(&'a Rack, &'a RackProfile)>) {
     let (id, rack_id, endpoint, actions, host) = match entry {
         FirmwareReadEntry::Machine {
             machine_id,
@@ -453,7 +511,7 @@ fn prepare_entry<'a>(
     let mut desired = expected_error(ErrorCode::Unsupported, None);
     let mut group = None;
     if let Some(host) = host.filter(|host| !is_rack_scale_server(host)) {
-        desired = host_expected(context, host, deadline);
+        desired = host_expected(context, host, include_indices, deadline);
     } else if let Some(cm) = &api.component_manager {
         // Mirror the normal routes with bypass_state_controller unset in
         // update_compute_tray_firmware_by_machine_ids, update_switch_firmware_by_ids
@@ -499,13 +557,16 @@ fn prepare_entry<'a>(
             details: rpc::ComponentFirmwareDetails {
                 component_id: id,
                 actual: Some(installed_error(ErrorCode::EndpointUnavailable, None)),
-                desired: Some(desired),
+                desired: Some(desired.section),
                 actions: Some(rpc::ComponentFirmwareActions {
                     stored: Some(stored),
                     backend: Some(backend_error(ErrorCode::EndpointUnavailable, None)),
                 }),
             },
             endpoint,
+            comparison_rack: group.map(|(rack, _)| &rack.id),
+            rms_inventory_target: None,
+            association: desired.association,
         },
         group,
     )
@@ -528,12 +589,12 @@ fn owns_switch(
 }
 
 /// Missing/ineligible targets cannot supply outstanding work or external reads.
-fn unavailable_entry(component_id: String, code: ErrorCode) -> PendingEntry {
+fn unavailable_entry(component_id: String, code: ErrorCode) -> PendingEntry<'static> {
     PendingEntry {
         details: rpc::ComponentFirmwareDetails {
             component_id,
             actual: Some(installed_error(code, None)),
-            desired: Some(expected_error(code, None)),
+            desired: Some(expected_error(code, None).section),
             actions: Some(rpc::ComponentFirmwareActions {
                 stored: Some(rpc::ComponentStoredFirmwareActions {
                     error: Some(firmware_error(code)),
@@ -543,16 +604,20 @@ fn unavailable_entry(component_id: String, code: ErrorCode) -> PendingEntry {
             }),
         },
         endpoint: None,
+        comparison_rack: None,
+        rms_inventory_target: None,
+        association: None,
     }
 }
 
 /// Stored reports choose host catalog identity only; they never supply installed
 /// versions, collection freshness or an operation's frozen target.
-fn host_expected(
-    context: &FirmwareReadContext,
+fn host_expected<'a>(
+    context: &'a FirmwareReadContext,
     host: &model::machine::HostMachine,
+    include_indices: bool,
     deadline: Instant,
-) -> rpc::ComponentFirmwareExpected {
+) -> ExpectedRead<'a> {
     let selected = context
         .host_catalog
         .as_ref()
@@ -562,48 +627,53 @@ fn host_expected(
                 .ip
                 .and_then(|ip| context.host_reports.get(&ip)),
         )
-        .and_then(|(catalog, report)| super::host_expectations(catalog, report));
+        .and_then(|(catalog, report)| Some((catalog.firmware_for_host_report(report)?, report)));
     if Instant::now() >= deadline {
         return expected_error(
             ErrorCode::DeadlineExceeded,
             Some(Source::EffectiveHostConfiguration),
         );
     }
-    let Some(selected) = selected else {
+    let Some((selected, report)) = selected else {
         return expected_error(
             ErrorCode::ConfigurationUnavailable,
             Some(Source::EffectiveHostConfiguration),
         );
     };
-    let mut entries = selected
-        .versions
-        .versions
-        .into_iter()
-        .map(
-            |(component, version)| rpc::ComponentHostFirmwareExpectation {
-                component: component.config_name().into_owned(),
-                version,
-                component_ref: Some(component.into()),
-            },
-        )
-        .collect::<Vec<_>>();
-    entries.sort_unstable_by(|left, right| left.component.cmp(&right.component));
+    let defaults = super::host_defaults(selected);
     if Instant::now() >= deadline {
         return expected_error(
             ErrorCode::DeadlineExceeded,
             Some(Source::EffectiveHostConfiguration),
         );
     }
-    rpc::ComponentFirmwareExpected {
+    let section = rpc::ComponentFirmwareExpected {
         source: Some(Source::EffectiveHostConfiguration as i32),
         observed_at: None,
-        result: Some(ExpectedResult::Host(
-            rpc::ComponentHostFirmwareExpectations {
-                vendor: selected.vendor.to_string(),
-                model: selected.model,
-                entries,
-            },
-        )),
+        result: Some(ExpectedResult::Host(defaults)),
+    };
+    // Reports are indexed by BMC IP. A reassigned IP can still have the
+    // previous device's report. Keep the configured defaults readable, but
+    // only use its selectors to identify live inventory for a compatible host.
+    // Standalone reports normally have no machine ID. The manager's Ethernet
+    // interfaces identify its BMC even on those reports.
+    let compatible_host = include_indices
+        && host.status.bmc_info.mac.is_some_and(|mac| {
+            report
+                .managers
+                .iter()
+                .flat_map(|manager| &manager.ethernet_interfaces)
+                .any(|interface| interface.mac_address == Some(mac))
+        })
+        && report.machine_id.is_none_or(|id| id == host.id.into())
+        && report.switch_id.is_none()
+        && report.power_shelf_id.is_none()
+        && !report.is_dpu()
+        && !report.is_switch()
+        && !report.is_power_shelf();
+    ExpectedRead {
+        section,
+        association: compatible_host.then_some(AssociationSource::Host(selected)),
     }
 }
 
@@ -712,13 +782,9 @@ async fn until_deadline<T>(
 
 /// Selects passive inventory before credentials. Direct standalone reads use
 /// the same credential-operations pool as power, including at proxied sites.
-async fn read_actual(
-    api: &Api,
-    endpoint: &ReadEndpoint,
-    deadline: Instant,
-) -> rpc::ComponentFirmwareInstalled {
+async fn read_actual(api: &Api, endpoint: &ReadEndpoint, deadline: Instant) -> InstalledRead {
     if Instant::now() >= deadline {
-        return installed_error(ErrorCode::DeadlineExceeded, None);
+        return InstalledRead::error(ErrorCode::DeadlineExceeded, None);
     }
     if matches!(
         endpoint,
@@ -727,10 +793,10 @@ async fn read_actual(
             ..
         }
     ) {
-        return installed_error(ErrorCode::EndpointUnavailable, None);
+        return InstalledRead::error(ErrorCode::EndpointUnavailable, None);
     }
     let Some(cm) = &api.component_manager else {
-        return installed_error(ErrorCode::Disabled, None);
+        return InstalledRead::error(ErrorCode::Disabled, None);
     };
     let core = crate::handlers::component_manager::standalone_component_manager(api);
     let compute: &dyn ComputeTrayManager = if matches!(
@@ -750,7 +816,7 @@ async fn read_actual(
         ReadEndpoint::Shelf(_) => cm.power_shelf.firmware_inventory_source(),
     };
     let Some(source) = source else {
-        return installed_error(ErrorCode::Unsupported, None);
+        return InstalledRead::error(ErrorCode::Unsupported, None);
     };
     let source = match source {
         FirmwareInventorySource::Redfish => Source::Redfish,
@@ -789,44 +855,51 @@ fn installed_from_inventory(
     mac: MacAddress,
     source: Source,
     deadline: Instant,
-) -> rpc::ComponentFirmwareInstalled {
+) -> InstalledRead {
     if Instant::now() >= deadline {
-        return installed_error(ErrorCode::DeadlineExceeded, Some(source));
+        return InstalledRead::error(ErrorCode::DeadlineExceeded, Some(source));
     }
     let result = result.and_then(|mut results| {
         if results.len() != 1 || results[0].mac_address != mac {
             return Err(ErrorCode::ReadFailed);
         }
-        results.remove(0).inventory.map_err(inventory_failure)
+        let result = results.remove(0);
+        let entries = result.inventory.map_err(inventory_failure)?;
+        Ok((entries, result.rms_target))
     });
-    let inventory = match result {
-        Ok(entries) => rpc::ComponentFirmwareInventory {
-            entries: entries
-                .into_iter()
-                .map(|entry| rpc::ComponentFirmwareInventoryEntry {
-                    inventory_id: entry.inventory_id,
-                    result: Some(match entry.firmware {
-                        Ok(firmware) => {
-                            MemberResult::Component(rpc::ComponentFirmwareInstalledComponent {
-                                id: firmware.id,
-                                name: firmware.name,
-                                version: firmware.version,
-                            })
-                        }
-                        Err(code) => MemberResult::Error(firmware_error(inventory_failure(code))),
-                    }),
-                })
-                .collect(),
-        },
-        Err(code) => return installed_error(code, Some(source)),
+    let (entries, rms_target) = match result {
+        Ok(result) => result,
+        Err(code) => return InstalledRead::error(code, Some(source)),
+    };
+    let inventory = rpc::ComponentFirmwareInventory {
+        entries: entries
+            .into_iter()
+            .map(|entry| rpc::ComponentFirmwareInventoryEntry {
+                inventory_id: entry.inventory_id,
+                expected_entry_index: None,
+                result: Some(match entry.firmware {
+                    Ok(firmware) => {
+                        MemberResult::Component(rpc::ComponentFirmwareInstalledComponent {
+                            id: firmware.id,
+                            name: firmware.name,
+                            version: firmware.version,
+                        })
+                    }
+                    Err(code) => MemberResult::Error(firmware_error(inventory_failure(code))),
+                }),
+            })
+            .collect(),
     };
     if Instant::now() >= deadline {
-        return installed_error(ErrorCode::DeadlineExceeded, Some(source));
+        return InstalledRead::error(ErrorCode::DeadlineExceeded, Some(source));
     }
-    rpc::ComponentFirmwareInstalled {
-        source: Some(source as i32),
-        observed_at: Some(chrono::Utc::now().into()),
-        result: Some(InstalledResult::Inventory(inventory)),
+    InstalledRead {
+        section: rpc::ComponentFirmwareInstalled {
+            source: Some(source as i32),
+            observed_at: Some(chrono::Utc::now().into()),
+            result: Some(InstalledResult::Inventory(inventory)),
+        },
+        rms_target,
     }
 }
 
@@ -1004,148 +1077,157 @@ fn backend_work(
     reply
 }
 
-/// Fetches the configured manifest once per rack, retaining completed comparisons
-/// when a later rack fails. No database session spans the fetch or comparison;
-/// artifact locations and authentication never enter the public response.
-async fn read_expected_groups<'a>(
+/// Reads one rack's manifest and returns each device's comparison in its
+/// original response slot. The caller starts the next rack after this one.
+async fn read_expected_group(
     api: &Api,
-    groups: impl Iterator<Item = ExpectedGroup<'a>>,
+    group: ExpectedGroup<'_>,
+    include_indices: bool,
     deadline: Instant,
-) -> Vec<(usize, rpc::ComponentFirmwareExpected)> {
+) -> Vec<(usize, ExpectedRead<'static>)> {
+    let group_error = |code| {
+        group
+            .targets
+            .iter()
+            .map(|(index, _, _)| (*index, expected_error(code, Some(Source::Rms))))
+            .collect()
+    };
+    if Instant::now() >= deadline {
+        return group_error(ErrorCode::DeadlineExceeded);
+    }
+    let Some(client) = &api.rms_client else {
+        return group_error(ErrorCode::Unsupported);
+    };
+    let Some(source) = &group.profile.firmware_object else {
+        return group_error(ErrorCode::ConfigurationUnavailable);
+    };
+    let manifest = until_deadline(deadline, async {
+        let timeout = source
+            .fetch_timeout
+            .min(deadline.saturating_duration_since(Instant::now()));
+        let json = api
+            .firmware_object_fetcher
+            .fetch(source.url.as_str(), timeout)
+            .await
+            .map_err(|_| ErrorCode::ManifestUnavailable)?;
+        serde_json::from_str::<std::collections::HashMap<String, serde::de::IgnoredAny>>(&json)
+            .map_err(|_| ErrorCode::ManifestUnavailable)?;
+        Ok(json)
+    })
+    .await;
+    let manifest = match manifest {
+        Ok(manifest) => manifest,
+        Err(code) => return group_error(code),
+    };
     let mut results = Vec::new();
-    for group in groups {
-        if Instant::now() >= deadline {
-            results.extend(group.targets.iter().map(|(index, _, _)| {
-                (
-                    *index,
-                    expected_error(ErrorCode::DeadlineExceeded, Some(Source::Rms)),
-                )
-            }));
-            continue;
-        }
-        let Some(client) = &api.rms_client else {
-            results.extend(group.targets.iter().map(|(index, _, _)| {
-                (
-                    *index,
-                    expected_error(ErrorCode::Unsupported, Some(Source::Rms)),
-                )
-            }));
-            continue;
-        };
-        let Some(source) = &group.profile.firmware_object else {
-            results.extend(group.targets.iter().map(|(index, _, _)| {
-                (
-                    *index,
-                    expected_error(ErrorCode::ConfigurationUnavailable, Some(Source::Rms)),
-                )
-            }));
-            continue;
-        };
-        let manifest = until_deadline(deadline, async {
-            let timeout = source
-                .fetch_timeout
-                .min(deadline.saturating_duration_since(Instant::now()));
-            let json = api
-                .firmware_object_fetcher
-                .fetch(source.url.as_str(), timeout)
-                .await
-                .map_err(|_| ErrorCode::ManifestUnavailable)?;
-            serde_json::from_str::<std::collections::HashMap<String, serde::de::IgnoredAny>>(&json)
-                .map_err(|_| ErrorCode::ManifestUnavailable)?;
-            Ok(json)
+    let mut devices = Vec::new();
+    let prepared = stream::iter(group.targets)
+        .map(|(index, node_id, endpoint)| async move {
+            (
+                index,
+                endpoint.comparison_device(node_id, api, deadline).await,
+            )
         })
+        .buffer_unordered(EXPECTED_CREDENTIAL_CONCURRENCY)
+        .collect::<Vec<_>>()
         .await;
-        let manifest = match manifest {
-            Ok(manifest) => manifest,
-            Err(code) => {
-                results.extend(
-                    group
-                        .targets
-                        .iter()
-                        .map(|(index, _, _)| (*index, expected_error(code, Some(Source::Rms)))),
-                );
-                continue;
-            }
-        };
-        let mut devices = Vec::new();
-        let prepared = stream::iter(group.targets)
-            .map(|(index, node_id, endpoint)| async move {
-                (
-                    index,
-                    endpoint.comparison_device(node_id, api, deadline).await,
-                )
-            })
-            .buffer_unordered(EXPECTED_CREDENTIAL_CONCURRENCY)
-            .collect::<Vec<_>>()
-            .await;
-        for (index, device) in prepared {
-            match device {
-                Ok(device) => devices.push((index, device)),
-                Err(code) => results.push((index, expected_error(code, Some(Source::Rms)))),
-            }
-        }
-        if devices.is_empty() {
-            continue;
-        }
-        // A homogeneous public request supplies exactly one role. Canonical
-        // managed IDs remain the RMS caller identities, even if preparation
-        // finished in a different order or some peers failed credentials.
-        let mut machines = Vec::new();
-        let mut switches = Vec::new();
-        let mut shelves = Vec::new();
-        let mut slots = Vec::with_capacity(devices.len());
-        for (index, (role, device)) in devices {
-            slots.push((index, device.node_id.clone()));
-            match role {
-                FirmwareRole::Compute => machines.push(device),
-                FirmwareRole::Switch => switches.push(device),
-                FirmwareRole::Shelf => shelves.push(device),
-            }
-        }
-        let manager = component_manager::rms::rms_rack_firmware_update_manager(
-            client.clone(),
-            api.instrumentation.clone(),
-        );
-        let response = until_deadline(deadline, async {
-            manager
-                .get_firmware_expectations(RackFirmwareExpectationsRequest {
-                    rack_id: &group.rack.id,
-                    profile: group.profile,
-                    config_json: &manifest,
-                    components: &[],
-                    machines: &machines,
-                    switches: &switches,
-                    power_shelves: &shelves,
-                })
-                .await
-                .map_err(|error| match error {
-                    // Public node IDs are typed and nonempty; all remaining
-                    // InvalidArgument causes are comparison application limits.
-                    ComponentManagerError::InvalidArgument(_) => ErrorCode::LimitExceeded,
-                    error => backend_failure(error),
-                })
-        })
-        .await
-        .and_then(|response| {
-            let requested = slots
-                .iter()
-                .map(|(_, id)| id.as_str())
-                .collect::<HashSet<_>>();
-            let returned = response
-                .iter()
-                .map(|entry| entry.node_id.as_str())
-                .collect::<HashSet<_>>();
-            if response.len() != slots.len() || returned != requested {
-                return Err(ErrorCode::ReadFailed);
-            }
-            Ok(response)
-        });
-        for (index, node_id) in slots {
-            let desired = expected_from_comparisons(&response, &node_id, deadline);
-            results.push((index, desired));
+    for (index, device) in prepared {
+        match device {
+            Ok(device) => devices.push((index, device)),
+            Err(code) => results.push((index, expected_error(code, Some(Source::Rms)))),
         }
     }
+    if devices.is_empty() {
+        return results;
+    }
+    // A homogeneous public request supplies exactly one role. Canonical
+    // managed IDs remain the RMS caller identities, even if preparation
+    // finished in a different order or some peers failed credentials.
+    let mut machines = Vec::new();
+    let mut switches = Vec::new();
+    let mut shelves = Vec::new();
+    let mut slots = Vec::with_capacity(devices.len());
+    for (index, (role, device)) in devices {
+        slots.push((index, device.node_id.clone()));
+        match role {
+            FirmwareRole::Compute => machines.push(device),
+            FirmwareRole::Switch => switches.push(device),
+            FirmwareRole::Shelf => shelves.push(device),
+        }
+    }
+    let manager = component_manager::rms::rms_rack_firmware_update_manager(
+        client.clone(),
+        api.instrumentation.clone(),
+    );
+    let request = RackFirmwareExpectationsRequest {
+        rack_id: &group.rack.id,
+        inventory_associations_deadline: include_indices.then_some(deadline),
+        profile: group.profile,
+        config_json: &manifest,
+        components: &[],
+        machines: &machines,
+        switches: &switches,
+        power_shelves: &shelves,
+    };
+    results.extend(read_rms_comparisons(&manager, request, slots, deadline).await);
     results
+}
+
+/// Publishes comparisons in their original slots. When RMS has the caller's
+/// deadline, it accepts each manifest before checking optional installed names.
+/// A later clock check here would discard rows that RMS completed on time.
+async fn read_rms_comparisons(
+    manager: &impl RackFirmwareUpdateManager,
+    request: RackFirmwareExpectationsRequest<'_>,
+    slots: Vec<(usize, String)>,
+    deadline: Instant,
+) -> Vec<(usize, ExpectedRead<'static>)> {
+    let projection_deadline = request
+        .inventory_associations_deadline
+        .is_none()
+        .then_some(deadline);
+    let read = async {
+        manager
+            .get_firmware_expectations(request)
+            .await
+            .map_err(|error| match error {
+                _ if Instant::now() >= deadline => ErrorCode::DeadlineExceeded,
+                // Public node IDs are typed and nonempty; remaining invalid
+                // arguments are comparison application limits.
+                ComponentManagerError::InvalidArgument(_) => ErrorCode::LimitExceeded,
+                error => backend_failure(error),
+            })
+    };
+    let mut response = if Instant::now() >= deadline {
+        Err(ErrorCode::DeadlineExceeded)
+    } else if let Some(deadline) = projection_deadline {
+        until_deadline(deadline, read).await
+    } else {
+        read.await
+    }
+    .and_then(|response| {
+        let requested = slots
+            .iter()
+            .map(|(_, id)| id.as_str())
+            .collect::<HashSet<_>>();
+        let returned = response
+            .iter()
+            .map(|entry| entry.node_id.as_str())
+            .collect::<HashSet<_>>();
+        if response.len() != slots.len() || returned != requested {
+            return Err(ErrorCode::ReadFailed);
+        }
+        Ok(response)
+    });
+    slots
+        .into_iter()
+        .map(|(index, node)| {
+            (
+                index,
+                expected_from_comparisons(&mut response, &node, projection_deadline),
+            )
+        })
+        .collect()
 }
 
 impl ReadEndpoint {
@@ -1217,73 +1299,75 @@ impl ReadEndpoint {
     }
 }
 
-/// Maps one exact node's comparison rows into the public expected section.
-/// Missing/duplicate/foreign identity is a failure; opaque targets are omitted.
+/// Takes one node from a batch whose membership and unique IDs were verified.
+/// The original comparison order identifies each expected row in the response.
 fn expected_from_comparisons(
-    response: &Result<Vec<DeviceFirmwareExpectations>, ErrorCode>,
+    response: &mut Result<Vec<DeviceFirmwareExpectations>, ErrorCode>,
     id: &str,
-    deadline: Instant,
-) -> rpc::ComponentFirmwareExpected {
-    if Instant::now() >= deadline {
+    projection_deadline: Option<Instant>,
+) -> ExpectedRead<'static> {
+    if projection_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return expected_error(ErrorCode::DeadlineExceeded, Some(Source::Rms));
     }
     let entries = match response {
         Err(code) => return expected_error(*code, Some(Source::Rms)),
         Ok(entries) => entries,
     };
-    let matching = entries
-        .iter()
-        .filter(|entry| entry.node_id == id)
-        .collect::<Vec<_>>();
-    let [entry] = matching.as_slice() else {
+    let Some(index) = entries.iter().position(|entry| entry.node_id == id) else {
         return expected_error(ErrorCode::ReadFailed, Some(Source::Rms));
     };
-    let rows = match &entry.expectations {
-        Err(code) => return expected_error(expectation_failure(*code), Some(Source::Rms)),
+    let rows = match entries.swap_remove(index).expectations {
+        Err(code) => return expected_error(expectation_failure(code), Some(Source::Rms)),
         Ok(rows) => rows,
     };
-    let entries = rows
-        .iter()
-        .map(|row| {
-            let (status, unrecognized_status) = match row.status {
-                FirmwareExpectationStatus::Unspecified => {
-                    (rpc::ComponentFirmwareComparisonStatus::Unspecified, None)
-                }
-                FirmwareExpectationStatus::Matched => {
-                    (rpc::ComponentFirmwareComparisonStatus::Matched, None)
-                }
-                FirmwareExpectationStatus::Mismatched => {
-                    (rpc::ComponentFirmwareComparisonStatus::Mismatched, None)
-                }
-                FirmwareExpectationStatus::Missing => {
-                    (rpc::ComponentFirmwareComparisonStatus::Missing, None)
-                }
-                FirmwareExpectationStatus::Unverified => {
-                    (rpc::ComponentFirmwareComparisonStatus::Unverified, None)
-                }
-                FirmwareExpectationStatus::Unknown(value) => (
-                    rpc::ComponentFirmwareComparisonStatus::Unrecognized,
-                    Some(value),
-                ),
-            };
-            rpc::ComponentFirmwareComparison {
-                component: row.component.clone(),
-                proposed_version: row.proposed_version.clone(),
-                sku_id: row.sku_id.clone(),
-                status: status as i32,
-                unrecognized_status,
+    let mut installed = Vec::new();
+    let mut entries = Vec::with_capacity(rows.len());
+    for (index, row) in rows.into_iter().enumerate() {
+        if let Some(inventory) = row.installed {
+            installed.push((index, inventory));
+        }
+        let (status, unrecognized_status) = match row.status {
+            FirmwareExpectationStatus::Unspecified => {
+                (rpc::ComponentFirmwareComparisonStatus::Unspecified, None)
             }
-        })
-        .collect();
-    if Instant::now() >= deadline {
+            FirmwareExpectationStatus::Matched => {
+                (rpc::ComponentFirmwareComparisonStatus::Matched, None)
+            }
+            FirmwareExpectationStatus::Mismatched => {
+                (rpc::ComponentFirmwareComparisonStatus::Mismatched, None)
+            }
+            FirmwareExpectationStatus::Missing => {
+                (rpc::ComponentFirmwareComparisonStatus::Missing, None)
+            }
+            FirmwareExpectationStatus::Unverified => {
+                (rpc::ComponentFirmwareComparisonStatus::Unverified, None)
+            }
+            FirmwareExpectationStatus::Unknown(value) => (
+                rpc::ComponentFirmwareComparisonStatus::Unrecognized,
+                Some(value),
+            ),
+        };
+        entries.push(rpc::ComponentFirmwareComparison {
+            component: row.component,
+            proposed_version: row.proposed_version,
+            sku_id: row.sku_id,
+            status: status as i32,
+            unrecognized_status,
+        });
+    }
+    if projection_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         return expected_error(ErrorCode::DeadlineExceeded, Some(Source::Rms));
     }
-    rpc::ComponentFirmwareExpected {
+    let section = rpc::ComponentFirmwareExpected {
         source: Some(Source::Rms as i32),
         observed_at: Some(chrono::Utc::now().into()),
         result: Some(ExpectedResult::Comparisons(
             rpc::ComponentFirmwareComparisons { entries },
         )),
+    };
+    ExpectedRead {
+        section,
+        association: (!installed.is_empty()).then_some(AssociationSource::Rms(installed)),
     }
 }
 
@@ -1440,11 +1524,15 @@ fn installed_error(code: ErrorCode, source: Option<Source>) -> rpc::ComponentFir
 }
 
 /// Builds an unavailable expected section without a receipt timestamp.
-fn expected_error(code: ErrorCode, source: Option<Source>) -> rpc::ComponentFirmwareExpected {
-    rpc::ComponentFirmwareExpected {
+fn expected_error(code: ErrorCode, source: Option<Source>) -> ExpectedRead<'static> {
+    let section = rpc::ComponentFirmwareExpected {
         source: source.map(|source| source as i32),
         observed_at: None,
         result: Some(ExpectedResult::Error(firmware_error(code))),
+    };
+    ExpectedRead {
+        section,
+        association: None,
     }
 }
 

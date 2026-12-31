@@ -194,12 +194,14 @@ fn inventory_projection_preserves_members_and_rejects_foreign_results() {
     let result = installed_from_inventory(
         Ok(vec![ComponentFirmwareInventoryResult {
             mac_address: mac,
+            rms_target: None,
             inventory: Ok(entries),
         }]),
         mac,
         Source::Rms,
         Instant::now() + READ_TIMEOUT,
-    );
+    )
+    .section;
 
     let Some(InstalledResult::Inventory(inventory)) = result.result else {
         panic!("expected inventory")
@@ -230,12 +232,14 @@ fn inventory_projection_preserves_members_and_rejects_foreign_results() {
     let empty = installed_from_inventory(
         Ok(vec![ComponentFirmwareInventoryResult {
             mac_address: mac,
+            rms_target: None,
             inventory: Ok(vec![]),
         }]),
         mac,
         Source::Rms,
         Instant::now() + READ_TIMEOUT,
-    );
+    )
+    .section;
     assert!(
         matches!(empty.result, Some(InstalledResult::Inventory(ref rows)) if rows.entries.is_empty())
     );
@@ -245,6 +249,7 @@ fn inventory_projection_preserves_members_and_rejects_foreign_results() {
         vec![],
         vec![ComponentFirmwareInventoryResult {
             mac_address: MacAddress::new([2; 6]),
+            rms_target: None,
             inventory: Ok(vec![]),
         }],
     ] {
@@ -253,7 +258,8 @@ fn inventory_projection_preserves_members_and_rejects_foreign_results() {
             mac,
             Source::Rms,
             Instant::now() + READ_TIMEOUT,
-        );
+        )
+        .section;
         assert!(
             matches!(result.result, Some(InstalledResult::Error(error)) if error.code == ErrorCode::ReadFailed as i32)
         );
@@ -746,7 +752,7 @@ fn backend_projection_excludes_history_and_keeps_uncertainty() {
 /// absence, but does not publish opaque targets or backend diagnostic text.
 #[test]
 fn comparisons_preserve_unknown_values_without_exposing_targets() {
-    let response = Ok(vec![DeviceFirmwareExpectations {
+    let mut response = Ok(vec![DeviceFirmwareExpectations {
         node_id: "requested-host".into(),
         expectations: Ok(vec![
             component_manager::FirmwareExpectation {
@@ -755,12 +761,27 @@ fn comparisons_preserve_unknown_values_without_exposing_targets() {
                 sku_id: Some("sku-a".into()),
                 reported_target: Some("https://private-target?token=private".into()),
                 status: FirmwareExpectationStatus::Unknown(74),
+                installed: None,
             };
             2
         ]),
     }]);
-    let result =
-        expected_from_comparisons(&response, "requested-host", Instant::now() + READ_TIMEOUT);
+    // Look up a foreign identity while the legitimate node is still present.
+    let foreign = expected_from_comparisons(
+        &mut response,
+        "other-host",
+        Some(Instant::now() + READ_TIMEOUT),
+    )
+    .section;
+    assert!(
+        matches!(foreign.result, Some(ExpectedResult::Error(error)) if error.code == ErrorCode::ReadFailed as i32)
+    );
+    let result = expected_from_comparisons(
+        &mut response,
+        "requested-host",
+        Some(Instant::now() + READ_TIMEOUT),
+    )
+    .section;
 
     let Some(ExpectedResult::Comparisons(rows)) = result.result else {
         panic!("expected comparison")
@@ -778,10 +799,109 @@ fn comparisons_preserve_unknown_values_without_exposing_targets() {
     assert_eq!(rows.entries[0].unrecognized_status, Some(74));
     assert!(rows.entries[0].proposed_version.is_none());
     assert!(!format!("{rows:?}").contains("private-target"));
-    let foreign = expected_from_comparisons(&response, "other-host", Instant::now() + READ_TIMEOUT);
-    assert!(
-        matches!(foreign.result, Some(ExpectedResult::Error(error)) if error.code == ErrorCode::ReadFailed as i32)
+}
+
+/// Both manifests arrived before the caller's deadline. Spending the last
+/// instant before the optional name scan may cost their links, never their rows.
+#[tokio::test(start_paused = true)]
+async fn completed_rms_manifests_survive_expiry_before_optional_matching() {
+    use librms::protos::rack_manager as rms;
+    use model::rack_type::RackProductFamily;
+    use rms_mock::test_support::MockRmsApi;
+
+    let rack = RackId::new("rack-a");
+    let mut profile = RackProfile {
+        product_family: Some(RackProductFamily::Gb200),
+        ..Default::default()
+    };
+    profile.rack_capabilities.compute.count = 2;
+    profile.rack_capabilities.compute.vendor = Some("NVIDIA".into());
+    let mut reply = rms::CompareFirmwareObjectResponse::default();
+    let envelope = reply.response.get_or_insert_default();
+    envelope.status = rms::ReturnCode::Success as i32;
+    let devices = ["node-a", "node-b"].map(|id| {
+        envelope.node_results.push(rms::NodeOperationResult {
+            node_id: id.into(),
+            status: rms::ReturnCode::Success as i32,
+            ..Default::default()
+        });
+        reply.nodes.push(rms::NodeFirmwareManifestComparison {
+            node_id: id.into(),
+            components: vec![rms::FirmwareManifestComponentComparison {
+                component: "BMC".into(),
+                proposed_version: format!("expected-{id}"),
+                installed_component: "BMC_0".into(),
+                installed_version: "old".into(),
+                status: rms::FirmwareComparisonStatus::Mismatched as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        FirmwareUpgradeDeviceInfo {
+            node_id: id.into(),
+            mac: "02:00:00:00:00:01".into(),
+            bmc_ip: "192.0.2.1".into(),
+            bmc_username: "admin".into(),
+            bmc_password: "test".into(),
+            os_mac: None,
+            os_ip: None,
+            os_username: None,
+            os_password: None,
+            os_hostname: None,
+        }
+    });
+    let mock = Arc::new(MockRmsApi::new());
+    let manager = component_manager::rms::rms_rack_firmware_update_manager(
+        mock.clone(),
+        carbide_instrument::Instrumentation::noop(),
     );
+
+    for (run, expire) in [false, true].into_iter().enumerate() {
+        mock.enqueue_compare_firmware_object(Ok(reply.clone()))
+            .await;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let request = RackFirmwareExpectationsRequest {
+            rack_id: &rack,
+            profile: &profile,
+            config_json: "{}",
+            components: &[],
+            machines: &devices,
+            switches: &[],
+            power_shelves: &[],
+            inventory_associations_deadline: Some(deadline),
+        };
+        let slots = devices
+            .iter()
+            .enumerate()
+            .map(|(index, device)| (index, device.node_id.clone()))
+            .collect();
+        let mut read = Box::pin(read_rms_comparisons(&manager, request, slots, deadline));
+
+        // The queued response is immediately ready. RMS yields after validating
+        // both manifests and before it spends any time on the installed names.
+        assert!(futures::poll!(&mut read).is_pending());
+        assert_eq!(mock.compare_firmware_object_calls().await.len(), run + 1);
+        if expire {
+            tokio::time::advance(Duration::from_secs(2)).await;
+        }
+
+        // The control confirms both links are eligible. At expiry, both nodes
+        // must still report their respective expected version without a link.
+        let results = read.await;
+        assert_eq!(results.len(), devices.len());
+        for (index, (slot, desired)) in results.into_iter().enumerate() {
+            assert_eq!(slot, index);
+            let Some(ExpectedResult::Comparisons(rows)) = desired.section.result else {
+                panic!("the completed RMS comparison must survive");
+            };
+            assert_eq!(rows.entries.len(), 1);
+            assert_eq!(
+                rows.entries[0].proposed_version,
+                Some(format!("expected-{}", devices[index].node_id))
+            );
+            assert_eq!(desired.association.is_some(), !expire);
+        }
+    }
 }
 
 /// A gated result released at virtual expiry must not bypass the final check.
@@ -992,7 +1112,66 @@ fn host_default_projection_distinguishes_absence_and_expiry() {
                 Instant::now() + READ_TIMEOUT
             };
 
-            host_expected(&context, &host, deadline)
+            host_expected(&context, &host, false, deadline).section
         },
     );
+
+    // A previous device can leave a report at the same BMC IP. Its matching
+    // vendor/model still selects the catalog, but cannot identify live members.
+    let report = EndpointExplorationReport {
+        vendor: Some(BMCVendor::Dell),
+        model: Some("host-with-defaults".into()),
+        managers: vec![model::site_explorer::Manager {
+            ethernet_interfaces: vec![model::site_explorer::EthernetInterface {
+                mac_address: Some(host.status.bmc_info.mac.expect("fixture BMC MAC")),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut context = FirmwareReadContext {
+        host_catalog: Some(config.create_snapshot()),
+        ..Default::default()
+    };
+    for (reason, report) in [
+        (
+            "different managed machine",
+            EndpointExplorationReport {
+                machine_id: Some(carbide_uuid::machine::MachineId::new(
+                    carbide_uuid::machine::MachineIdSource::ProductBoardChassisSerial,
+                    [234; 32],
+                    carbide_uuid::machine::MachineType::Host,
+                )),
+                ..report.clone()
+            },
+        ),
+        (
+            "explicit switch identity",
+            EndpointExplorationReport {
+                switch_id: Some(uuid::Uuid::from_u128(42).into()),
+                ..report.clone()
+            },
+        ),
+        (
+            "reported shelf without a managed ID",
+            EndpointExplorationReport {
+                chassis: vec![model::site_explorer::Chassis {
+                    id: "powershelf".into(),
+                    ..Default::default()
+                }],
+                ..report
+            },
+        ),
+    ] {
+        context
+            .host_reports
+            .insert(host.status.bmc_info.ip.unwrap(), report);
+        let result = host_expected(&context, &host, true, Instant::now() + READ_TIMEOUT);
+        assert!(
+            matches!(result.section.result, Some(ExpectedResult::Host(rows)) if !rows.entries.is_empty()),
+            "{reason}: configured defaults remain visible"
+        );
+        assert!(result.association.is_none(), "{reason}");
+    }
 }

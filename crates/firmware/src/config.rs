@@ -56,6 +56,11 @@ impl FirmwareConfigSnapshot {
     }
 
     pub fn find(&self, vendor: bmc_vendor::BMCVendor, model: &str) -> Option<Firmware> {
+        self.find_ref(vendor, model).cloned()
+    }
+
+    /// Shares the normalized model and vendor fallback for owned and borrowed lookups.
+    fn find_ref(&self, vendor: bmc_vendor::BMCVendor, model: &str) -> Option<&Firmware> {
         let dpu_model = DpuModel::from(model);
         let model = if dpu_model != DpuModel::Unknown {
             dpu_model.to_string()
@@ -63,14 +68,10 @@ impl FirmwareConfigSnapshot {
             model.to_string()
         };
         let key = vendor_model_to_key(vendor, &model);
-        let ret = self
-            .data
-            .get(&key)
-            .or_else(|| {
-                let fallback = vendor.firmware_fallback()?;
-                self.data.get(&vendor_model_to_key(fallback, &model))
-            })
-            .cloned();
+        let ret = self.data.get(&key).or_else(|| {
+            let fallback = vendor.firmware_fallback()?;
+            self.data.get(&vendor_model_to_key(fallback, &model))
+        });
         tracing::debug!(
             %key,
             found = ret.is_some(),
@@ -89,14 +90,27 @@ impl FirmwareConfigSnapshot {
         &self,
         report: &EndpointExplorationReport,
     ) -> Option<Firmware> {
+        self.firmware_for_host_report(report).cloned()
+    }
+
+    /// Borrows the catalog entry selected by the reported vendor and model,
+    /// using the same model and vendor fallbacks as the owned lookup.
+    pub fn firmware_for_host_report(
+        &self,
+        report: &EndpointExplorationReport,
+    ) -> Option<&Firmware> {
         report.vendor.and_then(|vendor| {
             // Use report.model if it is already filled or use model()
             // function to extract model from the report.
             report
                 .model
                 .as_ref()
-                .and_then(|model| self.find(vendor, model))
-                .or_else(|| report.model().and_then(|model| self.find(vendor, &model)))
+                .and_then(|model| self.find_ref(vendor, model))
+                .or_else(|| {
+                    report
+                        .model()
+                        .and_then(|model| self.find_ref(vendor, &model))
+                })
         })
     }
 }

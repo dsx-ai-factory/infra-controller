@@ -21,7 +21,7 @@ use model::rack_type::{
 use model::switch::{NewSwitch, SwitchConfig};
 use model::test_support::power_shelf_config;
 
-use super::super::{FirmwareRequestSource, host_expectations, machine};
+use super::super::{FirmwareRequestSource, host_defaults, machine};
 use super::*;
 use crate::tests::wait_for_blocked_query;
 
@@ -460,14 +460,18 @@ fn loaded_host(context: &FirmwareReadContext, index: usize) -> &Arc<HostMachine>
 
 /// Exercises the retained projector with the catalog and report loaded together.
 fn configured_version(context: &FirmwareReadContext, fixture: &FirmwareContextFixture) -> String {
-    host_expectations(
-        context.host_catalog.as_ref().expect("host catalog"),
-        &context.host_reports[&fixture.host_ip],
-    )
-    .expect("runtime expectation")
-    .versions
-    .versions[&FirmwareComponentType::Bmc]
-        .clone()
+    let firmware = context
+        .host_catalog
+        .as_ref()
+        .expect("host catalog")
+        .firmware_for_host_report(&context.host_reports[&fixture.host_ip])
+        .expect("runtime expectation");
+    host_defaults(firmware)
+        .entries
+        .into_iter()
+        .find(|entry| entry.component == "bmc")
+        .expect("configured BMC default")
+        .version
 }
 
 /// The closed pool exposes database access. Empty input and the 65th slot finish

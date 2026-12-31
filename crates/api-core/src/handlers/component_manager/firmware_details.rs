@@ -11,15 +11,13 @@
 //! unrelated rack snapshots cannot supply their job/scope records. Saved
 //! per-device requests and status retain their own association rules.
 
-use bmc_vendor::BMCVendor;
-use carbide_firmware::FirmwareConfigSnapshot;
 use carbide_uuid::machine::HostMachineId;
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
 use chrono::{DateTime, Utc};
 use mac_address::MacAddress;
-use model::firmware::{DesiredFirmwareVersions, FirmwareComponentType};
+use model::firmware::{Firmware, FirmwareComponentType};
 use model::machine::{HostMachine, HostReprovisionState, InstanceState, ManagedHostState};
 use model::nvlink_domain::is_rack_firmware_initiator;
 use model::power_shelf::{PowerShelf, PowerShelfControllerState};
@@ -28,7 +26,6 @@ use model::rack::{
     MaintenanceScope, NvosPasswordUpdateState, NvosUpdateJob, NvosUpdateState,
     NvosUpdateSwitchStatus, Rack, RackFirmwareUpgradeStatus, RackMaintenanceState, RackState,
 };
-use model::site_explorer::EndpointExplorationReport;
 use model::switch::{ReProvisioningState, Switch, SwitchControllerState};
 
 mod context;
@@ -39,27 +36,25 @@ pub(crate) use read::get_component_firmware_details;
 #[cfg(test)]
 mod tests;
 
-/// Configured defaults are independent of any operation's frozen target.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct ConfiguredHostFirmware {
-    pub(super) vendor: BMCVendor,
-    pub(super) model: String,
-    pub(super) versions: DesiredFirmwareVersions,
-}
-
-/// Projects configured defaults using the host firmware controller's lookup. The
-/// caller supplies the effective catalog, including runtime overrides; neither
-/// installed inventory nor an operation target determines these expectations.
-pub(super) fn host_expectations(
-    catalog: &FirmwareConfigSnapshot,
-    report: &EndpointExplorationReport,
-) -> Option<ConfiguredHostFirmware> {
-    let firmware = catalog.find_fw_info_for_host_report(report)?;
-    Some(ConfiguredHostFirmware {
-        vendor: firmware.vendor,
+/// The configured defaults for a standalone host, sorted by configuration name.
+/// The inventory matcher uses that order to find each selected default by name.
+fn host_defaults(firmware: &Firmware) -> rpc::forge::ComponentHostFirmwareExpectations {
+    let mut entries = firmware
+        .default_versions()
+        .map(
+            |(component, version)| rpc::forge::ComponentHostFirmwareExpectation {
+                component: component.config_name().into_owned(),
+                version: version.to_owned(),
+                component_ref: Some(component.into()),
+            },
+        )
+        .collect::<Vec<_>>();
+    entries.sort_unstable_by(|left, right| left.component.cmp(&right.component));
+    rpc::forge::ComponentHostFirmwareExpectations {
+        vendor: firmware.vendor.to_string(),
         model: firmware.model.clone(),
-        versions: DesiredFirmwareVersions::from(firmware),
-    })
+        entries,
+    }
 }
 
 /// Selected saved target metadata, without apply payloads, scout task JSON, or

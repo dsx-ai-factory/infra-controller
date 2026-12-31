@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use bmc_vendor::BMCVendor;
 use carbide_firmware::FirmwareConfig;
 use carbide_test_support::{Check, check_values};
 use carbide_uuid::rack::RackId;
@@ -15,6 +16,7 @@ use model::rack::{
     FirmwareProgressState, RackConfig, RackErrorRecoveryPolicy, RackFirmwareUpgradeState,
     SwitchNvosUpdateState, SwitchNvosUpdateStatus,
 };
+use model::site_explorer::EndpointExplorationReport;
 use model::switch::{SwitchConfig, SwitchReprovisionRequest};
 
 use super::*;
@@ -323,12 +325,14 @@ fn effective_host_defaults_and_absence_reach_the_projector() {
         ..Default::default()
     };
     let expected = |version: &str| {
-        Some(ConfiguredHostFirmware {
-            vendor: BMCVendor::Dell,
+        Some(rpc::forge::ComponentHostFirmwareExpectations {
+            vendor: "dell".into(),
             model: "PowerEdge R750".into(),
-            versions: DesiredFirmwareVersions {
-                versions: HashMap::from([(FirmwareComponentType::Bmc, version.into())]),
-            },
+            entries: vec![rpc::forge::ComponentHostFirmwareExpectation {
+                component: "bmc".into(),
+                version: version.into(),
+                component_ref: Some(FirmwareComponentType::Bmc.into()),
+            }],
         })
     };
 
@@ -358,7 +362,7 @@ fn effective_host_defaults_and_absence_reach_the_projector() {
                 ..Default::default()
             };
 
-            host_expectations(&catalog, &report)
+            catalog.firmware_for_host_report(&report).map(host_defaults)
         },
     );
 }
