@@ -228,12 +228,12 @@ impl AuthenticatedBmcClient {
         new_password: String,
     ) -> Result<Credentials, EndpointExplorationError> {
         self.redfish_client
-            .set_bmc_root_password(
+            .change_bmc_root_password(
                 bmc_ip_address,
                 bmc_mac_address,
                 report,
                 current_bmc_credentials.clone(),
-                new_password.clone(),
+                &new_password,
             )
             .await?;
 
@@ -1030,11 +1030,13 @@ mod tests {
     use carbide_test_support::Outcome::*;
     use carbide_test_support::{Case, check_cases_async};
     use carbide_utils::test_support::test_meter::TestMeter;
+    use db::bmcs::BmcAction;
     use model::expected_power_shelf::ExpectedPowerShelf;
     use sqlx::PgPool;
 
     use super::*;
     use crate::credentials::read_bmc_root_credentials;
+    use crate::pending_bmc_actions::PendingBmcActions;
     use crate::{
         BmcCredentialReconciler, Endpoint, EndpointExplorationService, SiteWideBmcPassword,
     };
@@ -1187,6 +1189,14 @@ mod tests {
                 bmc_retain_credentials: Some(true),
                 ..Default::default()
             });
+            // Left by an earlier takeover that failed before retention was set.
+            db::bmcs::add_pending_action(
+                &mut pool.acquire().await.unwrap(),
+                mac,
+                BmcAction::ApplyAccountPolicy,
+            )
+            .await
+            .unwrap();
             let credentials = reconciler
                 .ingest_bmc_credentials(
                     "127.0.0.1:443".parse().unwrap(),
@@ -1229,6 +1239,14 @@ mod tests {
             .expect("retained credentials must remain enrolled for rotation");
             assert_eq!(status.current_version, expected_version, "{scenario}");
             assert_eq!(status.converged, expected_version.is_some(), "{scenario}");
+            assert_eq!(
+                db::bmcs::find_pending_actions(&pool, &[mac])
+                    .await
+                    .unwrap()
+                    .contains_key(&mac),
+                expected_version.is_some(),
+                "{scenario}: only a site-wide takeover owes the BMC an action"
+            );
         }
     }
 
@@ -1924,6 +1942,17 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(enrolled.current_version, Some(1));
+        assert_eq!(
+            db::bmcs::find_pending_actions(&pool, &[fixture.interface.mac_address])
+                .await
+                .unwrap(),
+            [(
+                fixture.interface.mac_address,
+                vec![BmcAction::ApplyAccountPolicy]
+            )]
+            .into(),
+            "taking the BMC over owes it the account policy"
+        );
     }
 
     // Authentication failures are throttled, so pause time to test fallback without waiting.
@@ -1954,9 +1983,12 @@ mod tests {
         .await;
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn recovered_lenovo_credentials_require_ipmi_repair_before_storage() {
-        let fixture = prepare_reingestion_fixture(
+    /// A Lenovo recovered through the site-wide fallback stores its credential
+    /// at once and owes its IPMI repair until the account policy applies with
+    /// an explored report.
+    #[sqlx_test]
+    async fn recovered_lenovo_credentials_owe_ipmi_repair_until_the_policy_applies(pool: PgPool) {
+        let mut fixture = prepare_reingestion_fixture(
             DpuGeneration {
                 product: "BlueField-3 DPU",
                 username: "root",
@@ -1965,6 +1997,12 @@ mod tests {
         )
         .await
         .unwrap();
+        fixture.reconciler = BmcCredentialReconciler::new(
+            fixture.bmc_client.clone(),
+            Some(pool.clone()),
+            carbide_instrument::Instrumentation::new(fixture.test_meter.meter()),
+            false,
+        );
         let sitewide_bmc_password = fixture
             .reconciler
             .load_sitewide_bmc_password()
@@ -1975,37 +2013,23 @@ mod tests {
             .sim
             .set_service_root_vendor(Some("Lenovo".to_string()));
         fixture.sim.seed_user("1", SITEWIDE_PASSWORD);
-        fixture
-            .sim
-            .fail_next_ipmi_access("transient IPMI repair failure");
+        let mac = fixture.interface.mac_address;
         let expected = ExpectedEntity::Switch(model::expected_switch::ExpectedSwitch {
-            bmc_mac_address: fixture.interface.mac_address,
+            bmc_mac_address: mac,
             bmc_username: "1".to_string(),
             ..Default::default()
         });
-        let reconcile = || {
-            fixture.reconciler.reconcile_bmc(
+        fixture
+            .reconciler
+            .reconcile_bmc(
                 fixture.bmc_ip_address,
-                fixture.interface.mac_address,
+                mac,
                 Some(&expected),
                 None,
                 &sitewide_bmc_password,
             )
-        };
-        let result = reconcile().await;
-        assert!(result.is_err());
-        assert!(!fixture.sim.ipmi_account_access_enabled("1"));
-        assert!(
-            fixture
-                .credential_manager
-                .get_credentials(&fixture.per_bmc_credential_key)
-                .await
-                .unwrap()
-                .is_none()
-        );
-
-        reconcile().await.unwrap();
-        assert!(fixture.sim.ipmi_account_access_enabled("1"));
+            .await
+            .unwrap();
         assert_eq!(
             fixture
                 .credential_manager
@@ -2014,6 +2038,45 @@ mod tests {
                 .unwrap(),
             Some(Credentials::new("1", SITEWIDE_PASSWORD))
         );
+        assert!(!fixture.sim.ipmi_account_access_enabled("1"));
+        let macs = [mac];
+        let pending = || db::bmcs::find_pending_actions(&pool, &macs);
+        assert_eq!(
+            pending().await.unwrap(),
+            [(mac, vec![BmcAction::ApplyAccountPolicy])].into()
+        );
+
+        let report = EndpointExplorationReport {
+            service_root: Some(model::site_explorer::ServiceRoot {
+                vendor: Some("Lenovo".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let endpoint = Endpoint {
+            target: fixture.bmc_ip_address,
+            iface: &fixture.interface,
+            last_explored: None,
+            expected: None,
+            pause_ingestion_and_poweron: false,
+        };
+        let pending_actions = PendingBmcActions::new(fixture.bmc_client.clone(), pool.clone());
+        let run = || pending_actions.run(std::iter::once((endpoint, &report)), 1);
+
+        // A failure leaves the action pending.
+        fixture
+            .sim
+            .fail_next_ipmi_access("transient IPMI repair failure");
+        run().await.unwrap();
+        assert!(!fixture.sim.ipmi_account_access_enabled("1"));
+        assert_eq!(
+            pending().await.unwrap(),
+            [(mac, vec![BmcAction::ApplyAccountPolicy])].into()
+        );
+
+        run().await.unwrap();
+        assert!(fixture.sim.ipmi_account_access_enabled("1"));
+        assert!(pending().await.unwrap().is_empty());
     }
 
     /// An admin-set BMC root password is stored before the policy step, so a

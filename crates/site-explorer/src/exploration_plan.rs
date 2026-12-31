@@ -22,7 +22,7 @@ use std::net::IpAddr;
 
 use mac_address::MacAddress;
 use model::machine::MachineInterfaceSnapshot;
-use model::site_explorer::ExplorationTier;
+use model::site_explorer::{EndpointType, ExplorationTier};
 
 use crate::explored_endpoint_candidates::Candidate;
 
@@ -35,8 +35,9 @@ pub(super) struct ExplorationPlan<'a> {
     /// Interfaces with no report yet, oldest interface first.
     pub(super) unexplored: Vec<(IpAddr, &'a MachineInterfaceSnapshot)>,
     /// Endpoints waiting on their next report: expected BMCs whose first few
-    /// probes failed and endpoints preingestion parked with
-    /// `waiting_for_explorer_refresh`, oldest report first.
+    /// probes failed, endpoints preingestion parked with
+    /// `waiting_for_explorer_refresh`, and BMCs with pending actions, which run
+    /// with the next report; oldest report first.
     pub(super) refresh_waits: Vec<Candidate<'a>>,
     /// Everything else, oldest report first.
     pub(super) routine: Vec<Candidate<'a>>,
@@ -52,7 +53,8 @@ impl<'a> ExplorationPlan<'a> {
     /// the BMC MACs of the expected machines, switches and power shelves; an
     /// undeclared one, or one that keeps failing, stays routine. A BMC whose
     /// timeouts have not yet reached `timeouts_before_prevent_allocations` is a
-    /// refresh wait too. Each tier gets its share of the budget (the
+    /// refresh wait too, as is an explored BMC whose MAC is in
+    /// `pending_action_macs`. Each tier gets its share of the budget (the
     /// `*_SHARE_PERCENT` constants) oldest first:
     /// unexplored endpoints by interface creation, the other two by report time.
     /// Slots a tier cannot fill go to the other tiers in the same order,
@@ -67,6 +69,7 @@ impl<'a> ExplorationPlan<'a> {
         budget: usize,
         expected_bmc_macs: &HashSet<MacAddress>,
         timeouts_before_prevent_allocations: u32,
+        pending_action_macs: &HashSet<MacAddress>,
     ) -> Self {
         let mut priority = Vec::new();
         let mut refresh_waits = Vec::new();
@@ -79,6 +82,12 @@ impl<'a> ExplorationPlan<'a> {
             ) {
                 ExplorationTier::Priority => priority.push(candidate),
                 ExplorationTier::RefreshWait => refresh_waits.push(candidate),
+                ExplorationTier::Routine
+                    if endpoint.report.endpoint_type == EndpointType::Bmc
+                        && pending_action_macs.contains(&iface.mac_address) =>
+                {
+                    refresh_waits.push(candidate)
+                }
                 ExplorationTier::Routine => routine.push(candidate),
             }
         }
@@ -508,6 +517,7 @@ mod tests {
                 case.budget,
                 &HashSet::new(),
                 1,
+                &HashSet::new(),
             );
             let ips = |list: &[&str]| -> Vec<IpAddr> {
                 list.iter().map(|a| a.parse().unwrap()).collect()
@@ -608,6 +618,7 @@ mod tests {
             3,
             &expected,
             1,
+            &HashSet::new(),
         );
 
         let ips =
@@ -621,6 +632,41 @@ mod tests {
             (plan.refresh_wait_candidates, plan.routine_candidates),
             (3, 2)
         );
+    }
+
+    /// A BMC with pending actions is a refresh wait, so a failed action runs
+    /// again with a prompt exploration that still counts against the budget.
+    #[test]
+    fn plan_serves_bmcs_with_pending_actions_as_refresh_waits() {
+        let complete = |address: &str, octet: u8| {
+            let (endpoint, _) = planned(
+                address,
+                PreingestionState::Complete,
+                false,
+                false,
+                version_at(10),
+            );
+            let iface =
+                MachineInterfaceSnapshot::mock_with_mac(MacAddress::new([2, 0, 0, 0, 0, octet]));
+            (endpoint, iface)
+        };
+        let explored = [complete("10.0.0.1", 1), complete("10.0.0.2", 2)];
+
+        let plan = ExplorationPlan::new(
+            explored
+                .iter()
+                .map(|(endpoint, iface)| (endpoint.address, iface, endpoint))
+                .collect(),
+            Vec::new(),
+            10,
+            &HashSet::new(),
+            1,
+            &HashSet::from([MacAddress::new([2, 0, 0, 0, 0, 2])]),
+        );
+
+        let ip = |address: &str| -> Vec<IpAddr> { vec![address.parse().unwrap()] };
+        assert_eq!(addresses(&plan.refresh_waits, |c| c.0), ip("10.0.0.2"));
+        assert_eq!(addresses(&plan.routine, |c| c.0), ip("10.0.0.1"));
     }
 
     /// A never-explored row nobody declared is routine, so it neither takes a
@@ -728,6 +774,7 @@ mod tests {
                 10,
                 &expected,
                 1,
+                &HashSet::new(),
             );
             assert_eq!(
                 plan.unexplored.len(),

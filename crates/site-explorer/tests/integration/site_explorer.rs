@@ -393,7 +393,21 @@ async fn periodic_plan_loads_selected_bmc_credentials_once_with_bounded_concurre
     explorer.run_single_iteration().await?;
     assert_eq!(loads.try_recv()?, missing_mac);
     assert!(loads.try_recv().is_err());
-    assert_eq!(sim.create_client_calls(), redfish_calls);
+    // Only the account policy owed since setup contacts the BMC, once.
+    let missing_aliases = [selected[2].to_string(), selected[3].to_string()];
+    let policy_calls = &sim.create_client_calls()[redfish_calls.len()..];
+    assert!(!policy_calls.is_empty());
+    assert!(
+        policy_calls
+            .iter()
+            .all(|call| missing_aliases.contains(&call.host))
+    );
+    assert!(
+        db::bmcs::find_pending_actions(&env.pool, &[missing_mac])
+            .await?
+            .is_empty()
+    );
+    let redfish_calls = sim.create_client_calls();
     let probed = mock.explore_endpoint_calls.lock().unwrap()[2..]
         .iter()
         .map(|call| call.ip_address)
@@ -613,7 +627,23 @@ async fn credential_reconciliation_batches_rotate_aliases_and_share_probe_concur
     );
     let calls = sim.create_client_calls();
     explorer.run_single_iteration().await?;
-    assert_eq!(sim.create_client_calls(), calls);
+    // Inventory applies each owed account policy once per BMC, through the
+    // first alias it refreshed.
+    let policy_targets = sim.create_client_calls()[calls.len()..]
+        .iter()
+        .map(|call| call.host.clone())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(
+        policy_targets,
+        [first_ipv4.to_string(), second_ipv4.to_string()]
+            .into_iter()
+            .collect()
+    );
+    assert!(
+        db::bmcs::find_pending_actions(&env.pool, &[first_mac, second_mac])
+            .await?
+            .is_empty()
+    );
     let probed = mock.explore_endpoint_calls.lock().unwrap()[1..]
         .iter()
         .map(|call| call.ip_address)

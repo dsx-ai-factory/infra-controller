@@ -84,6 +84,8 @@ pub use metrics::{SiteExplorationMetrics, site_explorer_latency_histogram_view};
 mod bmc_credential_reconciler;
 pub use bmc_credential_reconciler::BmcCredentialReconciler;
 mod bmc_endpoint_explorer;
+mod pending_bmc_actions;
+use pending_bmc_actions::PendingBmcActions;
 mod redfish;
 pub use bmc_endpoint_explorer::{AuthenticatedBmcClient, BmcEndpointExplorer};
 mod dpf_bmc_credential_recovery;
@@ -438,6 +440,7 @@ pub struct SiteExplorer {
     metric_holder: Arc<metrics::MetricHolder>,
     dpf_recovery: DpfBmcCredentialRecovery,
     bmc_credential_reconciler: Arc<BmcCredentialReconciler>,
+    pending_bmc_actions: PendingBmcActions,
     /// Authenticated BMC client for remediation (reset, power, NIC mode, etc.),
     /// supplied independently so BMC operations don't route through the explorer.
     bmc_client: Arc<dyn AuthenticatedBmc>,
@@ -533,6 +536,8 @@ impl SiteExplorer {
                 dpf_enabled_at_site,
                 instrumentation,
             ),
+            pending_bmc_actions: bmc_credential_reconciler
+                .pending_actions(database_connection.clone()),
             database_connection,
             config: explorer_config,
             metric_holder,
@@ -1160,7 +1165,7 @@ impl SiteExplorer {
 
         // Create a list of DPUs and hosts that site explorer should try to ingest. Site explorer uses the following criteria to determine whether
         // to ingest a given endpoint (creating a managed host containing the endpoint and adding it to the state machine):
-        // 1) Pre-ingestion must have completed for a given endpoint
+        // 1) Pre-ingestion must have completed for a given endpoint, and NICo must owe its BMC no pending actions
         // 2a) If the endpoint is for a DPU: make sure that site explorer can retrieve the mac address of the pf0 interface that the DPU exposes to the host.
         // If site explorer is unable to retrieve this mac address, there is no point in creating a managed host: we will not be able to configure the host appropriately.
         // 2b) If the endpoint is for a host: make sure that the host is on and that infinite boot is enabled. Otherwise, we will not be able to provision the DPU appropriately
@@ -1447,6 +1452,14 @@ impl SiteExplorer {
         let already_ingested_bmc_ips =
             db::machine_topology::find_all_ingested_bmc_ips(&self.database_connection).await?;
 
+        let bmc_macs = explored_endpoints
+            .iter()
+            .filter_map(|ep| expected_endpoint_index.underlay_interface(&ep.address))
+            .map(|interface| interface.mac_address)
+            .collect::<Vec<_>>();
+        let pending_actions =
+            db::bmcs::find_pending_actions(&self.database_connection, &bmc_macs).await?;
+
         let mut explored_dpus = HashMap::new();
         let mut explored_hosts = HashMap::new();
         let mut host_endpoints = Vec::new();
@@ -1458,6 +1471,17 @@ impl SiteExplorer {
                     bmc_ip_address = %ep.address,
                     bmc_mac_address = %bmc_interface.mac_address,
                     "Skipping ingestion of acknowledged suppressed BMC",
+                );
+                continue;
+            }
+            // Ingested machines stay candidates; only new ones wait for pending actions.
+            if !already_ingested_bmc_ips.contains(&ep.address)
+                && let Some(bmc_interface) = expected_endpoint_index.underlay_interface(&ep.address)
+                && pending_actions.contains_key(&bmc_interface.mac_address)
+            {
+                tracing::info!(
+                    bmc_ip_address = %ep.address,
+                    "Waiting for pending BMC actions before ingestion",
                 );
                 continue;
             }
@@ -1828,6 +1852,7 @@ impl SiteExplorer {
         explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
         candidates: Vec<Candidate<'a>>,
         suppressions: &SiteExplorerSuppressions,
+        pending_action_macs: &HashSet<MacAddress>,
     ) -> ExplorationPlan<'a> {
         // If there is a MachineInterface and no previously discovered information,
         // we need to detect it. This includes both regular machines, PowerShelves
@@ -1849,6 +1874,7 @@ impl SiteExplorer {
             self.config.explorations_per_run as usize,
             index.expected_bmc_macs(),
             self.config.exploration_timeouts_before_prevent_allocations,
+            pending_action_macs,
         )
     }
 
@@ -1893,8 +1919,22 @@ impl SiteExplorer {
         suppressions: &SiteExplorerSuppressions,
     ) -> SiteExplorerResult<ExploredThisRun> {
         let plan_start = Instant::now();
-        let plan =
-            self.prepare_exploration_plan(index, explored_endpoints, candidates, suppressions);
+        let candidate_macs = candidates
+            .iter()
+            .map(|(_, iface, _)| iface.mac_address)
+            .collect::<Vec<_>>();
+        let pending_action_macs =
+            db::bmcs::find_pending_actions(&self.database_connection, &candidate_macs)
+                .await?
+                .into_keys()
+                .collect();
+        let plan = self.prepare_exploration_plan(
+            index,
+            explored_endpoints,
+            candidates,
+            suppressions,
+            &pending_action_macs,
+        );
         for (kind, count) in plan.counts() {
             metrics.record_update_explored_endpoints_count(kind, count);
         }
@@ -2121,6 +2161,10 @@ impl SiteExplorer {
             "update_explored_endpoints_remediate",
             remediate_start.elapsed(),
         );
+
+        self.pending_bmc_actions
+            .run(results.refreshed_reports(&applied), concurrency)
+            .await?;
 
         // Report the original loading failure only after persisting the
         // recovery results from a mixed plan.

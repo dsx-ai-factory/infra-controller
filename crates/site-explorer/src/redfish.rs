@@ -303,30 +303,6 @@ impl RedfishClient {
         }
     }
 
-    /// Changes the root password, then applies the default account policy as
-    /// the new password.
-    pub(super) async fn set_bmc_root_password(
-        &self,
-        bmc_ip_address: SocketAddr,
-        bmc_mac_address: MacAddress,
-        report: Option<&EndpointExplorationReport>,
-        current_bmc_root_credentials: Credentials,
-        new_password: String,
-    ) -> Result<(), EndpointExplorationError> {
-        let Credentials::UsernamePassword { username, .. } = &current_bmc_root_credentials;
-        let new_credentials = Credentials::new(username.as_str(), new_password.as_str());
-        self.change_bmc_root_password(
-            bmc_ip_address,
-            bmc_mac_address,
-            report,
-            current_bmc_root_credentials,
-            &new_password,
-        )
-        .await?;
-        self.apply_bmc_root_policy(bmc_ip_address, bmc_mac_address, report, new_credentials)
-            .await
-    }
-
     pub(super) async fn change_bmc_root_password(
         &self,
         bmc_ip_address: SocketAddr,
@@ -1546,8 +1522,9 @@ mod tests {
         );
     }
 
-    /// Rotate a BMC's root password against the sim and report the vendor
-    /// each `create_client` call was made with, in order.
+    /// Rotate a BMC's root password against the sim, apply the account policy
+    /// as the new password, and report the vendor each `create_client` call
+    /// was made with, in order.
     ///
     /// This is what the password-rotation contract is asserted against: the
     /// FIRST client (which makes the actual `change_password_by_id` PATCH to
@@ -1611,12 +1588,14 @@ mod tests {
         };
 
         redfish
-            .set_bmc_root_password(
+            .change_bmc_root_password(test_addr(), mac, Some(&report), factory_creds, "site_pass")
+            .await?;
+        redfish
+            .apply_bmc_root_policy(
                 test_addr(),
                 mac,
                 Some(&report),
-                factory_creds,
-                "site_pass".to_string(),
+                Credentials::new("root", "site_pass"),
             )
             .await?;
 
@@ -2493,15 +2472,24 @@ mod tests {
         let bmc = drivers_bmc(router);
         let mac: MacAddress = "02:00:00:00:00:0d".parse().unwrap();
         bmc.client
-            .set_bmc_root_password(
+            .change_bmc_root_password(
                 bmc.address,
                 mac,
                 None,
                 Credentials::new(DUMMY_FACTORY_USERNAME, DUMMY_FACTORY_PASSWORD),
-                "site-pass".to_string(),
+                "site-pass",
             )
             .await
             .expect("factory takeover succeeds on drivers backend");
+        bmc.client
+            .apply_bmc_root_policy(
+                bmc.address,
+                mac,
+                None,
+                Credentials::new(DUMMY_FACTORY_USERNAME, "site-pass"),
+            )
+            .await
+            .expect("the account policy applies as the new password");
 
         let accepted: Vec<_> = writes
             .lock()

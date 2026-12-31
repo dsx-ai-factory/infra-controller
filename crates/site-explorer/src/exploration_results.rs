@@ -20,7 +20,7 @@ use std::net::IpAddr;
 use std::slice;
 
 use model::expected_entity::ExpectedEntity;
-use model::site_explorer::{EndpointExplorationError, EndpointType};
+use model::site_explorer::{EndpointExplorationError, EndpointExplorationReport, EndpointType};
 
 use crate::endpoint_exploration_service::EndpointExplorationTaskResult;
 use crate::exploration_result_store::{
@@ -111,6 +111,19 @@ impl<'a> ExplorationResults<'a> {
                 .map(|r| r.endpoint.target.ip())
                 .collect(),
         }
+    }
+
+    /// Reports this run stored, with the endpoints they were read from.
+    pub(super) fn refreshed_reports<'r>(
+        &'r self,
+        applied: &'r HashSet<IpAddr>,
+    ) -> impl Iterator<Item = (Endpoint<'a>, &'r EndpointExplorationReport)> {
+        self.results.iter().filter_map(move |attempt| {
+            let report = attempt.result.as_ref().ok()?;
+            applied
+                .contains(&attempt.endpoint.target.ip())
+                .then_some((attempt.endpoint, report))
+        })
     }
 
     pub(super) fn redfish_errors<'r>(

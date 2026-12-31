@@ -181,6 +181,67 @@ async fn test_site_explorer_records_boot_interface_id_onto_non_dpu_nic(
     Ok(())
 }
 
+/// A host whose preingestion completed but whose BMC owes an action, as after
+/// a takeover that follows preingestion, is not ingested until the action is
+/// done.
+#[sqlx_test]
+async fn host_ingestion_waits_for_pending_bmc_actions(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = init(pool).await;
+    let mock_host = zero_dpu_host();
+    register_zero_dpu_expected_machine(&env, &mock_host).await?;
+    let host_bmc_ip = env
+        .api()
+        .discover_dhcp(
+            rpc::forge::DhcpDiscovery::builder(
+                mock_host.bmc_mac_address,
+                env.underlay_segment.relay_address,
+            )
+            .vendor_string("SomeVendor")
+            .tonic_request(),
+        )
+        .await?
+        .into_inner()
+        .address
+        .parse()?;
+    env.site_explorer.insert_endpoints(
+        mock_host
+            .exploration_results(Some(host_bmc_ip), &[])?
+            .into_endpoints(),
+    );
+    env.site_explorer.run_single_iteration().await?;
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::set_preingestion_complete(host_bmc_ip, &mut txn).await?;
+    db::bmcs::add_pending_action(
+        &mut txn,
+        mock_host.bmc_mac_address,
+        db::bmcs::BmcAction::ApplyAccountPolicy,
+    )
+    .await?;
+    txn.commit().await?;
+
+    // Without new exploration, nothing runs the pending action.
+    let ingest_only = env.test_harness.test_site_explorer(SiteExplorerConfig {
+        enabled: Arc::new(true.into()),
+        explorations_per_run: 0,
+        concurrent_explorations: 1,
+        create_machines: env.create_machines.clone(),
+        ..Default::default()
+    });
+    let ingested = || db::machine_topology::find_all_ingested_bmc_ips(&env.pool);
+    ingest_only.run_single_iteration().await?;
+    assert!(!ingested().await?.contains(&host_bmc_ip));
+
+    let mut txn = env.pool.txn_begin().await?;
+    db::bmcs::clear_pending_actions(&mut txn, mock_host.bmc_mac_address).await?;
+    txn.commit().await?;
+    ingest_only.run_single_iteration().await?;
+    assert!(ingested().await?.contains(&host_bmc_ip));
+
+    Ok(())
+}
+
 /// Site-explorer hands a boot interface id to the predicted interfaces it
 /// mints for zero-DPU hosts (from the live report here), and DHCP promotion
 /// passes it on to the machine_interfaces row -- so the host's boot
