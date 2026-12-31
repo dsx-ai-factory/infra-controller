@@ -72,7 +72,7 @@ An NSG is a tenant-owned object with the following shape:
 |---|---|
 | `id` | NSG identifier, optionally supplied by the caller as a UUID at creation. If omitted, NICo generates one. Either way, it is returned on the created NSG. A supplied `id` that collides with an existing NSG is rejected with `409 Conflict`. |
 | `tenant_organization_id` | The owning tenant |
-| `stateful_egress` | When `true`, IPv4 permit rules track connections in both directions, and return traffic for a permitted connection is allowed automatically. The name predates ingress tracking. It can be enabled only when the site-level `stateful_acls_enabled` flag is `true` (see below) |
+| `stateful_egress` | When `true`, return traffic for egress flows is permitted automatically. It can be enabled only when the site-level `stateful_acls_enabled` flag is `true` (see below) |
 | `rules` | Ordered list of `NetworkSecurityGroupRule` entries, evaluated by priority |
 | `version` | Optimistic-concurrency token; required when updating the NSG |
 
@@ -93,7 +93,7 @@ Rules are evaluated in priority order. The first matching `Permit` or
 `Deny` decides the packet; there is no implicit fall-through behaviour
 between rules of the same NSG.
 
-Directions are from the **instance's perspective**: ingress goes to the instance and egress leaves it. Each rendered tenant NSG policy ends in a deny rule. Include the required application flows and account for replies. Stateless filtering requires rules in both directions. With `stateful_egress` enabled at both site and NSG scope, IPv4 permit rules without a source port track connections in either direction, and replies to a permitted connection pass without a rule of their own. Tracking does not admit new connections: inbound traffic still needs an ingress permit. A deny rule still drops replies it matches. Permits with a source port stay stateless. IPv6 tracks only egress TCP and UDP permits with a destination port, on HBN 3.6.0 or later. An `Any` permit tracks TCP, UDP and ICMP, and other protocols still need a rule in each direction. Higher precedence site policy still applies. See the [FNN ACL template](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/agent/templates/nvue_startup_fnn.conf) for the rendered rules.
+Directions are from the **instance's perspective**: ingress goes to the instance and egress leaves it. Each rendered tenant NSG policy ends in a deny rule. Include the required application flows and account for replies. Stateless filtering requires rules in both directions. Stateful egress permits supported return traffic for outbound flows when enabled at both site and NSG scope. It does not generally allow new inbound connections. Higher precedence site policy still applies. See the [FNN ACL template](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/agent/templates/nvue_startup_fnn.conf) for the rendered rules.
 
 ---
 
@@ -452,7 +452,7 @@ For a given tenant configuration, confirm:
 | `network-security-group create` fails with size-limit error | Expanded rule count exceeds `max_network_security_group_size` |
 | NSG creation or update fails when enabling stateful egress | `stateful_acls_enabled = false` site-wide |
 | `network-security-group create` fails with a conflict (`409`) on `id` | A caller-supplied NSG `id` collides with an existing NSG; omit the `id` to auto-generate one, or choose a different UUID |
-| Stateful return traffic is being dropped | `stateful_acls_enabled = false` site-wide, or `stateful_egress = false` on the NSG, or DPU on HBN earlier than 2.3, or the flow was opened by a rule with a source port, or a deny rule matches the reply |
+| Stateful return traffic is being dropped | `stateful_acls_enabled = false` site-wide, or `stateful_egress = false` on the NSG, or DPU on HBN earlier than 2.3 |
 | Tenant rule that "should permit" a flow has no effect | An operator `policy_overrides` rule denies the same flow at higher (earlier-evaluated) priority |
 | Two instances in the same VPC cannot reach each other on a permitted port | NSG attached only to one side, or the NSG attached at instance scope overrides the VPC-scope NSG |
 | `network-security-group delete` fails | At least one VPC or instance still sets this NSG as its `networkSecurityGroupId`; detach on those objects first |
