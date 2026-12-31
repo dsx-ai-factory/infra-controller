@@ -1019,6 +1019,51 @@ fn finish_jobs(jobs: &mut BTreeMap<RackId, FirmwareUpgradeJob>, failed_racks: &H
     }
 }
 
+/// Keep a failed compute request visible after its scope is cleared. Use the
+/// admitted targets so termination never depends on rediscovering membership.
+pub(crate) async fn retain_compute_failure(
+    txn: &mut PgConnection,
+    state: &mut NvLinkDomainSnapshot,
+) -> Result<(), StateHandlerError> {
+    let Some(scope) = state.config.maintenance_requested.as_ref() else {
+        return Ok(());
+    };
+    let Some(rack_id) = scope.requested_rack_id.as_ref() else {
+        return Ok(());
+    };
+    if scope.machine_ids.is_empty() || !scope.should_run(&firmware_activity()) {
+        return Ok(());
+    }
+
+    let job = state
+        .firmware_upgrade_jobs
+        .entry(rack_id.clone())
+        .or_default();
+    if job.status == Some(FirmwareProgressState::Completed) {
+        return Ok(());
+    }
+    let now = chrono::Utc::now();
+    job.status = Some(FirmwareProgressState::Failed);
+    job.started_at.get_or_insert(now);
+    job.completed_at.get_or_insert(now);
+    if job.machines.is_empty() {
+        for id in &scope.machine_ids {
+            fail_machine(
+                job,
+                id,
+                "Domain firmware upgrade failed before device status was recorded".into(),
+            );
+        }
+    }
+    db::nvlink_domain::lifecycle::update_firmware_upgrade_jobs(
+        txn,
+        &state.domain.id,
+        &state.firmware_upgrade_jobs,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Records `machine_id` as failed in its rack job, adding it when the backend
 /// did not report it, and returns the recorded device.
 fn fail_machine(

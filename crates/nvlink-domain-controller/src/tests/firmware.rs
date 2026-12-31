@@ -275,3 +275,49 @@ async fn power_blocked_host_fails_its_rack_after_other_racks_finish(pool: PgPool
         Some(FirmwareProgressState::Completed)
     );
 }
+
+#[carbide_macros::sqlx_test]
+async fn failed_firmware_start_retains_requested_machine_after_cleanup(pool: PgPool) {
+    use model::rack::{MaintenanceActivity, MaintenanceScope};
+
+    let domain = fixture(&pool, vec![member(0, 1)]).await;
+    let machine_id = host(1);
+    insert_host(&pool, machine_id, "rack-a", 1, ManagedHostState::Ready).await;
+    let rack_id = RackId::new("rack-a");
+    set_state(
+        &pool,
+        &domain.id,
+        NvLinkDomainState::Maintenance {
+            maintenance_state: RackMaintenanceState::FirmwareUpgrade {
+                rack_firmware_upgrade: FirmwareUpgradeState::Start,
+            },
+        },
+        Some(MaintenanceScope {
+            machine_ids: vec![machine_id],
+            requested_rack_id: Some(rack_id.clone()),
+            requested_at: Some(chrono::Utc::now()),
+            activities: vec![MaintenanceActivity::FirmwareUpgrade {
+                firmware_version: Some("{}".into()),
+                components: vec![],
+                force_update: false,
+            }],
+            ..Default::default()
+        }),
+    )
+    .await;
+    let mut tasks = JoinSet::new();
+    let mut controller = super::controller(&pool, &mut tasks).await;
+    controller.run_single_iteration().await;
+    let after = snapshot(&pool, &domain.id).await;
+    assert!(
+        matches!(after.controller_state.value, NvLinkDomainState::Error { ref cause } if cause.contains("rack profile is missing"))
+    );
+    assert!(after.config.maintenance_requested.is_none());
+    let job = &after.firmware_upgrade_jobs[&rack_id];
+    assert_eq!(job.status, Some(FirmwareProgressState::Failed));
+    assert!(job.started_at.is_some() && job.completed_at.is_some());
+    assert_eq!(job.machines.len(), 1);
+    assert_eq!(job.machines[0].node_id, machine_id.to_string());
+    assert_eq!(job.machines[0].status, FirmwareProgressState::Failed);
+    assert!(job.machines[0].job_id.is_none());
+}

@@ -20,7 +20,7 @@
 //! Firmware and reset references share a table, with firmware operations scoped
 //! to their job kinds. This stores the current reference, not operation history.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use mac_address::MacAddress;
 
@@ -225,23 +225,23 @@ pub async fn replace_firmware_jobs(
     Ok(())
 }
 
-/// Select devices with firmware references for direct-dispatch status routing.
-/// Reset references never redirect firmware status from the state controller.
-pub async fn find_macs_with_firmware_job(
+/// Read the latest saved firmware-reference time for each device.
+/// Reset references do not participate in firmware status routing.
+pub async fn firmware_job_timestamps(
     conn: impl DbReader<'_>,
     bmc_macs: &[MacAddress],
-) -> Result<HashSet<MacAddress>, DatabaseError> {
+) -> Result<HashMap<MacAddress, chrono::DateTime<chrono::Utc>>, DatabaseError> {
     if bmc_macs.is_empty() {
-        return Ok(HashSet::new());
+        return Ok(HashMap::new());
     }
-    let sql = "SELECT bmc_mac FROM direct_dispatch_rms_jobs WHERE bmc_mac = ANY($1) \
-               AND job_kind IN ('firmware_object', 'switch_system_image')";
-    let macs: Vec<MacAddress> = sqlx::query_scalar(sql)
+    let sql = "SELECT bmc_mac, max(created) FROM direct_dispatch_rms_jobs WHERE bmc_mac = ANY($1) \
+               AND job_kind IN ('firmware_object', 'switch_system_image') GROUP BY bmc_mac";
+    let rows: Vec<(MacAddress, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(sql)
         .bind(bmc_macs)
         .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::new(sql, e))?;
-    Ok(macs.into_iter().collect())
+    Ok(rows.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -251,8 +251,8 @@ mod tests {
     use mac_address::MacAddress;
 
     use super::{
-        RmsJobKind, delete, find_macs_with_firmware_job, get, get_firmware_jobs,
-        replace_firmware_jobs, save,
+        RmsJobKind, delete, firmware_job_timestamps, get, get_firmware_jobs, replace_firmware_jobs,
+        save,
     };
     use crate::TransactionVending as _;
 
@@ -345,24 +345,33 @@ mod tests {
     }
 
     #[crate::sqlx_test]
-    async fn find_macs_with_firmware_job_returns_only_present_macs(pool: sqlx::PgPool) {
+    async fn firmware_job_timestamps_returns_only_present_macs(pool: sqlx::PgPool) {
         save(&pool, mac(1), FW_OBJECT, "job-1").await.unwrap();
         save(&pool, mac(2), SDN_RESET, "job-reset").await.unwrap();
         save(&pool, mac(3), FW_OBJECT, "job-3").await.unwrap();
         save(&pool, mac(4), NVOS_RESET, "job-nvos").await.unwrap();
 
+        save(&pool, mac(1), SYS_IMAGE, "newer-job").await.unwrap();
+        sqlx::query("UPDATE direct_dispatch_rms_jobs SET created = '2026-11-30T10:00:00Z' WHERE bmc_mac = $1 AND job_kind = 'firmware_object'")
+            .bind(mac(1)).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE direct_dispatch_rms_jobs SET created = '2026-11-30T11:00:00Z' WHERE bmc_mac = $1 AND job_kind = 'switch_system_image'")
+            .bind(mac(1)).execute(&pool).await.unwrap();
         // A reset-only device must not enter firmware direct-dispatch routing.
-        let found = find_macs_with_firmware_job(&pool, &[mac(1), mac(2), mac(3), mac(4)])
+        let found = firmware_job_timestamps(&pool, &[mac(1), mac(2), mac(3), mac(4)])
             .await
             .unwrap();
-        assert_eq!(found, HashSet::from([mac(1), mac(3)]));
+        assert_eq!(
+            found.keys().copied().collect::<HashSet<_>>(),
+            HashSet::from([mac(1), mac(3)])
+        );
+        assert_eq!(found[&mac(1)].to_rfc3339(), "2026-11-30T11:00:00+00:00");
     }
 
     #[crate::sqlx_test]
-    async fn find_macs_with_firmware_job_short_circuits_on_empty_input(pool: sqlx::PgPool) {
+    async fn firmware_job_timestamps_short_circuits_on_empty_input(pool: sqlx::PgPool) {
         save(&pool, mac(1), FW_OBJECT, "job-1").await.unwrap();
 
-        let found = find_macs_with_firmware_job(&pool, &[]).await.unwrap();
+        let found = firmware_job_timestamps(&pool, &[]).await.unwrap();
         assert!(found.is_empty());
     }
 
