@@ -4,6 +4,7 @@
 nameOverride: ""
 namespaceOverride: ""
 
+# -- Extra annotations for both workers. The chart owns checksum/config.
 podAnnotations: {}
 
 image:

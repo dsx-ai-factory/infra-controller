@@ -39,6 +39,31 @@ tests:
           path: spec.template.metadata.annotations["checksum/config"]
           pattern: ^[0-9a-f]{64}$
 
+  - it: keeps the chart's CA bundle checksum when podAnnotations sets the same key
+    template: deployment.yaml
+    set:
+      caBundle: example
+      podAnnotations:
+        checksum/ca-bundle: user-value
+        example.com/team: rest
+    asserts:
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/ca-bundle"]
+          pattern: ^[0-9a-f]{64}$
+      - equal:
+          path: spec.template.metadata.annotations["example.com/team"]
+          value: rest
+
+  - it: preserves a caller's CA bundle annotation without a chart-managed bundle
+    template: deployment.yaml
+    set:
+      podAnnotations:
+        checksum/ca-bundle: user-value
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/ca-bundle"]
+          value: user-value
+
   - it: annotates the pod with the config checksum when there are no pod annotations
     template: deployment.yaml
     asserts:

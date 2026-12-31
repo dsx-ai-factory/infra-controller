@@ -6,6 +6,7 @@ replicaCount: 1
 nameOverride: ""
 namespaceOverride: ""
 
+# -- Extra pod annotations. The chart owns checksum/config and, when caBundle is set, checksum/ca-bundle.
 podAnnotations: {}
 
 image:
