@@ -78,6 +78,7 @@ impl TryFrom<InstanceInterfaceStatus> for rpc::InstanceInterfaceStatus {
                     ipv6_vpc_prefix_id: resolved.ipv6_vpc_prefix_id,
                 }
             }),
+            dpu_machine_id: status.dpu_machine_id,
         })
     }
 }
@@ -225,6 +226,10 @@ mod tests {
         let vpc_id = VpcId::new();
         let ipv4_vpc_prefix_id = VpcPrefixId::new();
         let ipv6_vpc_prefix_id = VpcPrefixId::new();
+        let dpu_machine_id: carbide_uuid::machine::DpuMachineId =
+            "fm100dsvstfujf6mis0gpsoi81tadmllicv7rqo4s7gc16gi0t2478672vg"
+                .parse()
+                .unwrap();
         let status = InstanceInterfaceStatus {
             function_id: InterfaceFunctionId::Physical {},
             mac_address: None,
@@ -238,11 +243,13 @@ mod tests {
             }),
             device: None,
             device_instance: 0,
+            dpu_machine_id: Some(dpu_machine_id),
         };
 
         let wire = rpc::InstanceInterfaceStatus::try_from(status).unwrap();
         let resolved = wire.resolved_vpc_prefixes.unwrap();
 
+        assert_eq!(wire.dpu_machine_id, Some(dpu_machine_id));
         assert_eq!(wire.vpc_id, Some(vpc_id));
         assert_eq!(resolved.ipv4_vpc_prefix_id, Some(ipv4_vpc_prefix_id));
         assert_eq!(resolved.ipv6_vpc_prefix_id, Some(ipv6_vpc_prefix_id));
