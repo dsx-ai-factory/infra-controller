@@ -164,6 +164,35 @@ func TestRedactSecretsMergeSecretsRoundTrip(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+func TestAttachEncryptedSecrets(t *testing.T) {
+	cases := []struct {
+		name     string
+		redacted string
+		want     string
+		wantErr  bool
+	}{
+		{
+			name:     "ciphertext is stored base64-encoded under the reserved key",
+			redacted: `{"vendor":"Nvidia","components":"[REDACTED]"}`,
+			want:     `{"vendor":"Nvidia","components":"[REDACTED]","@encryptedSecrets":"AQI="}`,
+		},
+		{name: "redacted payload is null", redacted: `null`, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			attached, err := AttachEncryptedSecrets([]byte(tc.redacted), []byte{0x01, 0x02})
+
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.want, string(attached))
+		})
+	}
+}
+
 func TestDetachEncryptedSecrets(t *testing.T) {
 	cases := []struct {
 		name           string
