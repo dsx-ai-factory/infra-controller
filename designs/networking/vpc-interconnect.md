@@ -8,9 +8,11 @@ Requirement: [#10318](https://github.com/dsx-ai-factory/infra-controller/issues/
 
 ## Summary
 
-- An `InterconnectAttachment` connects one VPC to a customer's router, such as an office or an on-premises datacenter, with eBGP. The session terminates on the GW DPUs (gateway DPUs) of the VPC's GW group, in the VPC's own routing instance.
+NICo gives a tenant no way to connect an FNN VPC to its own network outside the site. Sites wire such a connection by hand on the border routers and in a routing profile, so each request waits on two manual changes, and NICo cannot vet the prefixes the customer announces, report whether the session is up, or clean up when the VPC is deleted. This design makes the connection a NICo object that Core vets and the GW DPUs (gateway DPUs) terminate.
+
+- An `InterconnectAttachment` connects one VPC to a customer's router, such as an office or an on-premises datacenter, with eBGP. The session terminates on the GW DPUs (gateway DPUs) of the VPC's interconnect group, in the VPC's own routing instance.
 - The operator provisions interconnect slots on each GW DPU in site configuration. A slot is a VLAN sub-interface on a DPU uplink with an address pair. Core assigns an attachment one free slot on every GW DPU of its VPC's group and reports the slots in the attachment's status, so the customer can configure the far end.
-- GW DPUs with the same `group` back each other up, and a VPC lives on one group. A GW DPU carries at most `gw_max_vpcs_per_dpu` VPCs, 20 by default. A site grows by adding a group.
+- GW DPUs with the same `group` back each other up. A group serves interconnects when its GW DPUs list interconnect slots, and a VPC's attachments all live on its one interconnect group. A GW DPU carries at most `gw_max_vpcs_per_dpu` VPCs, 20 by default. A site grows by adding a group.
 - The request carries the VPC, the peer ASN and the prefixes the peer may announce. Core vets the prefixes like VPC address space: private, and overlapping nothing in use at the site. The GW DPU accepts only those prefixes from the peer and tells the peer only the VPC's prefixes.
 - Routes learned from the peer enter EVPN under the VPC's GW route target, a second target per VPC that every site with GW DPUs sets through `[gw_route_target]`. The VPC's other DPUs import it next to the VPC's own target. A VPC peered with the attachment's VPC never imports it, so it does not learn the peer's routes.
 - An attachment is `ready` when every GW DPU that holds a slot for it reports the BGP session established. A deleted attachment keeps its slots until every one of those DPUs dropped it.
@@ -18,13 +20,15 @@ Requirement: [#10318](https://github.com/dsx-ai-factory/infra-controller/issues/
 
 ## 1. Introduction
 
-An FNN VPC can reach other NICo VPCs through peering and shared services through route targets. A tenant has no way to ask NICo to connect a VPC to its own network. [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988) lists this as one of the missing VPC services, and maintainers suggested starting with it because it stands on its own.
+An FNN VPC reaches other NICo VPCs at its site through peering, which imports the other VPC's own route target, `<datacenter_asn>:<vni>`. A routing profile under `fnn.routing_profiles` gives a VPC further route-target imports and exports, which is how it reaches shared services, and site prefixes record the address space VPCs draw from, with `DATACENTER_ONLY` as their only routing scope. A tenant has no way to ask NICo to connect a VPC to its own network. [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988) lists this as one of the missing VPC services, and maintainers suggested starting with it because it stands on its own.
 
 A site can already do this by hand. The network team builds a VRF on the border routers and peers it with the customer's router, and the operator gives the VPC a routing profile that imports the VRF's route target. Nothing in NICo knows the connection exists. NICo cannot check the prefixes the customer announces, cannot show the tenant whether the session is up, and cannot clean anything up when the VPC is deleted.
 
-This design makes the connection a NICo object and terminates it on devices NICo already renders: the GW DPUs, which carry the other VPC services too. GW DPUs form groups, typically pairs, and a VPC lives on one group. Core knows which GW DPUs hold a slot for an attachment, sends them the session to render, reads the BGP state they report, and can tell when every one of them dropped a deleted attachment.
+This design makes the connection a NICo object and terminates it on devices NICo already renders: the GW DPUs, which carry the other VPC services too. GW DPUs form groups, typically pairs, and a VPC's attachments live on one group, the VPC's interconnect group. Core knows which GW DPUs hold a slot for an attachment, sends them the session to render, reads the BGP state they report, and can tell when every one of them dropped a deleted attachment.
 
 ### 1.1 Purpose
+
+Each part below takes over a step of the hand-built connection or adds what it lacks: slots replace the border VRF, vetting checks the customer's prefixes, and the lifecycle reports the session and cleans up.
 
 1. Operator-provisioned interconnect slots on the GW DPUs: sub-interfaces toward interconnect routers, listed in site configuration.
 2. An `InterconnectAttachment`: one eBGP peering between one VPC's routing instance and the customer's router, over one slot on each GW DPU of the VPC's group.
@@ -37,7 +41,7 @@ With no `[[gw_dpus]]` configured, attachments are refused and nothing else chang
 ### 1.2 Definitions
 
 - **GW DPU (gateway DPU).** The DPU of a server that runs no tenant instance, listed in `[[gw_dpus]]`. NICo configures it through DPF and HBN like any other DPU. It carries each VPC of its group in the VPC's own routing instance and runs the services that need a fixed address or a session with something outside the site: public IPs in GW placement, NAT gateways with an address, and interconnects.
-- **GW group.** The GW DPUs that share a `group` name in `[[gw_dpus]]`, typically two. They back each other up. A VPC that uses GW DPUs lives on one group: all its slots are on that group's GW DPUs, and only they render it.
+- **GW group.** The GW DPUs that share a `group` name in `[[gw_dpus]]`, typically two. They back each other up. A group serves internet traffic when its GW DPUs list internet slots and interconnects when they list interconnect slots, and it may serve both (`vpc-public-ip.md` section 1.2). A VPC holds at most one group per function. In this document the VPC's group is its interconnect group: all its interconnect slots are on that group's GW DPUs.
 - **Interconnect slot.** One sub-interface on a GW DPU uplink, with a VLAN, the DPU's address and the far end's address. The operator provisions it once, with a matching sub-interface on the far end. The far end is the eBGP peer.
 - **Attachment.** One VPC peered with the customer's router. It holds one interconnect slot on every GW DPU of its VPC's group, and each slot carries its own BGP session.
 - **GW VPC.** A VPC as a GW DPU carries it: a routing instance with the VPC's L3 VNI. It imports the VPC's own route target, `<datacenter_asn>:<vni>`, and the VPC's GW route target, and exports under the GW route target only (section 3.3).
@@ -76,7 +80,7 @@ This document covers the interconnect slots of the GW DPUs. The internet slots b
 flowchart TB
     hosts["Tenant hosts<br/>bastion-1, db-1, web-1 to web-3"]
     dpu["Each host's own DPU<br/>VPC routing instance"]
-    gw["GW DPUs of the VPC's group<br/>one routing instance per VPC<br/>that uses them"]
+    gw["GW DPUs of the VPC's GW groups<br/>one routing instance per VPC<br/>that uses them"]
     border["Border routers"]
     office["Customer router"]
     inet(("Internet"))
@@ -114,11 +118,19 @@ Today the connection exists only in the border's configuration and in a routing 
 
 The VPC service designs use one tenant, `acme`:
 
-- VPC `prod`, prefix `10.20.0.0/16`, VNI 2024501. VPC `analytics`, `10.30.0.0/16`, VNI 2024502, is peered with it. The site's `datacenter_asn` is 64512.
+- VPC `prod`, prefix `10.20.0.0/16`, VNI 2024501. VPC `analytics`, `10.30.0.0/16`, VNI 2024502, is peered with it. The site's `datacenter_asn` is 64512. Instance `db-1` in `prod` has `10.20.1.20`.
 - The site sets `[gw_route_target]` with `asn = 65000`, so prod's GW route target is `65000:2024501`.
 - acme's office network is `172.16.0.0/16` behind AS 65010.
 - The site has two GW DPUs, `gw-a` and `gw-b`, in one GW group, `a`. Machine IDs are shortened to these names in the examples. Each has an interconnect slot on VLAN 812 of uplink `p0_if`: `100.64.250.2/30` toward `100.64.250.1` on `gw-a`, and `100.64.250.6/30` toward `100.64.250.5` on `gw-b`.
 - The attachment `acme-office` peers `prod` with the office router over those two slots.
+
+End to end, `acme-office` works out as follows:
+
+- **The request.** The tenant names `prod`, peer ASN 65010 and the remote prefix `172.16.0.0/16` (section 3.2).
+- **What Core allocates.** This is prod's first interconnect slot, so Core places `prod` on group `a`, which serves interconnects, and assigns it slot VLAN 812 on both GW DPUs, with `100.64.250.2/30` on `gw-a` and `100.64.250.6/30` on `gw-b`. `prod` is the first VPC on them, so each gives its L3 VNI VLAN 1000, the lowest of `gw_l3vni_vlans`. Nothing else is allocated: the route targets `64512:2024501` and `65000:2024501` follow from the VNI, the peer ASN is the tenant's, and each GW DPU peers with the ASN it already uses in the fabric.
+- **What each GW DPU renders.** One `GwVpc` for `prod` with `vni` 2024501, `vpc_prefixes` `10.20.0.0/16`, `gw_route_target` `65000:2024501` and `l3vni_vlan` 1000, holding one `GwInterconnect` with its own slot, `peer_asn` 65010 and `accepted_prefixes` `172.16.0.0/16` (sections 3.4 and 3.5).
+- **Prefixes exchanged.** The office router announces `172.16.0.0/16` and learns `10.20.0.0/16` and longer prefixes inside it. prod's DPUs learn `172.16.0.0/16` under `65000:2024501`, and `analytics` does not (section 2.4).
+- **One packet each way.** `db-1` reaches `172.16.4.10` in the office through `gw-a`, and the reply may come back through `gw-b` (section 3.5).
 
 ### 2.4 Routes
 
@@ -146,7 +158,7 @@ flowchart TB
 ### 2.5 Component Breakdown
 
 - **Model and API.** `InterconnectAttachment` in `api-model`, `api-db` and `forge.proto`, with RBAC entries and admin-cli commands, in the shape of the other VPC GW objects.
-- **Slots.** `interconnect_slots` and `group` under each `[[gw_dpus]]` entry in site configuration, and the site setting `gw_max_vpcs_per_dpu`. The `gw_slot_assignments` table records which attachment holds which slot. Slot details stay in configuration. Each assignment also records the group it was taken in, and a VPC's group is read from its assignments.
+- **Slots.** `interconnect_slots` and `group` under each `[[gw_dpus]]` entry in site configuration, and the site setting `gw_max_vpcs_per_dpu`. The `gw_slot_assignments` table records which attachment holds which slot. Slot details stay in configuration. Each assignment also records the group it was taken in, and a VPC's group for each function is read from its assignments.
 - **Vetting.** The peer ASN is checked against the site's own ASNs. Remote prefixes are checked against the site's address space under the `tenant_prefix_overlap` lock that VPC prefix writers take.
 - **GW config.** Core sends each GW DPU its `GwVpc` rows in the managed host network config, with one `GwInterconnect` per attachment, and an `gw_config_version` that identifies them. Each `GwVpc` carries the VPC's GW route target.
 - **Report.** The agent reports the GW config version it applied and one `GwObjectStatus` per attachment, taken from the BGP session state.
@@ -186,21 +198,23 @@ interconnect_slots = [
 
 The same entry holds `internet_slots`, `internet_routes` and `border_asn` for the internet-facing services. An attachment uses none of them, except that its peer ASN cannot equal a `border_asn`.
 
+An attachment uses the VPC's interconnect group, and a group serves interconnects when its GW DPUs list interconnect slots (`vpc-public-ip.md` section 1.2). Core refuses to start when the GW DPUs of one group list different slot kinds, and names the group. Groups that serve one function are recommended, because NAT rule churn, or a revision a GW DPU refuses, stalls changes for every VPC on that GW DPU, interconnect VPCs included.
+
 An attachment takes one interconnect slot on every GW DPU of its VPC's group, so the number of slots on the GW DPU with the fewest bounds the number of attachments in that group.
 
 **L3 VNI VLANs.** A routing instance's L3 VNI needs a VLAN on the DPU. Left unset, HBN picks it from its reserved range, 65 VLANs (4000 to 4064) by default, and it hashes every routing instance again on each revision, so adding one VPC can move another VPC's L3 VNI interface. A GW DPU carries more routing instances than that range holds, so Core fixes the VLAN. `gw_l3vni_vlans` is the range Core takes them from. Core refuses to start when `[[gw_dpus]]` lists a GW DPU and the range is absent, when it holds fewer VLANs than `gw_max_vpcs_per_dpu`, or when it overlaps the `vlan-id` pool, HBN's reserved range or a slot's VLAN on any GW DPU. When a VPC takes its first slot on a GW DPU, Core gives it the lowest VLAN of the range that no other VPC holds on that DPU and records it on the slot assignment. Later slots of the VPC on that DPU carry the same VLAN, and it is free again once the VPC's last assignment there is gone, so a VPC that is still being dropped keeps it. Each GW DPU allocates on its own, and the GW DPUs of a group may give one VPC different VLANs. `GwVpc` carries it as `l3vni_vlan`. Tray DPUs carry one or two routing instances and leave the choice to HBN.
 
 #### 3.1.1 GW Groups
 
-GW DPUs with the same `group` back each other up. A group is typically two GW DPUs. A VPC that uses GW DPUs lives on exactly one group: its interconnect slots and its internet slot are all on that group's GW DPUs, and only they render it.
+GW DPUs with the same `group` back each other up. A group is typically two GW DPUs. A VPC that uses GW DPUs holds at most one group per function: its interconnect slots are all on its interconnect group and its internet slot on its internet group, which may be the same group. Only the GW DPUs of those groups render it.
 
 **Preferred and standby.** The GW DPUs of a group do not share the work the same way for every service. Interconnect routes need no connection state, so every GW DPU of the group carries an attachment's traffic at the same time. A NAT gateway with an address keeps connection state on one GW DPU, so for a VPC's internet slot one GW DPU of the group is preferred and the others are standby. Core orders the group's GW DPUs per VPC by a hash of the VPC id and the DPU id, and across many VPCs each GW DPU is preferred for about the same share. A standby still renders the VPC's gateways, with the same addresses and rules. It exports the internet slot's routes, and announces the gateway addresses to the border, with its own ASN prepended `gw_standby_prepend` times (1 to 10, default 5), so the VPC's other DPUs and the border use it only when the preferred one is gone. Section 3.11 of the load balancing and NAT gateway design (`vpc-load-balancer.md`) has the details.
 
-**Placement.** Core chooses the group when the VPC takes its first GW slot, internet or interconnect. It considers the groups where every GW DPU carries fewer than `gw_max_vpcs_per_dpu` VPCs, has room for the VPC's NAT rules under `gw_max_nat_rules_per_dpu`, and has a free slot of the kind needed, and takes the one with the fewest VPCs. Among equals it takes the first by name. The VPC stays on that group until its last GW slot is released, and every later GW object of the VPC takes its slots there. A VPC is never spread over two groups. The VPC does not store its group. Each slot assignment records the group it was taken in, and the VPC's group is the one on its assignments.
+**Placement.** Core chooses a VPC's group for a function when the VPC takes its first slot of that kind. When the VPC's group for the other function serves this one too and has room, Core keeps the VPC there. Otherwise it considers the groups that serve the function where every GW DPU carries fewer than `gw_max_vpcs_per_dpu` VPCs, has a free slot of the kind needed and, for internet slots, has room for the VPC's NAT rules under `gw_max_nat_rules_per_dpu`, and takes the one with the fewest VPCs. Among equals it takes the first by name. The VPC stays on that group until its last slot of that kind is released, and every later GW object of the VPC with that function takes its slots there. A VPC is never spread over two groups for one function. The VPC does not store its groups. Each slot assignment records the group it was taken in, and the VPC's group for a function is the one on its assignments of that kind.
 
 **The cap.** `gw_max_vpcs_per_dpu` is a site setting from 1 to 1000, and Core refuses to start with a value outside that range. It bounds the routing instances one GW DPU carries. The default of 20 matches the number of routing instances the DPU software is validated for. A site whose DPU software is validated for more raises it. `gw_max_nat_rules_per_dpu` bounds the NAT rules one GW DPU carries for public IPs and NAT gateways, as section 3.1 of `vpc-public-ip.md` defines. An interconnect attachment adds no NAT rules, so a VPC with only attachments fits any group under it.
 
-**Refusal.** When every group has a GW DPU at the cap, a create that needs a VPC's first GW slot is refused with `RESOURCE_EXHAUSTED`, and the message says a GW group must be added. When a group has room for the VPC but one of its GW DPUs has no free slot of the kind needed, the create is refused with `FAILED_PRECONDITION` and the message `GW DPU <id> has no free interconnect slot`. A VPC that already lives on a group gets the same `FAILED_PRECONDITION` when that group runs out of slots.
+**Refusal.** When every group that serves the function has a GW DPU at the cap, a create that needs a VPC's first slot of that kind is refused with `RESOURCE_EXHAUSTED`, and the message says a GW group must be added. When a group has room for the VPC but one of its GW DPUs has no free slot of the kind needed, the create is refused with `FAILED_PRECONDITION` and the message `GW DPU <id> has no free interconnect slot`. A VPC that already lives on a group gets the same `FAILED_PRECONDITION` when that group runs out of slots.
 
 **Growth.** The operator adds a group: two more GW DPUs with their slots. New VPCs go to it because it has the fewest. Existing VPCs do not move.
 
@@ -239,7 +253,7 @@ The command sends an `InterconnectAttachmentCreationRequest`:
 }
 ```
 
-Core vets the request (section 3.6). In one transaction it takes the `tenant_prefix_overlap` lock, checks the remote prefixes against stored address space, inserts the attachment as `pending`, and assigns it the lowest free interconnect slot on every GW DPU of the VPC's group. A VPC that holds no GW slot yet is placed on a group first (section 3.1.1). If a GW DPU of the group has no free slot, or no group has room for the VPC, the create fails and leaves nothing behind. The response carries the slots:
+Core vets the request (section 3.6). In one transaction it takes the `tenant_prefix_overlap` lock, checks the remote prefixes against stored address space, inserts the attachment as `pending`, and assigns it the lowest free interconnect slot on every GW DPU of the VPC's group. A VPC that holds no interconnect slot yet is placed on a group that serves interconnects first (section 3.1.1). If a GW DPU of the group has no free slot, or no group has room for the VPC, the create fails and leaves nothing behind. The response carries the slots:
 
 ```json
 {
@@ -296,7 +310,9 @@ Remote prefixes are vetted like VPC address space (section 3.6): no two VPCs at 
 
 ### 3.4 On the GW DPUs
 
-Core sends a GW DPU one `GwVpc` per VPC that holds a slot on it, which are VPCs of its group only. A change to a VPC in one group changes neither the rows nor the `gw_config_version` of a GW DPU in another group. The attachment's part is the `interconnects` list:
+Core sends a GW DPU one `GwVpc` per VPC that holds a slot on it, which are VPCs of its group only. A change to a VPC changes neither the rows nor the `gw_config_version` of a GW DPU in a group the VPC does not use.
+
+An attachment's `GwInterconnect` goes only to the GW DPUs of the VPC's interconnect group. When the VPC's internet group is another group, that group's GW DPUs carry a `GwVpc` for the VPC too, with the internet slot and an empty `interconnects` list. The attachment's part is the `interconnects` list:
 
 ```protobuf
 message GwVpc {
@@ -361,7 +377,7 @@ router:
           '65535': # deny the rest
       dpu_to_evpn:
         rule:
-          '8':  # permit tag 65103
+          '6':  # permit tag 65103
 vrf:
   vpc_2024501:
     evpn:
@@ -400,6 +416,28 @@ The inbound route map drops a default route and anything inside the VPC's own pr
 
 When a VPC prefix is added or removed, the `GwVpc` rows and their version change on the GW DPUs of the VPC's group, and those DPUs render the new prefix list.
 
+A packet from `db-1` at `10.20.1.20` to `172.16.4.10` in the office, and the reply:
+
+```mermaid
+%%{init: {"sequence": {"actorMargin": 24, "width": 120}}}%%
+sequenceDiagram
+    participant H as db-1<br/>10.20.1.20
+    participant T as db-1's DPU
+    participant A as gw-a
+    participant B as gw-b
+    participant R as Office router
+    H->>T: to 172.16.4.10
+    T->>A: VXLAN<br/>VNI 2024501
+    A->>R: VLAN 812,<br/>to 100.64.250.1
+    R->>B: reply on<br/>VLAN 812 to<br/>100.64.250.6
+    B->>T: VXLAN<br/>VNI 2024501
+    T->>H: reply
+```
+
+The DPU of `db-1` learned `172.16.0.0/16` from both GW DPUs under `65000:2024501` and sends the packet over VXLAN with prod's L3 VNI to one of them, here `gw-a`. `gw-a` routes it in `vpc_2024501` out of `p0_if.812` to its neighbor `100.64.250.1`, with both addresses unchanged. The office router learned prod's routes over both sessions and may send the reply to `gw-b`, which routes it over EVPN to db-1's DPU along the route that DPU exports under `64512:2024501`. Neither GW DPU keeps state for the flow, so each direction can use either one.
+
+**No transit.** Traffic that arrives on an interconnect slot is forwarded only to the VPC's own prefixes. The agent binds an inbound ACL to each interconnect slot that permits destinations in the VPC's prefixes and the slot's own address and drops the rest. The VPC's routing instance on a GW DPU also holds the default route of the VPC's internet slot and the prefixes of its other attachments, and whatever the customer router sends toward the slot, the ACL keeps those out of its reach: an attachment never carries traffic to the internet or to another attachment.
+
 ### 3.6 Vetting
 
 Core refuses an attachment when:
@@ -413,7 +451,7 @@ Core refuses an attachment when:
 7. A remote prefix overlaps a configured deny prefix or site fabric prefix.
 8. A remote prefix overlaps stored address space: a VPC prefix or network segment prefix of any VPC, a site prefix, or a remote prefix of an attachment in another VPC. Attachments that are being deleted still count.
 9. The VPC does not exist, is not owned by `tenant_organization_id` (`INVALID_ARGUMENT`), or shares address space with another VPC. A GW DPU carries every VPC that holds a slot on it and takes routes from interconnect peers, so a VPC with a reused prefix gets no slot.
-10. The VPC holds no GW slot yet and every GW group is at `gw_max_vpcs_per_dpu`. The error is `RESOURCE_EXHAUSTED` and says a GW group must be added.
+10. The VPC holds no interconnect slot yet and every group that serves interconnects is at `gw_max_vpcs_per_dpu`. The error is `RESOURCE_EXHAUSTED` and says a GW group must be added.
 11. A GW DPU of the VPC's group has no free interconnect slot. The error is `FAILED_PRECONDITION` and names the DPU.
 
 The overlap error names the conflicting space only when it belongs to the attachment's own VPC. Any other conflict reads `overlaps address space already in use at the site`, because that space may belong to another tenant.
@@ -468,7 +506,7 @@ A VPC cannot be deleted while it has an attachment, including one that is still 
 
 ### 3.8 Redundancy and Failure
 
-Every GW DPU of a group carries every attachment of the group's VPCs. With two GW DPUs in the group the customer gets two sessions and two paths, and prod's DPUs learn the office's prefixes from both. Both are in use at once: the standby prepend of section 3.1.1 applies to the routes of the internet slot and never to routes learned from an interconnect peer. The GW DPUs of other groups carry nothing of the VPC, and a failure in one group does not touch the VPCs of another.
+Every GW DPU of a group carries every attachment of the group's VPCs. With two GW DPUs in the group the customer gets two sessions and two paths, and prod's DPUs learn the office's prefixes from both. Both are in use at once: the standby prepend of section 3.1.1 applies to the routes of the internet slot and never to routes learned from an interconnect peer. The GW DPUs of other groups carry none of the VPC's attachments, and a failure in another group, including the VPC's internet group when that is a different one, leaves them alone.
 
 | Failure | Effect |
 |---|---|
@@ -476,10 +514,11 @@ Every GW DPU of a group carries every attachment of the group's VPCs. With two G
 | One GW DPU stops reporting | The attachment keeps its state. After `gw_report_stale_after` the message says since when it is not confirmed and names the DPU. |
 | The peer announces a prefix outside `remote_prefixes` | The GW DPU drops it. Sessions and state do not change. |
 | No free interconnect slot on a GW DPU of the VPC's group | The create is refused and names the DPU. Nothing is stored. |
-| Every GW group is at `gw_max_vpcs_per_dpu` | A create for a VPC that holds no GW slot is refused with `RESOURCE_EXHAUSTED`. VPCs already placed keep working and can add more objects on their group. |
+| Every group that serves interconnects is at `gw_max_vpcs_per_dpu` | A create for a VPC that holds no interconnect slot is refused with `RESOURCE_EXHAUSTED`. VPCs already placed keep working and can add more objects on their group. |
 | A GW DPU is behind on a delete | The attachment stays `deleting` and keeps its slots on every GW DPU of the group. The message names the DPU. |
 | A GW DPU joins a group | It carries every VPC of the group. Each attachment reads `pending` and names the new DPU until the customer configures that session. |
 | A GW DPU leaves its group or the site during a delete | It is still waited for. The delete completes when it reports a config without the attachment, or when the operator records it fenced. |
+| A GW DPU churns NAT rules or refuses a revision | Changes stall for every VPC on that GW DPU, interconnect VPCs included. On a group that serves only interconnects, no NAT rule of an internet VPC can stall an attachment, which is why single-function groups are recommended (section 3.1). |
 
 ### 3.9 API Surface
 
@@ -551,12 +590,14 @@ Each step is one or more pull requests. Each pull request touches at most two of
 4. Core: interconnect slots, their assignment, and slots in the status. GW groups with `group`, `gw_max_vpcs_per_dpu` and `gw_max_nat_rules_per_dpu`, group placement, joining and leaving a group, `GwVpc`, the L3 VNI VLAN on each slot assignment and the GW config version come from milestone 4 of `vpc-public-ip.md`, and `[gw_route_target]` with its startup checks and the extra import on the VPC's other DPUs from the step that follows it ([#10321](https://github.com/dsx-ai-factory/infra-controller/pull/10321)).
 5. Core and agent: `GwInterconnect` in the GW config, and the slot interface, neighbor and filters in the FNN template.
 6. Agent and Core: the BGP state report and the attachment on the shared GW lifecycle. The lifecycle and `dpu fenced` come from milestone 5 of `vpc-public-ip.md`.
+7. REST: tenant resources for attachments under `/v2`, with the same validation and status as the gRPC API, in the style of `vpc-peering`. `POST` and `GET /v2/org/{org}/nico/interconnect-attachment` create and list, with `siteId`, `vpcId` and `status` filters, and `GET` and `DELETE /v2/org/{org}/nico/interconnect-attachment/{id}` read and delete. There is no `PATCH`, since an attachment has no update, and the handlers reach Core through the site agent like the VPC peering handlers.
 
 ## 4. Technical Considerations
 
 ### 4.1 Security
 
-- **A VPC of another tenant.** The request names the caller's organization, and Core refuses it unless that organization owns the VPC, the same check instance and network security group creates make.
+- **A VPC of another tenant.** The request names the caller's organization, and Core refuses it unless that organization owns the VPC.
+- **A customer router uses the VPC as a transit path.** The slot's inbound ACL permits only the VPC's prefixes and the slot's own address, so traffic from the customer cannot leave through the VPC's internet slot or reach another attachment (section 3.5).
 - **Route targets are never caller input.** The request names a VPC, a peer ASN and prefixes. Core derives the VPC's own route target and its GW route target from site configuration and the VPC's VNI, and the GW DPU renders the VPC with those targets only. Nothing an attachment adds reaches a shared routing instance from the GW DPU.
 - **A peered VPC learns the peer's routes.** The GW DPUs export under the GW route target, which only the VPC's own DPUs import. Core refuses to start with GW DPUs and no `[gw_route_target]`, and with an `asn` that could make a GW route target equal a VPC's own target.
 - **A peer announces addresses it was not vetted for, or addresses inside the site.** Core refuses remote prefixes that are public, that overlap any VPC, segment or site prefix, or that another VPC's attachment already holds. The GW DPU filters to exactly the accepted list and drops a default route and the VPC's own space.
@@ -571,7 +612,7 @@ Per attachment: the state, the message with the reason, and the slots with their
 
 ### 4.3 Scale
 
-A GW DPU carries at most `gw_max_vpcs_per_dpu` routing instances for GW VPCs, one per VPC of its group, and one BGP neighbor per attachment of those VPCs. The site's GW VPC capacity is `gw_max_vpcs_per_dpu` times the number of groups. Attachments in a group are bounded by the interconnect slots on its GW DPUs, since each attachment takes one on every GW DPU of the group. The slots of a GW DPU need only cover the VPCs of one group. An attachment carries at most 64 remote prefixes. At a site without `[gw_route_target]` no DPU outside the GW DPUs changes its configuration. With it, each DPU of a VPC that holds a GW slot carries one more route-target import.
+A GW DPU carries at most `gw_max_vpcs_per_dpu` routing instances for GW VPCs, one per VPC of its group, and one BGP neighbor per attachment of those VPCs. The site's GW VPC capacity is `gw_max_vpcs_per_dpu` times the number of groups. Attachments in a group are bounded by the interconnect slots on its GW DPUs, since each attachment takes one on every GW DPU of the group. The slots of a GW DPU need only cover the VPCs of one group. A VPC whose internet group is another group takes a routing instance on that group's GW DPUs as well. An attachment carries at most 64 remote prefixes. At a site without `[gw_route_target]` no DPU outside the GW DPUs changes its configuration. With it, each DPU of a VPC that holds a GW slot carries one more route-target import.
 
 ### 4.4 Acceptance Criteria
 
@@ -589,9 +630,11 @@ A GW DPU carries at most `gw_max_vpcs_per_dpu` routing instances for GW VPCs, on
 12. At a site with two GW groups, VPCs that first need GW DPUs are placed on the groups alternately. Only the GW DPUs of a VPC's group render it, and the GW config version of the other group's DPUs does not change. When every group is at `gw_max_vpcs_per_dpu`, a create for a further VPC is refused with `RESOURCE_EXHAUSTED`.
 13. A GW DPU added to a group carries every VPC of the group from its first GW config, and each attachment lists a slot on it. Core refuses to start when that DPU has too few free slots, or when a GW DPU that holds slots is configured under another group.
 14. An attachment deleted while one of its GW DPUs is unreachable and removed from `[[gw_dpus]]` stays `deleting`, and its VPC cannot be deleted, until `dpu fenced` is run for that DPU. A report of an older GW config version that arrives late frees no slot.
-15. In a VPC that also has a NAT gateway with an address, both GW DPUs of the group carry the attachment's traffic, whichever of them is preferred for the VPC's internet slot.
+15. In a VPC that also has a NAT gateway with an address on the same group, both GW DPUs of the group carry the attachment's traffic, whichever of them is preferred for the VPC's internet slot.
 16. Core refuses to start with `[[gw_dpus]]` while `fnn.admin_vpc` is off. A GW DPU whose host runs no instance renders its GW VPCs in the FNN template next to the admin network.
 17. On a GW DPU, each VPC's routing instance has the L3 VNI VLAN Core assigned from `gw_l3vni_vlans`, and creating or deleting another VPC's attachment leaves it unchanged. Core refuses to start with a range that overlaps the `vlan-id` pool or a slot's VLAN, or holds fewer VLANs than `gw_max_vpcs_per_dpu`.
+18. A VPC whose interconnect group differs from its internet group keeps both working: its instances reach the customer's prefixes through the interconnect group and the internet through the internet group. Core refuses to start when the GW DPUs of one group list different slot kinds.
+19. Traffic from the customer router to a destination outside the VPC's prefixes, such as an internet address or a prefix of another attachment, is dropped on the GW DPU.
 
 ## 5. Alternatives Considered
 
@@ -610,7 +653,7 @@ A GW DPU carries at most `gw_max_vpcs_per_dpu` routing instances for GW VPCs, on
 ## 6. Relationship to Other Work
 
 - **[#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).** The tracking issue for VPC services. This document covers its interconnect item.
-- **VPC public IPs and internet egress, VPC load balancing.** The other VPC services from [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988), in sibling design documents. Public IPs placed on the GW DPUs and NAT gateways use the internet slots of the same GW DPUs, on the same group as the VPC's attachments. All of them share the GW groups, the slot assignment table, the GW config version, the DPU report and the lifecycle controller pattern.
+- **VPC public IPs and internet egress, VPC load balancing.** The other VPC services from [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988), in sibling design documents. Public IPs placed on the GW DPUs and NAT gateways use internet slots on the VPC's internet group, which may be the group of its attachments or another one. All of them share the GW groups, the slot assignment table, the GW config version, the DPU report and the lifecycle controller pattern.
 - **[#9840](https://github.com/dsx-ai-factory/infra-controller/pull/9840) (External VPC providers).** Independent of this design. A provider-backed interconnect port (section 8) would follow its contract rules.
 - **VPC peering.** Unchanged. A peered VPC imports the attachment VPC's own route target. It learns the VPC's prefixes and no remote prefix (section 3.3).
 - **Tenant prefix overlap.** A VPC that shares address space with another VPC gets no GW slot, and a VPC with a GW slot cannot take a duplicate prefix. Remote prefixes are checked under the same lock as VPC prefixes.
@@ -638,7 +681,7 @@ Not part of v1:
 - Per-leg status: BGP state, prefixes received and accepted.
 - Generation fencing of provider calls.
 - An update RPC for remote prefixes.
-- `/v2` REST resources for attachments.
+- Transit between the attachments of one VPC.
 
 New with GW groups:
 
