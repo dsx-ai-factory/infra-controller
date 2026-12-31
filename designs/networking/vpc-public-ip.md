@@ -198,6 +198,7 @@ public_address_reuse_delay = "5m"
 gw_report_stale_after = "3m"
 gw_max_vpcs_per_dpu = 20
 gw_max_nat_rules_per_dpu = 360
+gw_l3vni_vlans = { start = 1000, end = 1999 }
 
 [tray_internet]
 vlans = [2994, 2995, 2996, 2997]
@@ -254,7 +255,7 @@ A site grows by adding a group: two more GW DPUs with their slots. Existing VPCs
 
 GW DPUs join and leave groups as section 3.1.1 of the interconnect design ([#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)) describes. A DPU added to a group takes slots for the group's VPCs when Core starts. A DPU that leaves keeps its slots until it reports or is fenced. Core refuses to start when a DPU that holds slots is configured under another group.
 
-`public_address_reuse_delay` and `gw_report_stale_after` are described in sections 3.10 and 3.9.
+`public_address_reuse_delay` and `gw_report_stale_after` are described in sections 3.10 and 3.9. `gw_l3vni_vlans` is the range from which Core fixes the L3 VNI VLAN of each VPC on a GW DPU, as section 3.1 of the interconnect design ([#10320](https://github.com/dsx-ai-factory/infra-controller/pull/10320)) describes.
 
 ### 3.2 Public IPs
 
@@ -670,7 +671,7 @@ Each step is one or more pull requests. Each pull request touches at most two of
 1. This document.
 2. Schema: every table the later steps use, so they need no migration of their own: public IPs, internet links, slot assignments, address holds, and each DPU's GW config version and object reports.
 3. Core: `PublicIp`, pool allocation, RPCs, RBAC and admin-cli.
-4. Core: site configuration, placement, slot and link allocation, and the network config fields. This milestone also brings what the interconnect and load balancer designs share: GW groups with `group`, `gw_max_vpcs_per_dpu` and `gw_max_nat_rules_per_dpu`, group placement, joining and leaving a group, `GwVpc` and the GW config version. `[gw_route_target]`, its startup checks, the GW route target on `GwVpc` and the extra import on the VPC's other DPUs follow in a pull request of their own before milestone 6, so no GW DPU renders a VPC without them. Another one before milestone 6 brings the order of a group's GW DPUs per VPC with `gw_standby_prepend`, and the NAT anchor with the VPC's public IPs in GW placement in the tray DPU's network config (section 3.11 of `vpc-load-balancer.md`), so a GW DPU announces a public /32 only while a tray DPU of the VPC is reachable.
+4. Core: site configuration, placement, slot and link allocation, and the network config fields. This milestone also brings what the interconnect and load balancer designs share: GW groups with `group`, `gw_max_vpcs_per_dpu` and `gw_max_nat_rules_per_dpu`, group placement, joining and leaving a group, `GwVpc` with the L3 VNI VLAN from `gw_l3vni_vlans`, and the GW config version. `[gw_route_target]`, its startup checks, the GW route target on `GwVpc` and the extra import on the VPC's other DPUs follow in a pull request of their own before milestone 6, so no GW DPU renders a VPC without them. Another one before milestone 6 brings the order of a group's GW DPUs per VPC with `gw_standby_prepend`, and the NAT anchor with the VPC's public IPs in GW placement in the tray DPU's network config (section 3.11 of `vpc-load-balancer.md`), so a GW DPU announces a public /32 only while a tray DPU of the VPC is reachable.
 5. Core: the shared lifecycle, storing what each DPU reports, address holds, `public_address_reuse_delay`, `gw_report_stale_after` and `dpu fenced`, which the interconnect and load balancer designs reuse. Checks V7, V9, V10. It comes before any DPU renders a public IP, so Core never hands out an address a DPU may still announce.
 6. Agent: on a tray DPU the link, its rules, session, announcements and EVPN exclusion, and the anchor with a local /32 for each public IP in GW placement; on a GW DPU the GW VPC, its internet slot, the same rules, the border session with the standby prepend and the announced /32s; on both the status report. Golden files go under `crates/agent/templates/tests` like the existing FNN renderings. Checks V1, V4, V5, V6, V8, V11.
 7. Agent and Core: distributed egress on the tray link. It needs the `NatGateway` object and is the same step as milestone 4 of `vpc-load-balancer.md`. Checks V2, V3.
