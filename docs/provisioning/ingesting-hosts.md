@@ -12,6 +12,7 @@ The preferred operator workflow uses the REST API and `nicocli`. Follow [Ingesti
 
 Ensure you have the following prerequisites met before ingesting machines:
 
+1. Each machine, its BMC, and its DPUs are in a clean starting state. See the [Pre-Ingestion Checklist](pre-ingestion-checklist.md).
 1. You have `nicocli` installed and configured for the target REST API. See the [Quick Start Guide](../getting-started/quick-start.md).
 1. For the remaining REST parity gaps, you have `nico-admin-cli` and direct access to the NICo site. See the next section for details.
 1. The NICo API service is running at IP address `NICo_API_EXTERNAL`. It is recommended that you add this IP address to your trusted list.
