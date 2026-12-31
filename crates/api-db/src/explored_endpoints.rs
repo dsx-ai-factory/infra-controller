@@ -933,12 +933,16 @@ pub async fn set_preingestion_for_addresses(
         return Ok(());
     }
 
-    // Compare in SQL so that a stored state this binary cannot decode can still
-    // be replaced. Lock in address order, as `delete_many` does.
-    let query = "SELECT address, preingestion_state_version FROM explored_endpoints
-        WHERE address = ANY($1) AND preingestion_state IS DISTINCT FROM $2
+    // Lock every row, even one already in `state`: a concurrent save may be
+    // changing it, and skipping it would leave the aliases in different states.
+    // Lock in address order, as `delete_many` does. Compare in SQL so that a
+    // stored state this binary cannot decode can still be replaced.
+    let query = "SELECT address, preingestion_state_version,
+            preingestion_state IS DISTINCT FROM $2
+        FROM explored_endpoints
+        WHERE address = ANY($1)
         ORDER BY address FOR UPDATE";
-    let changed: Vec<(IpAddr, Option<ConfigVersion>)> = sqlx::query_as(query)
+    let locked: Vec<(IpAddr, Option<ConfigVersion>, bool)> = sqlx::query_as(query)
         .bind(addresses)
         .bind(sqlx::types::Json(&state))
         .fetch_all(&mut *txn)
@@ -948,7 +952,10 @@ pub async fn set_preingestion_for_addresses(
     let query = "UPDATE explored_endpoints
         SET preingestion_state = $1, preingestion_state_version = $2
         WHERE address = $3";
-    for (address, version) in changed {
+    for (address, version, changed) in locked {
+        if !changed {
+            continue;
+        }
         // Endpoints explored before versions were recorded have none yet.
         let new_version = version.map_or_else(ConfigVersion::initial, |v| v.increment());
         sqlx::query(query)
@@ -1984,30 +1991,51 @@ mod tests {
         }
     }
 
+    /// Overlapping saves to both addresses of one BMC leave them in the same
+    /// state, and neither save reuses a version.
     #[crate::sqlx_test]
-    async fn concurrent_saves_do_not_reuse_a_state_version(
+    async fn concurrent_saves_keep_aliases_together(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        for (address, second_state, expected_nr) in [
-            ("10.0.7.1", PreingestionState::Complete, 3),
-            // The first save already entered this state.
-            ("10.0.7.2", set_ntp_servers(0), 2),
+        let aliases: [IpAddr; 2] = ["10.0.7.1".parse()?, "2001:db8::7:1".parse()?];
+        for (scenario, first_alias_start, second_state, expected_nrs) in [
+            (
+                "different states",
+                PreingestionState::Initial,
+                PreingestionState::Complete,
+                [3, 3],
+            ),
+            (
+                "the first save already entered the state",
+                PreingestionState::Initial,
+                set_ntp_servers(0),
+                [2, 2],
+            ),
+            (
+                "one alias starts in the state the first save replaces",
+                PreingestionState::Complete,
+                PreingestionState::Complete,
+                [4, 3],
+            ),
         ] {
-            let address: IpAddr = address.parse()?;
-            let mut first = pool.txn_begin().await?;
-            insert(address, &Default::default(), false, &mut first).await?;
-            first.commit().await?;
+            let mut setup = pool.txn_begin().await?;
+            delete_many(&mut setup, &aliases).await?;
+            for address in aliases {
+                insert(address, &Default::default(), false, &mut setup).await?;
+            }
+            set_preingestion(aliases[0], first_alias_start, &mut setup).await?;
+            setup.commit().await?;
 
             let mut first = pool.txn_begin().await?;
             let first_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
                 .fetch_one(first.as_mut())
                 .await?;
-            set_preingestion(address, set_ntp_servers(0), &mut first).await?;
+            set_preingestion_for_addresses(&aliases, set_ntp_servers(0), &mut first).await?;
 
             let mut observer = pool.acquire().await?;
             let second_save = async {
                 let mut second = pool.txn_begin().await?;
-                set_preingestion(address, second_state.clone(), &mut second).await?;
+                set_preingestion_for_addresses(&aliases, second_state.clone(), &mut second).await?;
                 second.commit().await?;
                 Ok::<_, Box<dyn std::error::Error>>(())
             };
@@ -2028,15 +2056,20 @@ mod tests {
             second?;
             first?;
 
-            let endpoint = find_by_ips(&pool, vec![address]).await?.remove(0);
-            assert_eq!(endpoint.preingestion_state, second_state);
-            assert_eq!(
-                read_state_version(&mut observer, address)
-                    .await
-                    .map(|version| version.version_nr()),
-                Some(expected_nr),
-                "{address}"
-            );
+            for (address, expected_nr) in aliases.into_iter().zip(expected_nrs) {
+                let endpoint = find_by_ips(&pool, vec![address]).await?.remove(0);
+                assert_eq!(
+                    endpoint.preingestion_state, second_state,
+                    "{scenario}: {address}"
+                );
+                assert_eq!(
+                    read_state_version(&mut observer, address)
+                        .await
+                        .map(|version| version.version_nr()),
+                    Some(expected_nr),
+                    "{scenario}: {address}"
+                );
+            }
         }
         Ok(())
     }
