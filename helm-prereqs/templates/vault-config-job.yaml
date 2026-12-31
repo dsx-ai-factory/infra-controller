@@ -150,6 +150,8 @@ spec:
             - -c
             - |
               set -e
+              # A failed run tells patch-approle-secret to stop waiting.
+              trap '[ -f /approle-creds/done ] || touch /approle-creds/failed' EXIT
 
               # Use env-var based API server address — avoids cluster DNS (broken on this cluster)
               # Kubernetes supplies a bare service IP; IPv6 needs brackets in a URL.
@@ -394,7 +396,8 @@ spec:
         ## ---------------------------------------------------------------
         ## Patch nico-vault-approle-tokens with real AppRole credentials.
         ## Runs alongside configure; waits for /approle-creds/done sentinel
-        ## written by the configure container before patching.
+        ## written by the configure container before patching, or fails on
+        ## /approle-creds/failed.
         ## Uses a kubectl image since the vault image has no kubectl.
         ## ---------------------------------------------------------------
         - name: patch-approle-secret
@@ -407,7 +410,8 @@ spec:
             - -c
             - |
               echo "Waiting for AppRole credentials from configure container..."
-              until [ -f /approle-creds/done ]; do sleep 2; done
+              until [ -f /approle-creds/done ] || [ -f /approle-creds/failed ]; do sleep 2; done
+              [ -f /approle-creds/done ] || { echo "configure failed" >&2; exit 1; }
               _ROLE_ID=$(cat /approle-creds/role-id)
               _SECRET_ID=$(cat /approle-creds/secret-id)
               kubectl patch secret nico-vault-approle-tokens \
