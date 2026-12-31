@@ -19,7 +19,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
@@ -31,13 +31,14 @@ use axum_extra::headers::Authorization;
 use axum_extra::headers::authorization::Basic;
 use rand::RngExt;
 use serde_json::json;
+use tokio::time::Instant;
 
 use crate::bmc_state::BmcState;
 use crate::json::JsonExt;
 use crate::{Callbacks, http, redfish};
 
 const X_AUTH_TOKEN: HeaderName = HeaderName::from_static("x-auth-token");
-const SESSION_TOKEN_TTL: Duration = Duration::from_secs(120);
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(super) fn service_resource() -> redfish::Resource<'static> {
     redfish::Resource {
@@ -82,12 +83,12 @@ pub(crate) struct SessionRecord {
     pub(crate) id: String,
     pub(crate) username: String,
     pub(crate) token: String,
-    pub(crate) expires_at: Instant,
+    last_activity: Instant,
 }
 
 impl SessionRecord {
     fn is_expired(&self, now: Instant) -> bool {
-        now >= self.expires_at
+        now.duration_since(self.last_activity) >= SESSION_IDLE_TIMEOUT
     }
 
     fn to_json(&self) -> serde_json::Value {
@@ -114,10 +115,15 @@ impl SessionServiceState {
         Self::default()
     }
 
-    pub(crate) fn is_token_valid(&self, token: &str) -> bool {
+    pub(crate) fn authenticate_token(&self, token: &str) -> bool {
         let mut sessions = self.sessions.lock().expect("mutex poisoned");
-        Self::prune_expired(&mut sessions, Instant::now());
-        sessions.contains_key(token)
+        let now = Instant::now();
+        Self::prune_expired(&mut sessions, now);
+        let Some(session) = sessions.get_mut(token) else {
+            return false;
+        };
+        session.last_activity = now;
+        true
     }
 
     pub(crate) fn create(&self, username: impl Into<String>) -> SessionRecord {
@@ -131,7 +137,7 @@ impl SessionServiceState {
             id,
             username: username.into(),
             token: token.clone(),
-            expires_at: Instant::now() + SESSION_TOKEN_TTL,
+            last_activity: Instant::now(),
         };
         self.sessions
             .lock()
@@ -184,7 +190,7 @@ pub(super) fn generate_token() -> String {
 async fn get_service() -> Response {
     json!({
         "ServiceEnabled": true,
-        "SessionTimeout": SESSION_TOKEN_TTL.as_secs(),
+        "SessionTimeout": SESSION_IDLE_TIMEOUT.as_secs(),
         "Sessions": {
             "@odata.id": sessions_collection().odata_id,
         },
@@ -279,7 +285,13 @@ async fn delete_session<C: Callbacks>(
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
     use super::*;
+    use crate::HardwareType;
+    use crate::test_support::host_router_with_auth;
 
     #[test]
     fn create_assigns_unique_ids_and_tokens() {
@@ -288,8 +300,8 @@ mod tests {
         let b = state.create("root");
         assert_ne!(a.id, b.id);
         assert_ne!(a.token, b.token);
-        assert!(state.is_token_valid(&a.token));
-        assert!(state.is_token_valid(&b.token));
+        assert!(state.authenticate_token(&a.token));
+        assert!(state.authenticate_token(&b.token));
     }
 
     #[test]
@@ -297,7 +309,7 @@ mod tests {
         let state = SessionServiceState::new();
         let rec = state.create("root");
         assert!(state.delete_by_id(&rec.id));
-        assert!(!state.is_token_valid(&rec.token));
+        assert!(!state.authenticate_token(&rec.token));
         assert!(!state.delete_by_id(&rec.id));
     }
 
@@ -309,19 +321,36 @@ mod tests {
         assert_eq!(state.list().len(), 2);
     }
 
-    #[test]
-    fn expired_tokens_are_invalid_and_pruned() {
+    #[tokio::test(start_paused = true)]
+    async fn authenticated_request_extends_only_its_own_session() {
+        let (router, state) = host_router_with_auth(HardwareType::DellPowerEdgeR750);
+        let sessions = &state.session_service_state;
+        let active = sessions.create("root");
+        let idle = sessions.create("root");
+
+        tokio::time::advance(SESSION_IDLE_TIMEOUT / 2).await;
+        let request = Request::get("/redfish/v1/SessionService")
+            .header(X_AUTH_TOKEN, &active.token)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        tokio::time::advance(SESSION_IDLE_TIMEOUT / 2).await;
+        assert!(sessions.find_by_id(&active.id).is_some());
+        assert!(sessions.find_by_id(&idle.id).is_none());
+
+        tokio::time::advance(SESSION_IDLE_TIMEOUT / 2).await;
+        assert!(!sessions.authenticate_token(&active.token));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_tokens_are_invalid_and_pruned() {
         let state = SessionServiceState::new();
         let rec = state.create("root");
-        {
-            let mut sessions = state.sessions.lock().expect("mutex poisoned");
-            sessions
-                .get_mut(&rec.token)
-                .expect("session exists")
-                .expires_at = Instant::now() - Duration::from_secs(1);
-        }
+        tokio::time::advance(SESSION_IDLE_TIMEOUT).await;
 
-        assert!(!state.is_token_valid(&rec.token));
+        assert!(!state.authenticate_token(&rec.token));
         assert!(state.find_by_id(&rec.id).is_none());
         assert!(state.list().is_empty());
     }

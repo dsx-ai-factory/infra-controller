@@ -192,7 +192,7 @@ impl Authorizer {
             .headers()
             .get(X_AUTH_TOKEN_HEADER)
             .and_then(|v| v.to_str().ok())
-            && self.session_service_state.is_token_valid(token)
+            && self.session_service_state.authenticate_token(token)
         {
             return AuthorizationResult::Authorized;
         }

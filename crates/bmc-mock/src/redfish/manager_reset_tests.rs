@@ -226,7 +226,9 @@ async fn reset_request_contract_and_rejection_leave_state_unchanged() {
         if !expected.is_success() {
             assert!(state.persisted() == before, "{scenario}");
             assert!(
-                state.session_service_state.is_token_valid(&session.token),
+                state
+                    .session_service_state
+                    .authenticate_token(&session.token),
                 "{scenario}"
             );
         }
@@ -331,7 +333,9 @@ async fn hpe_factory_reset_action_has_the_standard_effect_and_is_hpe_only() {
                 "{scenario}"
             );
             assert!(
-                !state.session_service_state.is_token_valid(&session.token),
+                !state
+                    .session_service_state
+                    .authenticate_token(&session.token),
                 "{scenario}"
             );
         } else {
@@ -341,7 +345,9 @@ async fn hpe_factory_reset_action_has_the_standard_effect_and_is_hpe_only() {
             );
             assert!(state.persisted() == before, "{scenario}");
             assert!(
-                state.session_service_state.is_token_valid(&session.token),
+                state
+                    .session_service_state
+                    .authenticate_token(&session.token),
                 "{scenario}"
             );
         }
@@ -399,7 +405,11 @@ async fn unsupported_backend_cannot_reset_accounts_or_sessions() {
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(state.persisted() == before);
-    assert!(state.session_service_state.is_token_valid(&session.token));
+    assert!(
+        state
+            .session_service_state
+            .authenticate_token(&session.token)
+    );
 }
 
 #[tokio::test]
@@ -775,7 +785,11 @@ async fn failed_external_credential_restore_leaves_accounts_and_sessions_unchang
     .await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(state.persisted() == before);
-    assert!(state.session_service_state.is_token_valid(&session.token));
+    assert!(
+        state
+            .session_service_state
+            .authenticate_token(&session.token)
+    );
     let manager = body(request(&router, "GET", &manager_path, "", None).await).await;
     assert_eq!(manager["Oem"]["Hpe"]["VirtualNICEnabled"], true);
 }
