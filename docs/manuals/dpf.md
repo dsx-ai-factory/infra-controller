@@ -804,6 +804,95 @@ Notes:
 - Nested scalars and arrays replace generated values.
 - Omitted keys keep their generated values.
 
+On OpenShift hosts that run Red Hat Enterprise Linux CoreOS (RHCOS), DPF
+mounts the host `/lib` into the LLDP sidecar, while the host provides BlueField
+runtime libraries such as `libudev.so.1` under `/usr/lib64`. If the sidecar
+reports a missing shared library, mount that host directory with
+`lldpSidecar.hostLibraryPath` and let the chart use it for lookup:
+
+```toml
+[dpf.services.dpu_agent.extra_helm_values.lldpSidecar]
+hostLibraryPath = "/usr/lib64"
+```
+
+The chart also offers `lldpSidecar.ldLibraryPath` for an explicit
+`LD_LIBRARY_PATH` override. When the host `/lib` mount lacks `libudev.so.1`,
+point it at the image's fallback copy instead of the host:
+
+```toml
+[dpf.services.dpu_agent.extra_helm_values.lldpSidecar]
+ldLibraryPath = "/usr/lib/forge-runtime"
+```
+
+For a service defined under `[dpf.deployments.<name>.services]`, set the
+corresponding deployment-specific
+`[dpf.deployments.<name>.services.dpu_agent.extra_helm_values.lldpSidecar]`
+instead; it does not inherit the site-wide service override.
+
+The chart mounts `hostLibraryPath` read-only at `/host/lib64` and uses that
+path as the sidecar's default `LD_LIBRARY_PATH`. An explicit `ldLibraryPath`
+takes precedence; include `/host/lib64` in that path or clear the override
+when switching to host libraries. Both settings are opt-in, so deployments
+that do not need host libraries keep their existing behavior.
+
+On a hosted DPU cluster, the DPU agent may need to send discovery from the
+DPU's management IP rather than its pod IP. The chart keeps pod networking by
+default; enable host networking only when the NICo inventory maps that
+management address to the DPU. Service DNS names follow the chart's
+`multiClusterSupport` contract described below. If the API route hostname is
+not resolved by the DPU cluster's DNS, an optional host alias can map it to
+the reachable ingress address:
+
+```toml
+[dpf.services.dpu_agent.extra_helm_values]
+hostNetwork = true
+
+[dpf.services.dpu_agent.extra_helm_values.forgeSystem]
+apiServer = "https://carbide-api.forge:31079"
+
+[[dpf.services.dpu_agent.extra_helm_values.serviceDaemonSet.hostAliases]]
+ip = "<reachable-ingress-address>"
+hostnames = ["carbide-api.forge"]
+```
+
+Use the site's actual API endpoint. These keys apply to the site-wide
+`[dpf.services.dpu_agent]` service: a deployment that defines its own
+`[dpf.deployments.<name>.services]` does not inherit them, so add
+`hostNetwork`, `forgeSystem.apiServer`, and `serviceDaemonSet.hostAliases`
+under `[dpf.deployments.<name>.services.dpu_agent.extra_helm_values]` for that
+deployment, merging them into any existing overlay. The agent chart writes
+`forgeSystem.apiServer` to its ConfigMap and updates the DaemonSet pod
+template. Restart the NICo API after editing the site configuration, then
+follow [DPUService rollout gating](#dpuservice-rollout-gating): the updated
+DPUService revision must reach the DPU before the agent pods are replaced,
+and if the DaemonSet uses `OnDelete`, replace the agent pods after the
+updated DaemonSet is in place. `hostAliases` changes only pod name
+resolution; it does not expose the API route or install a certificate. The
+LLDP sidecar remains enabled by default and requires `lldpcli` on the DPU
+host. The optional host library mount does not provide that binary. Set
+`lldpSidecar.enabled = false` only with a chart and agent image pair that
+both support the setting: the chart passes `--disable-lldp-collection` to the
+agent whenever the sidecar is disabled, and an agent image from a source
+that does not accept that flag fails at startup. Use it when the DPU image
+does not include `lldpcli` and the deployment does not require LLDP
+snapshots. The chart then omits the sidecar, so the agent stops reading the
+snapshot directory and logging collection errors. Status reports carry no
+LLDP data, which is a legal state. Verify the agent's other discovery data
+before using that setting.
+
+In-cluster Service names are rendered by the chart's `serviceHost` helper.
+`[dpf].multiClusterSupport` defaults to `false`: the legacy mode prefixes
+Service names with `carbide-dpf-cluster-`, and when that prefix pushes a name
+past the 63-character DNS label limit the chart fails the render instead of
+emitting a name that would not resolve. With `multiClusterSupport` enabled,
+DPF supplies the complete Service names and the agent reaches the DHCP, FMDS,
+and HBN services with those. NICo applies the setting after per-service Helm
+overrides, so an override cannot flip it for one service. Enabling it
+requires DPF 30.0 rc.4 or newer and compatible NICo, HBN, and DTS charts;
+see the
+[`DpfConfig` reference](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#dpfconfig)
+for the version and rollout requirements.
+
 Set the DPU agent machine identity proxy with a key similar to the following:
 
 ```toml
@@ -883,8 +972,9 @@ prove that the guest-to-HBN-to-FMDS path works.
 
 #### DPU LLDP sidecar
 
-The DPU agent chart also runs `nico-lldp-sidecar` from the resolved DPU agent
-image. The sidecar executes the DPU host's `lldpcli`, atomically publishes its
+By default (`lldpSidecar.enabled = true`), the DPU agent chart also runs
+`nico-lldp-sidecar` from the resolved DPU agent image. The sidecar executes
+the DPU host's `lldpcli`, atomically publishes its
 LLDP-MED output at `/data/lldp`, and shares that directory with
 `nico-dpu-agent`. A successful snapshot is refreshed every 120 seconds and a
 failed collection is retried after 30 seconds. Snapshots are retained for ten

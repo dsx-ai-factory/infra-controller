@@ -40,6 +40,9 @@ dpf-operator-system
 {{- $name := .name -}}
 {{- if not (dig "multiClusterSupport" false .context.Values.AsMap) -}}
 {{- $name = printf "carbide-dpf-cluster-%s" $name -}}
+{{- if gt (len $name) 63 -}}
+{{- fail (printf "legacy service name %q exceeds the 63-character DNS label limit; DPF v30 shortens the Service names it generates, so the rendered endpoint would not resolve. Enable multiClusterSupport so DPF supplies the full Service names." $name) -}}
+{{- end -}}
 {{- end -}}
 {{- printf "%s.%s.svc.cluster.local" $name (include "nico-dpu-agent.serviceNamespace" .context) -}}
 {{- end }}
