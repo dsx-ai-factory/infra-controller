@@ -8,11 +8,13 @@ Requirement: [#7282](https://github.com/dsx-ai-factory/infra-controller/issues/7
 
 ## Summary
 
+A stateful security group in NICo drops the replies to most of the flows it permits. With `stateful_egress` on, a host whose group permits all egress can't resolve DNS, ping, or open a TCP connection. The rule model is also narrower than what tenants expect from a security group: one prefix and one port range per rule, no references to the tenant's own VPCs, and a deny that also cuts the replies of connections the other direction allowed.
+
 - With `stateful_egress`, every IPv4 permit without a source port tracks connections, in both directions. A reply to a permitted connection passes through the other ACL's established rules, so a tenant writes the flows they want and never the replies. Today only egress TCP and UDP rules with a destination port are tracked, and replies to flows opened by any other permit are dropped. IPv6 keeps today's rule until it is verified on hardware.
 - An `any` permit is tracked as TCP, UDP and ICMP, followed by the same rule untracked. Other protocols keep today's behavior and need a rule in each direction.
 - Deny rules are never tracked. The established rules sit after every tenant rule in both ACLs.
 - The API keeps allow and deny rules with priorities. Core compiles each group into permits only before it reaches the DPU: a deny is subtracted from the lower priority permits it overlaps. A deny then stops new connections without cutting the return path of a connection the other direction allowed, which is how Azure NSGs and Google Cloud firewall rules behave. Port denies that cannot be subtracted within the budget become one untracked deny when every denied port is below 1024, and are refused otherwise.
-- Rules gain prefix lists, port lists, and references to the tenant's own VPCs, segments and instances. Core resolves them and counts the result against the rule budget. A write that would push a referencing group past its budget is refused.
+- Rules gain prefix lists, port lists, and references to the tenant's own VPCs, segments and instances. Core resolves them and counts the result against the rule budget. A write that would push a referencing group past its budget is refused. A port range over every port renders as one rule.
 - Every step was checked on a BlueField-3 with HBN 3.4.0: the rendered ACLs for a typical group, both directions, with TCP, UDP and ICMP, under load, across updates.
 
 ## 1. Introduction
@@ -52,7 +54,7 @@ The tracking change is a bug fix and ships first. The rest is additive.
 
 ### 1.3 Scope
 
-In scope: IPv4 tracking, compile, lists and references, the budget.
+In scope: IPv4 tracking, compile, port ranges, lists and references, the budget.
 
 Out of scope: changes to IPv6 tracking, which keeps `main`'s rule (open question 1), tracking for `policy_overrides`, which stay stateless and are evaluated first, and flow logs (later work).
 
@@ -60,9 +62,25 @@ Out of scope: changes to IPv6 tracking, which keeps `main`'s rule (open question
 
 ### 2.1 Where Rules Are Evaluated
 
-```
-leaving the host  (host_egress, bound inbound):   [site overrides] -> [tenant rules | established | deny] -> VRF
-toward the host   (host_ingress, bound outbound): [site overrides] -> [tenant rules | established | deny] -> host
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 260}}}%%
+flowchart TB
+    api["Tenant API<br/>allow and deny rules with priorities,<br/>lists and references"] --> compile
+    subgraph core["Core"]
+        compile["Compile: subtract denies,<br/>resolve references, expand lists and ranges"] --> budget{"Within the<br/>rule budget?"}
+    end
+    budget -- "no: refused with the count" --> api
+    budget -- "yes: resolved version" --> agent["DPU agent"]
+    subgraph port["Host port on the DPU"]
+        eg["host_egress, bound inbound<br/>site overrides, tenant permits,<br/>established rules, deny"]
+        ing["host_ingress, bound outbound<br/>site overrides, tenant permits,<br/>established rules, deny"]
+    end
+    agent --> eg
+    agent --> ing
+    h1["Instance"] -- "leaving the host" --> eg
+    eg --> v1["VPC routing instance"]
+    v2["VPC routing instance"] -- "toward the host" --> ing
+    ing --> h2["Instance"]
 ```
 
 Site overrides are their own ACL, with no final rule, ahead of the group's. The group's two ACLs have the same shape: the tenant's rules, then the three established rules, then a deny. A tracked permit in either ACL commits the connection, and the established rules in the other ACL let its replies through. Packets of a tracked connection that match a tenant permit's fields are permitted there or fall through to the established rules. Untracked permits and denies behave as today.
@@ -79,7 +97,45 @@ A tenant runs web servers. Their group says:
 | 110 | ingress | permit TCP 443 from 0.0.0.0/0 |
 | 120 | ingress | permit ICMP from 10.20.0.0/16 |
 
-With this design the DPU renders, in `host_egress`: the SMTP deny, untracked; TCP, UDP and ICMP permits to 0.0.0.0/0, tracked; an untracked `any` permit; the established rules; the deny. In `host_ingress`: the three permits, tracked; the established rules; the deny. The host can reach anything but SMTP and gets the replies. SSH from the office, HTTPS from anywhere and pings from the VPC reach it, and their replies go back with no egress rule of their own.
+With this design the DPU renders:
+
+| # | `host_egress` | `host_ingress` |
+|---|---|---|
+| 1 | deny TCP 25 to 0.0.0.0/0, untracked | permit TCP 22 from 203.0.113.0/24, tracked |
+| 2 | permit TCP to 0.0.0.0/0, tracked | permit TCP 443 from 0.0.0.0/0, tracked |
+| 3 | permit UDP to 0.0.0.0/0, tracked | permit ICMP from 10.20.0.0/16, tracked |
+| 4 | permit ICMP to 0.0.0.0/0, tracked | established TCP, UDP and ICMP |
+| 5 | permit `any` to 0.0.0.0/0, untracked | deny |
+| 6 | established TCP, UDP and ICMP | |
+| 7 | deny | |
+
+The deny of port 25 can't be subtracted from a permit over all ports, and 25 is below 1024, so it stays as one untracked rule ahead of the permits (section 3.3). The group counts 8 rendered rules against the budget of 200; the established rules and the final deny are not counted.
+
+The host can reach anything but SMTP and gets the replies. SSH from the office, HTTPS from anywhere and pings from the VPC reach it, and their replies go back with no egress rule of their own. For a host at 10.20.1.5:
+
+```mermaid
+%%{init: {"sequence": {"actorMargin": 24, "width": 120}}}%%
+sequenceDiagram
+    participant H as Instance<br/>10.20.1.5
+    participant E as host_egress
+    participant C as Connection<br/>table
+    participant I as host_ingress
+    participant R as Remote
+    H->>E: SYN to port 443<br/>of 198.51.100.7
+    E->>C: rule 2 commits
+    E->>R: forwarded
+    R->>I: SYN-ACK
+    I->>C: established<br/>rule matches
+    I->>H: delivered
+    R->>I: SYN to port 22<br/>from 203.0.113.9
+    I->>C: rule 1 commits
+    I->>H: delivered
+    H->>E: SYN-ACK
+    E->>C: entry found
+    E->>R: forwarded
+    H->>E: SYN to port 25<br/>of 198.51.100.7
+    Note over E: rule 1 drops it
+```
 
 ## 3. Detailed Design
 
@@ -99,7 +155,9 @@ The agent change is in `can_be_stateful`, in rule preparation, which splits trac
 
 ### 3.2 Port Ranges
 
-NICo already expands a port range into one rule per port before rendering. That stays. On HBN 3.4.0 a tracked rule with a port range matched only the first port of the range, in both directions, so a tracked range rule can't be rendered as one rule. A rule with no port matches all ports and is one rule.
+NICo already expands a port range into one rule per port before rendering. That stays, with one change: a range over every port, 0-65535 or 1-65535, renders as one rule with no port match. In `main` that range counts as 65,535 rules or more and is always refused.
+
+On HBN 3.4.0 a tracked rule with a port range matched only the first port of the range, in both directions, so a tracked range rule can't be rendered as one rule. Any other range therefore expands, and a range whose expansion would take the group past its budget is refused at write time with the count it needs. At the default budget that includes 30000-32767. Rendering a range as one tracked rule is open question 4.
 
 ### 3.3 Deny Rules
 
@@ -116,6 +174,8 @@ Subtraction works per field:
 - **Address.** The permit's prefix minus the deny's prefix, as the smallest set of prefixes that covers the difference. One IPv4 subtraction yields at most 32 prefixes.
 - **Protocol.** A deny of one protocol removes it from an overlapping `any` permit: the `any` permit becomes the other protocols it can name.
 - **Port.** When the permit lists ports, the denied ports are removed from the list. When the permit matches all ports, the difference can't be expanded within the budget. If every denied port is below 1024, Core keeps the deny as one untracked rule ahead of the permit: replies travel to the client's ephemeral port, which is above 1024, so the deny can't match return traffic. Otherwise the write is refused, with the count it would have needed.
+
+In the running example, an added ingress rule "deny any from 203.0.113.128/25" at priority 50 compiles the SSH permit down to 203.0.113.0/25 and the HTTPS permit into the 25 prefixes that cover 0.0.0.0/0 without 203.0.113.128/25, and then disappears. The group grows from 8 to 32 rendered rules. New connections from the upper half are refused, and replies to the host's own connections toward 203.0.113.200 still arrive through the established rules.
 
 The rendered result has only tracked permits, untracked permits for protocols that can't be tracked, untracked low-port denies, the established rules and the final deny. A site SMTP block is the common case of a low-port deny.
 
@@ -145,6 +205,21 @@ The budget counts rendered rules: after compile, after splitting tracked `any` p
 The established rules and the final deny are not counted.
 
 ### 3.7 Updates
+
+Every write to a group, and every change to an object a group references, takes the same path to the DPUs:
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 260}}}%%
+flowchart TB
+    w["Group created or updated"] --> c["Compile, resolve references,<br/>expand lists and ranges"]
+    r["Referenced VPC, segment or<br/>instance changes"] --> c2["Re-resolve every group<br/>that references it"]
+    c --> b{"Within the<br/>rule budget?"}
+    c2 --> b
+    b -- "no" --> refuse["The write is refused,<br/>naming the group and the count"]
+    b -- "yes" --> v["Group stored,<br/>resolved version bumped"]
+    v --> a["Each DPU's agent fetches the version<br/>and renders both ACLs"]
+    a --> st["Propagation status shows<br/>which DPUs applied it"]
+```
 
 An update re-renders both ACLs. Connections that unrelated rules carry survive it: on hardware, a persistent TCP session in each direction kept running across rule changes. A change that removes the permit a connection matched stops new packets of that connection that match no other permit.
 
@@ -190,6 +265,8 @@ A deny is never tracked and the established rules come after every tenant rule, 
 
 Compile multiplies rules. One address subtraction is at most 32 prefixes per permit and deny pair, and the budget refuses anything that grows past the limit at write time. The `any` split adds three rules per tracked `any` permit.
 
+Every tracked connection holds an entry in the DPU's connection table, so the table bounds how many tracked connections the instance behind the DPU can have open at once. Tracking in both directions and tracking `any` permits put more of a host's connections in that table than `main` does.
+
 ### 4.3 Observability
 
 Refusals carry the rendered count and the rule that caused it. Flow logs are later work.
@@ -210,6 +287,7 @@ Public IPs and NAT gateways (the VPC public IP design, #10321) translate on the 
 1. IPv6: track ingress permits, ICMPv6 and `any`, and give the IPv6 egress ACL established rules, once verified on hardware with HBN 3.6 or later.
 2. Should protocols beyond TCP, UDP and ICMP be tracked if HBN gains established matching for them?
 3. Rename `stateful_egress` to `stateful`, with the old name accepted as an alias.
+4. Render a port range as one tracked rule once HBN matches every port of the range in a tracked rule. Until then a large range needs a larger budget.
 
 ## 8. Later Work
 
