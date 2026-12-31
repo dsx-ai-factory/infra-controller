@@ -326,6 +326,11 @@ pub struct StaticBmcEndpoint {
     /// User-defined labels attached to telemetry emitted for this endpoint.
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Collect this endpoint's Redfish LogServices in periodic log mode and in the
+    /// auto-mode fallback. Only for an endpoint without a `machine`, `power_shelf`
+    /// or `switch` table: those decide eligibility from their own metadata.
+    #[serde(default)]
+    pub periodic_logs: bool,
 }
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
@@ -407,6 +412,7 @@ impl Debug for StaticBmcEndpoint {
             .field("switch", &self.switch)
             .field("rack_id", &self.rack_id)
             .field("labels", &self.labels)
+            .field("periodic_logs", &self.periodic_logs)
             .finish()
     }
 }
@@ -422,6 +428,12 @@ impl StaticBmcEndpoint {
         if self.identity_count() > 1 {
             return Err(format!(
                 "{config_path}[{index}] must specify at most one of machine, power_shelf, or switch"
+            ));
+        }
+
+        if self.periodic_logs && self.identity_count() > 0 {
+            return Err(format!(
+                "{config_path}[{index}].periodic_logs applies only to an endpoint without machine, power_shelf, or switch"
             ));
         }
 
@@ -3402,6 +3414,7 @@ mod tests {
             switch: None,
             rack_id: None,
             labels: BTreeMap::new(),
+            periodic_logs: false,
         }
     }
 
@@ -3757,6 +3770,7 @@ cache_size = 50
             config.endpoint_sources.static_bmc_endpoints[0].mac,
             "00:11:22:33:44:55"
         );
+        assert!(!config.endpoint_sources.static_bmc_endpoints[0].periodic_logs);
 
         assert_eq!(config.metrics.prefix, "carbide_hardware_new_health");
         assert_eq!(config.endpoint_discovery_interval, Duration::from_secs(60));
@@ -3784,6 +3798,30 @@ cache_size = 50
         assert!(config.processors.leak_detection.is_enabled());
 
         config.validate().expect("config should be valid");
+    }
+
+    #[test]
+    fn test_static_endpoint_periodic_logs_opt_in() {
+        let toml_content = r#"
+[endpoint_sources]
+static_credentials_file = "credentials.json"
+
+[[endpoint_sources.static_bmc_endpoints]]
+ip = "192.168.1.100"
+mac = "00:11:22:33:44:55"
+periodic_logs = true
+"#;
+
+        let config: Config = Figment::new()
+            .merge(Toml::string(toml_content))
+            .extract()
+            .expect("failed to parse");
+
+        assert!(config.endpoint_sources.static_bmc_endpoints[0].periodic_logs);
+        config
+            .endpoint_sources
+            .validate()
+            .expect("endpoint sources should be valid");
     }
 
     #[test]
@@ -3952,6 +3990,40 @@ mac = "00:11:22:33:44:55"
                         ..static_endpoint()
                     },
                 } => Yields(()),
+            }
+
+            "periodic logs opt-in" {
+                IndexedStaticEndpoint {
+                    index: 3,
+                    endpoint: StaticBmcEndpoint {
+                        periodic_logs: true,
+                        ..static_endpoint()
+                    },
+                } => Yields(()),
+
+                IndexedStaticEndpoint {
+                    index: 3,
+                    endpoint: StaticBmcEndpoint {
+                        machine: Some(static_machine()),
+                        periodic_logs: true,
+                        ..static_endpoint()
+                    },
+                } => FailsWith(
+                    "endpoint_sources.static_bmc_endpoints[3].periodic_logs applies only to an endpoint without machine, power_shelf, or switch"
+                        .to_string()
+                ),
+
+                IndexedStaticEndpoint {
+                    index: 3,
+                    endpoint: StaticBmcEndpoint {
+                        switch: Some(static_switch()),
+                        periodic_logs: true,
+                        ..static_endpoint()
+                    },
+                } => FailsWith(
+                    "endpoint_sources.static_bmc_endpoints[3].periodic_logs applies only to an endpoint without machine, power_shelf, or switch"
+                        .to_string()
+                ),
             }
         );
     }

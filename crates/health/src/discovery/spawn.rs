@@ -1983,6 +1983,7 @@ mod tests {
             )),
             rack_id: None,
             labels: Default::default(),
+            periodic_logs: false,
             bmc,
         });
 
