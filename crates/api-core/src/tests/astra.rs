@@ -1150,13 +1150,12 @@ async fn astra_report_checks_an_spx_reassignment_committed_while_it_waits(pool: 
 }
 
 // Assigning a host takes every Astra card off the admin network, and
-// WaitingForDpaToBeReady then waits until the DPU reports each card at the
-// revision `expected_attachment_revision` names: the instance's for an attached
-// card, the card's own for one the instance does not attach. The DPU can only
-// report what its config carries, so a card the instance leaves out has to reach
-// the DPU anyway, without a VNI, at its own revision.
+// WaitingForDpaToBeReady then waits until every card is synced. Core sends no
+// attachment for a card the instance does not attach, so the DPU never reports
+// it: the missing report counts as synced, and a report left from an earlier
+// assignment still has to match the card's revision.
 #[crate::sqlx_test]
-async fn astra_config_carries_a_card_the_instance_does_not_attach(pool: sqlx::PgPool) {
+async fn a_card_the_instance_does_not_attach_is_synced_without_a_report(pool: sqlx::PgPool) {
     let fixture = create_astra_status_fixture(pool).await;
     let unattached = add_second_astra(&fixture).await;
 
@@ -1241,6 +1240,14 @@ async fn astra_config_carries_a_card_the_instance_does_not_attach(pool: sqlx::Pg
         .pop()
         .expect("unattached card exists");
 
+    let mut txn = fixture.env.db_txn().await;
+    let instance = db::instance::find_by_id(txn.as_mut(), instance_id)
+        .await
+        .expect("read the instance")
+        .expect("instance exists");
+    txn.commit().await.unwrap();
+    let instance = Some(instance);
+
     let config = fixture
         .env
         .api
@@ -1253,50 +1260,64 @@ async fn astra_config_carries_a_card_the_instance_does_not_attach(pool: sqlx::Pg
         .expect("poll the DPU's config")
         .into_inner();
     let astra = config.astra_config.expect("Astra config");
-    let sent: Vec<(String, u32, String)> = astra
-        .astra_attachments
-        .iter()
-        .map(|a| (a.mac_address.to_lowercase(), a.vni, a.revision.clone()))
-        .collect();
     let unattached_mac = unattached.mac_address.to_string().to_lowercase();
     assert!(
-        sent.contains(&(
-            unattached_mac,
-            0,
-            unattached.network_config.version.to_string()
-        )),
-        "the unattached card must reach the DPU without a VNI at its own revision; sent {sent:?}"
+        astra
+            .astra_attachments
+            .iter()
+            .all(|a| a.mac_address.to_lowercase() != unattached_mac),
+        "Core sends no attachment for a card the instance does not attach"
     );
 
-    // The DPU reports every card its config carried, as the agent does; the
-    // unattached card is then synced.
+    // The DPU reports every card its config carried, as the agent does.
+    let report = |extra: Option<AstraAttachmentStatus>| AstraConfigStatus {
+        astra_attachments_status: astra
+            .astra_attachments
+            .iter()
+            .map(|a| AstraAttachmentStatus {
+                mac_address: a.mac_address.clone(),
+                vni: i32::try_from(a.vni).unwrap(),
+                revision: a.revision.clone(),
+                status: Some(AstraStatus {
+                    phase: AstraPhase::PhaseReady.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .chain(extra)
+            .collect(),
+        ..Default::default()
+    };
+    record_astra_status(&fixture, Some(report(None))).await;
+    let machine = fixture.host.host().db_machine(&fixture.env.pool).await;
+    assert!(
+        unattached.managed_host_network_config_version_synced(
+            &instance,
+            &machine.status.spx_status_observation,
+        ),
+        "WaitingForDpaToBeReady would wait for the unattached card forever"
+    );
+
+    // A report for the card at another revision, left from before, still blocks.
     record_astra_status(
         &fixture,
-        Some(AstraConfigStatus {
-            astra_attachments_status: astra
-                .astra_attachments
-                .iter()
-                .map(|a| AstraAttachmentStatus {
-                    mac_address: a.mac_address.clone(),
-                    vni: i32::try_from(a.vni).unwrap(),
-                    revision: a.revision.clone(),
-                    status: Some(AstraStatus {
-                        phase: AstraPhase::PhaseReady.into(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })
-                .collect(),
+        Some(report(Some(AstraAttachmentStatus {
+            mac_address: unattached_mac,
+            revision: instance.as_ref().unwrap().spx_config_version.to_string(),
+            status: Some(AstraStatus {
+                phase: AstraPhase::PhaseReady.into(),
+                ..Default::default()
+            }),
             ..Default::default()
-        }),
+        }))),
     )
     .await;
     let machine = fixture.host.host().db_machine(&fixture.env.pool).await;
     assert!(
-        unattached.managed_host_network_config_version_synced(
-            &None,
+        !unattached.managed_host_network_config_version_synced(
+            &instance,
             &machine.status.spx_status_observation,
         ),
-        "WaitingForDpaToBeReady would wait for the unattached card forever"
+        "a stale report for the unattached card must still match its revision"
     );
 }

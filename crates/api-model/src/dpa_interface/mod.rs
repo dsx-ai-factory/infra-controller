@@ -387,7 +387,8 @@ impl DpaInterface {
             return false;
         };
 
-        let (dpa_expected_version, _) = self.expected_attachment_revision(instance);
+        let (dpa_expected_version, dpa_expected_partition_id) =
+            self.expected_attachment_revision(instance);
 
         for obs in spx_status_observation.spx_attachments.iter() {
             if obs.mac_address == self.mac_address
@@ -404,6 +405,17 @@ impl DpaInterface {
                 }
                 return true;
             }
+        }
+
+        // Core sends no Astra attachment for a card the instance does not
+        // attach, so Astra reports drop the card's observation. Accept the
+        // missing observation only here, after the loop, so an entry left from
+        // before the assignment still has to match the expected version.
+        if instance.is_some()
+            && dpa_expected_partition_id == NULL_SPX_PARTITION_ID
+            && self.controller_state.value == DpaInterfaceControllerState::Assigned
+        {
+            return true;
         }
 
         tracing::info!(
