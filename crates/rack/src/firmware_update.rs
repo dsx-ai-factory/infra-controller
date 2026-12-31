@@ -146,17 +146,29 @@ pub async fn load_rack_switch_firmware_inventory(
         },
     )
     .await?;
-    let switch_endpoints = db_switch::find_switch_endpoints_by_ids(db_pool, &switch_ids).await?;
+    let switches = load_switch_firmware_inventory(db_pool, credential_manager, &switch_ids).await?;
+    Ok(RackSwitchFirmwareInventory {
+        switch_ids,
+        switches,
+    })
+}
+
+/// Loads available endpoints for the requested switches. A switch without a
+/// discovered BMC endpoint is omitted, so callers requiring all members must
+/// check the returned inventory before dispatch.
+pub async fn load_switch_firmware_inventory(
+    db_pool: &PgPool,
+    credential_manager: &dyn CredentialManager,
+    switch_ids: &[SwitchId],
+) -> Result<Vec<FirmwareUpgradeDeviceInfo>> {
+    let switch_endpoints = db_switch::find_switch_endpoints_by_ids(db_pool, switch_ids).await?;
 
     let mut switches = Vec::with_capacity(switch_endpoints.len());
     for switch in &switch_endpoints {
         switches.push(switch_endpoint_to_firmware_device_info(credential_manager, switch).await?);
     }
 
-    Ok(RackSwitchFirmwareInventory {
-        switch_ids,
-        switches,
-    })
+    Ok(switches)
 }
 
 pub async fn load_switch_firmware_device_info(

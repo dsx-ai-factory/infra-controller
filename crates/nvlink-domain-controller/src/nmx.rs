@@ -5,16 +5,10 @@
 
 //! NMX-C cluster configuration for a Domain.
 //!
-//! The backend configures one rack's complete switch fabric per request, so this
-//! step supports Domains whose member switches are all in one rack, such as the
-//! default NVL72 Domain. A Domain spanning several racks or sharing a rack with
-//! another Domain is not supported yet.
+//! A switch-scoped request still configures the entire declared fabric.
 
-use carbide_rack::firmware_update::{
-    RackSwitchFirmwareInventory, load_rack_switch_firmware_inventory,
-};
+use carbide_rack::firmware_update::load_switch_firmware_inventory;
 use carbide_secrets::credentials::{CredentialKey, CredentialManager};
-use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
 use component_manager::component_manager::ComponentManager;
 use component_manager::config::{
@@ -28,7 +22,7 @@ use db::{TransactionVending as _, switch as db_switch};
 use model::component_manager::ConfigureSwitchCertificateState;
 use model::nvlink_domain::NvLinkDomainSnapshot;
 use model::rack::{
-    ConfigureNmxClusterState, MaintenanceActivity, MaintenanceScope, RackMaintenanceState,
+    ConfigureNmxClusterState, FirmwareUpgradeDeviceInfo, MaintenanceActivity, RackMaintenanceState,
 };
 use model::rack_type::RackProfile;
 use state_controller::CheckApplied;
@@ -37,10 +31,10 @@ use state_controller::state_handler::{
 };
 
 use crate::fabric_manager::{
-    observed_primary_switch, persist_fabric_manager_statuses, persist_primary_switch,
+    fabric_switch_ids, observed_primary_switch, persist_fabric_manager_statuses,
     switch_endpoint_from_firmware_device, validate_switch_inventory_for_nmx_cluster,
 };
-use crate::firmware::{Outcome, domain_profile, error, generic, member_targets, transition};
+use crate::firmware::{Outcome, domain_profile, error, generic, transition};
 use crate::maintenance::domain_scope;
 use crate::{NvLinkDomainStateHandlerContext, NvLinkDomainStateHandlerServices};
 
@@ -57,32 +51,21 @@ pub(crate) async fn handle_configure_nmx_cluster(
             "maintenance scope selects no NMX-C configuration",
         ));
     }
-    let rack = match fabric_rack(state, ctx.services).await? {
-        FabricRack::Waiting => {
-            return Ok(StateHandlerOutcome::wait(
-                "waiting for declared domain members before NMX-C configuration".into(),
-            ));
-        }
-        FabricRack::None => return Ok(completed("domain has no member switches")),
-        FabricRack::Several(racks) => {
-            return Ok(error(format!(
-                "ConfigureNmxCluster supports Domains whose switches are in one rack; member switches span racks [{}]",
-                racks
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-        FabricRack::One(rack_id) => rack_id,
+    let Some(switch_ids) = fabric_switch_ids(state, ctx.services).await? else {
+        return Ok(StateHandlerOutcome::wait(
+            "waiting for declared domain members before NMX-C configuration".into(),
+        ));
     };
+    if switch_ids.is_empty() {
+        return Ok(completed("domain has no member switches"));
+    }
     let Some(component_manager) = ctx.services.component_manager.clone() else {
         return Ok(error("component manager not configured"));
     };
     let profile = domain_profile(&state.domain, ctx.services).await?;
     let nmx = Nmx {
         state,
-        rack_id: &rack,
+        switch_ids: &switch_ids,
         profile: profile.as_ref(),
         component_manager: &component_manager,
         services: ctx.services,
@@ -120,70 +103,37 @@ fn configure(
     })
 }
 
-enum FabricRack {
-    Waiting,
-    None,
-    One(RackId),
-    Several(Vec<RackId>),
-}
-
-/// The rack holding every member switch of the Domain.
-async fn fabric_rack(
-    state: &NvLinkDomainSnapshot,
-    services: &NvLinkDomainStateHandlerServices,
-) -> Result<FabricRack, StateHandlerError> {
-    let Some(targets) = member_targets(state, &MaintenanceScope::default(), services).await? else {
-        return Ok(FabricRack::Waiting);
-    };
-    let mut racks = targets
-        .into_iter()
-        .filter(|(_, rack)| !rack.switch_ids.is_empty())
-        .map(|(rack_id, _)| rack_id)
-        .collect::<Vec<_>>();
-    Ok(match racks.len() {
-        0 => FabricRack::None,
-        1 => FabricRack::One(racks.pop().expect("one rack")),
-        _ => FabricRack::Several(racks),
-    })
-}
-
 enum EndpointError {
     Retry(StateHandlerError),
     Invalid(String),
 }
 
-/// NVOS-only certificate endpoints for the rack's switches, optionally limited
-/// to one switch.
+/// Resolve the entire batch before sending any certificate request.
 async fn certificate_endpoints(
     db_pool: &sqlx::PgPool,
     credential_manager: &dyn CredentialManager,
-    rack_id: &RackId,
-    target_switch_id: Option<SwitchId>,
+    switch_ids: &[SwitchId],
 ) -> Result<Vec<SwitchCertificateEndpoint>, EndpointError> {
-    let rows = db_switch::find_switch_certificate_endpoint_candidates_by_rack_id(db_pool, rack_id)
+    let rows = db_switch::find_switch_certificate_endpoint_candidates_by_ids(db_pool, switch_ids)
         .await
         .map_err(|e| EndpointError::Retry(StateHandlerError::from(e)))?;
-    let mut endpoints = Vec::new();
-    for switch_rows in rows.chunk_by(|left, right| left.switch_id == right.switch_id) {
-        let Some(first) = switch_rows.first() else {
-            continue;
-        };
-        if target_switch_id.is_some_and(|switch_id| first.switch_id != switch_id) {
-            continue;
-        }
-        let Some(bmc_mac) = first.bmc_mac else {
+    if rows.len() != switch_ids.len() {
+        return Err(EndpointError::Retry(generic(
+            "switch membership changed while loading certificate endpoints",
+        )));
+    }
+    let mut endpoints = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(bmc_mac) = row.bmc_mac else {
             return Err(EndpointError::Invalid(format!(
                 "switch {} is missing its persisted BMC MAC identity for ConfigureSwitchCertificate",
-                first.switch_id
+                row.switch_id
             )));
         };
-        let Some((nvos_mac, nvos_ip, nvos_host_name)) = switch_rows
-            .iter()
-            .find_map(|row| Some((row.nvos_mac?, row.nvos_ip?, row.nvos_hostname.clone())))
-        else {
+        let (Some(nvos_mac), Some(nvos_ip)) = (row.nvos_mac, row.nvos_ip) else {
             return Err(EndpointError::Invalid(format!(
                 "switch {} has no usable NVOS endpoint for ConfigureSwitchCertificate",
-                first.switch_id
+                row.switch_id
             )));
         };
         let nvos_credentials = credential_manager
@@ -194,13 +144,13 @@ async fn certificate_endpoints(
             .map_err(|e| {
                 EndpointError::Retry(generic(format!(
                     "failed to load NVOS credentials for switch {}: {e}",
-                    first.switch_id
+                    row.switch_id
                 )))
             })?
             .ok_or_else(|| {
                 EndpointError::Invalid(format!(
                     "switch {} is missing NVOS credentials for ConfigureSwitchCertificate",
-                    first.switch_id
+                    row.switch_id
                 ))
             })?;
         endpoints.push(SwitchCertificateEndpoint {
@@ -208,7 +158,7 @@ async fn certificate_endpoints(
             nvos_ip,
             nvos_mac,
             nvos_credentials,
-            nvos_host_name,
+            nvos_host_name: row.nvos_hostname,
         });
     }
     Ok(endpoints)
@@ -216,7 +166,7 @@ async fn certificate_endpoints(
 
 struct Nmx<'a> {
     state: &'a mut NvLinkDomainSnapshot,
-    rack_id: &'a RackId,
+    switch_ids: &'a [SwitchId],
     profile: Option<&'a RackProfile>,
     component_manager: &'a ComponentManager,
     services: &'a NvLinkDomainStateHandlerServices,
@@ -228,8 +178,8 @@ impl Nmx<'_> {
         purpose: &str,
     ) -> StateHandlerOutcome<model::nvlink_domain::NvLinkDomainState> {
         error(format!(
-            "domain rack profile is missing or unknown; cannot {purpose} on rack {}",
-            self.rack_id
+            "domain rack profile is missing or unknown; cannot {purpose} on domain {}",
+            self.state.domain.id
         ))
     }
 
@@ -240,8 +190,7 @@ impl Nmx<'_> {
         let endpoints = match certificate_endpoints(
             &self.services.db_pool,
             self.services.credential_manager.as_ref(),
-            self.rack_id,
-            None,
+            self.switch_ids,
         )
         .await
         {
@@ -249,16 +198,13 @@ impl Nmx<'_> {
             Err(EndpointError::Retry(e)) => return Err(e),
             Err(EndpointError::Invalid(cause)) => return Ok(error(cause)),
         };
-        if endpoints.is_empty() {
-            return Ok(completed("rack has no switches in inventory"));
-        }
         let Some(profile) = self.profile else {
             return Ok(self.profile_error("configure switch certificates"));
         };
         if profile.rack_hardware_topology.is_none() {
             return Ok(error(format!(
-                "rack {} profile does not define rack_hardware_topology",
-                self.rack_id
+                "domain {} rack profile does not define rack_hardware_topology",
+                self.state.domain.id
             )));
         }
         let mut services = switch_mtls_services_as_i32(&[SwitchMtlsService::NvueApi]);
@@ -280,7 +226,7 @@ impl Nmx<'_> {
                 ConfigureNmxClusterState::WaitForSwitchCertificateJob { job_id },
             )),
             Err(ComponentManagerError::RejectedBeforeDispatch(e)) => Err(generic(format!(
-                "unable to prepare rack switch certificate configuration: {e}"
+                "unable to prepare domain switch certificate configuration: {e}"
             ))),
             Err(ComponentManagerError::SwitchCertificateSubmission { summary, failure }) => {
                 Ok(error(format!(
@@ -289,7 +235,7 @@ impl Nmx<'_> {
                 )))
             }
             Err(e) => Ok(error(format!(
-                "Unable to submit rack switch certificate configuration: {e}"
+                "Unable to submit domain switch certificate configuration: {e}"
             ))),
         }
     }
@@ -328,28 +274,27 @@ impl Nmx<'_> {
         }
     }
 
-    /// Loads every rack switch; the backend contract requires the complete fabric.
+    /// Loads every domain switch; the backend contract requires the complete fabric.
     async fn fabric_inventory(
         &self,
         operation: &str,
-    ) -> Result<RackSwitchFirmwareInventory, StateHandlerError> {
-        let inventory = load_rack_switch_firmware_inventory(
+    ) -> Result<Vec<FirmwareUpgradeDeviceInfo>, StateHandlerError> {
+        let inventory = load_switch_firmware_inventory(
             &self.services.db_pool,
             self.services.credential_manager.as_ref(),
-            self.rack_id,
+            self.switch_ids,
         )
         .await
         .map_err(|e| {
             generic(format!(
-                "failed to load rack switch firmware inventory for {operation}: {e}"
+                "failed to load domain switch firmware inventory for {operation}: {e}"
             ))
         })?;
         let resolved = inventory
-            .switches
             .iter()
             .map(|switch| switch.node_id.as_str())
             .collect::<std::collections::HashSet<_>>();
-        let missing = inventory
+        let missing = self
             .switch_ids
             .iter()
             .map(ToString::to_string)
@@ -357,22 +302,19 @@ impl Nmx<'_> {
             .collect::<Vec<_>>();
         if !missing.is_empty() {
             return Err(generic(format!(
-                "failed to load complete rack switch inventory for {operation}: missing endpoint info for switches: {}",
+                "failed to load complete domain switch inventory for {operation}: missing endpoint info for switches: {}",
                 missing.join(", ")
             )));
         }
         Ok(inventory)
     }
 
-    /// Submits the complete rack fabric to the idempotent backend API.
+    /// Submits the complete Domain fabric to the idempotent backend API.
     async fn configure_fabric_manager(self) -> Outcome {
         let inventory = self
             .fabric_inventory("ConfigureScaleUpFabricManager")
             .await?;
-        if inventory.switches.is_empty() {
-            return Ok(completed("rack has no switches in inventory"));
-        }
-        if let Err(cause) = validate_switch_inventory_for_nmx_cluster(&inventory.switches) {
+        if let Err(cause) = validate_switch_inventory_for_nmx_cluster(&inventory) {
             return Ok(error(cause));
         }
         let Some(profile) = self.profile else {
@@ -380,12 +322,11 @@ impl Nmx<'_> {
         };
         let Some(topology) = profile.rack_hardware_topology else {
             return Ok(error(format!(
-                "rack {} profile does not define rack_hardware_topology",
-                self.rack_id
+                "domain {} rack profile does not define rack_hardware_topology",
+                self.state.domain.id
             )));
         };
         let endpoints = match inventory
-            .switches
             .iter()
             .map(switch_endpoint_from_firmware_device)
             .collect::<Result<Vec<_>, _>>()
@@ -395,9 +336,8 @@ impl Nmx<'_> {
         };
         tracing::info!(
             domain_id = %self.state.domain.id,
-            rack_id = %self.rack_id,
             topology_type = %topology,
-            switch_count = inventory.switches.len(),
+            switch_count = inventory.len(),
             "Submitting domain NMX cluster configuration"
         );
         match self
@@ -453,17 +393,13 @@ impl Nmx<'_> {
     /// status together, then binds telemetry to the primary when configured.
     async fn verify_fabric_manager(self) -> Outcome {
         let inventory = self.fabric_inventory("GetScaleUpFabricStatusV2").await?;
-        if inventory.switches.is_empty() {
-            return Ok(completed("rack has no switches in inventory"));
-        }
-        if let Err(cause) = validate_switch_inventory_for_nmx_cluster(&inventory.switches) {
+        if let Err(cause) = validate_switch_inventory_for_nmx_cluster(&inventory) {
             return Ok(error(cause));
         }
         if self.profile.is_none() {
             return Ok(self.profile_error("verify RMS ScaleUp Fabric status"));
         }
         let endpoints = match inventory
-            .switches
             .iter()
             .map(switch_endpoint_from_firmware_device)
             .collect::<Result<Vec<_>, _>>()
@@ -484,7 +420,7 @@ impl Nmx<'_> {
                 )));
             }
         };
-        let primary = match observed_primary_switch(&inventory.switches, &response) {
+        let primary = match observed_primary_switch(&inventory, &response) {
             Ok(primary) => primary,
             Err(cause) => return Ok(StateHandlerOutcome::wait(cause)),
         };
@@ -502,16 +438,15 @@ impl Nmx<'_> {
         db::nvlink_domain::lifecycle::lock_controller_state(&mut txn, self.state)
             .await?
             .check_applied()?;
-        if let Err(cause) =
-            persist_fabric_manager_statuses(&mut txn, self.rack_id, &inventory.switches, &statuses)
-                .await
-        {
+        if let Err(cause) = persist_fabric_manager_statuses(&mut txn, &inventory, &statuses).await {
             return Ok(error(cause));
         }
-        if let Err(cause) =
-            persist_primary_switch(&mut txn, self.rack_id, &primary.to_string()).await
-        {
-            return Ok(error(cause));
+        let updated =
+            db_switch::set_primary_switch_for_members(&mut txn, self.switch_ids, primary).await?;
+        if usize::try_from(updated) != Ok(self.switch_ids.len()) {
+            return Err(generic(
+                "switch membership changed while persisting the fabric primary",
+            ));
         }
         if !effective_switch_mtls_services(&self.services.switch_mtls_services)
             .contains(&SwitchMtlsService::ScaleUpFabricTelemetry)
@@ -526,8 +461,7 @@ impl Nmx<'_> {
         let endpoints = match certificate_endpoints(
             &self.services.db_pool,
             self.services.credential_manager.as_ref(),
-            self.rack_id,
-            Some(primary),
+            &[primary],
         )
         .await
         {

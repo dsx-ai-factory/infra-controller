@@ -17,7 +17,7 @@
 
 //! Scale-up fabric state.
 //!
-//! Remembers which switch of each rack was elected to run the fabric manager;
+//! Remembers which switch of each fabric was elected to run the fabric manager;
 //! only that switch reads back as enabled.
 
 use std::collections::HashMap;
@@ -71,14 +71,15 @@ fn lowest<'a>(candidates: impl IntoIterator<Item = Candidate<'a>>) -> Option<&'a
         .map(|c| c.node_id)
 }
 
-/// Per-rack scale-up fabric state.
+/// Scale-up fabric state for whole racks.
 pub(crate) struct FabricState {
     state: Mutex<FabricData>,
 }
 
 #[derive(Default)]
 struct FabricData {
-    /// Elected primary switch per rack, keyed by rack id.
+    /// Member racks configured together share a primary node ID. An entry
+    /// prevents an unconfigured-rack read from electing another primary.
     primaries: HashMap<String, String>,
     resets: HashMap<(String, String), ResetRecord>,
 }
@@ -107,21 +108,24 @@ impl FabricState {
         }
     }
 
-    /// Elect and record a rack's primary: the requested switch when it is a
+    /// Elect and record a fabric's primary: the requested switch when it is a
     /// candidate, otherwise the [`lowest`]. Returns `None` when there is
     /// nothing to elect.
     pub(crate) fn elect_primary<'a>(
         &self,
-        rack_id: &str,
+        rack_ids: impl IntoIterator<Item = &'a str>,
         candidates: &[Candidate<'a>],
         requested: Option<&'a str>,
     ) -> Option<&'a str> {
         let primary = requested
             .filter(|id| candidates.iter().any(|c| c.node_id == *id))
             .or_else(|| lowest(candidates.iter().copied()))?;
-        crate::lock(&self.state)
-            .primaries
-            .insert(rack_id.to_owned(), primary.to_owned());
+        let mut state = crate::lock(&self.state);
+        for rack_id in rack_ids {
+            state
+                .primaries
+                .insert(rack_id.to_owned(), primary.to_owned());
+        }
         Some(primary)
     }
 
@@ -226,7 +230,7 @@ mod tests {
                 },
             ],
             |(candidates, requested)| {
-                FabricState::new().elect_primary("rack-a", candidates, requested)
+                FabricState::new().elect_primary(["rack-a"], candidates, requested)
             },
         );
     }
@@ -234,7 +238,11 @@ mod tests {
     #[test]
     fn reading_a_rack_without_a_primary_elects_one_and_keeps_existing_ones() {
         let fabric = FabricState::new();
-        fabric.elect_primary("rack-a", &[c("sw-1", None), c("sw-2", None)], Some("sw-2"));
+        fabric.elect_primary(
+            ["rack-a"],
+            &[c("sw-1", None), c("sw-2", None)],
+            Some("sw-2"),
+        );
 
         fabric.ensure_primaries([
             ("rack-a", c("sw-1", None)),
@@ -255,7 +263,11 @@ mod tests {
     #[test]
     fn a_reset_switch_loses_its_primary_role_and_the_rack_re_elects() {
         let fabric = FabricState::new();
-        fabric.elect_primary("rack-a", &[c("sw-1", None), c("sw-2", None)], Some("sw-2"));
+        fabric.elect_primary(
+            ["rack-a"],
+            &[c("sw-1", None), c("sw-2", None)],
+            Some("sw-2"),
+        );
 
         // Resetting a non-primary changes nothing.
         fabric.reset("rack-a", "sw-1");
@@ -276,7 +288,11 @@ mod tests {
             fabric.snapshot("rack-a", "sw-1"),
             SwitchFabricSnapshot::default()
         );
-        fabric.elect_primary("rack-a", &[c("sw-1", None), c("sw-2", None)], Some("sw-1"));
+        fabric.elect_primary(
+            ["rack-a"],
+            &[c("sw-1", None), c("sw-2", None)],
+            Some("sw-1"),
+        );
         assert!(fabric.snapshot("rack-a", "sw-1").is_primary);
         fabric.reset("rack-a", "sw-1");
         let reset = SwitchFabricSnapshot {

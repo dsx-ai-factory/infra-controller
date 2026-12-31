@@ -28,7 +28,7 @@ use crate::{RmsMock, rms_v2};
 
 #[tonic::async_trait]
 impl RackManagerV2 for RmsMock {
-    /// Begin configuring the rack's scale-up fabric manager and elect its
+    /// Begin configuring the supplied scale-up fabric and elect its
     /// primary switch.
     ///
     /// A request naming no switches is `INVALID_ARGUMENT`; one whose switches
@@ -56,19 +56,29 @@ impl RackManagerV2 for RmsMock {
             ));
         };
 
-        // One job per rack, however many nodes the request names.
-        let rack_id = first.rack_id;
+        // One election per request, including when the switches span racks.
         let candidates: Vec<Candidate<'_>> = refs.iter().filter_map(Candidate::of).collect();
+        let racks = refs
+            .iter()
+            .filter(|node| node.matched())
+            .map(|node| node.rack_id);
         let primary =
             self.fabric
-                .elect_primary(rack_id, &candidates, req.primary_switch_node_id.as_deref());
+                .elect_primary(racks, &candidates, req.primary_switch_node_id.as_deref());
         let job_id = match primary {
-            Some(primary) => self.jobs.start(primary, rack_id),
+            Some(primary) => {
+                let owner = refs
+                    .iter()
+                    .find(|node| node.node_id == primary && node.matched())
+                    .expect("elected a matched candidate");
+                self.jobs.start(primary, owner.rack_id)
+            }
             // No switch matched: fail the job naming them rather than
             // complete it.
-            None => self
-                .jobs
-                .start_failing(rack_id, BatchOutcome::of(&matched_or_not(&refs)).message),
+            None => self.jobs.start_failing(
+                first.rack_id,
+                BatchOutcome::of(&matched_or_not(&refs)).message,
+            ),
         };
 
         Ok(tonic::Response::new(
