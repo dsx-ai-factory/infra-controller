@@ -42,6 +42,7 @@ type Settings struct {
 	Writes           struct {
 		Concurrency Concurrency `yaml:"concurrency"`
 	} `yaml:"writes"`
+	Growth Growth `yaml:"growth"`
 }
 
 // ParseSettings reads the config's settings mapping as fleet-up does, with the write concurrency.
@@ -53,6 +54,9 @@ func ParseSettings(n yaml.Node) (Settings, error) {
 	}
 	if c := s.Writes.Concurrency; min(c.Rack, c.Host, c.Switch, c.PowerShelf) < 1 {
 		return Settings{}, &config.Error{Field: "settings.writes.concurrency", Reason: "every stream needs at least 1 write in flight"}
+	}
+	if names := s.Growth.NewPods; slices.Contains(names, "") || len(slices.Compact(slices.Sorted(slices.Values(names)))) != len(names) {
+		return Settings{}, &config.Error{Field: "settings.growth.newPods", Reason: "every pod name must be set and unique"}
 	}
 	return s, nil
 }
@@ -74,7 +78,11 @@ type Test struct {
 
 // New is the ingestion run over the readiness deps, which also give the store and the pods; p pages the end reads and dial connects the nico-api writer.
 func New(cfg *config.Config, s Settings, d readiness.Deps, p probe.Probe, dial func(string) (ForgeWriter, error)) *Test {
-	return &Test{cfg, s, d, p, dial, readiness.Run}
+	check := readiness.Run
+	if len(s.Growth.NewPods) > 0 {
+		check = readiness.Grown
+	}
+	return &Test{cfg, s, d, p, dial, check}
 }
 
 // Production is the run over fleet-up's live wiring, writing through nico-api with the mounted client certificate.
@@ -194,11 +202,16 @@ func (in *ingest) gate(deadline, workEnd time.Time, ready bool) bool {
 	}
 	ctx, cancel := context.WithDeadline(in.rc.Ctx, deadline)
 	defer cancel()
+	site := "a greenfield site"
+	if len(in.t.s.Growth.NewPods) > 0 {
+		site = "a grown site"
+		in.grow(ctx, deadline, fail)
+	}
 	for i := range in.invs {
 		if in.invs[i].Base, err = freshCount(ctx, in.t.probe, in.invs[i].Filter); err != nil {
 			fail("invariantBaseline", in.invs[i].Name+": "+why(err))
 		} else if in.invs[i].Base != 0 {
-			fail("invariantBaseline", fmt.Sprintf("%s: %d present, 0 required on a greenfield site", in.invs[i].Name, in.invs[i].Base))
+			fail("invariantBaseline", fmt.Sprintf("%s: %d present, 0 required on %s", in.invs[i].Name, in.invs[i].Base, site))
 		}
 	}
 	mat, cp := capture(ctx, in.t.deps.Pods, in.matSelector()), capture(ctx, in.t.deps.Pods, in.t.cfg.ControlPlane)
@@ -327,19 +340,13 @@ func cut(s string) string {
 // end reconciles fresh planned units and invariants, then timed stage summaries. Each read is guarded independently, preserving earlier evidence.
 func (in *ingest) end(timed bool) result.Outcome {
 	g, p := guard{in.rc.Ctx, in.rc.ProbeReadEnd}, in.t.probe
-	units := func(f probeapi.Filter) endRead {
+	end := endUnits(func(f probeapi.Filter) endRead {
 		u, err := guarded(g, func(ctx context.Context) ([]probeapi.Unit, error) { return probe.AllUnits(ctx, p, g.end, f, nil) })
 		if err != nil {
 			return endRead{err: why(err)}
 		}
 		return endRead{units: u}
-	}
-	end := EndUnits{Records: map[probeapi.RecordType]endRead{}, Devices: map[probeapi.UnitType]endRead{}}
-	for _, k := range kinds {
-		end.Records[k.record] = units(probeapi.Filter{Type: probeapi.UnitTypeExpectedRecord, RecordType: &k.record})
-		end.Devices[k.device] = units(probeapi.Filter{Type: k.device})
-	}
-	end.Devices[probeapi.UnitTypeDpu] = units(probeapi.Filter{Type: probeapi.UnitTypeDpu})
+	})
 	rec := reconcile(in.plan, in.inv, in.res.Outcomes, end)
 
 	invs, names := []result.InvariantResult{}, []string{}
@@ -464,6 +471,7 @@ type detail struct {
 	Pending            []string                  `json:"pending,omitempty"`
 	ReadErrors         []string                  `json:"readErrors,omitempty"`
 	StageReadErrors    []string                  `json:"stageReadErrors,omitempty"`
+	Growth             *growthDetail             `json:"growth,omitempty"`
 }
 
 // stageDetail is a stage's timing: its stream's window, the store's summary (when the ready count crossed each fixed target) or why there is none.
@@ -588,6 +596,14 @@ func (in *ingest) worstSize() int {
 		Reasons: slices.Repeat([]string{pad}, 8), Clock: result.RunClock{StartedAt: *at, Deadline: at, EndedAt: *at, ClockSyncAssumption: result.ClockSyncAssumption},
 		Lock: result.LockResult{Name: cfg.Site.LockName, Kind: pad, AcquiredAt: at, LostAt: at, FinalState: &pad}, Journal: result.JournalSummary{Ops: &many, Attempts: &many, Unclear: &many},
 		Result: result.ResultRef{Claim: cfg.Journal.Claim, Path: cfg.Journal.Dir + pad}}
+	if d.Growth != nil {
+		g := *d.Growth
+		g.Base = map[result.StageID]probeapi.SummaryBase{}
+		for _, st := range Stages(inventory.TypeCounts{}) {
+			g.Base[st.ID] = probeapi.SummaryBase{Count: many, ProcessStartSeconds: num, SweepStart: *at, ReadAt: *at}
+		}
+		d.Growth = &g
+	}
 	for _, st := range in.stages {
 		d.Stages = append(d.Stages, stageDetail{st.ID, at, at, &sum, pad})
 		d.StageReadErrors, d.Tallies[st.ID] = append(d.StageReadErrors, string(st.ID)+" summary: "+pad), &Tally{many, many, many, many, many}

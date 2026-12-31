@@ -124,6 +124,10 @@ data:
           {{- if eq $n "0" }}{{ fail (printf "runner.writes.concurrency.%s must be at least 1" $k) }}{{ end }}
           {{ $k }}: {{ $n }}
           {{- end }}
+      {{- with $r.growth.newPods }}
+      growth:
+        newPods: {{ toJson . }}
+      {{- end }}
       {{- end }}
       {{- if $instances }}
       rest:

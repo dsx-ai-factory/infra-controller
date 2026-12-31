@@ -120,16 +120,21 @@ func (r Report) Detail() json.RawMessage {
 // the deadline (or a cancel) is failed as not finished and left to stop on its own; an answer taken once the run
 // clock reaches the deadline is late, so it is not finished too.
 func Run(ctx context.Context, d Deps, deadline time.Time) Report {
-	return runChecks(ctx, d, deadline, false)
+	return runChecks(ctx, d, deadline, false, false)
 }
 
 // Populated checks the existing fixture without greenfield or direct NICo reads.
 // Cohort selection and dependency checks belong to the instance journey.
 func Populated(ctx context.Context, d Deps, deadline time.Time) Report {
-	return runChecks(ctx, d, deadline, true)
+	return runChecks(ctx, d, deadline, true, true)
 }
 
-func runChecks(ctx context.Context, d Deps, deadline time.Time, populated bool) Report {
+// Grown runs every Run check except emptySite, for ingestion that adds MAT pods to an ingested site.
+func Grown(ctx context.Context, d Deps, deadline time.Time) Report {
+	return runChecks(ctx, d, deadline, false, true)
+}
+
+func runChecks(ctx context.Context, d Deps, deadline time.Time, populated, ingested bool) Report {
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	s := d.Settings
@@ -144,8 +149,10 @@ func runChecks(ctx context.Context, d Deps, deadline time.Time, populated bool) 
 		"controlPlanePods": func() (ok bool, detail string) { ok, detail, restarts = d.controlPlane(ctx); return },
 		"bmc":              func() (bool, string) { return d.bmcCheck(ctx, deadline, inv.BmcCounts) },
 	}
-	if populated {
+	if ingested {
 		delete(checks, "emptySite")
+	}
+	if populated {
 		delete(checks, "nicoIdentity")
 		delete(checks, "bmc")
 	}

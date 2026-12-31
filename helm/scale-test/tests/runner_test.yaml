@@ -499,6 +499,21 @@ tests:
       - matchRegex:
           path: data["config.yaml"]
           pattern: 'writes:\n *concurrency:\n *rack: 8\n *host: 16\n *switch: 8\n *powerShelf: 8\n'
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: 'growth:'
+
+  - it: names the MAT pods an ingestion adds to an ingested site
+    set:
+      runner:
+        <<: *ingestion
+        dryRun: true
+        growth: {newPods: [mat-10, mat-11]}
+    template: runner-config.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'powerShelf: 8\n *growth:\n *newPods: \["mat-10","mat-11"\]\n'
 
   - it: runs the ingestion command in the runner Job on the shared claim
     set:

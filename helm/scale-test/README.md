@@ -149,6 +149,25 @@ The acceptance image is amd64-only, so the Jobs pin to amd64 nodes via
 `nodeSelector` (`kubernetes.io/arch: amd64`); override it in values to schedule
 elsewhere once a multi-arch image exists.
 
+### Ingestion growth
+
+`runner.growth.newPods` lists the MAT pods that an `ingestion` run adds to an
+ingested site. Each entry is the pod's `nvidia-infra-controller/pod-name` label
+and must match exactly one MAT pod. The other MAT pods are the existing fleet.
+Leave the list empty for an empty site.
+
+With `newPods` set, the runner skips the empty-site check. Before any write it
+reads every stage from the probe. The existing fleet must be done in every
+stage, each stage count must equal the fleet's own count, and the site must hold
+no unit the fleet does not serve and no record of a new pod. The write plan then
+holds only the new pods' records. `inventory.expected` still counts the whole
+site. The result `detail.growth` lists the existing counts and each stage's
+base count.
+
+The runner accepts `newPods` only with `runner.dryRun: true`. Real growth runs
+are tracked in
+[#9775](https://github.com/dsx-ai-factory/infra-controller/issues/9775).
+
 ## Suites and RBAC
 
 - Suites are selected under `suites.<name>.enabled`, ordered by `weight`.

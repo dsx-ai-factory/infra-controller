@@ -126,14 +126,19 @@ func (o *observer) check(ctx context.Context) {
 
 // freshCount is a count from a sweep at most two intervals old: a failed or stale read is no count, never 0.
 func freshCount(ctx context.Context, p probe.Probe, f probeapi.Filter) (uint64, error) {
+	r, err := freshRead(ctx, p, f)
+	return r.Count, err
+}
+
+func freshRead(ctx context.Context, p probe.Probe, f probeapi.Filter) (probeapi.CountResponse, error) {
 	r, err := p.Count(ctx, f)
 	switch {
 	case err != nil:
-		return 0, err
+		return probeapi.CountResponse{}, err
 	case !probe.Fresh(r.SweepInfo):
-		return 0, fmt.Errorf("the %s sweep is %.0f s old", r.Family, r.SweepAgeSeconds)
+		return probeapi.CountResponse{}, fmt.Errorf("the %s sweep is %.0f s old", r.Family, r.SweepAgeSeconds)
 	}
-	return r.Count, nil
+	return r, nil
 }
 
 func held(name string, checks uint64) result.InvariantResult {

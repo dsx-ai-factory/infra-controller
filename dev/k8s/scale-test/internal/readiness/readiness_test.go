@@ -321,3 +321,19 @@ func TestPopulatedNeverReadsNICoDirectly(t *testing.T) {
 		t.Fatalf("populated readiness: %+v", rep.Checks)
 	}
 }
+
+// TestGrownSkipsOnlyTheEmptySite: a grown site holds units and records, and every other check still runs.
+func TestGrownSkipsOnlyTheEmptySite(t *testing.T) {
+	bmcs := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, `{"@odata.id":"/redfish/v1"}`) }))
+	defer bmcs.Close()
+	s, d := ready(bmcs.Listener.Addr().String())
+	s.counts = map[string]uint64{"registered host": 1, "expected rack_group": 1}
+	rep := readiness.Grown(context.Background(), d, time.Now().Add(10*time.Second))
+	var names []string
+	for _, c := range rep.Checks {
+		names = append(names, c.Name)
+	}
+	if !rep.Ready() || strings.Join(names, ",") != "bmc,controlPlanePods,matInventory,metricsStore,nicoIdentity,probe" {
+		t.Errorf("grown readiness: %+v", rep.Checks)
+	}
+}

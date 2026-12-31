@@ -80,7 +80,7 @@ func (p *fakeProbe) UnitsQuery(context.Context, probeapi.UnitsQuery) (probeapi.U
 	return probeapi.UnitsResponse{}, errors.New("unused")
 }
 func (p *fakeProbe) Config(context.Context, probe.ConfigFilter) (probeapi.ConfigResponse, error) {
-	return probeapi.ConfigResponse{}, errors.New("unused")
+	return probeapi.ConfigResponse{Metrics: &probeapi.MetricsInfo{ProcessStartSeconds: 100}}, nil
 }
 
 // fakeStore answers each summary with reply, done by default, and keeps what it was asked by filter.
@@ -683,9 +683,12 @@ func TestParseSettings(t *testing.T) {
 		return ParseSettings(*n.Content[0])
 	}
 	s, err := parse("{expectedRelease: v1, writes: {concurrency: {host: 16}}}")
-	is(t, []any{err, s.ExpectedRelease, s.CheckStore, s.Writes.Concurrency}, []any{nil, "v1", true, Concurrency{8, 16, 8, 8}}, "defaults and an override")
+	is(t, []any{err, s.ExpectedRelease, s.CheckStore, s.Writes.Concurrency, s.Growth.NewPods}, []any{nil, "v1", true, Concurrency{8, 16, 8, 8}, []string(nil)},
+		"defaults and an override")
+	s, err = parse("{growth: {newPods: [mat-10, mat-11]}}")
+	is(t, []any{err, s.Growth.NewPods}, []any{nil, []string{"mat-10", "mat-11"}}, "new pods")
 	for _, bad := range []string{"{writes: {concurrency: {rack: 0}}}", "{writes: {concurrency: {powerShelf: -1}}}", "{writes: {concurency: {}}}",
-		"{writes: {concurrency: {host: 1.5}}}", "{surprise: 1}"} {
+		"{writes: {concurrency: {host: 1.5}}}", "{surprise: 1}", "{growth: {newPods: [mat-1, mat-1]}}", "{growth: {newPods: ['']}}"} {
 		if _, err := parse(bad); err == nil || !strings.HasPrefix(err.Error(), "config settings") {
 			t.Errorf("%s: %v", bad, err)
 		}

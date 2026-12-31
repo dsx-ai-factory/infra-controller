@@ -105,6 +105,17 @@ type EndUnits struct {
 	Devices map[probeapi.UnitType]endRead
 }
 
+// endUnits reads every record and device type the reconciliation joins.
+func endUnits(read func(probeapi.Filter) endRead) EndUnits {
+	end := EndUnits{Records: map[probeapi.RecordType]endRead{}, Devices: map[probeapi.UnitType]endRead{}}
+	for _, k := range kinds {
+		end.Records[k.record] = read(probeapi.Filter{Type: probeapi.UnitTypeExpectedRecord, RecordType: &k.record})
+		end.Devices[k.device] = read(probeapi.Filter{Type: k.device})
+	}
+	end.Devices[probeapi.UnitTypeDpu] = read(probeapi.Filter{Type: probeapi.UnitTypeDpu})
+	return end
+}
+
 func readOK[K comparable](m map[K]endRead, k K) bool { r, in := m[k]; return in && r.err == "" }
 
 // kinds ties each write stream to its record type, device type and discovery and Ready stages.

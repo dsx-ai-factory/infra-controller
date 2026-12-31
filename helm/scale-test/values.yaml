@@ -175,6 +175,10 @@ runner:
   dryRun: null
   writes:
     concurrency: {rack: 8, host: 8, switch: 8, powerShelf: 8}
+  # Ingestion only: the MAT pod-name labels of the pods added to an ingested
+  # site. Requires dryRun: true. See README "Ingestion growth".
+  growth:
+    newPods: []
   runId: ""
   lockName: nico-scale-test-site-lock
   # The NICo control-plane pods that must be Ready, besides the MAT pods: at
