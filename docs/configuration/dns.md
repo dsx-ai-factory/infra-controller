@@ -2,6 +2,9 @@
 
 NICo answers DNS for everything it manages. Records are never authored by hand: they derive from the machine, BMC, and instance inventory in the `nico-api` database, appear when an interface or instance gains an address, and disappear when it loses one. This page covers the names NICo serves, site zones and per-segment subdomains, reverse (PTR) resolution, and IPv6 Service configuration. For the overall DNS deployment, including the recursive resolver and fixed infrastructure service names, refer to [IP and Network Configuration](../provisioning/ip-and-network-configuration.md#3-dns-configuration).
 
+For the FNN and Flat support matrix, dual-stack workflow, and SLAAC tracking
+boundary, refer to the [IPv6 Customer Guide](../manuals/networking/ipv6.md).
+
 ## What Gets a Name
 
 Every managed machine interface gets a hostname; [Host Naming](host-naming.md) covers how that label is chosen. These are the forward records NICo serves:
@@ -27,7 +30,11 @@ The domain is created only when no domain exists yet, and most sites use a singl
 
 - Segments seeded from the config (`[networks.*]`) inherit the site domain automatically.
 - Segments created later through the API or CLI name their subdomain explicitly: `nico-admin-cli network-segment create ... --subdomain-id <domain-id>` (required for `host-inband` segments; list domains with `nicocli dns-domain list --site-id <site-id>`).
-- A segment with no subdomain produces no DNS at all: its interfaces and instances have no zone to live in.
+- A segment with no subdomain supplies no DNS domain for its machine interfaces
+  or instances. FNN segments
+  generated from VPC Prefixes are created without a subdomain, so their tenant
+  addresses have no instance A/AAAA/PTR records. A host's admin/BMC records are
+  separate and do not establish DNS publication for those tenant addresses.
 
 Create, list, get, update, and delete domains through the REST API. The calls require the Provider Admin role:
 
@@ -53,7 +60,9 @@ These are `POST` and `GET` on `/v2/org/{org}/nico/domain/dns`, and `GET`, `PATCH
 NICo publishes a PTR record only when the address has one owner and its name belongs to a live domain. Overlapping allocations suppress the answer even if an owner publishes no name. When an instance on a `host_inband` segment uses the host interface address, NICo counts the host interface as the owner.
 
 - For an address on a primary or BMC interface, the PTR record returns `<hostname>.<domain>`.
-- For an overlay instance address, the PTR record returns the instance name.
+- For an overlay instance address, the PTR record returns
+  `<ip-hostname>.<segment subdomain>`. NICo derives the hostname from the IP
+  address, independently of the instance's display name.
 - The `adm` and `bmc` machine-id forms are forward-only.
 
 NICo derives reverse zones when it creates a segment or [adds a prefix to an existing underlay](../provisioning/dhcpv6-deployment.md#add-ipv6-to-an-existing-bmc-underlay). Startup also repairs missing zones for the persisted prefixes of site-configured networks. For example, `192.0.2.0/24` produces `2.0.192.in-addr.arpa`. NICo creates zones only for octet-aligned IPv4 prefixes (/8, /16, /24, /32) and nonzero IPv6 prefix lengths divisible by four. It removes the zone when the last segment prefix using it is deleted. PTR answers come from assigned addresses, not zone rows: an unaligned prefix does not prevent a PTR answer when the query reaches NICo.
