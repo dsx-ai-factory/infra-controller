@@ -661,6 +661,12 @@ pub fn build(conf: NvueConfig) -> eyre::Result<String> {
                 ImportRouteTargetsAutomatically: false,
                 HasTray: false,
                 Tray: TmplTrayInternet::default(),
+                IsGw: false,
+                Gw: TmplGwVpc::default(),
+                HasNatAnchor: false,
+                ExportsNatAnchor: false,
+                NatAnchor: String::new(),
+                GwAddressPrefixes: Vec::new(),
             });
 
         port_configs.push(port);
@@ -895,9 +901,97 @@ pub fn build(conf: NvueConfig) -> eyre::Result<String> {
     }
     let tray_evpn_drop_prefixes = tray_evpn_drop_prefixes(&tray_internet_links);
 
+    // The anchor goes into the VPC's own VRF, like a tray internet link.
+    if !is_etv && !conf.use_admin_network {
+        for anchor in &conf.nat_anchors {
+            let Some(vpc) = vpcs
+                .iter_mut()
+                .find(|vpc| vpc.L3VNI == anchor.vni && !vpc.HasNatAnchor)
+            else {
+                continue;
+            };
+            let mut seen = HashSet::from([anchor.anchor]);
+            vpc.HasNatAnchor = true;
+            vpc.NatAnchor = anchor.anchor.to_string();
+            vpc.GwAddressPrefixes = anchor
+                .gw_addresses
+                .iter()
+                .filter(|address| seen.insert(**address))
+                .enumerate()
+                .map(|(i, address)| Prefix {
+                    Index: (i + 1).to_string(),
+                    Prefix: format!("{address}/32"),
+                })
+                .collect();
+            vpc.ExportsNatAnchor = !vpc.GwAddressPrefixes.is_empty();
+        }
+    }
+
+    // A GW VPC is a VRF of its own, with no host port. A VNI this DPU already has a VRF for is
+    // never rendered twice.
+    let has_non_gw_vpcs = !vpcs.is_empty();
+    let mut gw_vpcs = Vec::new();
+    if !is_etv {
+        let mut vnis: HashSet<u32> = vpcs.iter().map(|vpc| vpc.L3VNI).collect();
+        let mut interfaces: HashSet<String> = tray_internet_links
+            .iter()
+            .map(|link| link.Interface.clone())
+            .collect();
+        for gw in &conf.gw_vpcs {
+            let row = gw_vpc_row(gw);
+            if vnis.contains(&gw.vni) || interfaces.contains(&row.Interface) {
+                continue;
+            }
+            vnis.insert(gw.vni);
+            interfaces.insert(row.Interface.clone());
+            let gw_target = TmplRouteTargetConfig {
+                ASN: gw.gw_route_target.asn,
+                VNI: gw.gw_route_target.vni,
+            };
+            vpcs.push(TmplVpc {
+                VrfName: row.VrfName.clone(),
+                L3VNI: gw.vni,
+                HasVrfLoopback: false,
+                VrfLoopback: String::new(),
+                HasNeighbors: false,
+                HasIpv4HostRoutes: false,
+                HasIpv6HostRoutes: false,
+                PortConfigs: Vec::new(),
+                VpcPeerVnis: Vec::new(),
+                // The template reads profile fields on every VRF.
+                RoutingProfile: Some(TmplRoutingProfile::default()),
+                EvpnRouteTargetImports: vec![
+                    TmplRouteTargetConfig {
+                        ASN: conf.datacenter_asn,
+                        VNI: gw.vni,
+                    },
+                    gw_target.clone(),
+                ],
+                EvpnRouteTargetExports: vec![gw_target],
+                // Only those two, so no other VPC's anchor resolves the /32s.
+                ImportRouteTargetsAutomatically: false,
+                HasTray: false,
+                Tray: TmplTrayInternet::default(),
+                IsGw: true,
+                Gw: row.clone(),
+                HasNatAnchor: false,
+                ExportsNatAnchor: false,
+                NatAnchor: String::new(),
+                GwAddressPrefixes: Vec::new(),
+            });
+            gw_vpcs.push(row);
+        }
+        vpcs.sort_by_key(|vpc| vpc.L3VNI);
+    }
+    let has_nat = !tray_internet_links.is_empty() || gw_vpcs.iter().any(|gw| gw.HasPublicIps);
+
     let params = TmplNvue {
         HasBgpLeafSessionPassword: conf.bgp_leaf_session_password.is_some(),
         BgpLeafSessionPassword: conf.bgp_leaf_session_password.unwrap_or_default(),
+        HasGwSlotRoutes: gw_vpcs.iter().any(|gw| gw.HasRoutes),
+        GwVpcs: gw_vpcs,
+        HasNat: has_nat,
+        HasNonGwVpcs: has_non_gw_vpcs,
         HasTrayInternet: !tray_internet_links.is_empty(),
         TrayInternetLinks: tray_internet_links,
         TrayEvpnDropPrefixes: tray_evpn_drop_prefixes,
@@ -1551,6 +1645,57 @@ pub struct NvueConfig {
     /// In tray placement, the DPU's links toward the leaf's internet VRF, one per VPC of its
     /// instance with a public IP.
     pub tray_internet_links: Vec<TrayInternetLink>,
+
+    /// On a GW DPU, the VPCs it carries.
+    pub gw_vpcs: Vec<GwVpc>,
+
+    /// At a site with GW DPUs, the NAT anchor of each VPC of the DPU's instance.
+    pub nat_anchors: Vec<VpcNatAnchor>,
+}
+
+/// One VPC a GW DPU carries: the VPC's routing instance, with no host port, and its internet slot
+/// toward the border. The instance imports the VPC's own route target and exports under the GW
+/// route target only, so a peered VPC, which imports the own target, learns nothing from it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GwVpc {
+    /// The VPC's L3 VNI.
+    pub vni: u32,
+    /// The VLAN of the L3 VNI, fixed by Core so that adding a VPC never moves another VPC's.
+    pub l3vni_vlan: u16,
+    pub gw_route_target: RouteTargetConfig,
+    pub internet_slot: GwInternetSlot,
+    pub public_ips: Vec<PublicIpNat>,
+    /// How many times this DPU prepends its own ASN on the slot routes it exports and on what it
+    /// announces to the border. 0 on the VPC's preferred GW DPU.
+    pub standby_prepend: u32,
+    /// The address the VPC's tray DPUs originate. Each public /32 is a static route through it,
+    /// so the border hears the address only while a tray DPU of the VPC is reachable.
+    pub nat_anchor: Option<Ipv4Addr>,
+}
+
+/// The sub-interface of a GW VPC toward the border, with an eBGP session to the border on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GwInternetSlot {
+    pub uplink: String,
+    pub vlan_id: u16,
+    /// The DPU's address on the slot.
+    pub address: Ipv4Network,
+    /// The border's address on the slot.
+    pub gateway: Ipv4Addr,
+    pub border_asn: u32,
+    /// The only routes accepted from the border, each matched exactly.
+    pub routes: Vec<Ipv4Network>,
+}
+
+/// On a tray DPU, the NAT anchor of one VPC. The DPU drops the anchor and each GW address in the
+/// VPC's VRF, and exports the anchor into EVPN while the VPC has a GW address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VpcNatAnchor {
+    /// The VPC's L3 VNI.
+    pub vni: u32,
+    pub anchor: Ipv4Addr,
+    /// The VPC's addresses that its GW DPUs translate.
+    pub gw_addresses: Vec<Ipv4Addr>,
 }
 
 /// A tray DPU's link toward the leaf's internet VRF for one VPC: a sub-interface of the uplink in
@@ -1920,6 +2065,14 @@ struct TmplNvue {
     HasTrayInternet: bool,
     TrayInternetLinks: Vec<TmplTrayInternet>,
     TrayEvpnDropPrefixes: Vec<Prefix>,
+
+    GwVpcs: Vec<TmplGwVpc>,
+    /// A GW VPC takes routes from its border, and `dpu_to_evpn` passes them by their tag.
+    HasGwSlotRoutes: bool,
+    /// The DPU translates on a tray internet link or a GW slot.
+    HasNat: bool,
+    /// Some VRF is not a GW VPC. Only those leak into the underlay.
+    HasNonGwVpcs: bool,
 }
 
 #[allow(non_snake_case)]
@@ -1955,7 +2108,7 @@ struct TmplNetworkSecurityGroupRule {
 }
 
 #[allow(non_snake_case)]
-#[derive(Clone, Gtmpl, Debug, PartialEq)]
+#[derive(Clone, Gtmpl, Debug, PartialEq, Default)]
 struct TmplRoutingProfile {
     RouteTargetsOnExportsByPrefixIpv4: Vec<TmplPrefixRouteTarget>,
     RouteTargetsOnExportsByPrefixIpv6: Vec<TmplPrefixRouteTarget>,
@@ -2112,6 +2265,18 @@ struct TmplVpc {
     /// The VRF has a tray internet link.
     HasTray: bool,
     Tray: TmplTrayInternet,
+
+    /// The VRF is a GW VPC of this GW DPU.
+    IsGw: bool,
+    Gw: TmplGwVpc,
+
+    /// The VRF drops the VPC's NAT anchor.
+    HasNatAnchor: bool,
+    /// The VRF exports the anchor into EVPN, because the VPC has GW addresses.
+    ExportsNatAnchor: bool,
+    NatAnchor: String,
+    /// The VPC's GW addresses as /32s, each dropped in the VRF.
+    GwAddressPrefixes: Vec<Prefix>,
 }
 
 #[allow(non_snake_case)]
@@ -2262,6 +2427,122 @@ fn tray_evpn_drop_prefixes(links: &[TmplTrayInternet]) -> Vec<Prefix> {
             Prefix: prefix,
         })
         .collect()
+}
+
+/// An AS_PATH segment holds at most 255 ASNs.
+const GW_MAX_STANDBY_PREPEND: u32 = 255;
+
+/// The template row of one GW VPC.
+fn gw_vpc_row(gw: &GwVpc) -> TmplGwVpc {
+    let slot = &gw.internet_slot;
+    let mut seen = HashSet::new();
+    let public_ips: Vec<&PublicIpNat> = gw
+        .public_ips
+        .iter()
+        .filter(|nat| seen.insert(nat.public_address))
+        .collect();
+    let numbered = |prefixes: Vec<String>| -> Vec<Prefix> {
+        prefixes
+            .into_iter()
+            .enumerate()
+            .map(|(i, prefix)| Prefix {
+                Index: ((i + 1) * 10).to_string(),
+                Prefix: prefix,
+            })
+            .collect()
+    };
+    // Without an anchor nothing would withdraw a /32 once no tray DPU of the VPC is left, so the
+    // border hears none.
+    let border_prefixes = match gw.nat_anchor {
+        Some(_) => numbered(
+            public_ips
+                .iter()
+                .map(|nat| format!("{}/32", nat.public_address))
+                .collect(),
+        ),
+        None => Vec::new(),
+    };
+    // The preferred GW DPU passes a route with one rule. A standby prepends its ASN once per
+    // rule, and each rule goes on to the next.
+    let prepends = gw.standby_prepend.min(GW_MAX_STANDBY_PREPEND);
+    let path_rules = (0..prepends.max(1))
+        .map(|i| TmplPathRule {
+            Index: (10 + i).to_string(),
+            HasNext: i + 1 < prepends,
+            Next: 11 + i,
+            Prepend: prepends > 0,
+        })
+        .collect();
+    let routes = numbered(slot.routes.iter().map(|route| route.to_string()).collect());
+    TmplGwVpc {
+        Vni: gw.vni,
+        VrfName: format!("vpc_{}", gw.vni),
+        L3VniVlan: gw.l3vni_vlan.into(),
+        Interface: format!("{}.{}", slot.uplink, slot.vlan_id),
+        Uplink: slot.uplink.clone(),
+        Vlan: slot.vlan_id.into(),
+        Address: slot.address.to_string(),
+        Gateway: slot.gateway.to_string(),
+        BorderAs: slot.border_asn,
+        HasRoutes: !routes.is_empty(),
+        Routes: routes,
+        HasPublicIps: !public_ips.is_empty(),
+        PublicIps: public_ips
+            .iter()
+            .enumerate()
+            .map(|(i, nat)| TmplPublicIp {
+                Index: (i + 1).to_string(),
+                PublicAddress: nat.public_address.to_string(),
+                PrivateAddress: nat.private_address.to_string(),
+            })
+            .collect(),
+        HasBorderPrefixes: !border_prefixes.is_empty(),
+        BorderPrefixes: border_prefixes,
+        NatAnchor: gw
+            .nat_anchor
+            .map(|anchor| anchor.to_string())
+            .unwrap_or_default(),
+        PathRules: path_rules,
+    }
+}
+
+/// One GW VPC. Object names carry the VNI, so two VPCs never collide.
+#[allow(non_snake_case)]
+#[derive(Clone, Gtmpl, Debug, Default)]
+struct TmplGwVpc {
+    Vni: u32,
+    VrfName: String,
+    L3VniVlan: u32,
+    /// `<uplink>.<vlan>`
+    Interface: String,
+    Uplink: String,
+    Vlan: u32,
+    /// The DPU's address with the slot's length.
+    Address: String,
+    /// The border, which is the eBGP neighbor.
+    Gateway: String,
+    BorderAs: u32,
+    HasRoutes: bool,
+    /// The routes taken from the border, numbered for `GW_SLOT_ROUTE_PREFIX_LIST`.
+    Routes: Vec<Prefix>,
+    HasPublicIps: bool,
+    PublicIps: Vec<TmplPublicIp>,
+    HasBorderPrefixes: bool,
+    /// The public /32s, routed through the anchor and announced to the border.
+    BorderPrefixes: Vec<Prefix>,
+    NatAnchor: String,
+    /// The rules of the route-maps toward and from the border.
+    PathRules: Vec<TmplPathRule>,
+}
+
+#[allow(non_snake_case)]
+#[derive(Clone, Gtmpl, Debug)]
+struct TmplPathRule {
+    Index: String,
+    HasNext: bool,
+    Next: u32,
+    /// The rule prepends the DPU's own ASN.
+    Prepend: bool,
 }
 
 /// One tray internet link. Object names carry the VNI, so two VPCs' links never collide.
@@ -2491,6 +2772,8 @@ mod tests {
             ct_access_vlans: vec![],
             ct_routing_profile: None,
             tray_internet_links: vec![],
+            gw_vpcs: vec![],
+            nat_anchors: vec![],
         }
     }
 
@@ -4785,6 +5068,353 @@ type: ipv6
             assert_eq!(
                 build(with_link).expect("build with the link"),
                 build(without_link).expect("build without the link"),
+                "{name}"
+            );
+        }
+    }
+
+    fn gw_vpc(
+        vni: u32,
+        l3vni_vlan: u16,
+        vlan_id: u16,
+        address: &str,
+        public_ips: &[(&str, &str)],
+        standby_prepend: u32,
+    ) -> GwVpc {
+        let address: Ipv4Network = address.parse().unwrap();
+        GwVpc {
+            vni,
+            l3vni_vlan,
+            gw_route_target: RouteTargetConfig { asn: 65010, vni },
+            internet_slot: GwInternetSlot {
+                uplink: "p0_if".into(),
+                vlan_id,
+                address,
+                gateway: address.network(),
+                border_asn: 65001,
+                routes: vec!["0.0.0.0/0".parse().unwrap()],
+            },
+            public_ips: public_ips
+                .iter()
+                .map(|(public, private)| PublicIpNat {
+                    public_address: public.parse().unwrap(),
+                    private_address: private.parse().unwrap(),
+                })
+                .collect(),
+            standby_prepend,
+            nat_anchor: Some(Ipv4Addr::new(192, 0, 0, 8)),
+        }
+    }
+
+    /// A GW DPU on the admin network with two GW VPCs: the preferred GW DPU of VNI 300, with two
+    /// public IPs, and a standby of VNI 400 that prepends twice.
+    fn gw_config() -> NvueConfig {
+        let mut conf = dual_stack_fnn_config();
+        conf.use_admin_network = true;
+        conf.gw_vpcs = vec![
+            gw_vpc(
+                300,
+                1000,
+                3001,
+                "198.51.100.1/31",
+                &[("203.0.113.25", "10.0.3.5"), ("203.0.113.26", "10.0.3.6")],
+                0,
+            ),
+            gw_vpc(
+                400,
+                1001,
+                3002,
+                "198.51.100.3/31",
+                &[("203.0.113.27", "10.0.4.5")],
+                2,
+            ),
+        ];
+        conf
+    }
+
+    fn set_of(output: &str) -> serde_yaml::Value {
+        let documents: serde_yaml::Value =
+            serde_yaml::from_str(output).expect("output should have unique YAML keys");
+        assert!(!has_null_leaf(&documents), "{output}");
+        documents.as_sequence().expect("YAML documents")[1]["set"].clone()
+    }
+
+    fn keys(value: &serde_yaml::Value) -> Vec<&str> {
+        value
+            .as_mapping()
+            .expect("mapping")
+            .keys()
+            .map(|key| key.as_str().expect("string key"))
+            .collect()
+    }
+
+    /// A GW VPC is a VRF of its own with a fixed L3 VNI VLAN: its slot and the border session are
+    /// in it, each public /32 resolves through the anchor, and it exports under the GW route
+    /// target only and never into the underlay.
+    #[test]
+    fn test_build_fnn_gw_vpc_renders_a_vrf_of_its_own() {
+        let set = set_of(&build(gw_config()).expect("build should succeed"));
+
+        let vrf = &set["vrf"]["vpc_300"];
+        assert_eq!(vrf["evpn"]["vlan"].as_u64(), Some(1000));
+        assert_eq!(set["vrf"]["vpc_400"]["evpn"]["vlan"].as_u64(), Some(1001));
+        let slot = &set["interface"]["p0_if.3001"];
+        assert_eq!(slot["ip"]["vrf"].as_str(), Some("vpc_300"));
+        assert_eq!(keys(&slot["acl"]), ["pubip_dnat_300", "pubip_snat_300"]);
+
+        let bgp = &vrf["router"]["bgp"];
+        assert_eq!(
+            keys(&bgp["route-export"]["to-evpn"]["route-target"]),
+            ["65010:300"]
+        );
+        assert_eq!(
+            keys(&bgp["route-import"]["from-evpn"]["route-target"]),
+            ["11414:300", "65010:300"]
+        );
+        assert_eq!(keys(&bgp["address-family"]), ["ipv4-unicast"]);
+        assert!(bgp["peer-group"].is_null());
+        let ipv4 = &bgp["address-family"]["ipv4-unicast"];
+        assert_eq!(keys(&ipv4["redistribute"]), ["static"]);
+        assert_eq!(
+            ipv4["redistribute"]["static"]["route-map"].as_str(),
+            Some("gw_slot_static_300")
+        );
+        assert_eq!(
+            ipv4["route-export"]["to-evpn"]["route-map"].as_str(),
+            Some("EXPORT_RT_vpc_300_V4")
+        );
+        let border = &bgp["neighbor"]["198.51.100.0"];
+        assert_eq!(border["remote-as"].as_u64(), Some(65001));
+        let policy = &border["address-family"]["ipv4-unicast"]["policy"];
+        assert_eq!(
+            policy["inbound"]["route-map"].as_str(),
+            Some("gw_from_border_300")
+        );
+        assert_eq!(
+            policy["outbound"]["route-map"].as_str(),
+            Some("gw_to_border_300")
+        );
+        for public in ["203.0.113.25/32", "203.0.113.26/32"] {
+            assert_eq!(
+                vrf["router"]["static"][public]["via"]["192.0.0.8"]["type"].as_str(),
+                Some("ipv4-address")
+            );
+        }
+
+        let route_maps = &set["router"]["policy"]["route-map"];
+        assert_eq!(
+            route_maps["dpu_to_evpn"]["rule"]["7"]["match"]["tag"].as_u64(),
+            Some(65104)
+        );
+        assert_eq!(
+            route_maps["EXPORT_RT_vpc_300_V4"]["rule"]["65534"]["match"]["ip-prefix-list"].as_str(),
+            Some("GW_BORDER_PREFIX_LIST_300")
+        );
+        assert_eq!(
+            keys(
+                &set["router"]["policy"]["prefix-list"]["GW_BORDER_PREFIX_LIST_300"]["rule"]["20"]
+                    ["match"]
+            ),
+            ["203.0.113.26/32"]
+        );
+
+        let families = &set["vrf"]["default"]["router"]["bgp"]["address-family"];
+        for family in ["ipv4-unicast", "ipv6-unicast"] {
+            assert_eq!(
+                keys(&families[family]["route-import"]["from-vrf"]["list"]),
+                ["vpc_100"],
+                "{family}"
+            );
+        }
+    }
+
+    /// The preferred GW DPU passes the slot routes and the public /32s with one rule. A standby
+    /// prepends its own ASN once per rule, each rule going on to the next.
+    #[test]
+    fn test_build_fnn_gw_vpc_standby_prepends_its_asn() {
+        let set = set_of(&build(gw_config()).expect("build should succeed"));
+        let route_maps = &set["router"]["policy"]["route-map"];
+        for (vni, prepends) in [(300, 0), (400, 2)] {
+            for name in [
+                format!("gw_from_border_{vni}"),
+                format!("gw_to_border_{vni}"),
+            ] {
+                let rules = route_maps[name.as_str()]["rule"]
+                    .as_mapping()
+                    .expect("rules");
+                let prepended = rules
+                    .values()
+                    .filter(|rule| rule["set"]["as-path-prepend"]["as"].as_u64() == Some(65000))
+                    .count();
+                assert_eq!(prepended, prepends, "{name}");
+                assert_eq!(rules.len(), prepends.max(1) + 1, "{name}");
+            }
+        }
+        let standby = &route_maps["gw_to_border_400"]["rule"];
+        assert_eq!(
+            standby["10"]["action"]["permit"]["exit-policy"]["rule"].as_u64(),
+            Some(11)
+        );
+        assert!(standby["11"]["action"]["permit"].is_mapping());
+        let from_border = &route_maps["gw_from_border_300"]["rule"]["10"];
+        assert_eq!(from_border["set"]["tag"].as_u64(), Some(65104));
+        assert_eq!(from_border["set"]["local-preference"].as_u64(), Some(200));
+        assert_eq!(
+            route_maps["gw_from_border_300"]["rule"]["65535"]["action"]["deny"],
+            serde_yaml::Value::Mapping(Default::default())
+        );
+    }
+
+    /// Without the anchor nothing would withdraw a public /32 once no tray DPU of the VPC is left,
+    /// so the border hears none. The slot still translates and takes the border's routes.
+    #[test]
+    fn test_build_fnn_gw_vpc_without_anchor_announces_nothing() {
+        let mut conf = gw_config();
+        conf.gw_vpcs.truncate(1);
+        conf.gw_vpcs[0].nat_anchor = None;
+        let set = set_of(&build(conf).expect("build should succeed"));
+
+        let vrf = &set["vrf"]["vpc_300"];
+        assert!(vrf["router"]["static"]["203.0.113.25/32"].is_null());
+        assert!(vrf["router"]["bgp"]["address-family"]["ipv4-unicast"]["redistribute"].is_null());
+        let route_maps = &set["router"]["policy"]["route-map"];
+        assert_eq!(keys(&route_maps["gw_to_border_300"]["rule"]), ["65535"]);
+        assert!(route_maps["gw_slot_static_300"].is_null());
+        assert_eq!(keys(&route_maps["EXPORT_RT_vpc_300_V4"]["rule"]), ["65535"]);
+        assert!(route_maps["gw_from_border_300"]["rule"]["10"].is_mapping());
+        assert!(set["acl"]["pubip_dnat_300"].is_mapping());
+        assert_eq!(set["system"]["nat"]["mode"].as_str(), Some("dynamic"));
+    }
+
+    /// A GW VPC renders only in a VRF of its own, on a slot nothing else uses. Otherwise the render
+    /// is the same as without it.
+    #[test]
+    fn test_build_fnn_gw_vpc_that_collides_changes_nothing() {
+        let slot = |vni, vlan_id| gw_vpc(vni, 1002, vlan_id, "198.51.100.5/31", &[], 0);
+        let cases = [
+            ("VNI of a tenant VRF", vec![slot(100, 3003)], vec![]),
+            (
+                "slot of another GW VPC",
+                vec![gw_config().gw_vpcs[0].clone(), slot(500, 3001)],
+                vec![gw_config().gw_vpcs[0].clone()],
+            ),
+        ];
+        for (name, with, without) in cases {
+            let mut with_vpc = dual_stack_fnn_config();
+            with_vpc.gw_vpcs = with;
+            let mut without_vpc = dual_stack_fnn_config();
+            without_vpc.gw_vpcs = without;
+            assert_eq!(
+                build(with_vpc).expect("build with the GW VPC"),
+                build(without_vpc).expect("build without the GW VPC"),
+                "{name}"
+            );
+        }
+    }
+
+    fn nat_anchor(vni: u32, gw_addresses: &[&str]) -> VpcNatAnchor {
+        VpcNatAnchor {
+            vni,
+            anchor: Ipv4Addr::new(192, 0, 0, 8),
+            gw_addresses: gw_addresses
+                .iter()
+                .map(|address| address.parse().unwrap())
+                .collect(),
+        }
+    }
+
+    /// The tray internet fixture at a site with GW DPUs: VNI 100 has a tray internet link and a GW
+    /// address, VNI 200 neither.
+    fn nat_anchor_config() -> NvueConfig {
+        let mut conf = tray_internet_config();
+        conf.tray_internet_links.truncate(1);
+        conf.nat_anchors = vec![nat_anchor(100, &["203.0.113.50"]), nat_anchor(200, &[])];
+        conf
+    }
+
+    #[test]
+    fn test_build_fnn_nat_anchor() {
+        assert_build_matches_golden(
+            nat_anchor_config(),
+            include_str!("../templates/tests/nvue_build_fnn_nat_anchor.yaml.expected"),
+        );
+    }
+
+    /// Each VRF drops the anchor and its GW addresses. Only the anchor leaves the VRF, into EVPN,
+    /// and only in a VPC with a GW address; the leaf still hears the public /32s only.
+    #[test]
+    fn test_build_fnn_nat_anchor_leaves_only_with_gw_addresses() {
+        let set = set_of(&build(nat_anchor_config()).expect("build should succeed"));
+
+        let vrf = &set["vrf"]["vpc_100"]["router"];
+        for dropped in ["192.0.0.8/32", "203.0.113.50/32"] {
+            assert!(
+                vrf["static"][dropped]["via"]["blackhole"].is_mapping(),
+                "{dropped}"
+            );
+        }
+        assert_eq!(
+            vrf["bgp"]["address-family"]["ipv4-unicast"]["redistribute"]["static"]["route-map"]
+                .as_str(),
+            Some("tray_static_100")
+        );
+        assert_eq!(
+            vrf["bgp"]["neighbor"]["100.127.0.0"]["address-family"]["ipv4-unicast"]["policy"]
+                ["outbound"]["route-map"]
+                .as_str(),
+            Some("tray_internet_public_100")
+        );
+        let tray_static = &set["router"]["policy"]["route-map"]["tray_static_100"]["rule"];
+        assert_eq!(
+            tray_static["10"]["match"]["ip-prefix-list"].as_str(),
+            Some("TRAY_NAT_ANCHOR_PREFIX_LIST_100")
+        );
+        assert_eq!(
+            tray_static["20"]["match"]["ip-prefix-list"].as_str(),
+            Some("TRAY_INTERNET_PUBLIC_PREFIX_LIST_100")
+        );
+        let prefix_lists = &set["router"]["policy"]["prefix-list"];
+        assert_eq!(
+            keys(&prefix_lists["TRAY_NAT_ANCHOR_PREFIX_LIST_100"]["rule"]["10"]["match"]),
+            ["192.0.0.8/32"]
+        );
+        let drop_list = &prefix_lists["DPU_TO_EVPN_DROP_PREFIX_LIST"]["rule"];
+        assert!(
+            drop_list
+                .as_mapping()
+                .expect("drop list rules")
+                .values()
+                .all(|rule| rule["match"]["192.0.0.8/32"].is_null())
+        );
+
+        let quiet = &set["vrf"]["vpc_200"]["router"];
+        assert!(quiet["static"]["192.0.0.8/32"]["via"]["blackhole"].is_mapping());
+        assert!(quiet["bgp"]["address-family"]["ipv4-unicast"]["redistribute"]["static"].is_null());
+        assert!(prefix_lists["TRAY_NAT_ANCHOR_PREFIX_LIST_200"].is_null());
+    }
+
+    /// An anchor renders only in a tenant VRF this DPU has, off the admin network. Otherwise the
+    /// render is the same as without it.
+    #[test]
+    fn test_build_fnn_nat_anchor_that_cannot_render_changes_nothing() {
+        type Change = fn(&mut NvueConfig);
+        let cases: [(&str, Change); 2] = [
+            ("VNI without a tenant VRF", |conf| {
+                conf.nat_anchors[0].vni = 300
+            }),
+            ("admin network", |conf| conf.use_admin_network = true),
+        ];
+        for (name, change) in cases {
+            let mut with_anchor = dual_stack_fnn_config();
+            with_anchor.nat_anchors = vec![nat_anchor(100, &["203.0.113.50"])];
+            change(&mut with_anchor);
+            let mut without_anchor = dual_stack_fnn_config();
+            without_anchor.nat_anchors = with_anchor.nat_anchors.clone();
+            change(&mut without_anchor);
+            without_anchor.nat_anchors.clear();
+            assert_eq!(
+                build(with_anchor).expect("build with the anchor"),
+                build(without_anchor).expect("build without the anchor"),
                 "{name}"
             );
         }

@@ -305,16 +305,7 @@ fn tray_internet_link(link: &rpc::TrayInternetLink) -> Option<nvue::TrayInternet
             address: slot.address.parse().ok()?,
             gateway: slot.gateway.parse().ok()?,
             peer_asn: link.peer_asn,
-            public_ips: link
-                .public_ips
-                .iter()
-                .filter_map(|mapping| {
-                    Some(nvue::PublicIpNat {
-                        public_address: mapping.public_address.parse().ok()?,
-                        private_address: mapping.private_address.parse().ok()?,
-                    })
-                })
-                .collect(),
+            public_ips: public_ip_nats(&link.public_ips),
         })
     });
     if converted.is_none() {
@@ -324,6 +315,86 @@ fn tray_internet_link(link: &rpc::TrayInternetLink) -> Option<nvue::TrayInternet
         );
     }
     converted
+}
+
+/// The public IPs whose addresses are both IPv4.
+fn public_ip_nats(mappings: &[rpc::PublicIpMapping]) -> Vec<nvue::PublicIpNat> {
+    mappings
+        .iter()
+        .filter_map(|mapping| {
+            Some(nvue::PublicIpNat {
+                public_address: mapping.public_address.parse().ok()?,
+                private_address: mapping.private_address.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// Converts a GW VPC from Core, or `None` with a warning when its slot, route target or L3 VNI
+/// VLAN cannot be rendered. A route or public IP that is not IPv4 is left out.
+fn gw_vpc(gw: &rpc::GwVpc) -> Option<nvue::GwVpc> {
+    let converted = gw.internet_slot.as_ref().and_then(|slot| {
+        let routes = slot
+            .routes
+            .iter()
+            .filter_map(|route| route.parse::<ipnetwork::Ipv4Network>().ok())
+            .collect();
+        Some(nvue::GwVpc {
+            vni: Some(gw.vni).filter(|vni| *vni != 0)?,
+            l3vni_vlan: u16::try_from(gw.l3vni_vlan)
+                .ok()
+                .filter(|vlan| (1..=4094).contains(vlan))?,
+            gw_route_target: route_target_from_rpc(gw.gw_route_target.as_ref()?).ok()?,
+            internet_slot: nvue::GwInternetSlot {
+                uplink: slot.uplink.clone(),
+                vlan_id: u16::try_from(slot.vlan_id).ok()?,
+                address: slot.address.parse().ok()?,
+                gateway: slot.gateway.parse().ok()?,
+                border_asn: slot.border_asn.filter(|asn| *asn != 0)?,
+                routes,
+            },
+            public_ips: public_ip_nats(&gw.public_ips),
+            standby_prepend: gw.standby_prepend,
+            nat_anchor: gw
+                .nat_anchor
+                .as_deref()
+                .and_then(|anchor| anchor.parse().ok()),
+        })
+    });
+    if converted.is_none() {
+        tracing::warn!(
+            vpc_id = %gw.vpc_id,
+            "GW VPC has an invalid slot, route target or L3 VNI VLAN; not rendering it"
+        );
+    }
+    converted
+}
+
+/// The NAT anchor of each VPC of the instance, from the first interface in the VPC that has one.
+fn nat_anchors(interfaces: &[rpc::FlatInterfaceConfig]) -> Vec<nvue::VpcNatAnchor> {
+    let mut anchors: Vec<nvue::VpcNatAnchor> = Vec::new();
+    for net in interfaces {
+        let Some(anchor) = net
+            .vpc_nat_anchor
+            .as_deref()
+            .and_then(|anchor| anchor.parse::<std::net::Ipv4Addr>().ok())
+        else {
+            continue;
+        };
+        if anchors.iter().any(|known| known.vni == net.vpc_vni) {
+            continue;
+        }
+        anchors.push(nvue::VpcNatAnchor {
+            vni: net.vpc_vni,
+            anchor,
+            gw_addresses: net
+                .vpc_gw_addresses
+                .iter()
+                .filter_map(|address| address.parse().ok())
+                .collect(),
+        });
+    }
+    anchors
 }
 
 /// Converts one concrete RPC route target while preserving legacy absent-VNI zero behavior.
@@ -962,6 +1033,8 @@ pub(super) fn render_nvue(
             .iter()
             .filter_map(tray_internet_link)
             .collect(),
+        gw_vpcs: nc.gw_vpcs.iter().filter_map(gw_vpc).collect(),
+        nat_anchors: nat_anchors(&nc.tenant_interfaces),
     };
 
     // next_contents is a YAML-serialized NVUE config.
@@ -6642,6 +6715,147 @@ esac
         Ok(())
     }
 
+    fn rpc_gw_vpc(
+        vni: u32,
+        l3vni_vlan: u32,
+        vlan_id: u32,
+        address: &str,
+        gateway: &str,
+    ) -> rpc::GwVpc {
+        rpc::GwVpc {
+            vpc_id: "60cef902-9779-4666-8362-c9bb4b37184f".to_string(),
+            vni,
+            internet_slot: Some(rpc::GwSlotConfig {
+                uplink: "p0_if".to_string(),
+                vlan_id,
+                address: address.to_string(),
+                gateway: gateway.to_string(),
+                routes: vec!["0.0.0.0/0".to_string()],
+                border_asn: Some(65001),
+            }),
+            public_ips: vec![rpc::PublicIpMapping {
+                id: None,
+                public_address: "203.0.113.25".to_string(),
+                private_address: "10.217.5.170".to_string(),
+            }],
+            standby_prepend: 0,
+            nat_anchor: Some("192.0.0.8".to_string()),
+            gw_route_target: Some(::rpc::common::RouteTarget {
+                asn: 65010,
+                vni: Some(vni),
+                vni_self: false,
+            }),
+            l3vni_vlan,
+        }
+    }
+
+    /// A GW DPU renders its GW VPCs next to the admin network: the preferred GW DPU of one VPC
+    /// and a standby of another.
+    #[tokio::test]
+    async fn test_with_admin_fnn_gw_vpcs() -> Result<(), Box<dyn std::error::Error>> {
+        let virtualization_type = VpcVirtualizationType::Fnn;
+        let mut network_config = netconf(virtualization_type, 32, 24, false, None, false, false);
+        network_config.use_admin_network = true;
+        network_config.network_virtualization_type = Some(rpc::VpcVirtualizationType::Fnn.into());
+        let mut standby = rpc_gw_vpc(1025300, 1001, 3002, "198.51.100.3/31", "198.51.100.2");
+        standby.standby_prepend = 2;
+        standby.public_ips[0].public_address = "203.0.113.26".to_string();
+        standby.public_ips[0].private_address = "10.217.6.5".to_string();
+        network_config.gw_vpcs = vec![
+            rpc_gw_vpc(1025197, 1000, 3001, "198.51.100.1/31", "198.51.100.0"),
+            standby,
+        ];
+
+        let td = tempfile::tempdir()?;
+        let hbn_root = td.path();
+        fs::create_dir_all(hbn_root.join("var/support"))?;
+        fs::create_dir_all(hbn_root.join("etc/cumulus/acl/policy.d"))?;
+        let update_flavor = NvueUpdateFlavor::StartupFile {
+            hbn_root,
+            skip_post: true,
+        };
+        let has_changes = super::update_nvue(
+            virtualization_type,
+            update_flavor,
+            &network_config,
+            &test_service_addresses(),
+            HBNDeviceNames::hbn_23(),
+            None,
+            None,
+        )
+        .await?;
+        assert!(has_changes, "update_nvue should have written the file");
+
+        let expected = include_str!("../templates/tests/nvue_startup_fnn_gw_vpcs.yaml.expected");
+        compare_diffed(hbn_root.join(nvue::PATH), expected)?;
+        Ok(())
+    }
+
+    /// A GW VPC whose slot, route target or L3 VNI VLAN cannot be rendered is left out.
+    #[test]
+    fn test_gw_vpc_that_cannot_render_is_left_out() {
+        let valid = rpc_gw_vpc(1025197, 1000, 3001, "198.51.100.1/31", "198.51.100.0");
+        let converted = super::gw_vpc(&valid).expect("a valid GW VPC");
+        assert_eq!(converted.l3vni_vlan, 1000);
+        assert_eq!(converted.internet_slot.border_asn, 65001);
+        assert_eq!(
+            converted.nat_anchor,
+            Some(std::net::Ipv4Addr::new(192, 0, 0, 8))
+        );
+
+        type Change = fn(&mut rpc::GwVpc);
+        let cases: [(&str, Change); 6] = [
+            ("no slot", |gw| gw.internet_slot = None),
+            ("no L3 VNI VLAN", |gw| gw.l3vni_vlan = 0),
+            ("L3 VNI VLAN 4095", |gw| gw.l3vni_vlan = 4095),
+            ("no GW route target", |gw| gw.gw_route_target = None),
+            ("no border ASN", |gw| {
+                gw.internet_slot.as_mut().unwrap().border_asn = None
+            }),
+            ("slot address that is not IPv4", |gw| {
+                gw.internet_slot.as_mut().unwrap().address = "2001:db8::1/127".to_string()
+            }),
+        ];
+        for (name, change) in cases {
+            let mut gw = valid.clone();
+            change(&mut gw);
+            assert!(super::gw_vpc(&gw).is_none(), "{name}");
+        }
+    }
+
+    /// Each VPC of the instance gets the anchor of its first interface that has one.
+    #[test]
+    fn test_nat_anchors_one_per_vpc() {
+        let interface =
+            |vpc_vni: u32, anchor: Option<&str>, gw_addresses: &[&str]| rpc::FlatInterfaceConfig {
+                vpc_vni,
+                vpc_nat_anchor: anchor.map(str::to_string),
+                vpc_gw_addresses: gw_addresses.iter().map(|a| a.to_string()).collect(),
+                ..Default::default()
+            };
+        let anchors = super::nat_anchors(&[
+            interface(100, None, &[]),
+            interface(100, Some("192.0.0.8"), &["203.0.113.50", "not-an-address"]),
+            interface(100, Some("192.0.0.8"), &["203.0.113.99"]),
+            interface(200, Some("192.0.0.8"), &[]),
+        ]);
+        assert_eq!(
+            anchors,
+            [
+                nvue::VpcNatAnchor {
+                    vni: 100,
+                    anchor: "192.0.0.8".parse().unwrap(),
+                    gw_addresses: vec!["203.0.113.50".parse().unwrap()],
+                },
+                nvue::VpcNatAnchor {
+                    vni: 200,
+                    anchor: "192.0.0.8".parse().unwrap(),
+                    gw_addresses: vec![],
+                },
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn test_with_tenant_fnn_with_leaks() -> Result<(), Box<dyn std::error::Error>> {
         let virtualization_type = VpcVirtualizationType::Fnn;
@@ -8643,6 +8857,8 @@ esac
             fmds_gateway_vlan: None,
             fmds_ipv6_gateway: None,
             tray_internet_links: vec![],
+            gw_vpcs: vec![],
+            nat_anchors: vec![],
         };
         let startup_yaml = nvue::build(conf)?;
 
