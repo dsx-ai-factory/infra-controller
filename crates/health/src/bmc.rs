@@ -1315,10 +1315,11 @@ impl InstrumentedHttpClient {
             .expect("BMC identity mutex poisoned")
             .clone();
         let endpoint_labels = &instrumentation.endpoint_labels;
+        let path = bounded_http_path(url.path());
         instrumentation.metrics.observe(BmcLatencyObservation {
             status_code,
             method,
-            path: url.path(),
+            path: &path,
             server_address: &self.server_address,
             url_scheme: &self.url_scheme,
             bmc_vendor: identity.vendor.as_deref(),
@@ -2308,6 +2309,33 @@ pub(crate) fn is_connection_bmc_source_error(error: &(dyn std::error::Error + 's
 
 fn is_connection_bmc_error(error: &BmcError) -> bool {
     matches!(error, BmcError::ReqwestError(e) if e.is_connect() || e.is_timeout())
+}
+
+/// Replaces resource-ID path segments with `{id}` so the `http_path` label
+/// stays bounded. Redfish resource names are alphabetic (`Chassis`,
+/// `ComputerSystem.Reset`); IDs such as `1`, `System.Embedded.1` or
+/// `Bay_3` contain digits or other characters and are collapsed.
+fn bounded_http_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for (i, segment) in path.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        let is_version = segment.len() > 1
+            && segment.starts_with('v')
+            && segment[1..].bytes().all(|b| b.is_ascii_digit());
+        let is_name = is_version
+            || (!segment.is_empty()
+                && segment
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphabetic())));
+        if is_name || segment.is_empty() {
+            out.push_str(segment);
+        } else {
+            out.push_str("{id}");
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3979,6 +4007,28 @@ mod tests {
         .expect("SSE adapter test completes within its deadline");
     }
 
+    #[test]
+    fn bounded_http_path_collapses_resource_ids() {
+        for (input, expected) in [
+            ("/redfish/v1", "/redfish/v1"),
+            (
+                "/redfish/v1/Chassis/1/Sensors/Power",
+                "/redfish/v1/Chassis/{id}/Sensors/Power",
+            ),
+            (
+                "/redfish/v1/Systems/System.Embedded.1/LogServices/Log1/Entries/42",
+                "/redfish/v1/Systems/{id}/LogServices/{id}/Entries/{id}",
+            ),
+            (
+                "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset",
+                "/redfish/v1/Systems/{id}/Actions/ComputerSystem.Reset",
+            ),
+            ("/events", "/events"),
+        ] {
+            assert_eq!(bounded_http_path(input), expected);
+        }
+    }
+
     #[tokio::test]
     async fn bmc_latency_metric_records_status_method_path_and_identity() {
         let (registry, metrics) = bmc_latency_metrics("test_health");
@@ -4207,7 +4257,7 @@ mod tests {
                 metrics.lines().any(|line| {
                     line.starts_with("test_health_bmc_latency_ms_count{")
                         && line.contains("entity_type=\"Sensor\"")
-                        && line.contains("http_path=\"/redfish/v1/Chassis/1/Sensors/Power\"")
+                        && line.contains("http_path=\"/redfish/v1/Chassis/{id}/Sensors/Power\"")
                         && line.contains(&status_label)
                         && line.ends_with(&sample_count)
                 }),
@@ -4348,7 +4398,7 @@ mod tests {
                 &[
                     &format!("http_response_status_code=\"{status}\""),
                     "http_request_method=\"GET\"",
-                    "http_path=\"/redfish/v1/TaskService/TaskMonitors/1\"",
+                    "http_path=\"/redfish/v1/TaskService/TaskMonitors/{id}\"",
                 ],
             );
         }
