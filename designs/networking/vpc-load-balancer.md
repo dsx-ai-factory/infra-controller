@@ -4,7 +4,7 @@
 
 Statements about current behavior describe `main` at commit `348bb003924d4dca35755f9477054b05b220c8eb`.
 
-Requirement: [#10319](https://github.com/dsx-ai-factory/infra-controller/issues/10319), split out of [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).
+Requirement: [#10951](https://github.com/dsx-ai-factory/infra-controller/issues/10951) for the load balancer and [#10319](https://github.com/dsx-ai-factory/infra-controller/issues/10319) for the NAT gateway, both split out of [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988).
 
 ## Summary
 
