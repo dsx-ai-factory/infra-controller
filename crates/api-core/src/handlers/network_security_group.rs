@@ -19,13 +19,17 @@ use std::collections::HashSet;
 
 use ::rpc::errors::RpcDataConversionError;
 use ::rpc::forge as rpc;
+use carbide_network::security_group::{RuleProtocol, RuleSize, TrackingShape, rendered_port_range};
 use carbide_uuid::instance::InstanceId;
 use carbide_uuid::network_security_group::NetworkSecurityGroupId;
 use carbide_uuid::vpc::VpcId;
 use config_version::ConfigVersion;
 use db::network_security_group;
 use model::metadata::Metadata;
-use model::network_security_group::{NetworkSecurityGroupRule, NetworkSecurityGroupRuleNet};
+use model::network_security_group::{
+    NetworkSecurityGroupRule, NetworkSecurityGroupRuleAction, NetworkSecurityGroupRuleDirection,
+    NetworkSecurityGroupRuleNet, NetworkSecurityGroupRuleProtocol,
+};
 use model::tenant::{InvalidTenantOrg, TenantOrganizationId};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -90,7 +94,7 @@ pub(crate) async fn create(
         .network_security_group
         .max_network_security_group_size as usize;
 
-    validate_expanded_rule_set(&rules, max_nsg_size)?;
+    validate_expanded_rule_set(&rules, stateful_egress, max_nsg_size)?;
 
     // Log tenant organization ID
     log_tenant_organization_id(&req.tenant_organization_id);
@@ -301,7 +305,7 @@ pub(crate) async fn update(
         .network_security_group
         .max_network_security_group_size as usize;
 
-    validate_expanded_rule_set(&rules, max_nsg_size)?;
+    validate_expanded_rule_set(&rules, stateful_egress, max_nsg_size)?;
 
     // Log tenant organization ID from request
     log_tenant_organization_id(&req.tenant_organization_id);
@@ -647,11 +651,18 @@ fn validate_stateful_egress_enablement(
     Ok(())
 }
 
+/// Rejects a rule set that renders to more than `limit` rules on the DPU,
+/// counted with the same function the agent uses.
+///
+/// A stateful group's `any` permits are counted as rendered, split into
+/// tracked TCP, UDP and ICMP rules. The site flag is left out so a group gets
+/// the same answer on every site and after the flag changes.
 fn validate_expanded_rule_set(
     rules: &[NetworkSecurityGroupRule],
+    stateful_egress: bool,
     limit: usize,
 ) -> Result<(), CarbideError> {
-    let mut total_rules = 0u32;
+    let mut total_rules: usize = 0;
 
     let mut ids = HashSet::<Option<&str>>::new();
 
@@ -671,28 +682,13 @@ fn validate_expanded_rule_set(
 
         match (&rule.src_net, &rule.dst_net) {
             (NetworkSecurityGroupRuleNet::Prefix(_), NetworkSecurityGroupRuleNet::Prefix(_)) => {
-                // Negative ranges are caught when we convert from rpc to internal struct.
-                // so we can keep this simple.
-                let rule_count = (rule.src_port_end.unwrap_or_default()
-                    - rule.src_port_start.unwrap_or_default()
-                    + 1)
-                .saturating_mul(
-                    rule.dst_port_end.unwrap_or_default() - rule.dst_port_start.unwrap_or_default()
-                        + 1,
-                );
-
-                total_rules = match total_rules.overflowing_add(rule_count) {
-                    (_, true) => {
-                        return Err(CarbideError::InvalidArgument(format!(
-                            "expanded rule set contains more than {limit} maximum number of rules"
-                        )));
-                    }
-                    (v, false) => v,
-                };
-
-                if total_rules as usize > limit {
+                total_rules =
+                    total_rules.saturating_add(rendered_rule_count(rule, stateful_egress));
+                if total_rules > limit {
                     return Err(CarbideError::InvalidArgument(format!(
-                        "expanded rule set contains more than {limit} maximum number of rules"
+                        "expanded rule set contains more than {limit} maximum number of rules: \
+                         rule `{}` brings it to {total_rules}",
+                        rule.id.as_deref().unwrap_or_default()
                     )));
                 }
             }
@@ -702,12 +698,90 @@ fn validate_expanded_rule_set(
     Ok(())
 }
 
+/// The rules one rule renders to on the DPU. Each side is a single prefix.
+fn rendered_rule_count(rule: &NetworkSecurityGroupRule, stateful_egress: bool) -> usize {
+    let src_ports = rendered_port_range(rule.src_port_start, rule.src_port_end);
+    let dst_ports = rendered_port_range(rule.dst_port_start, rule.dst_port_end);
+    let tracked_any = stateful_egress
+        && rule.protocol == NetworkSecurityGroupRuleProtocol::Any
+        && TrackingShape {
+            ipv6: rule.ipv6,
+            egress: rule.direction == NetworkSecurityGroupRuleDirection::Egress,
+            permit: rule.action == NetworkSecurityGroupRuleAction::Permit,
+            protocol: RuleProtocol::Any,
+            has_src_port: src_ports.is_some(),
+            has_dst_port: dst_ports.is_some(),
+        }
+        .can_be_tracked();
+    RuleSize {
+        src_prefixes: 1,
+        dst_prefixes: 1,
+        src_ports,
+        dst_ports,
+        tracked_any,
+    }
+    .rendered_rule_count()
+}
+
 #[cfg(test)]
 mod tests {
     use carbide_test_support::Outcome::*;
     use carbide_test_support::scenarios;
 
     use super::*;
+
+    fn rule(id: &str, protocol: NetworkSecurityGroupRuleProtocol) -> NetworkSecurityGroupRule {
+        NetworkSecurityGroupRule {
+            id: Some(id.to_string()),
+            src_net: NetworkSecurityGroupRuleNet::Prefix("0.0.0.0/0".parse().unwrap()),
+            dst_net: NetworkSecurityGroupRuleNet::Prefix("10.0.0.0/24".parse().unwrap()),
+            direction: NetworkSecurityGroupRuleDirection::Ingress,
+            ipv6: false,
+            src_port_start: None,
+            src_port_end: None,
+            dst_port_start: None,
+            dst_port_end: None,
+            protocol,
+            action: NetworkSecurityGroupRuleAction::Permit,
+            priority: 100,
+        }
+    }
+
+    /// Verifies Core counts a rule set the way the agent renders it.
+    #[test]
+    fn expanded_rule_set_counts_rendered_rules() {
+        let tcp = |start, end| NetworkSecurityGroupRule {
+            dst_port_start: Some(start),
+            dst_port_end: Some(end),
+            ..rule("tcp", NetworkSecurityGroupRuleProtocol::Tcp)
+        };
+        let any = rule("any", NetworkSecurityGroupRuleProtocol::Any);
+        let deny_any = NetworkSecurityGroupRule {
+            action: NetworkSecurityGroupRuleAction::Deny,
+            ..rule("deny", NetworkSecurityGroupRuleProtocol::Any)
+        };
+        scenarios!(
+            run = |(rules, stateful, limit): (Vec<NetworkSecurityGroupRule>, bool, usize)| {
+                validate_expanded_rule_set(&rules, stateful, limit).map_err(drop)
+            };
+            "a range over every port is one rule" {
+                (vec![tcp(1, 65535)], false, 1) => Yields(()),
+                (vec![tcp(0, 65535)], false, 1) => Yields(()),
+            }
+
+            "any other range counts each port" {
+                (vec![tcp(30000, 32767)], false, 2767) => Fails,
+                (vec![tcp(30000, 32767)], false, 2768) => Yields(()),
+            }
+
+            "a stateful group's any permit renders as four rules" {
+                (vec![any.clone()], true, 3) => Fails,
+                (vec![any.clone()], true, 4) => Yields(()),
+                (vec![any], false, 1) => Yields(()),
+                (vec![deny_any], true, 1) => Yields(()),
+            }
+        );
+    }
 
     /// Verifies the validator rejects only new stateful intent while site support is disabled.
     ///

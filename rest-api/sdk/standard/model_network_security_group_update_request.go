@@ -26,7 +26,7 @@ type NetworkSecurityGroupUpdateRequest struct {
 	Name NullableString `json:"name,omitempty"`
 	// Description of the Network Security Group
 	Description NullableString `json:"description,omitempty"`
-	// Egress rules with protocol and destination ports defined but without source ports defined should automatically be made stateful.
+	// When true, IPv4 permit rules without a source port track TCP, UDP and ICMP connections in both directions, so replies to them need no rule of their own. Replies for other protocols, including those an Any permit allows, still need a rule. For IPv6, only egress TCP and UDP permits with a destination port are tracked.
 	StatefulEgress *bool `json:"statefulEgress,omitempty"`
 	// Update rules of the Network Security Group. The rules will be replaced with the rules sent in the request. Any rules not included in the request will be removed. To retain existing rules, fetch them first and include them.
 	Rules []NetworkSecurityGroupRule `json:"rules,omitempty"`

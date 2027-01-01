@@ -258,6 +258,30 @@
                 dest-ip: 198.51.100.0/24
       p0005_security_group_ipv4_in: 
         rule:
+          '65532':
+            action:
+              permit: {}
+            match:
+              ip:
+                protocol: tcp
+              conntrack:
+                established: {}
+          '65533':
+            action:
+              permit: {}
+            match:
+              ip:
+                protocol: udp
+              conntrack:
+                established: {}
+          '65534':
+            action:
+              permit: {}
+            match:
+              ip:
+                protocol: icmp
+              conntrack:
+                established: {}
           '65535':
             action:
               deny: {}

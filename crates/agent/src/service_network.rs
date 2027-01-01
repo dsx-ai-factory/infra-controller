@@ -115,7 +115,7 @@ pub(super) fn validate_and_build_ports(
     // Validate every endpoint before grouping so a shared slot/VPC cannot hide invalid IDs, links,
     // MAC addresses, or VPC policy fields.
     for (index, interface) in config.service_interfaces.iter().enumerate() {
-        validate_service_interface_fields(interface)
+        validate_service_interface_fields(interface, config.stateful_acls_enabled)
             .wrap_err_with(|| format!("invalid service interface at index {index}"))?;
 
         let vpc_id = interface
@@ -311,6 +311,7 @@ pub(super) fn normalize_interfaces(interfaces: &mut [rpc::ManagedHostServiceInte
 /// stanza so malformed fetched state cannot reach another consumer.
 fn validate_service_interface_fields(
     interface: &rpc::ManagedHostServiceInterfaceConfig,
+    stateful_acls_enabled: bool,
 ) -> eyre::Result<()> {
     let service_id = interface
         .service_id
@@ -392,11 +393,16 @@ fn validate_service_interface_fields(
             security_group.source() == rpc::NetworkSecurityGroupSource::NsgSourceVpc,
             "service network security group must come from the selected VPC"
         );
+        let tracked = stateful_acls_enabled && security_group.stateful_egress;
         let mut rules = Vec::with_capacity(security_group.rules.len());
-        for rule in &security_group.rules {
-            rules.push(nvue::NetworkSecurityGroupRule::try_from(rule)?);
-            parse_prefixes("security-group source prefix", &rule.src_prefixes).map(drop)?;
-            parse_prefixes("security-group destination prefix", &rule.dst_prefixes).map(drop)?;
+        for rpc_rule in &security_group.rules {
+            let mut rule = nvue::NetworkSecurityGroupRule::try_from(rpc_rule)?;
+            // Count a tracked `any` split only when the renderer will split it.
+            rule.can_be_stateful &= tracked;
+            rules.push(rule);
+            parse_prefixes("security-group source prefix", &rpc_rule.src_prefixes).map(drop)?;
+            parse_prefixes("security-group destination prefix", &rpc_rule.dst_prefixes)
+                .map(drop)?;
         }
         // Keep fetch admission within the renderer's per-NSG expansion limit.
         nvue::validate_network_security_group_rule_count(&rules)?;
