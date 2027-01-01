@@ -1539,6 +1539,96 @@ impl DpuHostAssociations {
     }
 }
 
+/// `find_self_registered_hosts` returns the hosts that DPU discovery created
+/// for the requested DPUs, when Site Explorer can replace all of them with
+/// the host it creates for the complete DPU set.
+///
+/// DPU discovery predicts a host from each DPU's own hardware, so the DPUs of
+/// one multi-DPU host each create their own host. Such a host stays in
+/// `DPUInit` until Site Explorer links the BMCs, which only creation does.
+///
+/// Returns `None` unless at least one requested DPU is attached to a host and
+/// every attached host is a predicted host in `DPUInit` that owns no BMC
+/// interface and has no DPU outside the request. The IDs are sorted.
+pub async fn find_self_registered_hosts(
+    conn: impl DbReader<'_>,
+    dpu_machine_ids: &[DpuMachineId],
+) -> DatabaseResult<Option<Vec<PredictedHostMachineId>>> {
+    let query = r#"SELECT m.id, m.controller_state,
+            EXISTS (SELECT 1 FROM machine_interfaces bmc
+                WHERE bmc.machine_id = m.id AND bmc.interface_type = 'Bmc'),
+            EXISTS (SELECT 1 FROM machine_interfaces other
+                WHERE other.machine_id = m.id
+                AND other.interface_type != 'Bmc'
+                AND other.attached_dpu_machine_id != ALL($1))
+        FROM machines m
+        WHERE m.id IN (SELECT mi.machine_id FROM machine_interfaces mi
+            WHERE mi.attached_dpu_machine_id = ANY($1)
+            AND mi.interface_type != 'Bmc'
+            AND mi.attached_dpu_machine_id != mi.machine_id)
+        ORDER BY m.id"#;
+    let hosts: Vec<(
+        HostMachineId,
+        sqlx::types::Json<ManagedHostState>,
+        bool,
+        bool,
+    )> = sqlx::query_as(query)
+        .bind(dpu_machine_ids)
+        .fetch_all(conn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if hosts.is_empty() {
+        return Ok(None);
+    }
+    Ok(hosts
+        .into_iter()
+        .map(|(host_id, state, owns_bmc, has_other_dpu)| {
+            let self_registered =
+                matches!(state.0, ManagedHostState::DPUInit { .. }) && !owns_bmc && !has_other_dpu;
+            self_registered
+                .then(|| PredictedHostMachineId::try_from(host_id).ok())
+                .flatten()
+        })
+        .collect())
+}
+
+/// `release_self_registered_hosts` deletes the hosts that
+/// [`find_self_registered_hosts`] returned for the same DPUs, so the caller
+/// can create their replacement in this transaction. DPU machines and all
+/// interfaces remain; the host links keep their DPU and lose their machine
+/// until the caller attaches them again.
+///
+/// Locks interface rows before machine rows, then returns
+/// `FailedPrecondition` unless the locked rows still identify exactly
+/// `host_ids`. Take the admin segment locks first, as for any interface write.
+pub async fn release_self_registered_hosts(
+    txn: &mut PgConnection,
+    dpu_machine_ids: &[DpuMachineId],
+    host_ids: &[PredictedHostMachineId],
+) -> DatabaseResult<()> {
+    let machine_ids: Vec<MachineId> = host_ids.iter().map(|id| *id.as_machine_id()).collect();
+    crate::machine_interface::lock_for_machine_cleanup(txn, &machine_ids).await?;
+    let query = "SELECT id FROM machines WHERE id = ANY($1) ORDER BY id FOR UPDATE";
+    sqlx::query(query)
+        .bind(&machine_ids)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if find_self_registered_hosts(&mut *txn, dpu_machine_ids)
+        .await?
+        .as_deref()
+        != Some(host_ids)
+    {
+        return Err(DatabaseError::FailedPrecondition(
+            "hosts created by DPU discovery changed before release; retry".to_owned(),
+        ));
+    }
+    for machine_id in &machine_ids {
+        force_cleanup(txn, machine_id).await?;
+    }
+    Ok(())
+}
+
 /// `find_states_by_ids` reads each machine's own controller state without loading
 /// the full machine snapshot. Results contain one row per existing requested
 /// machine, sorted by ID.
@@ -5710,6 +5800,183 @@ mod test {
         let mut expected_host_ids = vec![first_host, first_host, second_host];
         expected_host_ids.sort_unstable();
         assert_eq!(host_ids, expected_host_ids);
+
+        txn.rollback().await?;
+        Ok(())
+    }
+
+    /// Site Explorer deletes the hosts this returns, so every host that DPU
+    /// discovery did not leave untouched for Site Explorer must reject the set.
+    #[crate::sqlx_test]
+    async fn find_and_release_self_registered_hosts(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use carbide_uuid::machine::PredictedHostMachineId;
+        use model::machine::{DpuInitState, DpuInitStates};
+
+        let [first, second, progressed, owns_bmc, shared, stable_host] =
+            [1, 2, 3, 4, 5, 6].map(|seed| {
+                let ty = if seed == 6 {
+                    MachineType::Host
+                } else {
+                    MachineType::PredictedHost
+                };
+                HostMachineId::try_from(machine_id(seed, ty)).unwrap()
+            });
+        let predicted = |id: HostMachineId| PredictedHostMachineId::try_from(id).unwrap();
+        let [
+            first_dpu,
+            second_dpu,
+            progressed_dpu,
+            owns_bmc_dpu,
+            shared_dpu,
+            other_shared_dpu,
+            stable_host_dpu,
+            unattached_dpu,
+        ] = [11, 12, 13, 14, 15, 16, 17, 18]
+            .map(|seed| DpuMachineId::try_from(machine_id(seed, MachineType::Dpu)).unwrap());
+        let dpu_init = |dpu_ids: &[DpuMachineId]| ManagedHostState::DPUInit {
+            dpu_states: DpuInitStates {
+                states: dpu_ids.iter().map(|id| (*id, DpuInitState::Init)).collect(),
+            },
+        };
+        let mut txn = pool.txn_begin().await?;
+        for (id, state) in [
+            (MachineId::from(first), dpu_init(&[first_dpu])),
+            (second.into(), dpu_init(&[second_dpu])),
+            (progressed.into(), ManagedHostState::Ready),
+            (owns_bmc.into(), dpu_init(&[owns_bmc_dpu])),
+            (shared.into(), dpu_init(&[shared_dpu, other_shared_dpu])),
+            (stable_host.into(), dpu_init(&[stable_host_dpu])),
+        ]
+        .into_iter()
+        .chain(
+            [
+                first_dpu,
+                second_dpu,
+                progressed_dpu,
+                owns_bmc_dpu,
+                shared_dpu,
+                other_shared_dpu,
+                stable_host_dpu,
+                unattached_dpu,
+            ]
+            .map(|id| (id.into(), ManagedHostState::Ready)),
+        ) {
+            super::create(
+                txn.as_mut(),
+                None,
+                &id,
+                state,
+                None,
+                model::machine::CURRENT_STATE_MODEL_VERSION,
+            )
+            .await?;
+        }
+        let segment_id: NetworkSegmentId = sqlx::query_scalar(
+            "INSERT INTO network_segments (name, version)
+             VALUES ('self-registered-hosts', 'V1-T0') RETURNING id",
+        )
+        .fetch_one(txn.as_mut())
+        .await?;
+        for (index, (dpu_id, owner_id, interface_type)) in [
+            (first_dpu, first, InterfaceType::Data),
+            (second_dpu, second, InterfaceType::Data),
+            (progressed_dpu, progressed, InterfaceType::Data),
+            (owns_bmc_dpu, owns_bmc, InterfaceType::Data),
+            (owns_bmc_dpu, owns_bmc, InterfaceType::Bmc),
+            (shared_dpu, shared, InterfaceType::Data),
+            (other_shared_dpu, shared, InterfaceType::Data),
+            (stable_host_dpu, stable_host, InterfaceType::Data),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO machine_interfaces
+                    (machine_id, attached_dpu_machine_id, association_type, segment_id,
+                     mac_address, primary_interface, hostname, interface_type)
+                 VALUES ($1, $2, 'Machine', $3, $4::macaddr, false, 'self-registered-hosts', $5)",
+            )
+            .bind(MachineId::from(owner_id))
+            .bind(dpu_id)
+            .bind(segment_id)
+            .bind(format!("02:00:00:00:32:{index:02x}"))
+            .bind(interface_type)
+            .execute(txn.as_mut())
+            .await?;
+        }
+
+        for (scenario, requested, expected) in [
+            ("empty request", vec![], None),
+            ("no host attachments", vec![unattached_dpu], None),
+            ("one host", vec![first_dpu], Some(vec![first])),
+            (
+                "hosts of sibling DPUs, some DPUs unattached",
+                vec![second_dpu, unattached_dpu, first_dpu],
+                Some(vec![first, second]),
+            ),
+            ("a host left DPUInit", vec![first_dpu, progressed_dpu], None),
+            ("a host owns a BMC", vec![owns_bmc_dpu], None),
+            ("a host has an unrequested DPU", vec![shared_dpu], None),
+            (
+                "a host has only requested DPUs",
+                vec![shared_dpu, other_shared_dpu],
+                Some(vec![shared]),
+            ),
+            ("a stable host", vec![stable_host_dpu], None),
+        ] {
+            assert_eq!(
+                super::find_self_registered_hosts(txn.as_mut(), &requested).await?,
+                expected.map(|ids| ids.into_iter().map(predicted).collect()),
+                "{scenario}"
+            );
+        }
+
+        // Release rechecks the set under lock before deleting anything.
+        assert!(matches!(
+            super::release_self_registered_hosts(
+                txn.as_mut(),
+                &[first_dpu, second_dpu],
+                &[predicted(first)],
+            )
+            .await,
+            Err(crate::DatabaseError::FailedPrecondition(_))
+        ));
+        super::release_self_registered_hosts(
+            txn.as_mut(),
+            &[first_dpu, second_dpu],
+            &[predicted(first), predicted(second)],
+        )
+        .await?;
+        let remaining: Vec<MachineId> =
+            sqlx::query_scalar("SELECT id FROM machines WHERE id = ANY($1) ORDER BY id")
+                .bind([
+                    MachineId::from(first),
+                    second.into(),
+                    first_dpu.into(),
+                    second_dpu.into(),
+                ])
+                .fetch_all(txn.as_mut())
+                .await?;
+        let mut expected_remaining = vec![MachineId::from(first_dpu), second_dpu.into()];
+        expected_remaining.sort_unstable();
+        assert_eq!(remaining, expected_remaining, "only the hosts are deleted");
+        let host_links: Vec<(Option<MachineId>, Option<MachineId>)> = sqlx::query_as(
+            "SELECT machine_id, attached_dpu_machine_id FROM machine_interfaces
+             WHERE mac_address = ANY($1::macaddr[]) ORDER BY mac_address",
+        )
+        .bind(["02:00:00:00:32:00", "02:00:00:00:32:01"])
+        .fetch_all(txn.as_mut())
+        .await?;
+        assert_eq!(
+            host_links,
+            vec![
+                (None, Some(first_dpu.into())),
+                (None, Some(second_dpu.into()))
+            ],
+            "host links stay for the replacement host to attach"
+        );
 
         txn.rollback().await?;
         Ok(())

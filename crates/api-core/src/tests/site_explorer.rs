@@ -33,7 +33,7 @@ use ipnetwork::IpNetwork;
 use mac_address::MacAddress;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem, NewBmcSuppression};
 use model::hardware_info::HardwareInfo;
-use model::machine::ManagedHostStateSnapshot;
+use model::machine::{ManagedHostState, ManagedHostStateSnapshot};
 use model::machine_boot_interface::MachineBootInterfaceTarget;
 use model::site_explorer::{
     Chassis, ComputerSystem, EndpointExplorationError, EndpointExplorationReport, EndpointType,
@@ -50,6 +50,7 @@ use crate::test_support::fixture_config::{FixtureDefault as _, ManagedHostConfig
 use crate::tests::common;
 use crate::tests::common::api_fixtures;
 use crate::tests::common::api_fixtures::TestEnvOverrides;
+use crate::tests::common::api_fixtures::dpu::{dpu_discover_dhcp, dpu_discover_machine};
 use crate::tests::common::api_fixtures::network_segment::{
     FIXTURE_ADMIN_NETWORK_SEGMENT_GATEWAY, FIXTURE_HOST_INBAND_NETWORK_SEGMENT_GATEWAY,
     create_host_inband_network_segment,
@@ -689,6 +690,131 @@ async fn test_site_explorer_fixtures_multidpu(
         .await?;
 
     assert_eq!(snapshot.dpu_snapshots.len(), 2);
+
+    Ok(())
+}
+
+/// A self-registered DPU's host cannot leave `DPUInit` without Site Explorer,
+/// and a multi-DPU host's DPUs each self-register their own host. Site
+/// Explorer replaces those hosts with the one it creates for all DPUs.
+///
+/// Regression test for
+/// <https://github.com/dsx-ai-factory/infra-controller/issues/7719>.
+#[sqlx_test]
+async fn test_site_explorer_replaces_host_of_self_registered_dpu(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    check_site_explorer_replaces_self_registered_hosts(pool, 1).await
+}
+
+/// See [`test_site_explorer_replaces_host_of_self_registered_dpu`].
+#[sqlx_test]
+async fn test_site_explorer_joins_self_registered_sibling_dpus(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    check_site_explorer_replaces_self_registered_hosts(pool, 2).await
+}
+
+async fn check_site_explorer_replaces_self_registered_hosts(
+    pool: PgPool,
+    dpu_count: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = common::api_fixtures::create_test_env(pool).await;
+    assert!(
+        !env.config
+            .site_explorer
+            .create_machines
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "the DPUs must self-register while the API does not leave creation to Site Explorer"
+    );
+    let host_config = env.managed_host_config().with_dpu_count(dpu_count);
+    api_fixtures::site_explorer::register_expected_machine(&env, &host_config, None).await;
+
+    let mut dpu_ids = Vec::new();
+    for dpu in &host_config.dpus {
+        let interface_id = dpu_discover_dhcp(&env, &dpu.oob_mac_address.to_string()).await;
+        let dpu_id = dpu_discover_machine(&env, dpu, interface_id).await;
+        api_fixtures::discovery_completed(&env, &dpu_id).await;
+        dpu_ids.push(carbide_uuid::machine::DpuMachineId::try_from(dpu_id)?);
+    }
+
+    // Self-registered predicted hosts stay in DPUInit until Site Explorer
+    // links each DPU's BMC, which is what makes replacing them safe.
+    for _ in 0..3 {
+        env.run_machine_state_controller_iteration().await;
+    }
+    let mut self_registered_host_ids = Vec::new();
+    for dpu_id in &dpu_ids {
+        let host = db::machine::find_host_by_dpu_machine_id(&env.pool, dpu_id)
+            .await?
+            .expect("self-registered DPU has a predicted host");
+        self_registered_host_ids.push(host.id);
+        assert!(
+            matches!(host.current_state(), ManagedHostState::DPUInit { .. }),
+            "predicted host {} left DPUInit before Site Explorer ran: {:?}",
+            host.id,
+            host.current_state()
+        );
+    }
+
+    let mut explored_host = MockExploredHost::new(&env, host_config.clone())
+        .discover_dhcp_host_bmc(|result, _| {
+            result?;
+            Ok(())
+        })
+        .await?;
+    for dpu_index in 0..dpu_count {
+        explored_host = explored_host
+            .discover_dhcp_dpu_bmc(dpu_index.try_into()?, |result, _| {
+                result?;
+                Ok(())
+            })
+            .await?;
+    }
+    explored_host
+        .insert_site_exploration_results()?
+        .run_site_explorer_iteration()
+        .await
+        .mark_preingestion_complete()
+        .await?
+        .run_site_explorer_iteration()
+        .await;
+
+    let associations = db::machine::DpuHostAssociations::load(&env.pool, &dpu_ids).await?;
+    let common_host = associations.common_host_machine_id();
+    let Ok(Some(host_id)) = common_host else {
+        panic!("all DPUs must be attached to one host, got {common_host:?}");
+    };
+    // The explored host replaces the self-registered ones and starts where
+    // every host Site Explorer creates starts, with each DPU's BMC linked.
+    let host = db::machine::find_one(&env.pool, &host_id, Default::default())
+        .await?
+        .expect("explored host exists");
+    assert!(
+        matches!(
+            host.current_state(),
+            ManagedHostState::ConfigureAstra { .. }
+        ),
+        "explored host must start at Site Explorer's creation state, got {:?}",
+        host.current_state()
+    );
+    for dpu_id in &dpu_ids {
+        let dpu = db::machine::find_one(&env.pool, dpu_id, Default::default())
+            .await?
+            .expect("DPU machine is kept");
+        assert!(
+            dpu.status.bmc_info.ip.is_some(),
+            "DPU {dpu_id} must have its BMC linked"
+        );
+    }
+    for replaced_id in self_registered_host_ids.iter().filter(|id| **id != host_id) {
+        assert!(
+            db::machine::find_one(&env.pool, replaced_id, Default::default())
+                .await?
+                .is_none(),
+            "replaced host {replaced_id} must be deleted"
+        );
+    }
 
     Ok(())
 }
