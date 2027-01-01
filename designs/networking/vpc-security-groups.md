@@ -4,7 +4,7 @@
 
 Statements about current behavior describe `main` at commit `b9a50984827c28fe0486bd0268066c2d876d3807`.
 
-Requirement: [#7282](https://github.com/dsx-ai-factory/infra-controller/issues/7282), stateful egress rules without destination ports. The same gap drops replies to flows opened by `any` and ICMP permits.
+Requirement: [#7282](https://github.com/dsx-ai-factory/infra-controller/issues/7282), stateful egress rules without destination ports. The same gap drops replies to flows opened by `any` and ICMP permits. [#10950](https://github.com/dsx-ai-factory/infra-controller/issues/10950) covers the rule model: prefix lists, same-tenant references, port ranges and deny semantics.
 
 ## Summary
 
