@@ -25,10 +25,10 @@ use crate::{
     instance_type, inventory, ip, ipxe_template, jump, machine, machine_interfaces,
     machine_validation, managed_host, managed_switch, mlx, network_devices, network_security_group,
     network_segment, nvl_domain, nvl_logical_partition, nvl_partition, nvlink_nmxc_endpoints,
-    operating_system, os_image, ping, power_shelf, rack, redfish, resource_pool, route_server,
-    routing_profile, scout_stream, secrets, set, site_explorer, site_prefix, sku, spx_maintenance,
-    spx_partition, ssh, switch, tenant, tenant_keyset, tpm_ca, trim_table, version, vpc,
-    vpc_peering, vpc_prefix,
+    operating_system, os_image, ping, power_shelf, public_ip, rack, redfish, resource_pool,
+    route_server, routing_profile, scout_stream, secrets, set, site_explorer, site_prefix, sku,
+    spx_maintenance, spx_partition, ssh, switch, tenant, tenant_keyset, tpm_ca, trim_table,
+    version, vpc, vpc_peering, vpc_prefix,
 };
 
 const MAX_INTERNAL_PAGE_SIZE: usize = 100;
@@ -387,6 +387,8 @@ pub(crate) enum CliCommand {
     Set(set::Cmd),
     #[clap(about = "Site explorer functions", subcommand)]
     SiteExplorer(site_explorer::Cmd),
+    #[clap(about = "PublicIp management", subcommand)]
+    PublicIp(public_ip::Cmd),
     #[clap(about = "SitePrefix management", subcommand)]
     SitePrefix(site_prefix::Cmd),
     #[clap(about = "Manage machine SKUs", subcommand)]
