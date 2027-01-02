@@ -141,6 +141,25 @@ pub struct VpcRoutingProfileOverrides {
     pub allowed_anycast_prefixes: Option<Vec<PrefixFilterPolicyEntry>>,
 }
 
+impl VpcRoutingProfileOverrides {
+    /// Every route target the overrides name, in imports, exports and conditional exports.
+    pub fn route_targets(&self) -> impl Iterator<Item = &RouteTargetConfig> {
+        [
+            self.route_target_imports.as_deref(),
+            self.route_targets_on_exports.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .chain(
+            self.route_targets_on_exports_by_prefix
+                .iter()
+                .flatten()
+                .flat_map(|entry| entry.route_targets.iter()),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use carbide_test_support::Outcome::*;

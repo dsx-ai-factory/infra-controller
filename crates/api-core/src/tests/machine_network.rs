@@ -200,6 +200,8 @@ async fn record_dpu_network_status(
             lldp: None,
             lldp_snapshot_fingerprint: None,
             service_vpc_network_observation: None,
+            applied_gw_config_version: None,
+            gw_objects: Vec::new(),
         }))
         .await
         .unwrap();
@@ -5774,6 +5776,8 @@ async fn test_dpu_health_is_required(pool: sqlx::PgPool) {
             lldp: None,
             lldp_snapshot_fingerprint: None,
             service_vpc_network_observation: None,
+            applied_gw_config_version: None,
+            gw_objects: Vec::new(),
         }))
         .await
         .expect_err("Should fail");

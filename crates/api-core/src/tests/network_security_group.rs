@@ -99,6 +99,8 @@ async fn update_network_status_observation(
             lldp: None,
             lldp_snapshot_fingerprint: None,
             service_vpc_network_observation: None,
+            applied_gw_config_version: None,
+            gw_objects: Vec::new(),
         }))
         .await
         .unwrap();
