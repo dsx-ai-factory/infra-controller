@@ -28,7 +28,7 @@ use model::tenant::TenantOrganizationId;
 use tonic::{Request, Response, Status};
 
 use crate::api::{Api, log_request_data};
-use crate::cfg::file::{CarbideConfig, VpcIsolationBehaviorType};
+use crate::cfg::file::{CarbideConfig, VpcIsolationBehaviorType, gw_nat_anchor_refusal};
 use crate::{CarbideError, CarbideResult};
 
 #[derive(Clone, Copy, Debug, Eq, LabelValue, PartialEq)]
@@ -204,6 +204,12 @@ fn validate_isolation_admission(
     {
         return Err(CarbideError::InvalidArgument(format!(
             "tenant SitePrefix {candidate} overlaps configured deny prefix {denied}"
+        )));
+    }
+
+    if config.reserves_gw_nat_anchor_in(candidate) {
+        return Err(CarbideError::InvalidArgument(gw_nat_anchor_refusal(
+            format!("tenant SitePrefix {candidate}"),
         )));
     }
 

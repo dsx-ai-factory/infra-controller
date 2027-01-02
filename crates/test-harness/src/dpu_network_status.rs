@@ -201,6 +201,8 @@ impl<'a> DpuNetworkStatusBuilder<'a> {
             lldp: None,
             lldp_snapshot_fingerprint: None,
             service_vpc_network_observation: None, // Preserve legacy absence of service applied evidence.
+            applied_gw_config_version: None,
+            gw_objects: Vec::new(),
         }
     }
 }

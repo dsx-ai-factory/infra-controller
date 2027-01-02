@@ -36,6 +36,7 @@ use sqlx::PgConnection;
 use tonic::{Request, Response, Status};
 
 use crate::api::{Api, log_request_data};
+use crate::cfg::file::gw_nat_anchor_refusal;
 use crate::{CarbideError, CarbideResult};
 
 fn validate_site_prefix_attachment(
@@ -307,8 +308,40 @@ pub(crate) async fn create(
         return Err(CarbideError::InvalidArgument(msg).into());
     }
 
+    // The public IP, link and egress pools are site address space. A link sits in the
+    // VPC's VRF, so a VPC prefix over a pool could let a DPU take an instance's address.
+    if let IpNetwork::V4(prefix) = new_prefix.config.prefix
+        && let Some((name, pool)) = api
+            .runtime_config
+            .public_ip_site_pools()
+            .into_iter()
+            .find(|(_, pool)| pool.overlaps(prefix))
+    {
+        return Err(CarbideError::InvalidArgument(format!(
+            "the VPC prefix {prefix} overlaps the site's {name} {pool}"
+        ))
+        .into());
+    }
+
+    if api
+        .runtime_config
+        .reserves_gw_nat_anchor_in(new_prefix.config.prefix)
+    {
+        return Err(CarbideError::InvalidArgument(gw_nat_anchor_refusal(format!(
+            "the VPC prefix {}",
+            new_prefix.config.prefix
+        )))
+        .into());
+    }
+
     let mut txn = api.txn_begin().await?;
     ::db::tenant_prefix_overlap::lock_checks(&mut txn).await?;
+    crate::handlers::gw_slot::check_new_prefix(
+        &mut txn,
+        new_prefix.vpc_id,
+        new_prefix.config.prefix,
+    )
+    .await?;
 
     // Resolve and lock the exact SitePrefix before locking the VPC. The shared
     // row lock permits concurrent child creation but conflicts with retirement

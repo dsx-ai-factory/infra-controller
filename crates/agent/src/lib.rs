@@ -829,6 +829,9 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
                     is_dpu_os: true,
                     fmds_gateway_vlan: None,
                     fmds_ipv6_gateway: agent.fmds_armos_networking.ipv6_gateway()?,
+                    tray_internet_links: vec![],
+                    gw_vpcs: vec![],
+                    nat_anchors: vec![],
                 };
                 let contents = nvue::build(conf)?;
                 std::fs::write(&opts.path, contents)?;

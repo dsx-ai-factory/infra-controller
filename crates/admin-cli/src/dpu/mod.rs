@@ -16,6 +16,7 @@
  */
 
 mod agent_upgrade_policy;
+mod fenced;
 mod health_report;
 mod network;
 mod reprovision;
@@ -53,4 +54,6 @@ pub(crate) enum Cmd {
     HealthReport(health_report::Args),
     #[clap(about = "Set DPU UEFI password directly on the device (via Redfish)")]
     SetUefiPassword(set_uefi_password::Args),
+    #[clap(about = "Record a DPU as fenced: powered off or cut off from its uplinks")]
+    Fenced(fenced::Args),
 }
