@@ -238,6 +238,8 @@ impl From<MachineNetworkStatusObservation> for rpc::DpuNetworkStatus {
             lldp: None,
             lldp_snapshot_fingerprint: None,
             service_vpc_network_observation: None, // Keep service-interface details out of the aggregate response.
+            applied_gw_config_version: None,
+            gw_objects: Vec::new(),
         }
     }
 }

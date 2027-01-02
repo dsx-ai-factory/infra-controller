@@ -453,6 +453,19 @@ pub async fn try_delete(txn: &mut PgConnection, id: VpcId) -> Result<Option<Vpc>
         )));
     }
 
+    // A soft-deleted VPC never cascades, so its public IPs have to go first.
+    let public_ip_count_query = "SELECT count(*) FROM public_ips WHERE vpc_id=$1";
+    let public_ip_count: i64 = sqlx::query_scalar(public_ip_count_query)
+        .bind(id)
+        .fetch_one(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(public_ip_count_query, e))?;
+    if public_ip_count > 0 {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "VPC {id} cannot be deleted while {public_ip_count} public IPs still exist; delete them and retry"
+        )));
+    }
+
     let query = format!(
         "UPDATE vpcs SET updated=NOW(), deleted=NOW() WHERE id=$1 AND deleted IS NULL
         RETURNING {}",

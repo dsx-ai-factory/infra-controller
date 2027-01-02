@@ -33,6 +33,7 @@ Print help
 | [`network`](./dpu-network.md) | Networking information |
 | [`health-report`](./dpu-health-report.md) | Manage DPU health report sources |
 | [`set-uefi-password`](./dpu-set-uefi-password.md) | Set DPU UEFI password directly on the device (via Redfish) |
+| [`fenced`](./dpu-fenced.md) | Record a DPU as fenced: powered off or cut off from its uplinks |
 
 ---
 
