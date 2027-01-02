@@ -48,6 +48,7 @@ network:
   - vpc-peering
   - vpc-prefix
   - site-prefix
+  - public-ip
   - network-segment
   - network-device
   - network-security-group

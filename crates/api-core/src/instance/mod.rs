@@ -4278,8 +4278,9 @@ mod tests {
         let topology_config =
             crate::test_support::default_config::with_dpf_intercept_topology(&[14]);
 
+        // Each row holds a whole config, too large for an array on the stack.
         check_values(
-            [
+            vec![
                 // The HBN path keeps its established diagnostic while sharing the exhaustion
                 // operation.
                 Check {
