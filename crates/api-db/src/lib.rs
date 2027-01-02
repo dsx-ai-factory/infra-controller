@@ -97,6 +97,7 @@ pub mod os_image;
 pub mod power_options;
 pub mod power_shelf;
 pub mod predicted_machine_interface;
+pub mod public_ip;
 pub mod queries;
 pub mod rack;
 pub mod redfish_actions;

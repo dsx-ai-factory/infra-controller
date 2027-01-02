@@ -90,6 +90,9 @@ message VpcPrefixId {
 message SitePrefixId {
   string value = 1;
 }
+message PublicIpId {
+  string value = 1;
+}
 message VpcPeeringId {
   string value = 1;
 }
