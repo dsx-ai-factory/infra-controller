@@ -2367,6 +2367,8 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         vpc_routing_profile: None,
         interface_routing_profile: None,
         addresses: vec![],
+        vpc_nat_anchor: None,
+        vpc_gw_addresses: vec![],
     };
     assert_eq!(admin_interface.svi_ip, None);
 
@@ -2542,6 +2544,8 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         vpc_routing_profile: None,
         interface_routing_profile: None,
         addresses: vec![],
+        vpc_nat_anchor: None,
+        vpc_gw_addresses: vec![],
     };
 
     if include_ipv6_tenant {
@@ -2917,6 +2921,9 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         // The FMDS scenario also exercises the required OVS side effect while
         // entering the quarantined tenant network; retries must not repeat it.
         use_admin_network_changed: quarantine_host.then_some(true),
+        tray_internet_links: vec![],
+        gw_vpcs: vec![],
+        gw_config_version: None,
     };
     // Give the HBN reporting scenario two distinct interfaces with identical selected-VPC policy
     // on the same fixed port; DHCP-only scenarios retain their one-interface fixture.

@@ -24,7 +24,7 @@ use config_version::ConfigVersion;
 use model::dns::DnsZone;
 use model::vpc::{
     ChangeVpcRoutingProfile, NewVpc, PowerResourceGroupUpdate, UpdateVpc, UpdateVpcVirtualization,
-    Vpc, VpcStatus,
+    Vpc, VpcRoutingProfileOverrides, VpcStatus,
 };
 use sqlx::PgConnection;
 
@@ -285,6 +285,22 @@ pub async fn find_private_dns_zones_by_vpc_ids(
     Ok(zones)
 }
 
+/// Returns the routing-profile overrides of every live VPC that has them.
+pub async fn find_routing_profile_overrides(
+    db: impl DbReader<'_>,
+) -> DatabaseResult<Vec<(VpcId, VpcRoutingProfileOverrides)>> {
+    let query = "SELECT id, routing_profile_overrides FROM vpcs
+        WHERE deleted IS NULL AND routing_profile_overrides IS NOT NULL";
+    let rows: Vec<(VpcId, sqlx::types::Json<VpcRoutingProfileOverrides>)> = sqlx::query_as(query)
+        .fetch_all(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(rows
+        .into_iter()
+        .map(|(vpc_id, overrides)| (vpc_id, overrides.0))
+        .collect())
+}
+
 pub async fn find_by_vni(conn: impl DbReader<'_>, vni: i32) -> Result<Vec<Vpc>, DatabaseError> {
     let query = format!(
         "SELECT {} from vpcs WHERE (status->>'vni')::integer = $1 AND DELETED IS NULL",
@@ -450,6 +466,19 @@ pub async fn try_delete(txn: &mut PgConnection, id: VpcId) -> Result<Option<Vpc>
     if instance_config_reference_count > 0 {
         return Err(DatabaseError::FailedPrecondition(format!(
             "VPC {id} cannot be deleted while {instance_config_reference_count} instance network configurations still reference it"
+        )));
+    }
+
+    // A soft-deleted VPC never cascades, so its public IPs have to go first.
+    let public_ip_count_query = "SELECT count(*) FROM public_ips WHERE vpc_id=$1";
+    let public_ip_count: i64 = sqlx::query_scalar(public_ip_count_query)
+        .bind(id)
+        .fetch_one(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(public_ip_count_query, e))?;
+    if public_ip_count > 0 {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "VPC {id} cannot be deleted while {public_ip_count} public IPs still exist; delete them and retry"
         )));
     }
 

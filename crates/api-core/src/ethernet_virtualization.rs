@@ -38,12 +38,13 @@ use model::network_security_group::{
     NetworkSecurityGroup, NetworkSecurityGroupRule, NetworkSecurityGroupRuleNet,
 };
 use model::network_segment::NetworkSegment;
+use model::public_ip::NAT_ANCHOR;
 use model::vpc::{ALL_VPC_VIRTUALIZATION_TYPES, Vpc, VpcVirtualizationTypeCapabilities};
 use model::vpc_prefix::VpcPrefix;
 use sqlx::PgConnection;
 
 use crate::CarbideError;
-use crate::cfg::file::{FnnConfig, FnnRoutingProfileConfig, VpcPeeringPolicy};
+use crate::cfg::file::{FnnConfig, FnnRoutingProfileConfig, GwRouteTargetConfig, VpcPeeringPolicy};
 
 #[derive(Default, Clone)]
 pub(crate) struct EthVirtData {
@@ -69,6 +70,8 @@ pub(crate) struct ResolvedVpcNetworkConfig {
     pub(crate) vpc_peer_prefixes: Vec<String>,
     pub(crate) vpc_peer_vnis: Vec<u32>,
     pub(crate) vpc_routing_profile: Option<rpc::RoutingProfile>,
+    /// The VPC holds an internet slot on GW DPUs. Known only at a site with GW DPUs.
+    pub(crate) holds_gw_slot: bool,
 }
 
 #[derive(Clone)]
@@ -677,6 +680,8 @@ pub(crate) async fn admin_network(
             .transpose()?,
         interface_routing_profile: None,
         addresses: vec![],
+        vpc_nat_anchor: None,
+        vpc_gw_addresses: vec![],
     };
     // Do not let an IPv6 VPC loopback create a canonical V6 entry by itself. The agent interprets
     // any canonical admin V6 entry as admin-interface IPv6, which requires the complete host,
@@ -689,11 +694,13 @@ pub(crate) async fn admin_network(
 }
 
 /// Resolves one VPC's prefixes, peers, VNI, and routing profile for reuse by host and service interface builders.
+/// `gw_route_target` is set only at a site with GW DPUs.
 pub(crate) async fn resolve_vpc_network_config(
     txn: &mut PgConnection,
     vpc_id: VpcId,
     vpc_peering_policy_on_existing: Option<VpcPeeringPolicy>,
     fnn_config: Option<&FnnConfig>,
+    gw_route_target: Option<GwRouteTargetConfig>,
 ) -> Result<ResolvedVpcNetworkConfig, tonic::Status> {
     // Load the selected VPC and its complete active prefix set before resolving dependent policy.
     let vpc = db::vpc::find_by(&mut *txn, ObjectColumnFilter::One(vpc::IdColumn, &vpc_id))
@@ -756,11 +763,12 @@ pub(crate) async fn resolve_vpc_network_config(
                 .copied()
                 .filter(|vpc_type| vpc_type.vni_advertised_to_peers())
                 .collect();
-            vpc_peer_vnis = db::vpc_peering::get_active_vpc_peer_vnis(txn, vpc_id, vni_peer_types)
-                .await?
-                .into_iter()
-                .map(|(_, vni)| vni as u32)
-                .collect();
+            vpc_peer_vnis =
+                db::vpc_peering::get_active_vpc_peer_vnis(&mut *txn, vpc_id, vni_peer_types)
+                    .await?
+                    .into_iter()
+                    .map(|(_, vni)| vni as u32)
+                    .collect();
         }
     }
     // Keep API responses deterministic so downstream config rendering does
@@ -777,14 +785,23 @@ pub(crate) async fn resolve_vpc_network_config(
             .map_err(|_| CarbideError::Internal {
                 message: format!("VPC {vpc_id} has a negative VNI"),
             })?;
+    let mut holds_gw_slot = false;
     let vpc_routing_profile = match fnn_config {
         Some(fnn) if vpc.config.network_virtualization_type == VpcVirtualizationType::Fnn => {
-            let profile = fnn.resolve_vpc_routing_profile(&vpc.config)?;
-            Some(
-                profile
-                    .to_rpc(vpc_vni)
-                    .map_err(|error| CarbideError::FailedPrecondition(error.to_string()))?,
-            )
+            let mut profile = fnn
+                .resolve_vpc_routing_profile(&vpc.config)?
+                .to_rpc(vpc_vni)
+                .map_err(|error| CarbideError::FailedPrecondition(error.to_string()))?;
+            // The GW DPUs export what they add for the VPC under its GW route target only, so
+            // a peered VPC, which imports the VPC's own target, does not learn it.
+            if let (Some(gw), Some(vni)) = (gw_route_target, vpc_vni) {
+                holds_gw_slot = db::gw_slot::vpc_holds_slot(&mut *txn, vpc_id).await?;
+                let target = gw.for_vni(vni);
+                if holds_gw_slot && !profile.route_target_imports.contains(&target) {
+                    profile.route_target_imports.push(target);
+                }
+            }
+            Some(profile)
         }
         None if vpc.config.network_virtualization_type == VpcVirtualizationType::Fnn => {
             return Err(CarbideError::Internal {
@@ -803,6 +820,7 @@ pub(crate) async fn resolve_vpc_network_config(
         vpc_peer_prefixes,
         vpc_peer_vnis,
         vpc_routing_profile,
+        holds_gw_slot,
     })
 }
 
@@ -886,6 +904,7 @@ pub(crate) async fn tenant_network(
     vpc_peering_policy_on_existing: Option<VpcPeeringPolicy>,
     booturl: &Option<String>,
     fnn_config: Option<&FnnConfig>,
+    gw_route_target: Option<GwRouteTargetConfig>,
     dhcp_options: Option<&DhcpOptions>,
 ) -> Result<rpc::FlatInterfaceConfig, tonic::Status> {
     // Any stretchable segment is treated as L2 segment by FNN.
@@ -925,8 +944,14 @@ pub(crate) async fn tenant_network(
 
     let resolved_vpc = match segment.config.vpc_id {
         Some(vpc_id) => Some(
-            resolve_vpc_network_config(txn, vpc_id, vpc_peering_policy_on_existing, fnn_config)
-                .await?,
+            resolve_vpc_network_config(
+                txn,
+                vpc_id,
+                vpc_peering_policy_on_existing,
+                fnn_config,
+                gw_route_target,
+            )
+            .await?,
         ),
         None => None,
     };
@@ -952,6 +977,23 @@ pub(crate) async fn tenant_network(
         .and_then(|resolved| resolved.vpc_routing_profile.clone());
     let vpc = resolved_vpc.as_ref().map(|resolved| &resolved.vpc);
     let slaac_enabled = vpc.is_some_and(|vpc| vpc.config.slaac_enabled);
+
+    // At a site with GW DPUs every DPU of an FNN VPC drops the anchor, and drops the VPC's public
+    // addresses while the VPC holds a slot on GW DPUs. The GW DPUs announce those addresses only
+    // while the anchor reaches them from a DPU of the VPC.
+    let (vpc_nat_anchor, vpc_gw_addresses) = match (&resolved_vpc, gw_route_target) {
+        (Some(resolved), Some(_))
+            if resolved.vpc.config.network_virtualization_type == VpcVirtualizationType::Fnn =>
+        {
+            let addresses = if resolved.holds_gw_slot {
+                crate::handlers::gw_slot::gw_public_addresses(&mut *txn, resolved.vpc.id).await?
+            } else {
+                Vec::new()
+            };
+            (Some(NAT_ANCHOR.to_string()), addresses)
+        }
+        _ => (None, Vec::new()),
+    };
 
     // Only host interfaces apply iface.routing_profile; service endpoints store no override.
     let interface_routing_profile = match (vpc, iface.routing_profile.as_ref()) {
@@ -1025,6 +1067,8 @@ pub(crate) async fn tenant_network(
         vpc_routing_profile,
         interface_routing_profile,
         addresses: vec![],
+        vpc_nat_anchor,
+        vpc_gw_addresses,
     };
     let ipv6_segment_prefix = ds.v6().map(|prefix| prefix.prefix.to_string());
     config.addresses =

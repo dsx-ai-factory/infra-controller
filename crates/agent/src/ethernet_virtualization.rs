@@ -294,6 +294,38 @@ impl NvueClientContext {
     }
 }
 
+/// Converts a tray internet link from Core, or `None` with a warning when its slot cannot be
+/// rendered. A public IP whose addresses are not IPv4 is left out.
+fn tray_internet_link(link: &rpc::TrayInternetLink) -> Option<nvue::TrayInternetLink> {
+    let converted = link.slot.as_ref().and_then(|slot| {
+        Some(nvue::TrayInternetLink {
+            vni: link.vni,
+            uplink: slot.uplink.clone(),
+            vlan_id: u16::try_from(slot.vlan_id).ok()?,
+            address: slot.address.parse().ok()?,
+            gateway: slot.gateway.parse().ok()?,
+            peer_asn: link.peer_asn,
+            public_ips: link
+                .public_ips
+                .iter()
+                .filter_map(|mapping| {
+                    Some(nvue::PublicIpNat {
+                        public_address: mapping.public_address.parse().ok()?,
+                        private_address: mapping.private_address.parse().ok()?,
+                    })
+                })
+                .collect(),
+        })
+    });
+    if converted.is_none() {
+        tracing::warn!(
+            vpc_id = %link.vpc_id,
+            "tray internet link has an invalid slot; not rendering it"
+        );
+    }
+    converted
+}
+
 /// Converts one concrete RPC route target while preserving legacy absent-VNI zero behavior.
 fn route_target_from_rpc(
     target: &::rpc::common::RouteTarget,
@@ -925,6 +957,11 @@ pub(super) fn render_nvue(
             .map(nvue::RoutingProfile::try_from)
             .transpose()?,
         bgp_leaf_session_password: nc.bgp_leaf_session_password.clone(),
+        tray_internet_links: nc
+            .tray_internet_links
+            .iter()
+            .filter_map(tray_internet_link)
+            .collect(),
     };
 
     // next_contents is a YAML-serialized NVUE config.
@@ -3857,6 +3894,7 @@ mod tests {
         unsupported_ipv6_link.service_interfaces[1].link_prefix = "2001:db8::ff/128".to_string();
 
         let translation = InterfaceTranslationMode::Prepend("d_".to_string());
+        // Boxed because six whole responses on the stack exceed clippy's large_stack_arrays limit.
         scenarios!(run = |(config, expected_error)| {
             // Convert the malformed response before submission and require its specific rejection.
             build_dhcp_service_config(&config, Some(&translation))
@@ -3869,17 +3907,17 @@ mod tests {
         };
             "invalid service topology" {
                 // Endpoints without inventory must fail instead of becoming an absent replacement.
-                (missing_inventory, "service interfaces require a service VPC slot inventory") => Fails,
+                (Box::new(missing_inventory), "service interfaces require a service VPC slot inventory") => Fails,
                 // Validate the supplied name before translation turns it into a nonempty name.
-                (empty_interface_name, "slot 0 has an empty HBN interface name") => Fails,
+                (Box::new(empty_interface_name), "slot 0 has an empty HBN interface name") => Fails,
                 // A slot index absent from the inventory must fail instead of inferring a listener.
-                (unknown_slot, "references unknown slot 7") => Fails,
+                (Box::new(unknown_slot), "references unknown slot 7") => Fails,
                 // A shared HBN slot cannot accept endpoints assigned to different VPCs.
-                (conflicting_vpc, "contains endpoints from VPCs") => Fails,
+                (Box::new(conflicting_vpc), "contains endpoints from VPCs") => Fails,
                 // Inventories without endpoints still require unique indices despite distinct names.
-                (duplicate_slot, "duplicate service VPC slot index 0") => Fails,
+                (Box::new(duplicate_slot), "duplicate service VPC slot index 0") => Fails,
                 // Unsupported links must fail before deriving an overflowing client address.
-                (unsupported_ipv6_link, "must be a canonical /127") => Fails,
+                (Box::new(unsupported_ipv6_link), "must be a canonical /127") => Fails,
             }
         );
     }
@@ -6553,6 +6591,56 @@ esac
         Ok(())
     }
 
+    /// Core's tray internet link for the first tenant interface's VPC renders in that VPC's VRF.
+    #[tokio::test]
+    async fn test_with_tenant_fnn_tray_internet_link() -> Result<(), Box<dyn std::error::Error>> {
+        let virtualization_type = VpcVirtualizationType::Fnn;
+        let mut network_config = netconf(virtualization_type, 32, 24, false, None, false, false);
+        network_config.tray_internet_links = vec![rpc::TrayInternetLink {
+            vpc_id: "60cef902-9779-4666-8362-c9bb4b37184f".to_string(),
+            vni: 1025197,
+            slot: Some(rpc::GwSlotConfig {
+                uplink: "p0_if".to_string(),
+                vlan_id: 2994,
+                address: "100.127.0.1/31".to_string(),
+                gateway: "100.127.0.0".to_string(),
+                routes: vec![],
+                border_asn: None,
+            }),
+            peer_asn: 65100,
+            public_ips: vec![rpc::PublicIpMapping {
+                id: None,
+                public_address: "203.0.113.25".to_string(),
+                private_address: "10.217.5.170".to_string(),
+            }],
+        }];
+
+        let td = tempfile::tempdir()?;
+        let hbn_root = td.path();
+        fs::create_dir_all(hbn_root.join("var/support"))?;
+        fs::create_dir_all(hbn_root.join("etc/cumulus/acl/policy.d"))?;
+        let update_flavor = NvueUpdateFlavor::StartupFile {
+            hbn_root,
+            skip_post: true,
+        };
+        let has_changes = super::update_nvue(
+            virtualization_type,
+            update_flavor,
+            &network_config,
+            &test_service_addresses(),
+            HBNDeviceNames::hbn_23(),
+            None,
+            None,
+        )
+        .await?;
+        assert!(has_changes, "update_nvue should have written the file");
+
+        let expected =
+            include_str!("../templates/tests/nvue_startup_fnn_tray_internet.yaml.expected");
+        compare_diffed(hbn_root.join(nvue::PATH), expected)?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_with_tenant_fnn_with_leaks() -> Result<(), Box<dyn std::error::Error>> {
         let virtualization_type = VpcVirtualizationType::Fnn;
@@ -7875,6 +7963,8 @@ esac
             vpc_routing_profile: None,
             interface_routing_profile: None,
             addresses: vec![],
+            vpc_nat_anchor: None,
+            vpc_gw_addresses: vec![],
         };
         assert_eq!(admin_interface.svi_ip, None);
 
@@ -7959,6 +8049,8 @@ esac
                 }),
                 interface_routing_profile: None,
                 addresses: vec![],
+                vpc_nat_anchor: None,
+                vpc_gw_addresses: vec![],
             },
             rpc::FlatInterfaceConfig {
                 function_type: rpc::InterfaceFunctionType::Physical.into(),
@@ -8166,6 +8258,8 @@ esac
                 }),
                 interface_routing_profile: None,
                 addresses: vec![],
+                vpc_nat_anchor: None,
+                vpc_gw_addresses: vec![],
             },
         ];
 
@@ -8311,6 +8405,9 @@ esac
             astra_config: None,
             use_admin_network_changed: None,
             accepted_lldp_snapshot_fingerprint: None,
+            tray_internet_links: vec![],
+            gw_vpcs: vec![],
+            gw_config_version: None,
         }
     }
 
@@ -8544,6 +8641,7 @@ esac
             is_dpu_os: true,
             fmds_gateway_vlan: None,
             fmds_ipv6_gateway: None,
+            tray_internet_links: vec![],
         };
         let startup_yaml = nvue::build(conf)?;
 
@@ -8948,6 +9046,8 @@ esac
                     ..Default::default()
                 },
             ],
+            vpc_nat_anchor: None,
+            vpc_gw_addresses: vec![],
         };
 
         let mut admin_interface_with_mtu = admin_interface.clone();
@@ -8988,6 +9088,8 @@ esac
                 vpc_routing_profile: None,
                 interface_routing_profile: None,
                 addresses: vec![],
+                vpc_nat_anchor: None,
+                vpc_gw_addresses: vec![],
             },
             rpc::FlatInterfaceConfig {
                 function_type: rpc::InterfaceFunctionType::Physical.into(),
@@ -9023,6 +9125,8 @@ esac
                     prefix: "2001:db8:185::/127".to_string(),
                     ..Default::default()
                 }],
+                vpc_nat_anchor: None,
+                vpc_gw_addresses: vec![],
             },
         ];
 
@@ -9148,6 +9252,9 @@ esac
             astra_config: None,
             use_admin_network_changed: None,
             accepted_lldp_snapshot_fingerprint: None,
+            tray_internet_links: vec![],
+            gw_vpcs: vec![],
+            gw_config_version: None,
         };
 
         // Include sibling backup files in the fixture's cleanup on every exit.
@@ -9395,6 +9502,9 @@ esac
             astra_config: None,
             use_admin_network_changed: None,
             accepted_lldp_snapshot_fingerprint: None,
+            tray_internet_links: vec![],
+            gw_vpcs: vec![],
+            gw_config_version: None,
         };
 
         let directory = tempfile::tempdir()?;
