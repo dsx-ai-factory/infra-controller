@@ -35,6 +35,7 @@ use db::resource_pool::{ResourcePoolAllocationNotOwned, ResourcePoolDatabaseErro
 use db::vpc::{self};
 use db::{self, ConditionalWrite, ObjectColumnFilter, network_security_group};
 use model::dns::DnsZone;
+use model::public_ip::PublicIpSearchFilter;
 use model::resource_pool;
 use model::tenant::{InvalidTenantOrg, Tenant};
 use model::vpc::{
@@ -47,7 +48,7 @@ use tonic::{Request, Response, Status};
 use super::{tenant_prefix_overlap, vni};
 use crate::CarbideError;
 use crate::api::{Api, log_request_data};
-use crate::cfg::file::FnnConfig;
+use crate::cfg::file::{FnnConfig, GwRouteTargetConfig};
 
 /// `create` checks admission, prepares a VNI, then saves it with the VPC.
 /// Admission is checked again because it can change during provider work.
@@ -364,6 +365,10 @@ async fn prepare_create(
 
     let requested_profile_type = vpc_creation_request.routing_profile_type.clone();
     let mut new_vpc = NewVpc::try_from(vpc_creation_request.clone())?;
+    refuse_gw_route_targets(
+        new_vpc.routing_profile_overrides.as_ref(),
+        api.runtime_config.gw_route_target,
+    )?;
 
     let ResolvedVpcRouting {
         profile_type: resolved_profile_type,
@@ -442,6 +447,10 @@ pub(crate) async fn update(
             }
             error => Status::from(error),
         })?;
+    refuse_gw_route_targets(
+        vpc_update.routing_profile_overrides.as_ref(),
+        api.runtime_config.gw_route_target,
+    )?;
 
     let mut txn = api.txn_begin().await?;
     let observed_vpc = db::vpc::find_by(
@@ -525,6 +534,20 @@ pub(crate) async fn update(
         })?;
         check_version(&current_vpc)?;
         policy = VpcPolicyUpdate::from_request(api, &current_vpc, &vpc_update)?;
+    }
+    // An imported route target can carry a default that would pull public IP replies off the
+    // internet link, where they are translated.
+    if vpc_update
+        .routing_profile_overrides
+        .as_ref()
+        .is_some_and(|overrides| overrides.route_target_imports.is_some())
+        && has_public_ips(&mut txn, current_vpc.id).await?
+    {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "VPC `{}` has public IPs and cannot override its route-target imports",
+            current_vpc.id
+        ))
+        .into());
     }
     if policy.needs_overlap_check() && tenant_prefix_overlap::checks_required(api, &mut txn).await?
     {
@@ -1002,6 +1025,19 @@ async fn routing_change_admission<'a>(
     }
     ensure_vni_cleanup_finished(api, txn, vpc.id).await?;
     validate_routing_change_attachments(txn, &vpc).await?;
+    // Only the listed profiles are known to import no default that would pull public IP replies
+    // off the internet link.
+    if !api
+        .runtime_config
+        .internet_routing_profiles
+        .contains(&change.routing_profile_type)
+        && has_public_ips(txn, vpc.id).await?
+    {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "VPC `{}` has public IPs, and routing profile `{}` is not in the site's internet_routing_profiles",
+            vpc.id, change.routing_profile_type,
+        )));
+    }
     if needs_overlap_check
         && let Some(candidate) = candidate.as_ref()
         && tenant_prefix_overlap::checks_required(api, txn).await?
@@ -1081,6 +1117,19 @@ async fn routing_change_admission<'a>(
         destination_pool,
         allocations,
     })
+}
+
+/// Deleting public IPs count too: a DPU may still announce their addresses.
+async fn has_public_ips(txn: &mut PgConnection, vpc_id: VpcId) -> Result<bool, CarbideError> {
+    let public_ip_ids = db::public_ip::find_ids(
+        txn,
+        PublicIpSearchFilter {
+            vpc_id: Some(vpc_id),
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(!public_ip_ids.is_empty())
 }
 
 fn validate_transition_vni(vni: i32) -> Result<(), CarbideError> {
@@ -1868,6 +1917,24 @@ fn validate_requested_route_targets(
                 .resolve(vpc_vni)
                 .map_err(|error| route_target_resolution_error(error, source))?;
         }
+    }
+    Ok(())
+}
+
+/// Refuses overrides that name a target under the GW route target ASN. A VPC that imported
+/// another VPC's GW route target would learn what that VPC's GW DPUs add, without peering.
+fn refuse_gw_route_targets(
+    overrides: Option<&VpcRoutingProfileOverrides>,
+    gw_route_target: Option<GwRouteTargetConfig>,
+) -> Result<(), CarbideError> {
+    let (Some(overrides), Some(gw)) = (overrides, gw_route_target) else {
+        return Ok(());
+    };
+    if overrides.route_targets().any(|target| target.asn == gw.asn) {
+        return Err(CarbideError::InvalidArgument(format!(
+            "route target ASN {} is reserved for GW route targets",
+            gw.asn
+        )));
     }
     Ok(())
 }

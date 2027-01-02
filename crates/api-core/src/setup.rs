@@ -2233,6 +2233,7 @@ async fn initialize_and_start_controllers<'a>(
     } else {
         crate::handlers::tenant_prefix_overlap::validate_retained_state(&api_service).await?;
     }
+    crate::handlers::gw_slot::apply_site_config(&api_service).await?;
     // Update SVI IP to segments which have VPC attached and type is FNN.
     db_init::update_network_segments_svi_ip(db_pool).await?;
 
@@ -2659,6 +2660,19 @@ async fn initialize_and_start_controllers<'a>(
         .processor_id(state_controller_id.clone())
         .services(Arc::new(db_pool.clone()))
         .state_handler(Arc::new(crate::vpc_peering_controller::VpcPeeringDeletion))
+        .build_and_spawn(join_set, cancel_token.clone())?;
+
+    StateController::<crate::public_ip_controller::PublicIpLifecycle>::builder()
+        .database(
+            db_pool.clone(),
+            work_lock_manager_handle.clone(),
+            &api_service.instrumentation,
+        )
+        .processor_id(state_controller_id.clone())
+        .services(Arc::new(db_pool.clone()))
+        .state_handler(Arc::new(
+            crate::public_ip_controller::PublicIpLifecycle::from_config(carbide_config),
+        ))
         .build_and_spawn(join_set, cancel_token.clone())?;
 
     StateController::<VpcPrefixStateControllerIO>::builder()
